@@ -159,7 +159,7 @@ build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc VERSION Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
-build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build
+build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
