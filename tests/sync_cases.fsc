@@ -1,0 +1,288 @@
+// SYNC protocol requests are encoded independently for two clients of opposite
+// byte order. High and low words of an INT64 never exchange places.
+import std.testing
+import std.os
+import model
+import wire
+import syncproto
+
+fn send_sync(s: *Server, c: *Client, q: []u8, minor: u8) {
+    q[0] = 142
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.minor = minor as u16
+    c.seq += 1
+    c.out_len = 0
+    if !handle_sync(s, c, q) { test_expect(false, "SYNC dispatch") }
+}
+
+fn sync_request_id(s: *Server, c: *Client, minor: u8, id: u32) {
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    send_sync(s, c, q[..], minor)
+}
+
+fn sync_request_value(s: *Server, c: *Client, minor: u8, id: u32, value: i64) {
+    var q: [16]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, (value as u64 >> 32) as u32, c.big)
+    write32(q[..], 12, value as u32, c.big)
+    send_sync(s, c, q[..], minor)
+}
+
+fn sync16(c: *Client, off: i64) -> u16 {
+    if c.out_len < off + 2 { return 0xffff }
+    return read16(c.output[0..c.out_len], off, c.big)
+}
+
+fn sync32(c: *Client, off: i64) -> u32 {
+    if c.out_len < off + 4 { return 0xffffffff }
+    return read32(c.output[0..c.out_len], off, c.big)
+}
+
+fn sync64(c: *Client, off: i64) -> i64 {
+    return ((sync32(c, off) as u64 << 32) | sync32(c, off + 4) as u64) as i64
+}
+
+fn sync_error(c: *Client, error: u8, minor: u16) -> bool {
+    return c.out_len == 32 && c.output[0] == 0 && c.output[1] == error &&
+        c.output[10] == 142 && sync16(c, 8) == minor
+}
+
+fn sync_counters(s: *Server, c: *Client, other: *Client, id: u32) {
+    var q: [12]u8
+    q[4] = 3
+    q[5] = 1
+    send_sync(s, c, q[..8], 0)
+    test_expect(c.out_len == 32 && c.output[8] == 3 && c.output[9] == 1, "Initialize 3.1")
+    send_sync(s, c, q[..4], 1)
+    test_expect(c.out_len == 56 && sync32(c, 4) == 6 && sync32(c, 8) == 1 && sync32(c, 32) == 0x110 &&
+        sync64(c, 36) == 1 && sync16(c, 44) == 10 && c.output[46] == 83 && c.output[55] == 69,
+        "one SERVERTIME system counter at 1ms resolution")
+    sync_request_id(s, c, 5, 0x110)
+    test_expect(c.out_len == 32 && sync64(c, 8) > 0, "monotonic system time")
+    sync_request_id(s, c, 6, 0x110)
+    test_expect(sync_error(c, 10, 6), "server owns SERVERTIME")
+    sync_request_value(s, c, 2, id, -4294967297)
+    test_expect(c.out_len == 0 && !valid_new_id(s, c, id), "counter occupies global XID")
+    sync_request_id(s, other, 5, id)
+    test_expect(sync32(other, 8) == 0xfffffffe && sync32(other, 12) == 0xffffffff, "signed counter high word first")
+    sync_request_value(s, c, 2, id, 42)
+    test_expect(sync_error(c, 14, 2), "duplicate counter")
+    sync_request_value(s, other, 4, id, 4294967299)
+    sync_request_id(s, c, 5, id)
+    test_expect(sync64(c, 8) == 2, "cross-client signed increment")
+    sync_request_value(s, c, 3, id, 9223372036854775807)
+    sync_request_value(s, c, 4, id, 1)
+    test_expect(sync_error(c, 2, 4), "signed overflow is BadValue")
+    sync_request_id(s, c, 5, id)
+    test_expect(sync64(c, 8) == 9223372036854775807, "overflow leaves counter intact")
+    sync_request_value(s, c, 3, id, 0)
+    write32(q[..], 4, id, other.big)
+    write32(q[..], 8, 0xfffffffd, other.big)
+    send_sync(s, other, q[..], 12)
+    sync_request_id(s, c, 13, 0)
+    test_expect(sync32(c, 8) as i32 == -3 && sync_priority(s, c.slot) == -3, "priority by client-owned resource")
+    sync_request_id(s, other, 13, id + 1)
+    test_expect(sync_error(other, 8, 13), "nonexistent resource has no client priority")
+    sync_request_id(s, c, 3, id)
+    test_expect(sync_error(c, 16, 3), "truncated SetCounter")
+}
+
+fn sync_wait_condition(q: []u8, off: i64, big: bool, id: u32, relative: u32, value: i64, test: u32, threshold: i64) {
+    write32(q, off, id, big)
+    write32(q, off + 4, relative, big)
+    sync_write(q, off + 8, value, big)
+    write32(q, off + 16, test, big)
+    sync_write(q, off + 20, threshold, big)
+}
+
+fn sync_waits(s: *Server, c: *Client, other: *Client, id: u32) {
+    var q: [60]u8
+    send_sync(s, other, q[..4], 7)
+    test_expect(sync_error(other, 2, 7), "empty Await")
+    send_sync(s, other, q[..16], 7)
+    test_expect(sync_error(other, 16, 7), "partial Await condition")
+    sync_wait_condition(q[..], 4, other.big, id, 1, 5, 0, 0)
+    send_sync(s, other, q[..32], 7)
+    test_expect(other.sync_wait && !c.sync_wait && sync_tick(s) == -1, "relative positive transition suspends one client")
+    sync_request_value(s, c, 3, id, 4)
+    test_expect(other.sync_wait && other.out_len == 0, "transition remains pending")
+    sync_request_value(s, c, 3, id, 6)
+    test_expect(!other.sync_wait && sync_tick(s) == 0 && other.out_len == 32 && other.output[0] == 96 &&
+        sync32(other, 4) == id && sync64(other, 8) == 5 && sync64(other, 16) == 6 && other.output[30] == 0,
+        "counter transition event for waiting client")
+    sync_wait_condition(q[..], 4, other.big, id, 0, 6, 2, 1)
+    send_sync(s, other, q[..32], 7)
+    test_expect(!other.sync_wait && other.out_len == 0, "satisfied comparison below event threshold")
+    sync_wait_condition(q[..], 4, other.big, id, 0, 6, 2, 0)
+    sync_wait_condition(q[..], 32, other.big, id, 1, 0, 3, 0)
+    send_sync(s, other, q[..], 7)
+    test_expect(!other.sync_wait && other.out_len == 64 && sync16(other, 28) == 1 && sync16(other, 60) == 0,
+        "remaining event counts for immediate Await")
+    write32(q[..], 32, 0xdeadbeef, other.big)
+    send_sync(s, other, q[..], 7)
+    test_expect(sync_error(other, 150, 7) && !other.sync_wait, "all conditions validated before wake")
+    sync_wait_condition(q[..], 4, other.big, id, 1, -4, 1, -1)
+    send_sync(s, other, q[..32], 7)
+    sync_request_value(s, c, 3, id, 1)
+    test_expect(!other.sync_wait && sync64(other, 8) == 2 && sync64(other, 16) == 1, "negative transition and threshold")
+    sync_tick(s)
+    sync_wait_condition(q[..], 4, other.big, 0x110, 1, 20, 2, 0)
+    send_sync(s, other, q[..32], 7)
+    let timeout = sync_tick(s)
+    test_expect(timeout >= 0 && timeout <= 20, "monotonic wait contributes a bounded poll timeout")
+    os_sleep_ms(25)
+    sync_tick(s)
+    test_expect(!other.sync_wait && other.out_len == 32 && sync64(other, 16) >= sync64(other, 8) &&
+        sync_tick(s) == -1, "system deadline wakes the client and clears timer")
+}
+
+fn sync_alarms(s: *Server, c: *Client, other: *Client, id: u32) {
+    let alarm = id + 1
+    var q: [44]u8
+    write32(q[..], 4, alarm, c.big)
+    write32(q[..], 8, 63, c.big)
+    sync_wait_condition(q[..], 12, c.big, id, 0, 10, 2, 5)
+    write32(q[..], 40, 1, c.big)
+    send_sync(s, c, q[..], 8)
+    test_expect(c.out_len == 0 && !valid_new_id(s, c, alarm), "create an active comparison alarm")
+    sync_request_id(s, other, 10, alarm)
+    test_expect(other.out_len == 40 && sync32(other, 4) == 2 && sync32(other, 8) == id && sync64(other, 16) == 10 &&
+        sync32(other, 24) == 2 && sync64(other, 28) == 5 && other.output[36] == 0 && other.output[37] == 0,
+        "QueryAlarm includes per-client event interest")
+    write32(q[..], 4, alarm, other.big)
+    write32(q[..], 8, 32, other.big)
+    write32(q[..], 12, 1, other.big)
+    send_sync(s, other, q[..16], 9)
+    sync_request_value(s, c, 3, id, 5000000003)
+    test_expect(c.out_len == 32 && c.output[0] == 97 && c.output[1] == 1 && sync32(c, 4) == alarm &&
+        sync64(c, 8) == 5000000003 && sync64(c, 16) == 10 && c.output[28] == 0, "one AlarmNotify for one billion steps")
+    test_expect(other.out_len == 32 && sync32(other, 4) == alarm && sync64(other, 16) == 10, "second listener's byte order")
+    sync_request_id(s, other, 10, alarm)
+    test_expect(sync64(other, 16) == 5000000005 && other.output[36] == 1, "advance to the first unfulfilled threshold")
+    write32(q[..], 4, alarm, c.big)
+    write32(q[..], 8, 16, c.big)
+    sync_write(q[..], 12, -1, c.big)
+    send_sync(s, c, q[..20], 9)
+    test_expect(sync_error(c, 8, 9), "positive comparison rejects negative delta")
+    sync_request_id(s, c, 10, alarm)
+    test_expect(sync64(c, 28) == 5, "failed ChangeAlarm is atomic")
+    write32(q[..], 8, 28, c.big)
+    sync_write(q[..], 12, 10, c.big)
+    write32(q[..], 20, 3, c.big)
+    sync_write(q[..], 24, -3, c.big)
+    send_sync(s, c, q[..32], 9)
+    sync_request_value(s, c, 3, id, -5000000000)
+    test_expect(c.out_len == 32 && sync64(c, 16) == 10, "decreasing alarm")
+    sync_request_id(s, c, 10, alarm)
+    test_expect(sync64(c, 16) == -5000000003, "negative delta skips already reached thresholds")
+    write32(q[..], 8, 20, c.big)
+    sync_write(q[..], 12, -4999999999, c.big)
+    sync_write(q[..], 20, 0, c.big)
+    send_sync(s, c, q[..28], 9)
+    test_expect(c.out_len == 32 && c.output[28] == 1, "immediate one-shot comparison becomes inactive")
+    sync_request_id(s, c, 11, alarm)
+    test_expect(c.out_len == 32 && c.output[28] == 2 && valid_new_id(s, c, alarm), "DestroyAlarm notifies listeners")
+    sync_request_id(s, c, 10, alarm)
+    test_expect(sync_error(c, 151, 10), "stale alarm")
+}
+
+fn sync_shared_cases(s: *Server, c: *Client, other: *Client, fence: u32) {
+    let imported = other.base + 1
+    test_expect(sync_import_fence(s, other, imported, -1, false) == 8 && valid_new_id(s, other, imported),
+        "failed import retains an unused XID")
+    let fd = sync_export_fence(s, fence)
+    test_expect(fd >= 0 && sync_fence_shared(s, fence), "export promotes a SYNC fence to shared memory")
+    if fd < 0 { return }
+    sync_trigger_fence(s, fence)
+    let error = sync_import_fence(s, other, imported, fd, false)
+    test_expect(error == 0 && sync_fence_shared(s, imported), "import a duplicate xshmfence descriptor")
+    if error != 0 { os_close(fd); return }
+    test_expect(sync_fence_state(s, imported) == 1, "import preserves client signals that preceded request dispatch")
+    sync_request_id(s, c, 16, fence)
+    test_expect(@syscall(77, fd, 0) < 0, "shared fence storage cannot shrink while mapped")
+    sync_request_id(s, c, 19, fence)
+    test_expect(c.sync_wait && sync_tick(s) == 2, "poll a pending shared fence without blocking dispatch")
+    sync_request_id(s, other, 15, imported)
+    test_expect(sync_tick(s) == 0 && !c.sync_wait, "external signal through a second mapping releases AwaitFence")
+    sync_request_id(s, c, 18, fence)
+    test_expect(c.out_len == 32 && c.output[8] == 1, "query shared fence after external signal")
+    sync_request_id(s, c, 16, fence)
+    test_expect(sync_fence_state(s, imported) == 0 && sync_tick(s) == -1, "reset visible in both mappings, no idle polling")
+    sync_request_id(s, c, 17, fence)
+    test_expect(sync_trigger_fence(s, imported) && sync_fence_state(s, imported) == 1,
+        "destroying exporter preserves independently owned imported fence")
+    sync_request_id(s, other, 17, imported)
+    test_expect(@syscall(72, fd, 3) < 0, "imported descriptor released on destruction")
+}
+
+fn sync_fences(s: *Server, c: *Client, other: *Client, fence: u32) {
+    var q: [16]u8
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, fence, c.big)
+    q[12] = 2
+    send_sync(s, c, q[..], 14)
+    test_expect(sync_error(c, 2, 14), "CreateFence validates BOOL")
+    q[12] = 0
+    send_sync(s, c, q[..], 14)
+    test_expect(c.out_len == 0 && sync_fence_state(s, fence) == 0, "new untriggered fence")
+    sync_request_id(s, c, 16, fence)
+    test_expect(sync_error(c, 8, 16), "cannot reset a clear fence")
+    sync_request_id(s, other, 19, fence)
+    test_expect(other.sync_wait && sync_tick(s) == -1, "plain AwaitFence sleeps without polling")
+    sync_request_id(s, c, 15, fence)
+    test_expect(!other.sync_wait && other.out_len == 0 && sync_tick(s) == 0, "TriggerFence unblocks another client silently")
+    sync_request_id(s, c, 18, fence)
+    test_expect(c.out_len == 32 && c.output[8] == 1, "QueryFence")
+    write32(q[..], 4, fence, other.big)
+    write32(q[..], 8, fence + 1, other.big)
+    send_sync(s, other, q[..12], 19)
+    test_expect(sync_error(other, 152, 19) && !other.sync_wait, "triggered first fence cannot hide invalid second fence")
+    sync_request_id(s, c, 16, fence)
+    sync_shared_cases(s, c, other, fence)
+    sync_request_id(s, c, 18, fence)
+    test_expect(sync_error(c, 152, 18) && sync_export_fence(s, fence) == -1, "BadFence after destruction")
+}
+
+fn sync_cleanup_cases(s: *Server, c: *Client, other: *Client, id: u32) {
+    var q: [32]u8
+    sync_wait_condition(q[..], 4, other.big, id, 1, 4, 2, 0)
+    send_sync(s, other, q[..], 7)
+    sync_request_id(s, c, 6, id)
+    test_expect(!other.sync_wait && other.out_len == 32 && other.output[30] == 1 &&
+        sync32(other, 4) == id && sync_tick(s) == 0, "DestroyCounter releases wait and flags destroyed event")
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, id, c.big)
+    q[12] = 0
+    send_sync(s, c, q[..16], 14)
+    sync_request_id(s, other, 19, id)
+    test_expect(other.sync_wait, "XID reused as a fresh fence")
+    server_disconnect(s, c.slot)
+    test_expect(!other.sync_wait && !sync_has_id(s, id) && sync_priority(s, c.slot) == 0,
+        "disconnect releases waits, frees resources and resets priority")
+}
+
+fn sync_cases(big: bool) -> i64 {
+    let s = server_new(640, 480)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let other = &s.clients[1]
+    c.active = true
+    c.big = big
+    other.active = true
+    other.big = !big
+    let id = c.base + 1
+    sync_counters(s, c, other, id)
+    sync_waits(s, c, other, id)
+    sync_alarms(s, c, other, id)
+    sync_fences(s, c, other, id + 2)
+    sync_cleanup_cases(s, c, other, id)
+    return 0
+}
+
+fn main() -> i64 {
+    if sync_cases(false) != 0 || sync_cases(true) != 0 { return 1 }
+    return test_finish()
+}

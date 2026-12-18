@@ -2,9 +2,18 @@
 // the dispatch thread. A wait list is bounded and copied out of request storage.
 import std.mem
 import std.os
+import std.fs
 import wire
 import model
 import draw
+import present
+
+extern "libxshmfence.so.1" fn xshmfence_trigger(f: *void) -> i32
+extern "libxshmfence.so.1" fn xshmfence_query(f: *void) -> i32
+extern "libxshmfence.so.1" fn xshmfence_reset(f: *void)
+extern "libxshmfence.so.1" fn xshmfence_alloc_shm() -> i32
+extern "libxshmfence.so.1" fn xshmfence_map_shm(fd: i32) -> *void
+extern "libxshmfence.so.1" fn xshmfence_unmap_shm(f: *void)
 
 const SYNC_OP = 142u8
 const SYNC_BAD_COUNTER = 150u8
@@ -17,6 +26,7 @@ const SYNC_WAIT_LIMIT = 256
 
 struct SyncCounter {
     id: u32, owner: i64, value: i64, fence: bool,
+    shared: *void, shared_fd: i64,
 }
 
 struct SyncTrigger {
@@ -50,8 +60,17 @@ fn sync_init(s: *Server) -> bool {
     return true
 }
 
+fn sync_unmap_fence(fence: *SyncCounter) {
+    if fence.shared == null { return }
+    xshmfence_unmap_shm(fence.shared)
+    os_close(fence.shared_fd)
+    fence.shared = null
+}
+
 fn sync_destroy(s: *Server) {
     if s.sync_state == null { return }
+    let state = s.sync_state as *SyncState
+    for i in 1..SYNC_COUNTERS { sync_unmap_fence(&state.counters[i]) }
     heap_free(s.sync_state as *u8)
     s.sync_state = null
 }
@@ -260,7 +279,9 @@ fn sync_changed(s: *Server, counter: *SyncCounter, before: i64, destroyed: bool)
 }
 
 fn sync_drop_counter(s: *Server, counter: *SyncCounter) {
+    if counter.fence { present_fence_gone(s, counter.id) }
     sync_changed(s, counter, counter.value, true)
+    sync_unmap_fence(counter)
     counter[0] = SyncCounter {}
 }
 
@@ -308,6 +329,19 @@ fn sync_tick(s: *Server) -> i64 {
     if state == null { return -1 }
     let now = os_clock_ns() / 1000000
     sync_refresh(s, now)
+    // External triggers write shared memory without socket traffic. Only
+    // poll while a suspended client actually depends on such a fence.
+    var polling = false
+    for i in 0..MAX_CLIENTS {
+        let wait = &state.waits[i]
+        if !wait.fences || wait.count == 0 { continue }
+        for j in 0..wait.count {
+            let fence = wait.items[j].trigger.counter
+            if fence.shared == null { continue }
+            polling = true
+            if sync_poll_fence(s, fence) != 0 { break }
+        }
+    }
     if state.recalculate {
         state.next_ms = -1
         for i in 0..SYNC_ALARMS {
@@ -321,6 +355,7 @@ fn sync_tick(s: *Server) -> i64 {
         state.recalculate = false
     }
     if state.woke { state.woke = false; return 0 }
+    if polling && (state.next_ms < 0 || state.next_ms - now > 2) { return 2 }
     if state.next_ms < 0 { return -1 }
     let timeout = state.next_ms - now
     if timeout > 1000000 { return 1000000 }
@@ -328,15 +363,96 @@ fn sync_tick(s: *Server) -> i64 {
     return timeout
 }
 
+// Linux xshmfence uses a four-byte shared memfd. Lock its minimum size and
+// verify again after sealing, before permitting the first mapped access.
+fn sync_map_fence(fence: *SyncCounter, fd: i64, triggered: bool) -> u8 {
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size != 4 { return 8 }
+    let flags = @syscall(72, fd, 3)
+    if flags < 0 || (flags & 3) != 2 { return 8 }
+    let seals = @syscall(72, fd, 1034) // F_GET_SEALS
+    if seals < 0 || (seals & 24) != 0 { return 8 }
+    if (seals & 2) == 0 && @syscall(72, fd, 1033, 2) != 0 { return 8 } // F_SEAL_SHRINK
+    if fs_fstat(fd, &st) != 0 || st.size != 4 { return 8 }
+    // The library closes its argument on mapping failure. Preserve the
+    // caller's descriptor until the complete import succeeds.
+    let copy = @syscall(72, fd, 1030, 0)
+    if copy < 0 { return 11 }
+    let shared = xshmfence_map_shm(copy as i32)
+    if shared == null { return 8 }
+    os_close(copy)
+    if triggered {
+        if xshmfence_trigger(shared) != 0 { xshmfence_unmap_shm(shared); return 8 }
+        fence.value = 1
+    } else {
+        // A direct-rendering client may have already signalled between
+        // sending FenceFromFD and the server reading this request.
+        fence.value = xshmfence_query(shared) as i64
+    }
+    fence.shared = shared
+    fence.shared_fd = fd
+    return 0
+}
+
+// DRI3 import transfers ownership of fd only on success.
+fn sync_import_fence(s: *Server, c: *Client, id: u32, fd: i64, triggered: bool) -> u8 {
+    if !valid_new_id(s, c, id) { return 14 }
+    let state = s.sync_state as *SyncState
+    for i in 1..SYNC_COUNTERS {
+        let fence = &state.counters[i]
+        if fence.id != 0 { continue }
+        let error = sync_map_fence(fence, fd, triggered)
+        if error != 0 { return error }
+        fence.id = id
+        fence.fence = true
+        fence.owner = c.slot
+        return 0
+    }
+    return 11
+}
+
+// DRI3 exports a new descriptor for each reply and retains the original
+// for subsequent exports. Plain SYNC fences acquire backing lazily.
+fn sync_export_fence(s: *Server, id: u32) -> i64 {
+    let fence = sync_counter(s.sync_state as *SyncState, id, true)
+    if fence == null { return -1 }
+    if fence.shared == null {
+        let fd = xshmfence_alloc_shm() as i64
+        if fd < 0 { return -2 }
+        if sync_map_fence(fence, fd, fence.value != 0) != 0 {
+            os_close(fd)
+            return -2
+        }
+    }
+    let copy = @syscall(72, fence.shared_fd, 1030, 0)
+    if copy < 0 { return -2 }
+    return copy
+}
+
+fn sync_fence_shared(s: *Server, id: u32) -> bool {
+    let fence = sync_counter(s.sync_state as *SyncState, id, true)
+    return fence != null && fence.shared != null
+}
+
+fn sync_poll_fence(s: *Server, fence: *SyncCounter) -> i64 {
+    if fence.shared != null {
+        let before = fence.value
+        fence.value = xshmfence_query(fence.shared) as i64
+        if before == 0 && fence.value != 0 { sync_changed(s, fence, 0, false) }
+    }
+    return fence.value
+}
+
 fn sync_fence_state(s: *Server, id: u32) -> i64 {
     let fence = sync_counter(s.sync_state as *SyncState, id, true)
     if fence == null { return -1 }
-    return fence.value
+    return sync_poll_fence(s, fence)
 }
 
 fn sync_trigger_fence(s: *Server, id: u32) -> bool {
     let fence = sync_counter(s.sync_state as *SyncState, id, true)
     if fence == null { return false }
+    if fence.shared != null && xshmfence_trigger(fence.shared) != 0 { return false }
     if fence.value == 0 {
         fence.value = 1
         sync_changed(s, fence, 0, false)
@@ -375,7 +491,7 @@ fn sync_await(s: *Server, c: *Client, q: []const u8, fences: bool) {
             let resource = sync_counter(state, id, true)
             if resource == null { send_error(c, SYNC_OP, SYNC_BAD_FENCE, id); return }
             t[0] = SyncTrigger { counter: resource, test: 2, value: 1, target: 1 }
-            if resource.value != 0 { ready = true }
+            if sync_poll_fence(s, resource) != 0 { ready = true }
         } else {
             t.relative = read32(q, off + 4, c.big)
             t.value = sync_read(q, off + 8, c.big)
@@ -442,14 +558,15 @@ fn sync_fence_request(s: *Server, c: *Client, q: []const u8) {
     match q[1] {
         15 => { sync_trigger_fence(s, id) }
         16 => {
-            if fence.value == 0 { send_error(c, SYNC_OP, 8, 0); return }
+            if sync_poll_fence(s, fence) == 0 { send_error(c, SYNC_OP, 8, 0); return }
+            if fence.shared != null { xshmfence_reset(fence.shared) }
             fence.value = 0
         }
         17 => { sync_drop_counter(s, fence) }
         18 => {
             var b: [32]u8
             reply_header(c, b[..], 0, 0)
-            b[8] = fence.value as u8
+            b[8] = sync_poll_fence(s, fence) as u8
             send_bytes(c, b[..])
         }
     }

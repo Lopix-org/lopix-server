@@ -1,0 +1,153 @@
+import std.testing
+import model
+import wire
+import draw
+import regions
+import pixman
+import syncproto
+import present
+
+fn request(s: *Server, c: *Client, q: []u8, op: u8) {
+    q[0] = 144
+    q[1] = op
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.minor = op as u16
+    c.seq += 1
+    c.out_len = 0
+    c.request_error = false
+    test_expect(handle_present(s, c, q), "Present handled")
+}
+
+fn present_error(c: *Client, code: u8) -> bool {
+    return c.request_error && c.out_len == 32 && c.output[0] == 0 &&
+        c.output[1] == code && c.output[10] == 144 && read16(c.output[0..32], 8, c.big) == c.minor
+}
+
+fn fence(s: *Server, c: *Client, id: u32, create: bool) {
+    var q: [16]u8
+    q[0] = 142
+    q[1] = 17
+    write32(q[..], 4, id, c.big)
+    var size: i64 = 8
+    if create {
+        q[1] = 14
+        write32(q[..], 4, ROOT, c.big)
+        write32(q[..], 8, id, c.big)
+        size = 16
+    }
+    write16(q[..], 2, (size / 4) as u16, c.big)
+    c.out_len = 0
+    test_expect(handle_sync(s, c, q[..size]) && c.out_len == 0, "SYNC fence lifecycle")
+}
+
+fn exercise(big: bool) {
+    let s = server_new(32, 16)
+    test_expect(s != null, "private server")
+    if s == null { return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let observer = &s.clients[1]
+    c.active = true
+    c.big = big
+    observer.active = true
+    observer.big = !big
+    let state = s.present as *PresentState
+    let id = c.base + 1
+    var q: [88]u8
+    write32(q[..], 4, 1, big)
+    write32(q[..], 8, 4, big)
+    request(s, c, q[..12], 0)
+    test_expect(c.out_len == 32 && read32(c.output[0..32], 12, big) == 2, "version negotiation")
+    request(s, c, q[..12], 3)
+    test_expect(present_error(c, 16), "short selection")
+    write32(q[..], 4, ROOT, big)
+    request(s, c, q[..8], 4)
+    test_expect(c.out_len == 32 && read32(c.output[0..32], 8, big) == 3, "copy timeline capabilities")
+    write32(q[..], 4, id, big)
+    write32(q[..], 8, ROOT, big)
+    write32(q[..], 12, 7, big)
+    request(s, c, q[..16], 3)
+    test_expect(c.out_len == 0 && !valid_new_id(s, c, id), "event XID reserved")
+    write32(q[..], 4, id, !big)
+    write32(q[..], 8, ROOT, !big)
+    write32(q[..], 12, 2, !big)
+    request(s, observer, q[..16], 3)
+    test_expect(present_error(observer, 10), "other client cannot replace selection")
+    write32(q[..], 4, observer.base + 2, !big)
+    request(s, observer, q[..16], 3)
+    test_expect(observer.out_len == 0 && state.used == 2, "second selection")
+    present_configure(s, &s.windows[0])
+    test_expect(c.out_len == 40 && read16(c.output[0..40], 24, big) == 32 && observer.out_len == 0, "configure event mask")
+    let wait = c.base + 7
+    let idle = c.base + 8
+    fence(s, c, wait, true)
+    fence(s, c, idle, true)
+    let pm = draw_allocate_pixmap(s, c, c.base + 3, 8, 6, 24, null)
+    if pm == null { test_expect(false, "pixmap allocation"); return }
+    for i in 0..48 { pm.surface.pixels[i] = 0x441188 + i as u32 }
+    write32(q[..], 4, ROOT, big)
+    write32(q[..], 8, pm.id, big)
+    write32(q[..], 12, 42, big)
+    write32(q[..], 16, c.base + 4, big)
+    request(s, c, q[..72], 1)
+    test_expect(present_error(c, 148) && pm.refs == 1, "bad region releases references")
+    let r = region_find(s, 0)
+    r.id = c.base + 4
+    r.owner = c.slot
+    pixman_region32_init_rect(&r.data, 1, 1, 5, 4)
+    write16(q[..], 24, 65534, big)
+    write16(q[..], 26, 3, big)
+    write32(q[..], 32, wait, big)
+    write32(q[..], 36, idle, big)
+    write32(q[..], 40, 3, big)
+    write32(q[..], 72, ROOT, big)
+    write32(q[..], 76, 1234, big)
+    request(s, c, q[..80], 1)
+    test_expect(c.out_len == 0 && state.count == 1 && pm.refs == 2, "queued with pixmap retained")
+    pixman_region32_translate(&r.data, 20, 20)
+    let pid = pm.id
+    pm.id = 0
+    pixmap_drop(s, pm)
+    let replacement = draw_allocate_pixmap(s, c, pid, 1, 1, 24, null)
+    test_expect(replacement != null && replacement != pm, "reuse named pixmap XID")
+    present_tick(s)
+    test_expect(state.count == 1 && sync_fence_state(s, idle) == 0 && c.out_len == 0, "wait fence holds presentation")
+    fence(s, c, wait, false)
+    fence(s, c, wait, true)
+    present_tick(s)
+    test_expect(state.count == 0 && sync_fence_state(s, idle) == 1 && sync_fence_state(s, wait) == 0, "destroyed wait fence does not rebind")
+    let pixels = s.windows[0].pixels
+    test_expect(pixels != null && pixels[4*32] == 0x441192 && pixels[4*32+4] == 0 && pixels[8*32] == 0, "source clipping, negative offset, region snapshot")
+    test_expect(c.out_len == 112 && c.output[0] == 35 && read16(c.output[0..112], 8, big) == 2 &&
+        read32(c.output[0..112], 24, big) == pid && read32(c.output[0..112], 28, big) == idle, "idle before two completions")
+    test_expect(observer.out_len == 80 && read32(observer.output[0..80], 20, !big) == 42 &&
+        read32(observer.output[0..80], 60, !big) == 1234 && read32(observer.output[0..80], 12, !big) == observer.base + 2, "additional completion for opposite byte order")
+    var m: [40]u8
+    write32(m[..], 4, ROOT, big)
+    write32(m[..], 8, 5566, big)
+    present_write64(m[..], 16, 0xffffffffffffffffu64, big)
+    request(s, c, m[..], 2)
+    test_expect(state.count == 1 && present_tick(s) > 0, "very distant MSC remains pending without overflow")
+    present_write64(m[..], 24, 7, big)
+    present_write64(m[..], 32, 7, big)
+    request(s, c, m[..], 2)
+    test_expect(present_error(c, 2) && state.count == 1, "invalid remainder")
+    server_disconnect(s, c.slot)
+    test_expect(state.count == 0 && state.used == 1 && !present_has_id(s, id), "disconnect cancels waits and selections")
+    present_forget(s, -1, ROOT)
+    test_expect(state.used == 0, "window removal purges surviving selections")
+}
+
+fn main() -> i64 {
+    test_expect(present_due(14, 15, 7, 2, false) == 15, "future absolute target first")
+    test_expect(present_due(16, 0, 7, 2, false) == 23, "advance to next matching field")
+    test_expect(present_due(16, 0, 7, 3, false) == 17, "next field in current cycle")
+    test_expect(present_due(16, 0, 7, 4, true) == 16, "asynchronous presentation")
+    for i in 1..121 {
+        let ts = present_ust(i as u64)
+        test_expect(present_msc(ts) == i as u64 && present_msc(ts - 1) == i as u64 - 1, "MSC boundary rounds up")
+    }
+    exercise(false)
+    exercise(true)
+    return test_finish()
+}

@@ -13,7 +13,7 @@ build:
 	mkdir -p build
 
 $(BINARY): $(SOURCES) Makefile | build
-	$(COMPILE) src/main.fsc -o $@
+	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 check:
 	$(COMPILE) --check --mem-warnings-as-errors src/main.fsc
@@ -21,13 +21,13 @@ check:
 clean:
 	rm -rf build
 
-UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases monitor_cases
+UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases monitor_cases composite_cases sync_cases present_cases dri3_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
-build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc
+build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc
 
 build/test-%: tests/%.fsc $(SOURCES) Makefile | build
-	$(COMPILE) --mem-warnings-as-errors $< -o $@
+	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 .PHONY: test integration
 test: check $(UNIT_BINS)
@@ -35,3 +35,7 @@ test: check $(UNIT_BINS)
 
 integration: $(BINARY) build/test-live build/test-wire_client
 	timeout 30 build/test-live
+
+.PHONY: gpu
+gpu: $(BINARY) build/test-live
+	timeout 40 build/test-live --vulkan

@@ -1,0 +1,467 @@
+// DRI3 on Linux render nodes. Explicit linear buffers are live DMA-BUF
+// mappings. Implicit layout is left to the GBM driver, including detiling.
+import std.mem
+import std.os
+import gbm
+import model
+import wire
+import draw
+import syncproto
+
+const DRI3_OPCODE: u8 = 143
+const DRI3_LIMIT = 512 * 1024 * 1024
+
+struct DriState {
+    fd: i64, device: *void, used: i64, active: *DriBuffer,
+}
+
+struct DriLayout {
+    width: u32, height: u32, stride: u32, offset: u32,
+    depth: u8, modifier: u64,
+}
+
+struct DriBuffer {
+    state: *DriState, next: *DriBuffer, pm: *Pixmap,
+    fd: i64, bo: *void, bytes: i64, layout: DriLayout,
+    mapping: *u8, map_data: *void, pixels: *u32, pitch: i64, failed: bool,
+}
+
+fn dri3_format(depth: u8) -> u32 {
+    if depth == 24 { return DRM_XRGB8888 }
+    if depth == 32 { return DRM_ARGB8888 }
+    return 0
+}
+
+// Only buffers touched by this request are visited when dispatch ends.
+fn dri3_begin(buf: *DriBuffer) -> bool {
+    if buf.failed { return false }
+    if buf.pixels != null { return true }
+    let layout = &buf.layout
+    if buf.mapping != null {
+        if !dma_sync(buf.fd, false) { return false }
+        buf.pixels = (buf.mapping + layout.offset as i64) as *u32
+        buf.pitch = layout.stride as i64 / 4
+    } else {
+        var stride: u32
+        let ptr = gbm_bo_map(buf.bo, 0, 0, layout.width, layout.height, 3,
+                             &stride, &buf.map_data)
+        if ptr == null { return false }
+        if stride < layout.width * 4 || (stride & 3) != 0 || stride > DRI3_LIMIT {
+            gbm_bo_unmap(buf.bo, buf.map_data)
+            buf.map_data = null
+            return false
+        }
+        buf.pixels = ptr as *u32
+        buf.pitch = stride as i64 / 4
+    }
+    buf.next = buf.state.active
+    buf.state.active = buf
+    return true
+}
+
+fn dri3_access(pm: *Pixmap) -> bool {
+    if pm.dma == null { return true }
+    let buf = pm.dma as *DriBuffer
+    if !dri3_begin(buf) { return false }
+    pm.surface.pixels = buf.pixels
+    pm.surface.pitch = buf.pitch
+    return true
+}
+
+// The last GC or picture reference may disappear during a request that
+// also used the buffer. Remove it from the active list before release.
+fn dri3_end(buf: *DriBuffer) {
+    if buf.pixels == null { return }
+    if buf.state.active == buf { buf.state.active = buf.next }
+    else {
+        var prev = buf.state.active
+        while prev != null && prev.next != buf { prev = prev.next }
+        if prev != null { prev.next = buf.next }
+    }
+    buf.next = null
+    buf.pixels = null
+    if buf.pm != null { buf.pm.surface.pixels = null }
+    if buf.mapping != null { buf.failed = !dma_sync(buf.fd, true) }
+    else {
+        gbm_bo_unmap(buf.bo, buf.map_data)
+        buf.map_data = null
+    }
+}
+
+fn dri3_finish(s: *Server) {
+    let state = s.dri3 as *DriState
+    if state == null { return }
+    while state.active != null { dri3_end(state.active) }
+}
+
+fn dri3_drop(buf: *DriBuffer) {
+    dri3_end(buf)
+    if buf.mapping != null { @syscall(11, buf.mapping, buf.bytes) }
+    gbm_bo_destroy(buf.bo)
+    os_close(buf.fd)
+    buf.state.used -= buf.bytes
+    heap_free(buf as *u8)
+}
+
+fn dri3_release(pm: *Pixmap) {
+    if pm.dma == null { return }
+    let buf = pm.dma as *DriBuffer
+    pm.dma = null
+    pm.surface.pixels = null
+    dri3_drop(buf)
+}
+
+fn dri3_destroy(s: *Server) {
+    let state = s.dri3 as *DriState
+    if state == null { return }
+    dri3_finish(s)
+    s.dri3 = null
+    gbm_device_destroy(state.device)
+    os_close(state.fd)
+    heap_free(state as *u8)
+}
+
+// Validate the last addressed byte using wide arithmetic before passing
+// client-controlled geometry to GBM. Linux DMA-BUF sizes are immutable.
+fn dri3_fits(layout: *DriLayout, bytes: i64) -> bool {
+    if layout.width == 0 || layout.height == 0 || layout.width > 65535 ||
+       layout.height > 65535 || dri3_format(layout.depth) == 0 { return false }
+    if bytes <= 0 || bytes > DRI3_LIMIT || layout.stride < layout.width * 4 ||
+       ((layout.stride | layout.offset) & 3) != 0 ||
+       layout.stride > DRI3_LIMIT || layout.offset > DRI3_LIMIT { return false }
+    let end = layout.offset as i64 + (layout.height as i64 - 1) * layout.stride as i64 +
+              layout.width as i64 * 4
+    return end <= bytes
+}
+
+// The caller transfers both the descriptor and the GBM object on all paths.
+fn dri3_adopt(state: *DriState, fd: i64, bo: *void, layout: *DriLayout) -> *DriBuffer {
+    let bytes = dma_size(fd)
+    if !dri3_fits(layout, bytes) || bytes > DRI3_LIMIT - state.used ||
+       gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_stride(bo) != layout.stride ||
+       (layout.modifier == DRM_MOD_LINEAR && gbm_bo_get_modifier(bo) != DRM_MOD_LINEAR) {
+        os_close(fd)
+        gbm_bo_destroy(bo)
+        return null
+    }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null {
+        os_close(fd)
+        gbm_bo_destroy(bo)
+        return null
+    }
+    buf[0] = DriBuffer { state: state, layout: layout[0], fd: fd, bo: bo, bytes: bytes }
+    state.used += bytes
+    if layout.modifier == DRM_MOD_LINEAR {
+        let ptr = @syscall(9, 0, bytes, 3, 1, fd, 0) // mmap READ | WRITE, SHARED
+        // A linear VRAM buffer may deny direct CPU access. GBM can still
+        // stage reads and writes through a driver-managed transfer.
+        if ptr > 0 { buf.mapping = ptr as *u8 }
+    }
+    if !dri3_begin(buf) { dri3_drop(buf); return null }
+    return buf
+}
+
+fn dri3_create(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuffer {
+    let format = dri3_format(depth)
+    if format == 0 || width == 0 || height == 0 || width > 65535 || height > 65535 ||
+       width as i64 * height as i64 * 4 > DRI3_LIMIT - state.used { return null }
+    var linear = DRM_MOD_LINEAR
+    let bo = gbm_bo_create_with_modifiers2(state.device, width, height, format, &linear, 1, GBM_RENDERING)
+    if bo == null { return null }
+    let fd = gbm_bo_get_fd(bo) as i64
+    if fd < 0 { gbm_bo_destroy(bo); return null }
+    var layout = DriLayout { width: width, height: height, depth: depth, stride: gbm_bo_get_stride(bo),
+                             modifier: DRM_MOD_LINEAR }
+    return dri3_adopt(state, fd, bo, &layout)
+}
+
+// The incoming descriptor stays with the caller. Import through GBM before
+// accessing the buffer so a resizable file cannot be used as pixel storage.
+fn dri3_import(state: *DriState, fd: i64, layout: *DriLayout) -> *DriBuffer {
+    let bytes = dma_size(fd)
+    if !dri3_fits(layout, bytes) || bytes > DRI3_LIMIT - state.used { return null }
+    let bo = gbm_import_linear(state.device, fd, layout.width, layout.height, dri3_format(layout.depth),
+                               layout.stride, layout.offset, layout.modifier)
+    if bo == null { return null }
+    let owned = @syscall(72, fd, 1030, 0) // F_DUPFD_CLOEXEC
+    if owned < 0 { gbm_bo_destroy(bo); return null }
+    return dri3_adopt(state, owned, bo, layout)
+}
+
+// Probe both pixel formats with live CPU writes and distinct GBM objects.
+// Failure disables this optional extension and leaves software drawing intact.
+fn dri3_probe(state: *DriState, depth: u8) -> bool {
+    let buf = dri3_create(state, 9, 5, depth)
+    if buf == null { return false }
+    defer dri3_drop(buf)
+    buf.pixels[4 * buf.pitch + 3] = 0x00123456
+    dri3_end(buf)
+    if buf.failed { return false }
+    let peer = dri3_import(state, buf.fd, &buf.layout)
+    if peer == null { return false }
+    defer dri3_drop(peer)
+    if peer.pixels[4 * peer.pitch + 3] != 0x00123456 { return false }
+    peer.pixels[4 * peer.pitch + 3] = 0x00654321
+    dri3_end(peer)
+    if peer.failed || !dri3_begin(buf) { return false }
+    return buf.pixels[4 * buf.pitch + 3] == 0x00654321
+}
+
+fn dri3_init(s: *Server) -> bool {
+    if s.dri3 != null { return true }
+    let fd = gbm_open_render_node()
+    if fd < 0 { return false }
+    let dev = gbm_create_device(fd as i32)
+    if dev == null { os_close(fd); return false }
+    let state = heap_alloc_zeroed(sizeof(DriState)) as *DriState
+    if state == null { gbm_device_destroy(dev); os_close(fd); return false }
+    state.fd = fd
+    state.device = dev
+    s.dri3 = state as *void
+    if !dri3_probe(state, 24) || !dri3_probe(state, 32) {
+        dri3_destroy(s)
+        return false
+    }
+    return true
+}
+
+fn dri3_error(c: *Client, code: u8, value: u32) {
+    send_error(c, DRI3_OPCODE, code, value)
+}
+
+fn dri3_drawable(s: *Server, c: *Client, id: u32, window: bool) -> bool {
+    if find_window(s, id) != null { return true }
+    if window { dri3_error(c, 3, id); return false }
+    if pixmap_lookup(s, id) != null { return true }
+    dri3_error(c, 9, id)
+    return false
+}
+
+fn dri3_read_modifier(q: []const u8, big: bool) -> u64 {
+    let a = read32(q, 56, big) as u64
+    let b = read32(q, 60, big) as u64
+    if big { return (a << 32) | b }
+    return (b << 32) | a
+}
+
+fn dri3_from_buffers(s: *Server, c: *Client, q: []const u8, fd: i64) {
+    let state = s.dri3 as *DriState
+    let id = read32(q, 4, c.big)
+    if !valid_new_id(s, c, id) { dri3_error(c, 14, id); return }
+    let explicit = q[1] == 7
+    if !dri3_drawable(s, c, read32(q, 8, c.big), explicit) { return }
+    var layout = DriLayout { width: read16(q, 16, c.big) as u32,
+                             height: read16(q, 18, c.big) as u32 }
+    var bpp: u8
+    if explicit {
+        layout.stride = read32(q, 20, c.big)
+        layout.offset = read32(q, 24, c.big)
+        for i in 7..13 {
+            let unused = read32(q, 4 * i, c.big)
+            if unused != 0 { dri3_error(c, 2, unused); return }
+        }
+        layout.depth = q[52]
+        bpp = q[53]
+        layout.modifier = dri3_read_modifier(q, c.big)
+        if layout.modifier != DRM_MOD_LINEAR && layout.modifier != DRM_MOD_INVALID {
+            dri3_error(c, 2, layout.modifier as u32)
+            return
+        }
+    } else {
+        layout.stride = read16(q, 20, c.big) as u32
+        layout.depth = q[22]
+        bpp = q[23]
+        layout.modifier = DRM_MOD_INVALID
+        let size = read32(q, 12, c.big) as i64
+        if size < layout.stride as i64 * layout.height as i64 || size > dma_size(fd) {
+            dri3_error(c, 2, size as u32)
+            return
+        }
+    }
+    if dri3_format(layout.depth) == 0 { dri3_error(c, 2, layout.depth as u32); return }
+    if bpp != 32 { dri3_error(c, 2, bpp as u32); return }
+    if layout.width == 0 || layout.height == 0 { dri3_error(c, 2, 0); return }
+    if layout.stride < layout.width * 4 || (layout.stride & 3) != 0 {
+        dri3_error(c, 2, layout.stride)
+        return
+    }
+    if (layout.offset & 3) != 0 { dri3_error(c, 2, layout.offset); return }
+    let buf = dri3_import(state, fd, &layout)
+    if buf == null { dri3_error(c, 8, 0); return }
+    let pm = draw_allocate_pixmap(s, c, id, layout.width as i64, layout.height as i64,
+                                  layout.depth, buf.pixels)
+    if pm == null { dri3_drop(buf); dri3_error(c, 11, 0); return }
+    buf.pm = pm
+    pm.dma = buf as *void
+    pm.surface.pitch = buf.pitch
+}
+
+// Convert at the first export only. Existing GC and RENDER references retain
+// the same Pixmap, and every later export duplicates this exact backing.
+fn dri3_promote(state: *DriState, pm: *Pixmap) -> bool {
+    if pm.dma != null { return true }
+    if pm.backing != null || pm.surface.pixels == null { return false }
+    let d = &pm.surface
+    let buf = dri3_create(state, d.width as u32, d.height as u32, d.depth)
+    if buf == null { return false }
+    // Clear padding and storage beyond the visible image before exporting it.
+    if buf.mapping != null { mem_set_bytes(buf.mapping, 0, buf.bytes) }
+    for y in 0..d.height {
+        mem_copy_bytes((buf.pixels + y * buf.pitch) as *u8,
+                       (d.pixels + y * surface_pitch(d)) as *u8, d.width * 4)
+    }
+    dri3_end(buf)
+    if buf.failed { dri3_drop(buf); return false }
+    heap_free(d.pixels as *u8)
+    d.pixels = null
+    d.pitch = buf.pitch
+    buf.pm = pm
+    pm.dma = buf as *void
+    return true
+}
+
+fn dri3_export(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let pm = pixmap_lookup(s, id)
+    if pm == null { dri3_error(c, 4, id); return }
+    if !dri3_promote(s.dri3 as *DriState, pm) { dri3_error(c, 8, id); return }
+    let buf = pm.dma as *DriBuffer
+    dri3_end(buf)
+    if buf.failed { dri3_error(c, 8, id); return }
+    let layout = &buf.layout
+    var reply: [40]u8
+    var extra: i64
+    if q[1] == 3 {
+        if layout.stride > 65535 || layout.offset != 0 ||
+           layout.height as i64 * layout.stride as i64 > buf.bytes {
+            dri3_error(c, 8, id)
+            return
+        }
+        write32(reply[..], 8, buf.bytes as u32, c.big)
+        write16(reply[..], 12, layout.width as u16, c.big)
+        write16(reply[..], 14, layout.height as u16, c.big)
+        write16(reply[..], 16, layout.stride as u16, c.big)
+        reply[18] = layout.depth
+        reply[19] = 32
+    } else {
+        extra = 8
+        write16(reply[..], 8, layout.width as u16, c.big)
+        write16(reply[..], 10, layout.height as u16, c.big)
+        let lo = layout.modifier as u32
+        let hi = (layout.modifier >> 32) as u32
+        if c.big {
+            write32(reply[..], 16, hi, true)
+            write32(reply[..], 20, lo, true)
+        } else {
+            write32(reply[..], 16, lo, false)
+            write32(reply[..], 20, hi, false)
+        }
+        reply[24] = layout.depth
+        reply[25] = 32
+        write32(reply[..], 32, layout.stride, c.big)
+        write32(reply[..], 36, layout.offset, c.big)
+    }
+    let copy = @syscall(72, buf.fd, 1030, 0)
+    if copy < 0 { dri3_error(c, 8, id); return }
+    reply_header(c, reply[..], 1, extra)
+    send_fd(c, copy)
+    send_bytes(c, reply[..32 + extra])
+}
+
+fn dri3_fd_reply(c: *Client, fd: i64) {
+    var reply: [32]u8
+    reply_header(c, reply[..], 1, 0)
+    send_fd(c, fd)
+    send_bytes(c, reply[..])
+}
+
+fn dri3_fence(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 8, c.big)
+    let valid = dri3_drawable(s, c, read32(q, 4, c.big), false)
+    if q[1] == 4 {
+        let fd = take_fd(c)
+        if !valid { if fd >= 0 { os_close(fd) }; return }
+        if fd < 0 { dri3_error(c, 8, 0); return }
+        if q[12] > 1 { os_close(fd); dri3_error(c, 2, q[12] as u32); return }
+        let error = sync_import_fence(s, c, id, fd, q[12] == 1)
+        if error != 0 { os_close(fd); dri3_error(c, error, id) }
+    } else if valid {
+        let fd = sync_export_fence(s, id)
+        if fd == -1 { dri3_error(c, SYNC_BAD_FENCE, id); return }
+        if fd < 0 { dri3_error(c, 8, id); return }
+        dri3_fd_reply(c, fd)
+    }
+}
+
+fn dri3_dispatch(s: *Server, c: *Client, q: []const u8) {
+    let op = q[1]
+    let sizes: [10]u8 = [12, 12, 24, 8, 16, 12, 12, 64, 8, 16]
+    if op >= 10 { dri3_error(c, 1, 0); return }
+    var count: i64
+    if op == 2 || op == 4 { count = 1 }
+    if op == 7 && q.len >= 13 { count = q[12] as i64 }
+    let wrong_length = q.len != sizes[op] as i64
+    if wrong_length || (op == 7 && count != 1) {
+        for i in 0..count {
+            let fd = take_fd(c)
+            if fd < 0 { break }
+            os_close(fd)
+        }
+        if wrong_length { dri3_error(c, 16, 0) }
+        else { dri3_error(c, 2, count as u32) }
+        return
+    }
+    var reply: [48]u8
+    let id = read32(q, 4, c.big)
+    match op {
+        0 => {
+            var major: u32 = 1
+            var minor: u32 = 3
+            let requested = read32(q, 8, c.big)
+            if id == 0 { major = 0; minor = 0 }
+            if id == 1 && requested < minor { minor = requested }
+            reply_header(c, reply[..], 0, 0)
+            write32(reply[..], 8, major, c.big)
+            write32(reply[..], 12, minor, c.big)
+            send_bytes(c, reply[..32])
+        }
+        1 => {
+            if !dri3_drawable(s, c, id, false) { return }
+            let provider = read32(q, 8, c.big)
+            if provider != 0 { dri3_error(c, 2, provider); return }
+            let fd = gbm_open_render_node()
+            if fd < 0 { dri3_error(c, 8, 0); return }
+            dri3_fd_reply(c, fd)
+        }
+        2, 7 => {
+            let fd = take_fd(c)
+            if fd < 0 { dri3_error(c, 8, 0); return }
+            dri3_from_buffers(s, c, q, fd)
+            os_close(fd)
+        }
+        3, 8 => { dri3_export(s, c, q) }
+        4, 5 => { dri3_fence(s, c, q) }
+        6 => {
+            if !dri3_drawable(s, c, id, true) { return }
+            if dri3_format(q[8]) == 0 || q[9] != 32 { dri3_error(c, 8, 0); return }
+            // Each list contains DRM_FORMAT_MOD_LINEAR (zero).
+            reply_header(c, reply[..], 0, 16)
+            write32(reply[..], 8, 1, c.big)
+            write32(reply[..], 12, 1, c.big)
+            send_bytes(c, reply[..])
+        }
+        9 => {
+            // Single render node, so the client's device hint does not
+            // change the modifier preferences.
+            if !dri3_drawable(s, c, id, true) { return }
+        }
+    }
+}
+
+fn handle_dri3(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != DRI3_OPCODE || s.dri3 == null { return false }
+    c.minor = q[1] as u16
+    dri3_dispatch(s, c, q)
+    return true
+}

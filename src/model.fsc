@@ -1,6 +1,7 @@
 // Only the dispatch thread mutates these records. Window addresses stay stable
 // until teardown. Client slots are reused only after removing all references.
 import std.mem
+import std.io
 import std.os
 import wire
 import windows
@@ -15,6 +16,9 @@ import regions
 import monitors
 import syncproto
 import composite
+import dri3
+import present
+import glx
 
 const MAX_CLIENTS = 64
 const MAX_WINDOWS = 4096
@@ -27,7 +31,7 @@ const MAX_REQUEST = 16777216
 const MAX_OUTPUT = 33554432
 
 struct Client {
-    request_error: bool, sync_wait: bool, active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
+    trace: bool, request_error: bool, sync_wait: bool, active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
     fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
     xkb: bool, xkb_flags: u32, xkb_map: u16, xkb_state: u16,
     next_xid: u32,
@@ -51,10 +55,11 @@ struct Server {
     focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
     grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
     base_mods: u8, latched_mods: u8, locked_mods: u8,
+    frames: i64, dma_frames: i64,
     trace: bool, nested: bool, repaint: bool, focus_time: u32, input_state: u16, keys: [32]u8,
     glyphs: [32768]u8, glyphs_ready: bool,
     composite: *void, sync_state: *void,
-    monitor: MonState, dri3: *void,
+    monitor: MonState, dri3: *void, present: *void, glx: *void,
     render: *void, shm: *void, xi: *void, regions: *void,
     input: *void, installed_map: u32, cookie: [16]u8,
 }
@@ -103,7 +108,7 @@ fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
     return (id & ~ID_MASK) == c.base && find_window(s, id) == null &&
         find_item(s, id, 0) == null && !draw_has_id(s, id) &&
         !render_has_id(s, id) && !shm_has_id(s, id) && !regions_has_id(s, id) &&
-        !sync_has_id(s, id) && !composite_has_id(s, id)
+        !sync_has_id(s, id) && !composite_has_id(s, id) && !present_has_id(s, id) && !glx_has_id(s, id)
 }
 
 // Keep copies of pending output independent of the caller and request arena.
@@ -129,6 +134,17 @@ fn send_bytes(c: *Client, data: []const u8) {
 
 fn send_error(c: *Client, opcode: u8, code: u8, value: u32) {
     c.request_error = true
+    if c.trace {
+        io_print("error client ")
+        io_print_i64(c.slot)
+        io_print(" sequence ")
+        io_print_i64(c.seq as i64)
+        io_print(" code ")
+        io_print_i64(code as i64)
+        io_print(" value ")
+        io_print_i64(value as i64)
+        io_println("")
+    }
     var e: [32]u8
     e[1] = code
     write16(e[..], 2, c.seq, c.big)
@@ -168,6 +184,8 @@ fn server_disconnect(s: *Server, slot: i64) {
         properties_disconnect(s, slot)
         xi_disconnect(s, slot)
         regions_disconnect(s, slot)
+        present_forget(s, slot, 0)
+        glx_disconnect(s, slot)
         sync_disconnect(s, slot)
         composite_disconnect(s, slot)
         for i in 0..MAX_WINDOWS { s.windows[i].randr_masks[slot] = 0 }
@@ -214,12 +232,14 @@ fn server_new(width: u16, height: u16) -> *Server {
     if !draw_init(s) { properties_destroy(s); heap_free(s as *u8); return null }
     if !input_init(s) { draw_destroy(s); properties_destroy(s); heap_free(s as *u8); return null }
     if !render_init(s) || !shm_init(s) || !xi_init(s) || !regions_init(s) ||
-        !sync_init(s) || !composite_init(s) { server_free(s); return null }
+        !sync_init(s) || !composite_init(s) || !present_init(s) || !glx_init(s) { server_free(s); return null }
     return s
 }
 
 fn server_free(@consume s: *Server) {
     for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    present_destroy(s)
+    glx_destroy(s)
     sync_destroy(s)
     composite_destroy(s)
     xi_destroy(s)
@@ -228,6 +248,7 @@ fn server_free(@consume s: *Server) {
     render_destroy(s)
     shm_destroy(s)
     draw_destroy(s)
+    dri3_destroy(s)
     properties_destroy(s)
     heap_free(s as *u8)
 }

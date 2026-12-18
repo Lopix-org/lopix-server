@@ -1,0 +1,316 @@
+// All operations use private render nodes, buffers and fences. No X display,
+// DRM primary node or display controller is accessed.
+import std.testing
+import std.io
+import std.os
+import std.mem
+import gbm
+import model
+import draw
+import wire
+import dri3
+import syncproto
+import ancillary
+
+fn dri_request(s: *Server, c: *Client, minor: u8, q: []u8) -> []const u8 {
+    c.out_len = 0
+    q[0] = DRI3_OPCODE
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    test_expect(handle_dri3(s, c, q), "dispatch DRI3")
+    dri3_finish(s)
+    return c.output[..c.out_len]
+}
+
+fn dri_failure(c: *Client, reply: []const u8, code: u8) -> bool {
+    return reply.len == 32 && reply[0] == 0 && reply[1] == code &&
+           read16(reply, 8, c.big) == c.minor && reply[10] == DRI3_OPCODE
+}
+
+fn dri_receive(c: *Client, peer: *Client) -> i64 {
+    let n = c.out_len
+    if c.outgoing_count != 1 || c.offsets[0] != 0 || n > 64 { return -1 }
+    var data: [64]u8
+    if send_packet(c) != n || receive_packet(peer, &data[0], 64) != n { return -1 }
+    test_expect(mem_cmp_bytes(c.output, &data[0], n) == 0 && peer.received_count == 1 &&
+                c.outgoing_count == 0, "deliver reply and descriptor together over SCM_RIGHTS")
+    let fd = take_fd(peer)
+    test_expect(@syscall(72, fd, 1) == 1, "received descriptor is close-on-exec")
+    return fd
+}
+
+fn dri_give(c: *Client, fd: i64) {
+    let copy = @syscall(72, fd, 1030, 0)
+    test_expect(copy >= 0, "queue independent descriptor")
+    c.received[c.received_count] = copy
+    c.received_count += 1
+}
+
+fn dri_open(s: *Server, c: *Client, peer: *Client) -> i64 {
+    var q: [16]u8
+    write32(q[..], 4, 1, c.big)
+    write32(q[..], 8, 1, c.big)
+    let older = dri_request(s, c, 0, q[..12])
+    test_expect(older.len == 32 && read32(older, 8, c.big) == 1 && read32(older, 12, c.big) == 1,
+                "respect older protocol version")
+    write32(q[..], 8, 4, c.big)
+    let latest = dri_request(s, c, 0, q[..12])
+    test_expect(read32(latest, 8, c.big) == 1 && read32(latest, 12, c.big) == 3, "negotiate 1.3")
+    write32(q[..], 4, 0, c.big)
+    test_expect(dri_failure(c, dri_request(s, c, 1, q[..12]), 9), "unknown drawable")
+    test_expect(dri_failure(c, dri_request(s, c, 9, q[..]), 3), "device hint needs a window")
+    write32(q[..], 4, ROOT, c.big)
+    test_expect(dri_request(s, c, 9, q[..]).len == 0, "device hint")
+    test_expect(dri_failure(c, dri_request(s, c, 1, q[..12]), 2), "unknown provider")
+    q[8] = 24
+    q[9] = 16
+    test_expect(dri_failure(c, dri_request(s, c, 6, q[..12]), 8), "unsupported depth/bpp")
+    q[9] = 32
+    let mods = dri_request(s, c, 6, q[..12])
+    test_expect(mods.len == 48 && read32(mods, 4, c.big) == 4 && read32(mods, 8, c.big) == 1 &&
+                read32(mods, 12, c.big) == 1, "one window and one screen modifier")
+    for i in 32..48 { test_expect(mods[i] == 0, "linear modifier only") }
+    write32(q[..], 8, 0, c.big)
+    let r = dri_request(s, c, 1, q[..12])
+    test_expect(r.len == 32 && r[1] == 1 && read16(r, 2, c.big) == c.seq, "open render device")
+    return dri_receive(c, peer)
+}
+
+// Respect the temporary GBM transfer stride when accessing the last row.
+fn dri_pixel(bo: *void, replace: bool, value: u32) -> u32 {
+    var stride: u32
+    var data: *void
+    let ptr = gbm_bo_map(bo, 0, 0, 9, 5, 3, &stride, &data)
+    test_expect(ptr != null && stride >= 36, "map independent client BO")
+    if ptr == null { return 0 }
+    defer gbm_bo_unmap(bo, data)
+    let pixels = ptr as *u32
+    let i = 4 * (stride as i64 / 4) + 3
+    let observed = pixels[i]
+    if replace { pixels[i] = value }
+    return observed
+}
+
+fn dri_free(s: *Server, c: *Client, id: u32) {
+    var q: [8]u8
+    q[0] = 54
+    write32(q[..], 4, id, c.big)
+    c.out_len = 0
+    test_expect(handle_draw(s, c, q[..]) && c.out_len == 0 && pixmap_lookup(s, id) == null,
+                "FreePixmap retires DRI3 name")
+}
+
+fn dri_reject(s: *Server, c: *Client, q: []u8, fd: i64) {
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 8), "missing buffer descriptor")
+    q[12] = 2
+    dri_give(c, fd)
+    dri_give(c, fd)
+    let first = c.received[0]
+    let second = c.received[1]
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 2) && c.received_count == 0 &&
+                @syscall(72, first, 1) == -9 && @syscall(72, second, 1) == -9,
+                "unsupported planes consume and release all their descriptors")
+    q[12] = 1
+    q[56] = 1
+    dri_give(c, fd)
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 2), "unsupported non-linear modifier")
+    q[56] = 0
+    q[48] = 1
+    dri_give(c, fd)
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 2), "unused plane offset")
+    q[48] = 0
+    write32(q, 24, 0xfffffffc, c.big)
+    dri_give(c, fd)
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 8), "buffer address overrun")
+    write32(q, 24, 0, c.big)
+    let tmp = @syscall(319, "lopix-no-dma", 3)
+    test_expect(tmp >= 0 && @syscall(77, tmp, 4096) == 0, "create plain resizable file")
+    c.received[0] = tmp
+    c.received_count = 1
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 8) && @syscall(72, tmp, 1) == -9,
+                "plain file cannot back a DRI3 pixmap")
+}
+
+fn dri_draw(s: *Server, id: u32, before: u32, after: u32) {
+    var surface: Surface
+    let ok = draw_surface(s, id, &surface) == 0
+    test_expect(ok, "drawing reopens shared buffer")
+    if !ok { return }
+    test_expect(draw_read(&surface, 3, 4) == before, "client writes visible to X11")
+    var gc: GraphicsContext
+    gc.values[0] = 3
+    gc.values[1] = 0xffffffff
+    gc.values[2] = after
+    draw_fill_rect(&surface, &gc, 3, 4, 1, 1)
+    dri3_finish(s)
+}
+
+fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) {
+    var linear = DRM_MOD_LINEAR
+    let bo = gbm_bo_create_with_modifiers2(dev, 9, 5, DRM_XRGB8888, &linear, 1, GBM_RENDERING)
+    test_expect(bo != null, "allocate independent linear GBM client buffer")
+    if bo == null { return }
+    defer gbm_bo_destroy(bo)
+    let fd = gbm_bo_get_fd(bo) as i64
+    if fd < 0 { test_expect(false, "GBM export"); return }
+    defer os_close(fd)
+    let stride = gbm_bo_get_stride(bo)
+    let id = c.base + 4
+    var q: [64]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 16, 9, c.big)
+    write16(q[..], 18, 5, c.big)
+    var n: i64 = 24
+    var minor: u8 = 2
+    if explicit {
+        minor = 7
+        n = 64
+        q[12] = 1
+        write32(q[..], 20, stride, c.big)
+        q[52] = 24
+        q[53] = 32
+        dri_reject(s, c, q[..], fd)
+    } else {
+        write32(q[..], 12, dma_size(fd) as u32, c.big)
+        write16(q[..], 20, stride as u16, c.big)
+        q[22] = 24
+        q[23] = 32
+    }
+    dri_pixel(bo, true, 0x00123456)
+    dri_give(c, fd)
+    test_expect(dri_request(s, c, minor, q[..n]).len == 0 && c.received_count == 0,
+                "import genuine DMA-BUF")
+    let pm = pixmap_lookup(s, id)
+    test_expect(pm != null && pm.dma != null, "pixmap adopted GBM storage")
+    if pm == null { return }
+    dri_give(c, fd)
+    test_expect(dri_failure(c, dri_request(s, c, minor, q[..n]), 14), "reject duplicate resource")
+    dri_draw(s, id, 0x00123456, 0x00654321)
+    test_expect(dri_pixel(bo, true, 0x00deaf42) == 0x00654321, "X11 writes visible to client")
+    dri_draw(s, id, 0x00deaf42, 0x00010203)
+    let r = dri_request(s, c, 3, q[..8])
+    test_expect(r.len == 32 && r[1] == 1 && read32(r, 8, c.big) == dma_size(fd) as u32 &&
+                read16(r, 12, c.big) == 9 && read16(r, 14, c.big) == 5 &&
+                read16(r, 16, c.big) == stride as u16 && r[18] == 24 && r[19] == 32,
+                "legacy export metadata")
+    let duplicate = dri_receive(c, peer)
+    test_expect(duplicate >= 0, "re-export shared descriptor")
+    if duplicate >= 0 { os_close(duplicate) }
+    pm.refs += 1
+    dri_free(s, c, id)
+    test_expect(pm.dma != null && draw_tile_sample(pm, 3, 4) == 0x00010203,
+                "anonymous pixmap remains usable by retained tile")
+    pixmap_drop(s, pm)
+    test_expect(pm.dma == null && (s.dri3 as *DriState).active == null,
+                "last reference releases active mapping")
+}
+
+fn dri_promote_case(s: *Server, c: *Client, peer: *Client, dev: *void) {
+    let id = c.base + 9
+    let pm = draw_allocate_pixmap(s, c, id, 9, 5, 32, null)
+    test_expect(pm != null, "create ordinary pixmap")
+    if pm == null { return }
+    pm.surface.pixels[39] = 0xfcaa9901
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    let r = dri_request(s, c, 8, q[..])
+    test_expect(r.len == 40 && r[1] == 1 && read32(r, 4, c.big) == 2 &&
+                read16(r, 8, c.big) == 9 && read16(r, 10, c.big) == 5 &&
+                read32(r, 16, c.big) == 0 && read32(r, 20, c.big) == 0 &&
+                r[24] == 32 && r[25] == 32 && read32(r, 36, c.big) == 0,
+                "explicit export metadata includes modifier, stride and offset")
+    let fd = dri_receive(c, peer)
+    if fd < 0 { test_expect(false, "export CPU pixmap"); return }
+    defer os_close(fd)
+    let bo = gbm_import_linear(dev, fd, 9, 5, DRM_ARGB8888, read32(r, 32, c.big), 0, DRM_MOD_LINEAR)
+    test_expect(bo != null, "client imports CPU pixmap backing")
+    if bo == null { return }
+    defer gbm_bo_destroy(bo)
+    test_expect(dri_pixel(bo, true, 0x73456789) == 0xfcaa9901, "export preserves pixels")
+    dri_draw(s, id, 0x73456789, 0xcc001122)
+    dri_free(s, c, id)
+    test_expect(dri_pixel(bo, false, 0) == 0xcc001122, "client keeps DMA-BUF alive after FreePixmap")
+}
+
+fn dri_fence_case(s: *Server, c: *Client, peer: *Client) {
+    var q: [16]u8
+    let id = c.base + 17
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, id, c.big)
+    test_expect(dri_failure(c, dri_request(s, c, 5, q[..12]), SYNC_BAD_FENCE), "missing fence")
+    let fd = xshmfence_alloc_shm() as i64
+    if fd < 0 { test_expect(false, "allocate xshmfence"); return }
+    defer os_close(fd)
+    let f = xshmfence_map_shm(fd as i32)
+    test_expect(f != null, "map client fence")
+    if f == null { return }
+    defer xshmfence_unmap_shm(f)
+    dri_give(c, fd)
+    xshmfence_trigger(f)
+    test_expect(dri_request(s, c, 4, q[..]).len == 0 && sync_fence_state(s, id) == 1,
+                "preserve trigger that raced with import")
+    xshmfence_reset(f)
+    test_expect(sync_fence_state(s, id) == 0, "client resets fence")
+    let r = dri_request(s, c, 5, q[..12])
+    test_expect(r.len == 32 && r[1] == 1, "FDFromFence")
+    let copy = dri_receive(c, peer)
+    if copy < 0 { test_expect(false, "receive shared fence"); return }
+    defer os_close(copy)
+    let exported = xshmfence_map_shm(copy as i32)
+    if exported == null { test_expect(false, "map exported fence"); return }
+    defer xshmfence_unmap_shm(exported)
+    test_expect(sync_trigger_fence(s, id) && xshmfence_query(exported) == 1 &&
+                xshmfence_query(f) == 1, "server signal reaches both descriptors")
+}
+
+fn dri_run(s: *Server, c: *Client, peer: *Client) {
+    let fd = dri_open(s, c, peer)
+    test_expect(fd >= 0, "DRI3.Open over Unix socket")
+    if fd < 0 { return }
+    defer os_close(fd)
+    let dev = gbm_create_device(fd as i32)
+    test_expect(dev != null, "make GBM device with returned render node")
+    if dev == null { return }
+    defer gbm_device_destroy(dev)
+    dri_share(s, c, peer, dev, false)
+    dri_share(s, c, peer, dev, true)
+    dri_promote_case(s, c, peer, dev)
+    dri_fence_case(s, c, peer)
+    var short: [4]u8
+    for minor in 0..10 {
+        test_expect(dri_failure(c, dri_request(s, c, minor as u8, short[..]), 16), "short DRI3 request")
+    }
+    test_expect((s.dri3 as *DriState).used == 0 && (s.draw as *DrawState).pixels_used == 0,
+                "balanced memory and mapping accounting")
+}
+
+fn main() -> i64 {
+    let s = server_new(16, 16)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let peer = &s.clients[1]
+    var q: [4]u8
+    q[0] = DRI3_OPCODE
+    test_expect(!handle_dri3(s, c, q[..]), "DRI3 disabled without device")
+    let node = gbm_open_render_node()
+    if node < 0 {
+        io_println("Skipping hardware checks, no accessible renderD128")
+        return test_finish()
+    }
+    os_close(node)
+    test_expect(dri3_init(s), "GBM probe and readback")
+    if s.dri3 == null { return test_finish() }
+    var pair: [2]i32
+    if @syscall(53, 1, 0x80001, 0, &pair[0]) != 0 { return 1 }
+    c.fd = pair[0] as i64
+    peer.fd = pair[1] as i64
+    c.active = true
+    peer.active = true
+    c.seq = 0x1234
+    peer.big = true
+    dri_run(s, c, peer)
+    dri_run(s, peer, c)
+    return test_finish()
+}

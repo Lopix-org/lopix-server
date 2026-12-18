@@ -1,0 +1,463 @@
+// GLX direct rendering. Context state and GL execution live in the client.
+// The X server owns the names, drawable metadata and direct rendering transport.
+// Public GLX 1.4, EXT_libglvnd, ARB_create_context and xcb/glx.xml wire layouts.
+import std.mem
+import model
+import wire
+import draw
+import composite
+
+const GLX_OPCODE: u8 = 145
+const GLX_BAD_CONTEXT: u8 = 153
+const GLX_BAD_DRAWABLE: u8 = 155
+const GLX_BAD_PIXMAP: u8 = 156
+const GLX_BAD_TAG: u8 = 157
+const GLX_PRIVATE: u8 = 161
+const GLX_BAD_CONFIG: u8 = 162
+const GLX_BAD_PBUFFER: u8 = 163
+const GLX_BAD_WINDOW: u8 = 165
+const GLX_BAD_PROFILE: u8 = 166
+const GLX_LIMIT = 2048
+const GLX_CONFIG_BASE: u32 = 0x400
+const GLX_CONFIG_COUNT = 4
+const GLX_CONTEXT: u8 = 1
+const GLX_PIXMAP: u8 = 2
+const GLX_WINDOW: u8 = 3
+const GLX_PBUFFER: u8 = 4
+
+struct GlxObject {
+    id: u32, owner: i64, kind: u8, config: u32, share: u32,
+    window: *Window, pixmap: *Pixmap, events: u32, preserved: u32, largest: u32,
+}
+
+struct GlxState { objects: [GLX_LIMIT]GlxObject, used: i64 }
+
+fn glx_init(s: *Server) -> bool {
+    s.glx = heap_alloc_zeroed(sizeof(GlxState)) as *void
+    return s.glx != null
+}
+
+fn glx_find(s: *Server, id: u32) -> *GlxObject {
+    let state = s.glx as *GlxState
+    if state == null || state.used == 0 || id == 0 { return null }
+    for i in 0..GLX_LIMIT {
+        if state.objects[i].id == id { return &state.objects[i] }
+    }
+    return null
+}
+
+fn glx_has_id(s: *Server, id: u32) -> bool { return glx_find(s, id) != null }
+
+fn glx_slot(s: *Server, c: *Client, id: u32) -> *GlxObject {
+    if !valid_new_id(s, c, id) { send_error(c, GLX_OPCODE, 14, id); return null }
+    let state = s.glx as *GlxState
+    for i in 0..GLX_LIMIT {
+        if state.objects[i].id == 0 { return &state.objects[i] }
+    }
+    send_error(c, GLX_OPCODE, 11, id)
+    return null
+}
+
+fn glx_release(s: *Server, obj: *GlxObject) {
+    let state = s.glx as *GlxState
+    if obj.kind == GLX_PBUFFER && obj.pixmap.id == obj.id {
+        damage_forget(s, obj.id)
+        obj.pixmap.id = 0
+        pixmap_drop(s, obj.pixmap)
+    }
+    pixmap_drop(s, obj.pixmap)
+    obj[0] = GlxObject {}
+    state.used -= 1
+}
+
+fn glx_free_window(s: *Server, w: *Window) {
+    let state = s.glx as *GlxState
+    if state == null || state.used == 0 { return }
+    for i in 0..GLX_LIMIT {
+        let obj = &state.objects[i]
+        if obj.window == w { obj.window = null }
+    }
+}
+
+fn glx_disconnect(s: *Server, slot: i64) {
+    let state = s.glx as *GlxState
+    if state == null || state.used == 0 { return }
+    for i in 0..GLX_LIMIT {
+        let obj = &state.objects[i]
+        if obj.id != 0 && (slot < 0 || slot == obj.owner) { glx_release(s, obj) }
+    }
+}
+
+fn glx_destroy(s: *Server) {
+    if s.glx == null { return }
+    glx_disconnect(s, -1)
+    heap_free(s.glx as *u8)
+    s.glx = null
+}
+
+fn glx_strings(c: *Client, token: u32) {
+    var value: *const u8
+    match token {
+        1 => { value = "Lopix" }
+        2 => { value = "1.4" }
+        3 => { value = "GLX_EXT_libglvnd GLX_ARB_create_context GLX_ARB_create_context_profile GLX_ARB_get_proc_address GLX_EXT_visual_info GLX_EXT_visual_rating" }
+        0x20f6 => { value = "mesa" }
+        _ => { send_error(c, GLX_OPCODE, 2, token); return }
+    }
+    let n = str_len(value) + 1
+    var b: [512]u8
+    reply_header(c, b[..], 0, n)
+    write32(b[..], 12, n as u32, c.big)
+    mem_copy_bytes(&b[32], value, n)
+    send_bytes(c, b[..32 + pad4(n)])
+}
+
+fn glx_config(visual: u32) -> u32 {
+    if visual == VISUAL { return GLX_CONFIG_BASE }
+    if visual == ARGB_VISUAL { return GLX_CONFIG_BASE + 1 }
+    return 0
+}
+
+fn glx_visual(config: u32) -> u32 {
+    if config < GLX_CONFIG_BASE || config >= GLX_CONFIG_BASE + GLX_CONFIG_COUNT { return 0 }
+    if (config & 1) != 0 { return ARGB_VISUAL }
+    return VISUAL
+}
+
+fn glx_words(b: []u8, start: i64, words: []const u32, big: bool) {
+    for i in 0..words.len { write32(b, start + 4 * i, words[i], big) }
+}
+
+// VisualConfigs uses 18 positional words followed by optional token pairs.
+// FBConfigs uses token pairs throughout, with a count in pairs per config.
+fn glx_configs(c: *Client, legacy: bool) {
+    var b: [2048]u8
+    var count = GLX_CONFIG_COUNT
+    if legacy { count = 2 }
+    var pos = 32
+    for i in 0..count {
+        let config = GLX_CONFIG_BASE + i as u32
+        let visual = glx_visual(config)
+        var alpha: u32
+        var double_buffer: u32
+        if visual == ARGB_VISUAL { alpha = 8 }
+        if i < 2 { double_buffer = 1 }
+        if legacy {
+            let props: [22]u32 = [
+                visual, 4, 1, 8, 8, 8, alpha, 0, 0, 0, 0, double_buffer,
+                0, 24 + alpha, 24, 8, 0, 0, 0x20, 0x8000, 0x23, 0x8000,
+            ]
+            glx_words(b[..], pos, props[..], c.big)
+            pos += props[..].len * 4
+        } else {
+            let attrs: [64]u32 = [
+                0x8013, config, 0x800b, visual, 0x22, 0x8002,
+                0x8010, 7, 0x8011, 1, 0x8012, 1,
+                0x20, 0x8000, 0x23, 0x8000,
+                2, 24 + alpha, 3, 0, 5, double_buffer, 6, 0, 7, 0,
+                8, 8, 9, 8, 10, 8, 11, alpha, 12, 24, 13, 8,
+                14, 0, 15, 0, 16, 0, 17, 0,
+                0x25, 0, 0x26, 0, 0x27, 0, 0x28, 0,
+                100000, 0, 100001, 0,
+                0x8016, 8192, 0x8017, 8192, 0x8018, 67108864,
+            ]
+            glx_words(b[..], pos, attrs[..], c.big)
+            pos += attrs[..].len * 4
+        }
+    }
+    reply_header(c, b[..], 0, pos - 32)
+    write32(b[..], 8, count as u32, c.big)
+    var props = (pos - 32) / (4 * count)
+    if !legacy { props /= 2 }
+    write32(b[..], 12, props as u32, c.big)
+    send_bytes(c, b[..pos])
+}
+
+fn glx_attributes(c: *Client, attrs: []const u32) {
+    var b: [128]u8
+    reply_header(c, b[..], 0, attrs.len * 4)
+    write32(b[..], 8, (attrs.len / 2) as u32, c.big)
+    glx_words(b[..], 32, attrs, c.big)
+    send_bytes(c, b[..32 + attrs.len * 4])
+}
+
+fn glx_screen(c: *Client, screen: u32) -> bool {
+    if screen == 0 { return true }
+    send_error(c, GLX_OPCODE, 2, screen)
+    return false
+}
+
+fn glx_arb_context(c: *Client, q: []const u8, config: u32) -> bool {
+    var major: u32 = 1
+    var minor: u32
+    var flags: u32
+    var profile: u32 = 1
+    for off in 28..q.len by 8 {
+        let tag = read32(q, off, c.big)
+        let value = read32(q, off + 4, c.big)
+        match tag {
+            0x2091 => { major = value }
+            0x2092 => { minor = value }
+            0x2094 => { flags = value }
+            0x9126 => { profile = value }
+            0x8011 => { if value != 0x8014 { send_error(c, GLX_OPCODE, 2, value); return false } }
+            _ => { send_error(c, GLX_OPCODE, 2, tag); return false }
+        }
+    }
+    if (flags & ~3u32) != 0 || ((flags & 2) != 0 && major < 3) {
+        send_error(c, GLX_OPCODE, 2, flags)
+        return false
+    }
+    if profile != 1 && profile != 2 {
+        send_error(c, GLX_OPCODE, GLX_BAD_PROFILE, profile)
+        return false
+    }
+    if major == 0 || major > 4 || (major == 1 && minor > 5) || (major == 2 && minor > 1) ||
+        (major == 3 && minor > 3) || (major == 4 && minor > 6) {
+        send_error(c, GLX_OPCODE, GLX_BAD_CONFIG, config)
+        return false
+    }
+    return true
+}
+
+fn glx_context(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    if !glx_screen(c, read32(q, 12, c.big)) { return }
+    let arg = read32(q, 8, c.big)
+    var config = arg
+    var off = 16
+    if q[1] == 3 {
+        config = glx_config(arg)
+        if config == 0 { send_error(c, GLX_OPCODE, 2, arg); return }
+    }
+    if glx_visual(config) == 0 { send_error(c, GLX_OPCODE, GLX_BAD_CONFIG, config); return }
+    if q[1] == 24 {
+        let kind = read32(q, 16, c.big)
+        if kind != 0x8014 { send_error(c, GLX_OPCODE, 2, kind); return }
+        off = 20
+    }
+    if q[1] == 34 && !glx_arb_context(c, q, config) { return }
+    let share = read32(q, off, c.big)
+    if share != 0 {
+        let obj = glx_find(s, share)
+        if obj == null || obj.kind != GLX_CONTEXT { send_error(c, GLX_OPCODE, GLX_BAD_CONTEXT, share); return }
+        if obj.owner != c.slot { send_error(c, GLX_OPCODE, 8, share); return }
+    }
+    // No indirect GL command interpreter. An indirect request must fail.
+    if q[off + 4] != 1 { send_error(c, GLX_OPCODE, 2, q[off + 4] as u32); return }
+    let obj = glx_slot(s, c, id)
+    if obj == null { return }
+    obj[0] = GlxObject { id: id, owner: c.slot, kind: GLX_CONTEXT, config: config, share: share }
+    let state = s.glx as *GlxState
+    state.used += 1
+}
+
+fn glx_query_context(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let obj = glx_find(s, id)
+    if obj == null || obj.kind != GLX_CONTEXT { send_error(c, GLX_OPCODE, GLX_BAD_CONTEXT, id); return }
+    if q[1] == 6 {
+        var b: [32]u8
+        reply_header(c, b[..], 0, 0)
+        b[8] = 1
+        send_bytes(c, b[..])
+    } else {
+        let attrs: [10]u32 = [0x800c, 0, 0x8013, obj.config, 0x8011, 0x8014,
+            0x800b, glx_visual(obj.config), 0x800a, obj.share]
+        glx_attributes(c, attrs[..])
+    }
+}
+
+fn glx_create_drawable(s: *Server, c: *Client, q: []const u8) {
+    if !glx_screen(c, read32(q, 4, c.big)) { return }
+    let arg = read32(q, 8, c.big)
+    var config = arg
+    if q[1] == 13 {
+        config = glx_config(arg)
+        if config == 0 { send_error(c, GLX_OPCODE, 2, arg); return }
+    }
+    let visual = glx_visual(config)
+    if visual == 0 { send_error(c, GLX_OPCODE, GLX_BAD_CONFIG, config); return }
+    var depth: u8 = 24
+    if visual == ARGB_VISUAL { depth = 32 }
+    let x_id = read32(q, 12, c.big)
+    var id = x_id
+    if q[1] != 27 { id = read32(q, 16, c.big) }
+    let obj = glx_slot(s, c, id)
+    if obj == null { return }
+    var staged = GlxObject { id: id, owner: c.slot, config: config }
+    if q[1] == 27 {
+        staged.kind = GLX_PBUFFER
+        var width: u32
+        var height: u32
+        for off in 20..q.len by 8 {
+            let tag = read32(q, off, c.big)
+            let value = read32(q, off + 4, c.big)
+            match tag {
+                0x8040 => { height = value }
+                0x8041 => { width = value }
+                0x801b => { staged.preserved = value }
+                0x801c => { staged.largest = value }
+                _ => { send_error(c, GLX_OPCODE, 2, tag); return }
+            }
+        }
+        if staged.preserved > 1 || staged.largest > 1 || width == 0 || height == 0 {
+            send_error(c, GLX_OPCODE, 2, id)
+            return
+        }
+        if staged.largest != 0 {
+            if width > 8192 { width = 8192 }
+            if height > 8192 { height = 8192 }
+        }
+        if width > 8192 || height > 8192 { send_error(c, GLX_OPCODE, 11, id); return }
+        staged.pixmap = draw_allocate_pixmap(s, c, id, width as i64, height as i64, depth, null)
+        if staged.pixmap == null { send_error(c, GLX_OPCODE, 11, id); return }
+    } else {
+        if q.len > 24 { send_error(c, GLX_OPCODE, 2, read32(q, 24, c.big)); return }
+        if q[1] == 31 {
+            staged.kind = GLX_WINDOW
+            staged.window = find_window(s, x_id)
+            if staged.window == null { send_error(c, GLX_OPCODE, 3, x_id); return }
+            if staged.window.input_only || staged.window.visual != visual { send_error(c, GLX_OPCODE, 8, x_id); return }
+        } else {
+            staged.kind = GLX_PIXMAP
+            staged.pixmap = pixmap_lookup(s, x_id)
+            if staged.pixmap == null { send_error(c, GLX_OPCODE, 4, x_id); return }
+            if staged.pixmap.surface.depth != depth { send_error(c, GLX_OPCODE, 8, x_id); return }
+        }
+    }
+    if staged.pixmap != null { staged.pixmap.refs += 1 }
+    obj[0] = staged
+    let state = s.glx as *GlxState
+    state.used += 1
+}
+
+fn glx_drawable_attributes(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let obj = glx_find(s, id)
+    var w: *Window
+    var pm: *Pixmap
+    var events: u32
+    var width: u32
+    var height: u32
+    var config: u32
+    var preserved: u32
+    var largest: u32
+    if obj != null {
+        w = obj.window
+        pm = obj.pixmap
+        config = obj.config
+        events = obj.events
+        preserved = obj.preserved
+        largest = obj.largest
+    } else {
+        w = find_window(s, id)
+        pm = pixmap_lookup(s, id)
+        if w != null { config = glx_config(w.visual) }
+        if pm != null {
+            if pm.surface.depth == 24 { config = glx_config(VISUAL) }
+            if pm.surface.depth == 32 { config = glx_config(ARGB_VISUAL) }
+        }
+    }
+    if w != null && !w.input_only && config != 0 { width = w.width as u32; height = w.height as u32 }
+    else if pm != null && config != 0 { width = pm.surface.width as u32; height = pm.surface.height as u32 }
+    else { send_error(c, GLX_OPCODE, GLX_BAD_DRAWABLE, id); return }
+    if q[1] == 30 {
+        for off in 12..q.len by 8 {
+            let tag = read32(q, off, c.big)
+            let value = read32(q, off + 4, c.big)
+            if tag != 0x801f || (value & ~0x08000000u32) != 0 {
+                send_error(c, GLX_OPCODE, 2, tag)
+                return
+            }
+            events = value
+        }
+        if obj == null { send_error(c, GLX_OPCODE, GLX_BAD_DRAWABLE, id); return }
+        obj.events = events
+        return
+    }
+    let attrs: [14]u32 = [
+        0x800c, 0, 0x8013, config, 0x801d, width, 0x801e, height,
+        0x801b, preserved, 0x801c, largest, 0x801f, events,
+    ]
+    glx_attributes(c, attrs[..])
+}
+
+fn glx_delete(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let obj = glx_find(s, id)
+    var kind = GLX_CONTEXT
+    var error = GLX_BAD_CONTEXT
+    match q[1] {
+        15, 23 => { kind = GLX_PIXMAP; error = GLX_BAD_PIXMAP }
+        28 => { kind = GLX_PBUFFER; error = GLX_BAD_PBUFFER }
+        32 => { kind = GLX_WINDOW; error = GLX_BAD_WINDOW }
+    }
+    if obj == null || obj.kind != kind { send_error(c, GLX_OPCODE, error, id); return }
+    glx_release(s, obj)
+}
+
+fn glx_request_size(c: *Client, q: []const u8) -> bool {
+    let n = q.len
+    match q[1] {
+        3 => { return n == 24 }
+        4, 6, 8, 9, 14, 15, 18, 21, 23, 25, 28, 29, 32 => { return n == 8 }
+        5 => { return n == 16 }
+        7, 11, 19 => { return n == 12 }
+        10, 13, 26 => { return n == 20 }
+        12 => { return n == 24 }
+        16, 17 => { return n >= 12 }
+        20 => { return n >= 16 && n == 16 + pad4(read32(q, 12, c.big) as i64) }
+        22, 31 => { return n >= 24 && n == 24 + read32(q, 20, c.big) as i64 * 8 }
+        24 => { return n == 28 }
+        27 => { return n >= 20 && n == 20 + read32(q, 16, c.big) as i64 * 8 }
+        30 => { return n >= 12 && n == 12 + read32(q, 8, c.big) as i64 * 8 }
+        33, 35 => {
+            if n < 24 { return false }
+            var stride = 8
+            if q[1] == 35 { stride = 12 }
+            return n == 24 + stride * read32(q, 12, c.big) as i64 +
+                pad4(read32(q, 16, c.big) as i64) + pad4(read32(q, 20, c.big) as i64)
+        }
+        34 => { return n >= 28 && n == 28 + read32(q, 24, c.big) as i64 * 8 }
+        _ => { return true }
+    }
+}
+
+fn handle_glx(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != GLX_OPCODE { return false }
+    let minor = q[1]
+    c.minor = minor as u16
+    if !glx_request_size(c, q) { send_error(c, GLX_OPCODE, 16, 0); return true }
+    match minor {
+        3, 24, 34 => { glx_context(s, c, q) }
+        4, 15, 23, 28, 32 => { glx_delete(s, c, q) }
+        6, 25 => { glx_query_context(s, c, q) }
+        7 => {
+            var reply: [32]u8
+            reply_header(c, reply[..], 0, 0)
+            write32(reply[..], 8, 1, c.big)
+            write32(reply[..], 12, 4, c.big)
+            send_bytes(c, reply[..])
+        }
+        13, 22, 27, 31 => { glx_create_drawable(s, c, q) }
+        14, 21 => { if glx_screen(c, read32(q, 4, c.big)) { glx_configs(c, minor == 14) } }
+        16, 17 => { send_error(c, GLX_OPCODE, GLX_PRIVATE, read32(q, 4, c.big)) }
+        18, 19 => {
+            if !glx_screen(c, read32(q, 4, c.big)) { return true }
+            var token: u32 = 3
+            if minor == 19 { token = read32(q, 8, c.big) }
+            glx_strings(c, token)
+        }
+        // The extension strings in ClientInfo constrain indirect GL dispatch.
+        // For direct rendering the vendor library negotiates GL with its driver.
+        20, 33, 35 => {}
+        29, 30 => { glx_drawable_attributes(s, c, q) }
+        1, 2, 8, 9, 11, 12 => {
+            if q.len < 8 { send_error(c, GLX_OPCODE, 16, 0) }
+            else { send_error(c, GLX_OPCODE, GLX_BAD_TAG, read32(q, 4, c.big)) }
+        }
+        _ => { send_error(c, GLX_OPCODE, 1, 0) }
+    }
+    return true
+}

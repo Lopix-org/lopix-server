@@ -1,0 +1,412 @@
+// Present 1.2. The headless and nested backends share a 60 Hz monotonic
+// timeline. Queued jobs retain the *object*, even if its XID is reassigned.
+import std.mem
+import std.os
+import wire
+import model
+import monitors
+import syncproto
+import draw
+import composite
+import dri3
+import pixman
+import regions
+
+const PRESENT_OPCODE: u8 = 144
+const PRESENT_RATE: u64 = 60
+const PRESENT_JOBS = 256
+const PRESENT_LISTENERS = 1024
+const PRESENT_EXTRA = 128
+
+struct PresentNotice { window: u32, serial: u32 }
+struct PresentListener { id: u32, window: u32, slot: i64, mask: u32 }
+struct PresentJob {
+    slot: i64, due: u64, target: PresentNotice,
+    extra: [PRESENT_EXTRA]PresentNotice, count: i64,
+    pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
+    x: i32, y: i32, update: PxRegion,
+}
+struct PresentState {
+    listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
+    queue: [PRESENT_JOBS]*PresentJob, count: i64,
+}
+
+fn present_init(s: *Server) -> bool {
+    s.present = heap_alloc_zeroed(sizeof(PresentState)) as *void
+    return s.present != null
+}
+
+fn present_find(s: *Server, id: u32) -> *PresentListener {
+    let state = s.present as *PresentState
+    if state == null || state.used == 0 || id == 0 { return null }
+    for i in 0..PRESENT_LISTENERS {
+        if state.listeners[i].id == id { return &state.listeners[i] }
+    }
+    return null
+}
+
+fn present_has_id(s: *Server, id: u32) -> bool { return present_find(s, id) != null }
+
+fn present_select(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let window = read32(q, 8, c.big)
+    let mask = read32(q, 12, c.big)
+    if mask > 7 { send_error(c, PRESENT_OPCODE, 2, mask); return }
+    if find_window(s, window) == null { send_error(c, PRESENT_OPCODE, 3, window); return }
+    let state = s.present as *PresentState
+    let old = present_find(s, id)
+    if old != null {
+        if old.slot != c.slot { send_error(c, PRESENT_OPCODE, 10, id); return }
+        if old.window != window { send_error(c, PRESENT_OPCODE, 8, window); return }
+        old.mask = mask
+        if mask == 0 { old.id = 0; state.used -= 1 }
+        return
+    }
+    if !valid_new_id(s, c, id) { send_error(c, PRESENT_OPCODE, 14, id); return }
+    if mask == 0 { return }
+    for i in 0..PRESENT_LISTENERS {
+        if state.listeners[i].id == 0 {
+            state.listeners[i] = PresentListener { id: id, window: window, slot: c.slot, mask: mask }
+            state.used += 1
+            return
+        }
+    }
+    send_error(c, PRESENT_OPCODE, 11, id)
+}
+
+// Present uses native CARD64 byte order, distinct from the two-word SYNC INT64.
+fn present_read64(q: []const u8, offset: i64, big: bool) -> u64 {
+    let a = read32(q, offset, big) as u64
+    let b = read32(q, offset + 4, big) as u64
+    if big { return (a << 32) | b }
+    return (b << 32) | a
+}
+
+fn present_write64(b: []u8, offset: i64, value: u64, big: bool) {
+    if big {
+        write32(b, offset, (value >> 32) as u32, true)
+        write32(b, offset + 4, value as u32, true)
+    } else {
+        write32(b, offset, value as u32, false)
+        write32(b, offset + 4, (value >> 32) as u32, false)
+    }
+}
+
+fn present_msc(ust: u64) -> u64 {
+    return ust / 1000000 * PRESENT_RATE + ust % 1000000 * PRESENT_RATE / 1000000
+}
+
+fn present_ust(msc: u64) -> u64 {
+    if msc > 1106804644422572u64 { return 0xffffffffffffffffu64 }
+    return msc / PRESENT_RATE * 1000000 + (msc % PRESENT_RATE * 1000000 + PRESENT_RATE - 1) / PRESENT_RATE
+}
+
+fn present_due(now: u64, target: u64, divisor: u64, remainder: u64, asynchronous: bool) -> u64 {
+    if target > now { return target }
+    if asynchronous { return now }
+    if divisor == 0 { return now + 1 }
+    let base = now - now % divisor
+    if base > 0xffffffffffffffffu64 - remainder { return 0xffffffffffffffffu64 }
+    let aligned = base + remainder
+    if aligned > now { return aligned }
+    if aligned > 0xffffffffffffffffu64 - divisor { return 0xffffffffffffffffu64 }
+    return aligned + divisor
+}
+
+fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job: *PresentJob, ust: u64, mode: u8) {
+    let state = s.present as *PresentState
+    if state == null || state.used == 0 || notice.window == 0 { return }
+    for i in 0..PRESENT_LISTENERS {
+        let sub = &state.listeners[i]
+        if sub.id == 0 || sub.window != notice.window || (sub.mask & (1u32 << kind)) == 0 { continue }
+        let c = &s.clients[sub.slot]
+        if !c.active || c.failed { continue }
+        var b: [40]u8
+        b[0] = 35
+        b[1] = PRESENT_OPCODE
+        write16(b[..], 8, kind, c.big)
+        write32(b[..], 12, sub.id, c.big)
+        write32(b[..], 16, notice.window, c.big)
+        if kind == 2 {
+            write32(b[..], 20, notice.serial, c.big)
+            write32(b[..], 24, job.pixmap_id, c.big)
+            write32(b[..], 28, job.idle_id, c.big)
+            send_event(c, b[..32])
+            continue
+        }
+        write32(b[..], 4, 2, c.big)
+        if kind == 0 {
+            write16(b[..], 20, w.x as u16, c.big)
+            write16(b[..], 22, w.y as u16, c.big)
+            write16(b[..], 24, w.width, c.big)
+            write16(b[..], 26, w.height, c.big)
+            write16(b[..], 32, w.width, c.big)
+            write16(b[..], 34, w.height, c.big)
+        } else {
+            if job.pixmap == null { b[10] = 1 }
+            b[11] = mode
+            write32(b[..], 20, notice.serial, c.big)
+            present_write64(b[..], 24, ust, c.big)
+            present_write64(b[..], 32, present_msc(ust), c.big)
+        }
+        send_event(c, b[..])
+    }
+}
+
+fn present_configure(s: *Server, w: *Window) {
+    var notice = PresentNotice { window: w.id }
+    present_event(s, 0, &notice, w, null, 0, 0)
+}
+
+// Unlink destroyed resources immediately. A client may recycle any XID
+// before the next timer tick, including a fence or an extra notify window.
+fn present_fence_gone(s: *Server, id: u32) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    for i in 0..state.count {
+        let job = state.queue[i]
+        if job.wait == id { job.wait = 0 }
+        if job.idle == id { job.idle = 0 }
+    }
+}
+
+fn present_drop(s: *Server, @consume job: *PresentJob) {
+    pixman_region32_fini(&job.update)
+    if job.idle != 0 { sync_trigger_fence(s, job.idle) }
+    pixmap_drop(s, job.pixmap)
+    heap_free(job as *u8)
+}
+
+fn present_forget(s: *Server, slot: i64, window: u32) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    if state.used != 0 {
+        for i in 0..PRESENT_LISTENERS {
+            let sub = &state.listeners[i]
+            if sub.id != 0 && (sub.slot == slot || sub.window == window) {
+                sub.id = 0
+                state.used -= 1
+            }
+        }
+    }
+    var n: i64
+    for i in 0..state.count {
+        let job = state.queue[i]
+        if job.slot == slot || job.target.window == window { present_drop(s, job); continue }
+        for j in 0..job.count {
+            if job.extra[j].window == window { job.extra[j].window = 0 }
+        }
+        state.queue[n] = job
+        n += 1
+    }
+    state.count = n
+}
+
+fn present_destroy(s: *Server) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    for i in 0..state.count { present_drop(s, state.queue[i]) }
+    heap_free(state as *u8)
+    s.present = null
+}
+
+// Snapshot the client regions at submission, clip to the live window at
+// presentation time. Both XFixes regions are relative to the source pixmap.
+fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *PresentJob) -> bool {
+    let id = read32(q, 8, c.big)
+    let pm = pixmap_lookup(s, id)
+    if pm == null { send_error(c, PRESENT_OPCODE, 4, id); return false }
+    if w.input_only || w.depth != pm.surface.depth { send_error(c, PRESENT_OPCODE, 8, id); return false }
+    let crtc = read32(q, 28, c.big)
+    if crtc != 0 && crtc != CRTC_ID { send_error(c, PRESENT_OPCODE, 129, crtc); return false }
+    let wait = read32(q, 32, c.big)
+    let idle = read32(q, 36, c.big)
+    if wait != 0 && sync_fence_state(s, wait) < 0 { send_error(c, PRESENT_OPCODE, SYNC_BAD_FENCE, wait); return false }
+    if idle != 0 && sync_fence_state(s, idle) < 0 { send_error(c, PRESENT_OPCODE, SYNC_BAD_FENCE, idle); return false }
+    job.x = read16(q, 24, c.big) as i16 as i32
+    job.y = read16(q, 26, c.big) as i16 as i32
+    job.count = (q.len - 72) / 8
+    for i in 0..job.count {
+        let win = read32(q, 72 + i * 8, c.big)
+        if find_window(s, win) == null { send_error(c, PRESENT_OPCODE, 3, win); return false }
+        job.extra[i] = PresentNotice { window: win, serial: read32(q, 76 + i * 8, c.big) }
+    }
+    pixman_region32_init_rect(&job.update, 0, 0, pm.surface.width as u32, pm.surface.height as u32)
+    for i in 0..2 {
+        let rid = read32(q, 16 + i * 4, c.big)
+        if rid == 0 { continue }
+        let r = region_find(s, rid)
+        if r == null { send_error(c, PRESENT_OPCODE, BAD_REGION, rid); return false }
+        if pixman_region32_intersect(&job.update, &job.update, &r.data) == 0 {
+            send_error(c, PRESENT_OPCODE, 11, rid)
+            return false
+        }
+    }
+    pixman_region32_translate(&job.update, job.x, job.y)
+    job.wait = wait
+    job.idle = idle
+    job.idle_id = idle
+    job.pixmap = pm
+    job.pixmap_id = id
+    pm.refs += 1
+    return true
+}
+
+fn present_queue(s: *Server, c: *Client, q: []const u8) {
+    let pixmap = q[1] == 1
+    let state = s.present as *PresentState
+    let window = read32(q, 4, c.big)
+    let w = find_window(s, window)
+    if w == null { send_error(c, PRESENT_OPCODE, 3, window); return }
+    if state.count == PRESENT_JOBS || (pixmap && q.len > 72 + PRESENT_EXTRA * 8) {
+        send_error(c, PRESENT_OPCODE, 11, window)
+        return
+    }
+    var offset: i64 = 16
+    var options: u32
+    var serial = read32(q, 8, c.big)
+    if pixmap {
+        offset = 48
+        options = read32(q, 40, c.big)
+        if (options & ~15u32) != 0 { send_error(c, PRESENT_OPCODE, 2, options); return }
+        serial = read32(q, 12, c.big)
+    }
+    let target = present_read64(q, offset, c.big)
+    let divisor = present_read64(q, offset + 8, c.big)
+    let remainder = present_read64(q, offset + 16, c.big)
+    if remainder != 0 && remainder >= divisor { send_error(c, PRESENT_OPCODE, 2, remainder as u32); return }
+    let ust = os_clock_ns() as u64 / 1000
+    var now = present_msc(ust)
+    if (options & 4) != 0 { now = ust }
+    var due = present_due(now, target, divisor, remainder, (options & 1) != 0)
+    if (options & 4) == 0 { due = present_ust(due) }
+    let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
+    if job == null { send_error(c, PRESENT_OPCODE, 11, window); return }
+    job.slot = c.slot
+    job.target = PresentNotice { window: window, serial: serial }
+    job.due = due
+    if pixmap {
+        if !present_prepare(s, c, w, q, job) {
+            pixman_region32_fini(&job.update)
+            heap_free(job as *u8)
+            return
+        }
+    } else { pixman_region32_init(&job.update) }
+    state.queue[state.count] = job
+    state.count += 1
+}
+
+fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
+    var dst: Surface
+    if !shape_intersect(w, &job.update) || draw_surface(s, w.id, &dst) != 0 { return false }
+    let src = &job.pixmap.surface
+    if !pixmap_access(job.pixmap) { return false }
+    defer dri3_finish(s)
+    let pitch = surface_pitch(src)
+    var pixels = src.pixels
+    // A named Composite pixmap may alias this very window. A translated
+    // copy must preserve source pixels across all region rectangles.
+    var snapshot: *u8
+    if pixels == dst.pixels && (job.x != 0 || job.y != 0) {
+        let size = pitch * src.height * 4
+        snapshot = heap_alloc(size)
+        if snapshot == null { return false }
+        mem_copy_bytes(snapshot, pixels as *u8, size)
+        pixels = snapshot as *u32
+    }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&job.update, &count)
+    if pixels != dst.pixels {
+        let stride = surface_pitch(&dst)
+        for i in 0..(count as i64) {
+            let box = &boxes[i]
+            let x = box.x1 as i64
+            let len = (box.x2 as i64 - x) * 4
+            for row in (box.y1 as i64)..(box.y2 as i64) {
+                let offset = (row - job.y as i64) * pitch + x - job.x as i64
+                mem_copy_bytes((dst.pixels + row * stride + x) as *u8, (pixels + offset) as *u8, len)
+            }
+        }
+    }
+    if snapshot != null { heap_free(snapshot) }
+    if count > 0 {
+        s.frames += 1
+        if job.pixmap.dma != null { s.dma_frames += 1 }
+        damage_region(s, w.id, &job.update)
+        s.repaint = true
+    }
+    return true
+}
+
+fn present_complete(s: *Server, job: *PresentJob) {
+    let w = find_window(s, job.target.window)
+    if w == null { return }
+    var mode: u8
+    if job.pixmap != null {
+        if !present_copy(s, w, job) { mode = 2 }
+        if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
+        present_event(s, 2, &job.target, null, job, 0, 0)
+    }
+    let ust = os_clock_ns() as u64 / 1000
+    present_event(s, 1, &job.target, null, job, ust, mode)
+    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, ust, mode) }
+}
+
+// Return an epoll deadline in ms. Ordinary fences wake through dispatch.
+// Only external shared-memory fences need a short, bounded polling interval.
+fn present_tick(s: *Server) -> i64 {
+    let state = s.present as *PresentState
+    if state == null || state.count == 0 { return -1 }
+    var timeout: i64 = -1
+    var n: i64
+    var progressed: bool
+    for i in 0..state.count {
+        let job = state.queue[i]
+        let now = os_clock_ns() as u64 / 1000
+        var wait: i64 = -1
+        if job.due > now {
+            let diff = job.due - now
+            wait = 1000000
+            if diff < 1000000000 { wait = ((diff + 999) / 1000) as i64 }
+        } else if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
+            if sync_fence_shared(s, job.wait) { wait = 2 }
+        } else {
+            present_complete(s, job)
+            present_drop(s, job)
+            progressed = true
+            continue
+        }
+        state.queue[n] = job
+        n += 1
+        if wait >= 0 && (timeout < 0 || wait < timeout) { timeout = wait }
+    }
+    state.count = n
+    if progressed && n > 0 { return 0 }
+    return timeout
+}
+
+fn handle_present(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != PRESENT_OPCODE { return false }
+    let op = q[1]
+    if op > 4 { send_error(c, PRESENT_OPCODE, 1, 0); return true }
+    let sizes: [5]i64 = [12, 72, 40, 16, 8]
+    if (op != 1 && q.len != sizes[op]) || (op == 1 && (q.len < 72 || q.len % 8 != 0)) {
+        send_error(c, PRESENT_OPCODE, 16, 0)
+        return true
+    }
+    if op == 1 || op == 2 { present_queue(s, c, q); return true }
+    if op == 3 { present_select(s, c, q); return true }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    let target = read32(q, 4, c.big)
+    if op == 0 {
+        var minor: u32 = 2
+        if target == 1 && read32(q, 8, c.big) < minor { minor = read32(q, 8, c.big) }
+        if target > 0 { write32(b[..], 8, 1, c.big); write32(b[..], 12, minor, c.big) }
+    } else {
+        if target != CRTC_ID && find_window(s, target) == null { send_error(c, PRESENT_OPCODE, 3, target); return true }
+        write32(b[..], 8, 3, c.big) // asynchronous copies and SYNC fences
+    }
+    send_bytes(c, b[..])
+    return true
+}

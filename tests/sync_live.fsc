@@ -1,0 +1,128 @@
+// libXext consumes normal SYNC wire replies and events on the isolated test
+// display. Waiting clients must resume even with no new data on their socket.
+import std.mem
+import std.os
+import std.testing
+
+struct LiveSyncValue { hi: i32, lo: u32 }
+struct LiveSystemCounter { name: *const u8, counter: u64, resolution: LiveSyncValue }
+struct LiveSyncTrigger { counter: u64, mode: i32, value: LiveSyncValue, test: i32 }
+struct LiveSyncWait { trigger: LiveSyncTrigger, threshold: LiveSyncValue }
+struct LiveSyncAlarm { trigger: LiveSyncTrigger, delta: LiveSyncValue, events: i32, state: i32 }
+struct LiveSyncEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, id: u64,
+    first: LiveSyncValue, second: LiveSyncValue, time: u64, status: i32,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, ev: *u64) -> i32
+extern "libXext.so.6" fn XSyncQueryExtension(d: *void, event: *i32, error: *i32) -> i32
+extern "libXext.so.6" fn XSyncInitialize(d: *void, major: *i32, minor: *i32) -> i32
+extern "libXext.so.6" fn XSyncListSystemCounters(d: *void, count: *i32) -> *LiveSystemCounter
+extern "libXext.so.6" fn XSyncFreeSystemCounterList(counters: *LiveSystemCounter)
+extern "libXext.so.6" fn XSyncQueryCounter(d: *void, counter: u64, value: *LiveSyncValue) -> i32
+extern "libXext.so.6" fn XSyncCreateCounter(d: *void, value: LiveSyncValue) -> u64
+extern "libXext.so.6" fn XSyncSetCounter(d: *void, counter: u64, value: LiveSyncValue) -> i32
+extern "libXext.so.6" fn XSyncDestroyCounter(d: *void, counter: u64) -> i32
+extern "libXext.so.6" fn XSyncAwait(d: *void, conditions: *LiveSyncWait, count: i32) -> i32
+extern "libXext.so.6" fn XSyncCreateAlarm(d: *void, mask: u64, attrs: *LiveSyncAlarm) -> u64
+extern "libXext.so.6" fn XSyncDestroyAlarm(d: *void, alarm: u64) -> i32
+extern "libXext.so.6" fn XSyncQueryAlarm(d: *void, alarm: u64, attrs: *LiveSyncAlarm) -> i32
+extern "libXext.so.6" fn XSyncCreateFence(d: *void, drawable: u64, initial: i32) -> u64
+extern "libXext.so.6" fn XSyncAwaitFence(d: *void, fences: *u64, count: i32) -> i32
+extern "libXext.so.6" fn XSyncTriggerFence(d: *void, fence: u64) -> i32
+extern "libXext.so.6" fn XSyncQueryFence(d: *void, fence: u64, triggered: *i32) -> i32
+extern "libXext.so.6" fn XSyncDestroyFence(d: *void, fence: u64) -> i32
+
+fn sync_live_clock(d: *void, event: i32) {
+    var count: i32
+    let counters = XSyncListSystemCounters(d, &count)
+    test_expect(counters != null && count > 0, "libXext parses system counters")
+    if counters == null { return }
+    defer XSyncFreeSystemCounterList(counters)
+    var clock: u64
+    for i in 0..(count as i64) {
+        if str_equal(counters[i].name, "SERVERTIME") { clock = counters[i].counter }
+    }
+    test_expect(clock != 0, "SERVERTIME discovered by name")
+    if clock == 0 { return }
+    var wait: LiveSyncWait
+    wait.trigger.counter = clock
+    wait.trigger.mode = 1
+    wait.trigger.value.lo = 12
+    wait.trigger.test = 2
+    var before: LiveSyncValue
+    var after: LiveSyncValue
+    XSyncQueryCounter(d, clock, &before)
+    XSyncAwait(d, &wait, 1)
+    let ok = XSyncQueryCounter(d, clock, &after)
+    let start = (before.hi as u64 << 32) | before.lo as u64
+    let end = (after.hi as u64 << 32) | after.lo as u64
+    test_expect(ok != 0 && end >= start + 12, "buffered request resumes on a relative server clock deadline")
+    var raw: [24]u64
+    let e = (&raw) as *LiveSyncEvent
+    test_expect(XCheckTypedEvent(d, event, &raw) != 0 && e.id == clock && e.status == 0,
+        "libXext decodes CounterNotify")
+}
+
+fn sync_live_fence(d: *void, second: *void, event: i32) {
+    let counter = XSyncCreateCounter(d, LiveSyncValue {})
+    defer XSyncDestroyCounter(d, counter)
+    var attrs: LiveSyncAlarm
+    attrs.trigger.counter = counter
+    attrs.trigger.value.lo = 10
+    attrs.trigger.test = 2
+    attrs.events = 1
+    let alarm = XSyncCreateAlarm(d, 63, &attrs)
+    defer XSyncDestroyAlarm(d, alarm)
+    var fence = XSyncCreateFence(d, XDefaultRootWindow(d), 0)
+    defer XSyncDestroyFence(d, fence)
+    XSync(d, 1)
+    XSyncAwaitFence(second, &fence, 1)
+    XSyncSetCounter(second, counter, LiveSyncValue { lo: 14 })
+    XFlush(second)
+    os_sleep_ms(5)
+    var value: LiveSyncValue
+    test_expect(XSyncQueryCounter(d, counter, &value) != 0 && value.lo == 0,
+        "the first connection stays responsive while the second awaits a fence")
+    XSyncTriggerFence(d, fence)
+    XFlush(d)
+    XSync(second, 0)
+    var triggered: i32
+    test_expect(XSyncQueryFence(second, fence, &triggered) != 0 && triggered != 0 &&
+        XSyncQueryCounter(d, counter, &value) != 0 && value.lo == 14, "post-fence requests run in order")
+    test_expect(XSyncQueryAlarm(d, alarm, &attrs) != 0 && attrs.events == 1 && attrs.state == 1,
+        "libXext queries an inactive one-shot alarm")
+    var raw: [24]u64
+    let e = (&raw) as *LiveSyncEvent
+    test_expect(XCheckTypedEvent(d, event + 1, &raw) != 0 && e.id == alarm &&
+        e.first.lo == 14 && e.second.lo == 10 && e.status == 1, "libXext decodes AlarmNotify")
+}
+
+fn sync_live(display: *const u8) {
+    let d = XOpenDisplay(display)
+    test_expect(d != null, "libXext SYNC display")
+    if d == null { return }
+    defer XCloseDisplay(d)
+    if !str_equal(XServerVendor(d), "Lopix") { test_expect(false, "isolated SYNC display only"); return }
+    var event: i32
+    var error: i32
+    var major: i32
+    var minor: i32
+    let ok = XSyncQueryExtension(d, &event, &error) != 0 && XSyncInitialize(d, &major, &minor) != 0 &&
+        major == 3 && minor == 1
+    test_expect(ok, "libXext negotiates SYNC 3.1")
+    if !ok { return }
+    sync_live_clock(d, event)
+    let second = XOpenDisplay(display)
+    test_expect(second != null, "second synchronization client")
+    if second == null { return }
+    defer XCloseDisplay(second)
+    XSyncInitialize(second, &major, &minor)
+    sync_live_fence(d, second, event)
+}
