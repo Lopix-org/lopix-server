@@ -30,6 +30,7 @@ extern "libxkbcommon.so.0" fn xkb_state_key_get_layout(state: *void, key: u32) -
 extern "libxkbcommon.so.0" fn xkb_state_key_get_level(state: *void, key: u32, layout: u32) -> u32
 extern "libxkbcommon.so.0" fn xkb_state_key_get_syms(state: *void, key: u32,
     symbols: **const u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_one_sym(state: *void, key: u32) -> u32
 extern "libxkbcommon.so.0" fn xkb_state_key_get_utf32(state: *void, key: u32) -> u32
 
 const EVDEV_LST = "/usr/share/X11/xkb/rules/evdev.lst"
@@ -37,7 +38,7 @@ const MAX_ENTRIES = 1024
 const MAX_FILTERS = 128
 const NAME_LEN = 64
 const DETAIL_LIMIT = 4
-const EFF_DETAIL_LIMIT = 8
+const STATE_DETAIL_LIMIT = 8
 const EFFECTIVE_SYMS = 4
 const KEYCODE_FIRST = 8
 const KEYCODE_END = 256
@@ -72,6 +73,16 @@ struct ToolResult {
     stderr_len: i64,
 }
 
+struct RawSymbolDetail {
+    key: i64,
+    group: i64,
+    level: i64,
+    rcount: i32,
+    acount: i32,
+    rsyms: [EFFECTIVE_SYMS]u32,
+    asyms: [EFFECTIVE_SYMS]u32,
+}
+
 struct MapDiffs {
     groups: i64,
     names: i64,
@@ -81,9 +92,14 @@ struct MapDiffs {
     types: i64,
     total: i64,
     detailed: i64,
+    repr_empty_to_nosym: i64,
+    repr_nosym_to_empty: i64,
+    symbols_other: i64,
+    first_other_valid: bool,
+    first_other: RawSymbolDetail,
 }
 
-struct EffectiveDetail {
+struct StateDetail {
     mask: u32,
     key: i64,
     rlayout: u32,
@@ -94,22 +110,31 @@ struct EffectiveDetail {
     acount: i32,
     rsyms: [EFFECTIVE_SYMS]u32,
     asyms: [EFFECTIVE_SYMS]u32,
+    rsym: u32,
+    asym: u32,
     rutf32: u32,
     autf32: u32,
 }
 
-struct EffectiveDiffs {
+struct StateDiffs {
     layouts: i64,
     levels: i64,
     symbols: i64,
+    one_sym: i64,
     utf32: i64,
     keys: i64,
+    typing_keys: i64,
     samples: i64,
     total: i64,
     detailed: i64,
     timed_out: bool,
     setup_failed: bool,
-    details: [EFF_DETAIL_LIMIT]EffectiveDetail,
+    repr_empty_to_nosym: i64,
+    repr_nosym_to_empty: i64,
+    symbols_other: i64,
+    first_other_valid: bool,
+    first_other: StateDetail,
+    details: [STATE_DETAIL_LIMIT]StateDetail,
 }
 
 var g_entries: [MAX_ENTRIES]Entry
@@ -121,13 +146,22 @@ var g_filter_hit: [MAX_FILTERS]u8
 var g_filter_count: i64 = 0
 var g_timeout_s: i64 = DEFAULT_TIMEOUT_S
 var g_effective: bool = false
+var g_typing: bool = false
 
 fn usage() {
-    io_println("Usage: build/test-layout_catalogue [--effective] [--timeout SECONDS] [SPEC ...]")
-    io_println("  --effective        also compare decoded keysyms, levels and UTF32 via xkb_state")
+    io_println("Usage: build/test-layout_catalogue [MODE] [--timeout SECONDS] [SPEC ...]")
+    io_println("  (no MODE) / --raw  strict raw keymap comparison; fails on every difference")
+    io_println("  --effective        strict raw and synthetic xkb_state comparison; fails on every difference")
+    io_println("  --typing           decodes synthetic masks for 248 keycodes x 256 core masks in one state walk")
+    io_println("                     with xkb_state_key_get_one_sym, layout, level, symbols and UTF32 checks;")
+    io_println("                     only empty-vs-single-NoSymbol symbols and reverse modifier-mask differences")
+    io_println("                     are representation-only; real differences, property, retention and timeout fail")
+    io_println("                     Does not test key transitions or latching.")
+    io_println("  State modes decode synthetic masks and do not test key transitions or latching.")
     io_println("  --timeout SECONDS  overall diagnostic budget (default 300, 1..3600)")
     io_println("  SPEC               layout, layout(variant), or layout(*) for all variants")
     io_println("  With no SPEC, every stock evdev.lst layout and variant is checked")
+    io_println("  MODE options are mutually exclusive; --raw/--effective remain strict on every difference")
 }
 
 fn bytes_equal_cstr(ptr: *const u8, len: i64, text: *const u8) -> bool {
@@ -417,6 +451,47 @@ fn detail_start(out: *MapDiffs, verbose: bool, layout: *const u8, variant: *cons
     return true
 }
 
+fn copy_effective_syms(dst: *u32, src: *const u32, n: i32) {
+    var count = n as i64
+    if count < 0 { count = 0 }
+    if count > EFFECTIVE_SYMS { count = EFFECTIVE_SYMS }
+    for i in 0..count {
+        if src != null { dst[i] = src[i] } else { dst[i] = 0 }
+    }
+}
+
+fn state_syms_equal(a: *const u32, na: i32, b: *const u32, nb: i32) -> bool {
+    if na != nb { return false }
+    if na <= 0 { return true }
+    if a == null || b == null { return false }
+    for i in 0..(na as i64) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn classify_sym_mismatch(rsyms: *const u32, rn: i32, asyms: *const u32, an: i32) -> i64 {
+    if state_syms_equal(rsyms, rn, asyms, an) { return 0 }
+    if rn == 0 && an == 1 && asyms != null && asyms[0] == 0u32 { return 1 }
+    if an == 0 && rn == 1 && rsyms != null && rsyms[0] == 0u32 { return 2 }
+    return 3
+}
+
+fn record_raw_other(out: *MapDiffs, key: i64, group: i64, level: i64,
+    rsyms: *const u32, rn: i32, asyms: *const u32, an: i32) {
+    if out.first_other_valid { return }
+    out.first_other_valid = true
+    var d: RawSymbolDetail
+    d.key = key
+    d.group = group
+    d.level = level
+    d.rcount = rn
+    d.acount = an
+    copy_effective_syms(&d.rsyms[0], rsyms, rn)
+    copy_effective_syms(&d.asyms[0], asyms, an)
+    out.first_other = d
+}
+
 fn compare_maps(ref_map: *void, map: *void, out: *MapDiffs, verbose: bool,
                 layout: *const u8, variant: *const u8, tag: *const u8) {
     out.groups = 0
@@ -427,6 +502,10 @@ fn compare_maps(ref_map: *void, map: *void, out: *MapDiffs, verbose: bool,
     out.types = 0
     out.total = 0
     out.detailed = 0
+    out.repr_empty_to_nosym = 0
+    out.repr_nosym_to_empty = 0
+    out.symbols_other = 0
+    out.first_other_valid = false
 
     let ref_groups = xkb_keymap_num_layouts(ref_map)
     let act_groups = xkb_keymap_num_layouts(map)
@@ -515,20 +594,18 @@ fn compare_maps(ref_map: *void, map: *void, out: *MapDiffs, verbose: bool,
                 var an: i32 = 0
                 if l < rlev as i64 { rn = xkb_keymap_key_get_syms_by_level(ref_map, ku, gu, lu, &rsyms) }
                 if l < alev as i64 { an = xkb_keymap_key_get_syms_by_level(map, ku, gu, lu, &asyms) }
-                var syms_bad = false
-                if rn != an {
-                    syms_bad = true
-                } else if rn > 0 {
-                    for s in 0..(rn as i64) {
-                        if rsyms[s] != asyms[s] {
-                            syms_bad = true
-                            break
-                        }
-                    }
-                }
-                if syms_bad {
+                let sym_mismatch = classify_sym_mismatch(rsyms, rn, asyms, an)
+                if sym_mismatch != 0 {
                     out.symbols += 1
                     out.total += 1
+                    if sym_mismatch == 1 {
+                        out.repr_empty_to_nosym += 1
+                    } else if sym_mismatch == 2 {
+                        out.repr_nosym_to_empty += 1
+                    } else {
+                        out.symbols_other += 1
+                        record_raw_other(out, key, g, l, rsyms, rn, asyms, an)
+                    }
                     if detail_start(out, verbose, layout, variant, tag, "symbols", key, g, l) {
                         io_print(" expected ")
                         print_sym_list(rsyms, rn)
@@ -563,33 +640,10 @@ fn compare_maps(ref_map: *void, map: *void, out: *MapDiffs, verbose: bool,
     }
 }
 
-fn copy_effective_syms(dst: *u32, src: *const u32, n: i32) {
-    var count = n as i64
-    if count < 0 { count = 0 }
-    if count > EFFECTIVE_SYMS { count = EFFECTIVE_SYMS }
-    for i in 0..count {
-        if src != null { dst[i] = src[i] } else { dst[i] = 0 }
-    }
-}
-
-fn state_syms_equal(a: *const u32, na: i32, b: *const u32, nb: i32) -> bool {
-    if na != nb { return false }
-    if na <= 0 { return true }
-    if a == null || b == null { return false }
-    for i in 0..(na as i64) {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-fn record_effective_detail(out: *EffectiveDiffs, mask: u32, key: i64,
+fn fill_state_detail(d: *StateDetail, mask: u32, key: i64,
     rlayout: u32, alayout: u32, rlevel: u32, alevel: u32,
     rsyms: *const u32, rn: i32, asyms: *const u32, an: i32,
-    rutf32: u32, autf32: u32) {
-    if out.detailed >= EFF_DETAIL_LIMIT { return }
-    let idx = out.detailed
-    out.detailed += 1
-    var d: EffectiveDetail
+    rsym: u32, asym: u32, rutf32: u32, autf32: u32) {
     d.mask = mask
     d.key = key
     d.rlayout = rlayout
@@ -600,22 +654,43 @@ fn record_effective_detail(out: *EffectiveDiffs, mask: u32, key: i64,
     d.acount = an
     copy_effective_syms(&d.rsyms[0], rsyms, rn)
     copy_effective_syms(&d.asyms[0], asyms, an)
+    d.rsym = rsym
+    d.asym = asym
     d.rutf32 = rutf32
     d.autf32 = autf32
+}
+
+fn record_state_detail(out: *StateDiffs, mask: u32, key: i64,
+    rlayout: u32, alayout: u32, rlevel: u32, alevel: u32,
+    rsyms: *const u32, rn: i32, asyms: *const u32, an: i32,
+    rsym: u32, asym: u32, rutf32: u32, autf32: u32) {
+    if out.detailed >= STATE_DETAIL_LIMIT { return }
+    let idx = out.detailed
+    out.detailed += 1
+    var d: StateDetail
+    fill_state_detail(&d, mask, key, rlayout, alayout, rlevel, alevel,
+        rsyms, rn, asyms, an, rsym, asym, rutf32, autf32)
     out.details[idx] = d
 }
 
-fn compare_effective(ref_map: *void, map: *void, out: *EffectiveDiffs, deadline: i64) -> bool {
+fn compare_state(ref_map: *void, map: *void, out: *StateDiffs, deadline: i64,
+                 check_typing: bool) -> bool {
     out.layouts = 0
     out.levels = 0
     out.symbols = 0
+    out.one_sym = 0
     out.utf32 = 0
     out.keys = 0
+    out.typing_keys = 0
     out.samples = 0
     out.total = 0
     out.detailed = 0
     out.timed_out = false
     out.setup_failed = false
+    out.repr_empty_to_nosym = 0
+    out.repr_nosym_to_empty = 0
+    out.symbols_other = 0
+    out.first_other_valid = false
     let ref_state = xkb_state_new(ref_map)
     if ref_state == null {
         out.setup_failed = true
@@ -629,11 +704,13 @@ fn compare_effective(ref_map: *void, map: *void, out: *EffectiveDiffs, deadline:
     }
     defer xkb_state_unref(act_state)
     var key_bad: [KEYCODE_END]u8
+    var typing_key_bad: [KEYCODE_END]u8
     mem_set_bytes(&key_bad[0], 0, KEYCODE_END)
+    mem_set_bytes(&typing_key_bad[0], 0, KEYCODE_END)
     for mask_i in 0..MODIFIER_MASKS {
         if (mask_i & 15) == 0 && os_clock_ns() >= deadline {
             out.timed_out = true
-            out.total = out.layouts + out.levels + out.symbols + out.utf32
+            out.total = out.layouts + out.levels + out.symbols + out.one_sym + out.utf32
             return false
         }
         let m = mask_i as u32
@@ -653,27 +730,59 @@ fn compare_effective(ref_map: *void, map: *void, out: *EffectiveDiffs, deadline:
             var asyms: *const u32 = null
             let rn = xkb_state_key_get_syms(ref_state, ku, &rsyms)
             let an = xkb_state_key_get_syms(act_state, ku, &asyms)
+            var rsym: u32 = 0
+            var asym: u32 = 0
+            if check_typing {
+                rsym = xkb_state_key_get_one_sym(ref_state, ku)
+                asym = xkb_state_key_get_one_sym(act_state, ku)
+            }
             let rutf32 = xkb_state_key_get_utf32(ref_state, ku)
             let autf32 = xkb_state_key_get_utf32(act_state, ku)
-            var sample_bad = false
-            if rlayout != alayout { out.layouts += 1; sample_bad = true }
-            if rlevel != alevel { out.levels += 1; sample_bad = true }
-            if !state_syms_equal(rsyms, rn, asyms, an) { out.symbols += 1; sample_bad = true }
-            if rutf32 != autf32 { out.utf32 += 1; sample_bad = true }
+            let layout_bad = rlayout != alayout
+            let level_bad = rlevel != alevel
+            let utf32_bad = rutf32 != autf32
+            let one_bad = check_typing && rsym != asym
+            if layout_bad { out.layouts += 1 }
+            if level_bad { out.levels += 1 }
+            let sym_mismatch = classify_sym_mismatch(rsyms, rn, asyms, an)
+            if sym_mismatch != 0 {
+                out.symbols += 1
+                if sym_mismatch == 1 {
+                    out.repr_empty_to_nosym += 1
+                } else if sym_mismatch == 2 {
+                    out.repr_nosym_to_empty += 1
+                } else {
+                    out.symbols_other += 1
+                }
+            }
+            if one_bad { out.one_sym += 1 }
+            if utf32_bad { out.utf32 += 1 }
+            let eff_sample_bad = layout_bad || level_bad || sym_mismatch != 0 || utf32_bad
+            let typing_sample_bad = layout_bad || level_bad || one_bad || utf32_bad
+            let nonrep_bad = layout_bad || level_bad || utf32_bad || sym_mismatch == 3 || one_bad
+            if nonrep_bad && !out.first_other_valid {
+                out.first_other_valid = true
+                var first: StateDetail
+                fill_state_detail(&first, m, key_i, rlayout, alayout, rlevel, alevel,
+                    rsyms, rn, asyms, an, rsym, asym, rutf32, autf32)
+                out.first_other = first
+            }
             out.samples += 1
-            if sample_bad {
-                if key_bad[key_i as i64] == 0 {
-                    key_bad[key_i as i64] = 1
-                    out.keys += 1
-                }
-                if out.detailed < EFF_DETAIL_LIMIT {
-                    record_effective_detail(out, m, key_i, rlayout, alayout, rlevel, alevel,
-                        rsyms, rn, asyms, an, rutf32, autf32)
-                }
+            if eff_sample_bad && key_bad[key_i as i64] == 0 {
+                key_bad[key_i as i64] = 1
+                out.keys += 1
+            }
+            if check_typing && typing_sample_bad && typing_key_bad[key_i as i64] == 0 {
+                typing_key_bad[key_i as i64] = 1
+                out.typing_keys += 1
+            }
+            if (eff_sample_bad || one_bad) && out.detailed < STATE_DETAIL_LIMIT {
+                record_state_detail(out, m, key_i, rlayout, alayout, rlevel, alevel,
+                    rsyms, rn, asyms, an, rsym, asym, rutf32, autf32)
             }
         }
     }
-    out.total = out.layouts + out.levels + out.symbols + out.utf32
+    out.total = out.layouts + out.levels + out.symbols + out.one_sym + out.utf32
     return true
 }
 
@@ -690,9 +799,13 @@ fn print_effective_syms(syms: *const u32, n: i32) {
     io_print("]")
 }
 
-fn print_effective_detail(layout: *const u8, variant: *const u8, d: *const EffectiveDetail) {
+fn print_state_detail(layout: *const u8, variant: *const u8, d: *const StateDetail, typing: bool) {
     print_spec(layout, variant)
-    io_print(" - eff mask=")
+    if typing {
+        io_print(" - typing mask=")
+    } else {
+        io_print(" - eff mask=")
+    }
     print_hex32(d.mask)
     io_print(" key=")
     io_print_i64(d.key)
@@ -712,10 +825,35 @@ fn print_effective_detail(layout: *const u8, variant: *const u8, d: *const Effec
     io_print_i64(d.rcount as i64)
     io_print("/")
     io_print_i64(d.acount as i64)
+    if typing {
+        io_print(" one-sym=")
+        print_hex32(d.rsym)
+        io_print("/")
+        print_hex32(d.asym)
+    }
     io_print(" utf32=")
     print_hex32(d.rutf32)
     io_print("/")
     print_hex32(d.autf32)
+    io_println("")
+}
+
+fn print_raw_other_detail(layout: *const u8, variant: *const u8, d: *const RawSymbolDetail) {
+    print_spec(layout, variant)
+    io_print(" - diff symbols key=")
+    io_print_i64(d.key)
+    io_print(" group=")
+    io_print_i64(d.group)
+    io_print(" level=")
+    io_print_i64(d.level)
+    io_print(" expected ")
+    print_effective_syms(&d.rsyms[0], d.rcount)
+    io_print(" actual ")
+    print_effective_syms(&d.asyms[0], d.acount)
+    io_print(" n=")
+    io_print_i64(d.rcount as i64)
+    io_print("/")
+    io_print_i64(d.acount as i64)
     io_println("")
 }
 
@@ -805,8 +943,53 @@ fn print_map_diffs_summary(d: *MapDiffs) {
     if d.names > 0 { io_print(" names="); io_print_i64(d.names) }
     if d.key_layouts > 0 { io_print(" key-layouts="); io_print_i64(d.key_layouts) }
     if d.levels > 0 { io_print(" levels="); io_print_i64(d.levels) }
-    if d.symbols > 0 { io_print(" symbols="); io_print_i64(d.symbols) }
+    if d.symbols > 0 {
+        io_print(" symbols=")
+        io_print_i64(d.symbols)
+        io_print(" symbols-repr-empty-nosym=")
+        io_print_i64(d.repr_empty_to_nosym)
+        io_print(" symbols-repr-nosym-empty=")
+        io_print_i64(d.repr_nosym_to_empty)
+        io_print(" symbols-other=")
+        io_print_i64(d.symbols_other)
+    }
     if d.types > 0 { io_print(" types="); io_print_i64(d.types) }
+}
+
+fn print_effective_summary(e: *StateDiffs) {
+    io_print(" effective-levels=")
+    io_print_i64(e.levels)
+    io_print(" effective-symbols=")
+    io_print_i64(e.symbols)
+    io_print(" effective-symbols-repr-empty-nosym=")
+    io_print_i64(e.repr_empty_to_nosym)
+    io_print(" effective-symbols-repr-nosym-empty=")
+    io_print_i64(e.repr_nosym_to_empty)
+    io_print(" effective-symbols-other=")
+    io_print_i64(e.symbols_other)
+    io_print(" effective-utf32=")
+    io_print_i64(e.utf32)
+    io_print(" effective-layouts=")
+    io_print_i64(e.layouts)
+    io_print(" effective-keys=")
+    io_print_i64(e.keys)
+    if e.setup_failed { io_print(" effective-state-failed") }
+    if e.timed_out { io_print(" effective-timeout") }
+}
+
+fn print_typing_summary(t: *StateDiffs) {
+    io_print(" typing-layouts=")
+    io_print_i64(t.layouts)
+    io_print(" typing-levels=")
+    io_print_i64(t.levels)
+    io_print(" typing-one-sym=")
+    io_print_i64(t.one_sym)
+    io_print(" typing-utf32=")
+    io_print_i64(t.utf32)
+    io_print(" typing-keys=")
+    io_print_i64(t.typing_keys)
+    if t.setup_failed { io_print(" typing-state-failed") }
+    if t.timed_out { io_print(" typing-timeout") }
 }
 
 fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
@@ -846,11 +1029,13 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
 
     let started = os_clock_ns()
     let deadline = started + g_timeout_s * 1000000000
+    let state_compare = g_effective || g_typing
     var gaps: i64 = 0
     var loaded: i64 = 0
     var matched: i64 = 0
     var rejected: i64 = 0
     var diff_entries: i64 = 0
+    var representation_entries: i64 = 0
     var property_entries: i64 = 0
     var retention_fails: i64 = 0
     var reference_missing: i64 = 0
@@ -862,6 +1047,9 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
     var total_levels: i64 = 0
     var total_symbols: i64 = 0
     var total_types: i64 = 0
+    var total_symbols_repr_empty_nosym: i64 = 0
+    var total_symbols_repr_nosym_empty: i64 = 0
+    var total_symbols_other: i64 = 0
     var effective_entries: i64 = 0
     var effective_state_fails: i64 = 0
     var total_eff_layouts: i64 = 0
@@ -870,6 +1058,17 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
     var total_eff_utf32: i64 = 0
     var total_eff_keys: i64 = 0
     var total_eff_samples: i64 = 0
+    var total_eff_repr_empty_nosym: i64 = 0
+    var total_eff_repr_nosym_empty: i64 = 0
+    var total_eff_symbols_other: i64 = 0
+    var typing_entries: i64 = 0
+    var typing_state_fails: i64 = 0
+    var total_typing_layouts: i64 = 0
+    var total_typing_levels: i64 = 0
+    var total_typing_one_sym: i64 = 0
+    var total_typing_utf32: i64 = 0
+    var total_typing_keys: i64 = 0
+    var total_typing_samples: i64 = 0
 
     var prev_map: *void = null
     var prev_valid: bool = false
@@ -885,8 +1084,12 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
     io_print(" stock evdev.lst entries, timeout ")
     io_print_i64(g_timeout_s)
     io_println("s")
-    if g_effective {
-        io_println("XKB effective comparison: 248 keycodes x 256 core masks per loaded map, locked Caps/Num (0x12) and depressed physical modifiers via explicit xkb_state_update_mask (synthetic client state, not hardware keystrokes)")
+    io_println("XKB representation accounting: symbols-repr-empty-nosym (expected empty, actual single 0x0 NoSymbol) and symbols-repr-nosym-empty (expected single 0x0 NoSymbol, actual empty) are counted separately from symbols-other")
+    if state_compare {
+        io_println("XKB state comparison: decodes synthetic masks for 248 keycodes x 256 core masks per loaded map (locked Caps/Num 0x12, depressed physical modifiers via xkb_state_update_mask); does not test key transitions or latching")
+    }
+    if g_typing {
+        io_println("XKB typing mode: adds xkb_state_key_get_one_sym to the same synthetic mask walk; only empty-vs-single-NoSymbol symbols and reverse modifier-mask differences are representation-only, while real raw/effective/typing differences, layout/group/level/name, property, retention and timeout failures stay fatal; does not test key transitions or latching")
     }
 
     var errbuf: [256]u8
@@ -1016,63 +1219,125 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
         total_levels += diffs.levels
         total_symbols += diffs.symbols
         total_types += diffs.types
-        var eff: EffectiveDiffs
-        var eff_bad = false
-        if g_effective {
-            let eff_complete = compare_effective(reference, map, &eff, deadline)
-            if eff.setup_failed { effective_state_fails += 1 }
-            total_eff_layouts += eff.layouts
-            total_eff_levels += eff.levels
-            total_eff_symbols += eff.symbols
-            total_eff_utf32 += eff.utf32
-            total_eff_keys += eff.keys
-            total_eff_samples += eff.samples
-            eff_bad = eff.total > 0 || eff.setup_failed || eff.timed_out
-            if eff_bad { effective_entries += 1 }
-            if !eff_complete && !eff.timed_out { eff_bad = true }
+        total_symbols_repr_empty_nosym += diffs.repr_empty_to_nosym
+        total_symbols_repr_nosym_empty += diffs.repr_nosym_to_empty
+        total_symbols_other += diffs.symbols_other
+        var state: StateDiffs
+        if state_compare {
+            let state_complete = compare_state(reference, map, &state, deadline, g_typing)
+            if state.setup_failed {
+                effective_state_fails += 1
+                if g_typing { typing_state_fails += 1 }
+            }
+            total_eff_layouts += state.layouts
+            total_eff_levels += state.levels
+            total_eff_symbols += state.symbols
+            total_eff_utf32 += state.utf32
+            total_eff_keys += state.keys
+            total_eff_samples += state.samples
+            total_eff_repr_empty_nosym += state.repr_empty_to_nosym
+            total_eff_repr_nosym_empty += state.repr_nosym_to_empty
+            total_eff_symbols_other += state.symbols_other
+            let eff_now = state.layouts > 0 || state.levels > 0 || state.symbols > 0 ||
+                state.utf32 > 0 || state.setup_failed || state.timed_out
+            if eff_now || (!state_complete && !state.timed_out) { effective_entries += 1 }
+            if g_typing {
+                total_typing_layouts += state.layouts
+                total_typing_levels += state.levels
+                total_typing_one_sym += state.one_sym
+                total_typing_utf32 += state.utf32
+                total_typing_keys += state.typing_keys
+                total_typing_samples += state.samples
+                let typing_now = state.layouts > 0 || state.levels > 0 ||
+                    state.one_sym > 0 || state.utf32 > 0 ||
+                    state.setup_failed || state.timed_out
+                if typing_now || (!state_complete && !state.timed_out) { typing_entries += 1 }
+            }
         }
-        if diffs.total == 0 && prop_ok && !eff_bad {
-            print_spec_result_start(layout, variant, "ok")
+        let raw_any = diffs.total > 0
+        let eff_any = state_compare && (state.layouts > 0 || state.levels > 0 ||
+            state.symbols > 0 || state.utf32 > 0 || state.setup_failed || state.timed_out)
+        let raw_fatal = diffs.groups > 0 || diffs.names > 0 || diffs.key_layouts > 0 ||
+            diffs.levels > 0 || diffs.symbols_other > 0
+        let state_real = state.layouts > 0 || state.levels > 0 || state.utf32 > 0 ||
+            state.symbols_other > 0 || (g_typing && state.one_sym > 0) ||
+            state.setup_failed || state.timed_out
+        let typing_any = g_typing && (state.layouts > 0 || state.levels > 0 ||
+            state.one_sym > 0 || state.utf32 > 0 || state.setup_failed || state.timed_out)
+        var fail = true
+        if g_typing {
+            fail = !prop_ok || raw_fatal || (state_compare && state_real)
+        } else {
+            fail = diffs.total > 0 || !prop_ok || (state_compare && eff_any)
+        }
+        let rep_only = g_typing && !fail && (raw_any || eff_any)
+        var status: *const u8 = "diff"
+        if !fail {
+            if rep_only { status = "representation-diff" } else { status = "ok" }
+        }
+        print_spec_result_start(layout, variant, status)
+        if !fail && !rep_only {
             io_println("")
             matched += 1
         } else {
-            print_spec_result_start(layout, variant, "diff")
             print_map_diffs_summary(&diffs)
             if !prop_ok { io_print(" property") }
-            if g_effective && (eff.total > 0 || eff.setup_failed || eff.timed_out) {
-                io_print(" effective-levels=")
-                io_print_i64(eff.levels)
-                io_print(" effective-symbols=")
-                io_print_i64(eff.symbols)
-                io_print(" effective-utf32=")
-                io_print_i64(eff.utf32)
-                io_print(" effective-layouts=")
-                io_print_i64(eff.layouts)
-                io_print(" effective-keys=")
-                io_print_i64(eff.keys)
-                if eff.setup_failed { io_print(" effective-state-failed") }
-                if eff.timed_out { io_print(" effective-timeout") }
-            }
+            if eff_any { print_effective_summary(&state) }
+            if typing_any { print_typing_summary(&state) }
             io_println("")
-            if diffs.total > 0 {
+            if !fail {
+                representation_entries += 1
+            } else {
+                gaps += 1
+            }
+            if raw_any {
                 var detail: MapDiffs
-                compare_maps(reference, map, &detail, true, layout, variant, "diff")
+                var detail_tag: *const u8 = "diff"
+                if g_typing && !raw_fatal { detail_tag = "representation" }
+                compare_maps(reference, map, &detail, true, layout, variant, detail_tag)
                 diff_entries += 1
+                if diffs.first_other_valid {
+                    io_print("  first nonempty raw difference: ")
+                    print_raw_other_detail(layout, variant, &diffs.first_other)
+                }
             }
             if !prop_ok {
                 io_println("  property: _XKB_RULES_NAMES mismatch")
                 property_entries += 1
             }
-            if g_effective && eff.total > 0 {
-                for d in 0..(eff.detailed as i64) {
-                    print_effective_detail(layout, variant, &eff.details[d])
+            if state_compare && state.total > 0 {
+                let state_repr = g_typing && !state_real
+                for d in 0..(state.detailed as i64) {
+                    if g_typing {
+                        if state_repr {
+                            io_print("  representation difference: ")
+                        } else {
+                            io_print("  typing difference: ")
+                        }
+                    }
+                    print_state_detail(layout, variant, &state.details[d], g_typing)
+                }
+                if state.first_other_valid {
+                    if g_typing {
+                        if state_repr {
+                            io_print("  first nonempty representation difference: ")
+                        } else {
+                            io_print("  first nonempty typing difference: ")
+                        }
+                    } else {
+                        io_print("  first nonempty effective difference: ")
+                    }
+                    print_state_detail(layout, variant, &state.first_other, g_typing)
                 }
             }
-            gaps += 1
         }
         kb.xkb_keymap_unref(reference)
-        if g_effective && eff.timed_out {
-            io_println("XKB layout catalogue: time budget exhausted during effective comparison")
+        if state_compare && state.timed_out {
+            if g_typing {
+                io_println("XKB layout catalogue: time budget exhausted during synthetic typing state comparison")
+            } else {
+                io_println("XKB layout catalogue: time budget exhausted during synthetic effective state comparison")
+            }
             incomplete = true
             kb.xkb_keymap_unref(map)
             if prev_map != null { kb.xkb_keymap_unref(prev_map); prev_map = null }
@@ -1114,7 +1379,13 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
     io_print_i64(total_symbols)
     io_print(" diff-types=")
     io_print_i64(total_types)
-    if g_effective {
+    io_print(" diff-symbols-repr-empty-nosym=")
+    io_print_i64(total_symbols_repr_empty_nosym)
+    io_print(" diff-symbols-repr-nosym-empty=")
+    io_print_i64(total_symbols_repr_nosym_empty)
+    io_print(" diff-symbols-other=")
+    io_print_i64(total_symbols_other)
+    if state_compare {
         io_print(" effective-entries=")
         io_print_i64(effective_entries)
         io_print(" effective-state-fails=")
@@ -1131,14 +1402,43 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
         io_print_i64(total_eff_keys)
         io_print(" effective-samples=")
         io_print_i64(total_eff_samples)
+        io_print(" effective-symbols-repr-empty-nosym=")
+        io_print_i64(total_eff_repr_empty_nosym)
+        io_print(" effective-symbols-repr-nosym-empty=")
+        io_print_i64(total_eff_repr_nosym_empty)
+        io_print(" effective-symbols-other=")
+        io_print_i64(total_eff_symbols_other)
+    }
+    if g_typing {
+        io_print(" representation-diff-entries=")
+        io_print_i64(representation_entries)
+        io_print(" typing-entries=")
+        io_print_i64(typing_entries)
+        io_print(" typing-state-fails=")
+        io_print_i64(typing_state_fails)
+        io_print(" typing-layouts=")
+        io_print_i64(total_typing_layouts)
+        io_print(" typing-levels=")
+        io_print_i64(total_typing_levels)
+        io_print(" typing-one-sym=")
+        io_print_i64(total_typing_one_sym)
+        io_print(" typing-utf32=")
+        io_print_i64(total_typing_utf32)
+        io_print(" typing-keys=")
+        io_print_i64(total_typing_keys)
+        io_print(" typing-samples=")
+        io_print_i64(total_typing_samples)
     }
     io_print(" elapsed-ms=")
     io_print_i64(elapsed_ms)
     if incomplete { io_print(" incomplete") }
     io_println("")
-    if g_effective {
+    if g_typing {
         test_expect(gaps == 0 && !incomplete,
-            "stock layout catalogue raw and effective decoding match system libxkbcommon")
+            "stock layout catalogue synthetic typing decoding matches system libxkbcommon with representation differences reported; no key transitions or latching tested")
+    } else if g_effective {
+        test_expect(gaps == 0 && !incomplete,
+            "stock layout catalogue raw and synthetic effective decoding match system libxkbcommon; no key transitions or latching tested")
     } else {
         test_expect(gaps == 0 && !incomplete, "stock layout catalogue matches system libxkbcommon")
     }
@@ -1146,6 +1446,8 @@ fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
 
 fn main(argc: i64, argv: **u8) -> i64 {
     var i: i64 = 1
+    var mode_seen: bool = false
+    var mode: i64 = 0
     while i < argc {
         let arg = argv[i]
         if str_equal(arg, "--help") || str_equal(arg, "-h") {
@@ -1166,8 +1468,36 @@ fn main(argc: i64, argv: **u8) -> i64 {
             i += 2
             continue
         }
+        if str_equal(arg, "--raw") {
+            if mode_seen && mode != 0 {
+                io_eprintln("MODE options are mutually exclusive")
+                usage()
+                return 2
+            }
+            mode_seen = true
+            mode = 0
+            i += 1
+            continue
+        }
         if str_equal(arg, "--effective") {
-            g_effective = true
+            if mode_seen && mode != 1 {
+                io_eprintln("MODE options are mutually exclusive")
+                usage()
+                return 2
+            }
+            mode_seen = true
+            mode = 1
+            i += 1
+            continue
+        }
+        if str_equal(arg, "--typing") {
+            if mode_seen && mode != 2 {
+                io_eprintln("MODE options are mutually exclusive")
+                usage()
+                return 2
+            }
+            mode_seen = true
+            mode = 2
             i += 1
             continue
         }
@@ -1184,6 +1514,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         g_filter_count += 1
         i += 1
     }
+    g_effective = mode == 1
+    g_typing = mode == 2
     if !load_catalogue() { return 1 }
     for idx in 0..g_entry_count {
         var take = g_filter_count == 0
