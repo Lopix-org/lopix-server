@@ -9,6 +9,7 @@ import std.mem
 import std.process
 import std.testing
 import app_display
+import guest_devices
 import clipboard_live as clip
 
 extern "libc.so.6" fn chown(path: *const u8, owner: u32, group: u32) -> i32
@@ -16,14 +17,69 @@ extern "libc.so.6" fn setgroups(n: u64, list: *const u32) -> i32
 extern "libc.so.6" fn setgid(id: u32) -> i32
 extern "libc.so.6" fn setuid(id: u32) -> i32
 extern "libc.so.6" fn chdir(path: *const u8) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+
+struct GuestInput { keyboard: i64, mouse: i64, strokes: i64, clicks: i64 }
+
+fn guest_key(input: *GuestInput, code: u16, modifier: u16) -> bool {
+    let keys = input.keyboard
+    if modifier != 0 && !packet(keys, 1, modifier, 1) { return false }
+    if !packet(keys, 1, code, 1) { return false }
+    os_sleep_ms(15)
+    if !packet(keys, 1, code, 0) || (modifier != 0 && !packet(keys, 1, modifier, 0)) { return false }
+    input.strokes += 1
+    os_sleep_ms(15)
+    return true
+}
+
+// Move across the full-page link using relative evdev motion. Check the
+// resulting pointer position before sending the physical button reports.
+fn guest_click(input: *GuestInput, d: *void) -> bool {
+    let root = clip.XDefaultRootWindow(d)
+    var r: u64
+    var child: u64
+    var x: i32
+    var y: i32
+    var wx: i32
+    var wy: i32
+    var state: u32
+    if XQueryPointer(d, root, &r, &child, &x, &y, &wx, &wy, &state) == 0 { return false }
+    let start = x
+    for i in 0..60 {
+        var step: i32 = 16
+        if x > 600 { step = -16 }
+        if !packet(input.mouse, 2, 0, step) { return false }
+        if y < 355 && !packet(input.mouse, 2, 1, 16) { return false }
+        if y > 470 && !packet(input.mouse, 2, 1, -16) { return false }
+        os_sleep_ms(20)
+        if XQueryPointer(d, root, &r, &child, &x, &y, &wx, &wy, &state) == 0 { return false }
+        if x == start || x < 510 || x > 690 || y < 325 || y > 500 || child == 0 { continue }
+        if !packet(input.mouse, 1, 272, 1) { return false }
+        os_sleep_ms(35)
+        if !packet(input.mouse, 1, 272, 0) { return false }
+        input.clicks += 1
+        return true
+    }
+    return false
+}
 
 fn guest_dma() -> bool {
     return @syscall(110) == 1 && fs_exists("/lopix-vkms-initramfs") && fs_exists("/check-guest-app-dma")
 }
 
-fn with_guest_display(exercise: fn(*ProcOpts, *void)) -> i64 {
+fn with_guest_display(exercise: fn(*ProcOpts, *void, *GuestInput)) -> i64 {
     if @syscall(110) != 1 || @syscall(102) != 0 || !fs_exists("/lopix-vkms-initramfs") ||
        !fs_exists("/virtio-gpu.ko") || !fs_exists("/dev/shm") { return 2 }
+    // Both descriptors are close-on-exec. Only this harness can send
+    // reports. The application itself opens no input devices.
+    let keys = os_open("/dev/uinput", 0x80801, 0)
+    if keys < 0 { return 2 }
+    defer os_close(keys)
+    let mouse = os_open("/dev/uinput", 0x80801, 0)
+    if mouse < 0 { return 2 }
+    defer os_close(mouse)
+    if !configure(keys, true) || !configure(mouse, false) { return 2 }
     // unshare --net gives the client a separate abstract socket namespace.
     // Hand the filesystem socket and its cookie to this VM's one user.
     if chown("/tmp/.X11-unix/X72", 1000, 1000) != 0 || chown("/run/auth", 1000, 1000) != 0 ||
@@ -58,7 +114,12 @@ fn with_guest_display(exercise: fn(*ProcOpts, *void)) -> i64 {
     test_expect(valid, "guest application belongs to the private Lopix display")
     if valid {
         var opts = ProcOpts { cwd: home, stdin_mode: PROC_STDIO_NULL }
-        exercise(&opts, d)
+        var input = GuestInput { keyboard: keys, mouse: mouse }
+        exercise(&opts, d, &input)
+        let editor = fs_exists("/usr/bin/code")
+        test_expect(input.strokes >= 2 && (editor || input.clicks == 1), "application used guest evdev input")
     }
-    return test_finish()
+    let result = test_finish()
+    if result == 0 { io_println("Guest input via libinput passed") }
+    return result
 }

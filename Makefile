@@ -121,7 +121,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/guest_devices.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
@@ -286,6 +286,7 @@ else
 	ln -s ../lib/$(VIRGL_APP)/$(VIRGL_APP) $(VKMS_ROOT)/usr/bin/$(VIRGL_APP)
 endif
 	cp $(VIRGL_APP_TEST) $(VKMS_ROOT)/bin/test-app
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 ifeq ($(VIRGL_APP_DMA),1)
 	touch $(VKMS_ROOT)/check-guest-app-dma
 endif
@@ -303,6 +304,7 @@ endif
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
 ifneq ($(VIRGL_APP),none)
 	grep -q '^LOPIX_VIRGL_APP_PASS $(VIRGL_APP)' build/virgl/console.log
+	grep -q '^Guest input via libinput passed' build/virgl/console.log
 endif
 ifeq ($(VIRGL_APP_DMA),1)
 	grep -q '^LOPIX_VIRGL_APP_DMA_PASS' build/virgl/console.log
@@ -331,7 +333,7 @@ qualify-virtual-apps:
 	done
 
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
-build/test-browser_live build/test-electron_live: tests/guest_display.fsc
+build/test-browser_live build/test-electron_live: tests/guest_display.fsc tests/guest_devices.fsc
 
 build/test-xdnd_live: tests/app_display.fsc tests/clipboard_live.fsc
 .PHONY: toolkits
