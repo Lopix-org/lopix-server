@@ -201,6 +201,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
+build/test-reset_soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile | build
@@ -510,9 +511,13 @@ toolkits: $(BINARY) build/test-toolkit_live build/test-xdnd_live
 
 SOAK_SECONDS ?= 8
 SOAK_CLIENTS ?= 4
-.PHONY: soak qualify-software
+RESET_CYCLES ?= 100
+.PHONY: soak reset-soak qualify-software
 soak: $(BINARY) build/test-soak
 	$(SOFTWARE_SESSION) timeout $$(( $(SOAK_SECONDS) + 30 )) build/test-soak --seconds "$(SOAK_SECONDS)" --clients "$(SOAK_CLIENTS)"
+reset-soak: $(BINARY) build/test-reset_soak
+	$(SOFTWARE_SESSION) timeout $$(( $(RESET_CYCLES) / 2 + 30 )) build/test-reset_soak --cycles "$(RESET_CYCLES)"
+	$(SOFTWARE_SESSION) timeout 30 build/test-reset_soak --no-reset-control
 
 # Run timing-sensitive probes separately from the application launches.
 qualify-software: test-software applications-software editors native-game raster-arcs display-check-cases
