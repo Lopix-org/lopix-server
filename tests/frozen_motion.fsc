@@ -1,0 +1,388 @@
+// Frozen non-precise absolute motion raw delta regressions. These exercise
+// the input module directly with synthetic events and no seat or device.
+import std.testing
+import core.model
+import core.windows
+import input.input
+import input.xi
+import protocol.wire
+import backends.native.native_input
+
+fn fm_request(s: *Server, c: *Client, q: []u8) {
+    c.out_len = 0
+    c.seq += 1
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    if !handle_input(s, c, q) { test_expect(false, "frozen motion input request dispatched") }
+}
+
+fn fm_xi_send(s: *Server, c: *Client, q: []u8, minor: u8) {
+    q[0] = 134
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.seq += 1
+    c.out_len = 0
+    if !handle_xi(s, c, q) { test_expect(false, "frozen motion XI request recognized") }
+}
+
+fn fm_xi_select(s: *Server, c: *Client, device: u16, mask: u32) {
+    var q: [20]u8
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 1, c.big)
+    write16(q[..], 12, device, c.big)
+    write16(q[..], 14, 1, c.big)
+    write32(q[..], 16, mask, false)
+    fm_xi_send(s, c, q[..], 46)
+    test_expect(c.out_len == 0, "frozen motion XI selection accepted")
+}
+
+fn fm_raw_observer(s: *Server, c: *Client, mask: u32) {
+    var q: [8]u8
+    write16(q[..], 4, 2, c.big)
+    write16(q[..], 6, 1, c.big)
+    fm_xi_send(s, c, q[..], 47)
+    fm_xi_select(s, c, 2, mask)
+    c.out_len = 0
+}
+
+fn fm_grab_sync(s: *Server, c: *Client, confine: u32) -> bool {
+    var q: [24]u8
+    q[0] = 26
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 0x4c, c.big)
+    q[10] = 0
+    q[11] = 1
+    write32(q[..], 12, confine, c.big)
+    fm_request(s, c, q[..])
+    return s.pointer_grab == c.slot && c.out_len == 32 && c.output[1] == 0
+}
+
+fn fm_ungrab(s: *Server, c: *Client) {
+    var q: [8]u8
+    q[0] = 27
+    write32(q[..], 4, 0, c.big)
+    fm_request(s, c, q[..])
+}
+
+fn fm_fake_motion(s: *Server, c: *Client, detail: u8, x: i16, y: i16) {
+    var q: [36]u8
+    q[0] = 129
+    q[1] = 2
+    q[4] = 6
+    q[5] = detail
+    write32(q[..], 8, 0, c.big)
+    write32(q[..], 12, ROOT, c.big)
+    write16(q[..], 24, x as u16, c.big)
+    write16(q[..], 26, y as u16, c.big)
+    fm_request(s, c, q[..])
+}
+
+fn fm_box(s: *Server, c: *Client, id: u32, x: i16, y: i16, width: u16, height: u16) -> *Window {
+    var q: [36]u8
+    q[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    write32(q[..], 28, 2048, c.big)
+    write32(q[..], 32, 0, c.big)
+    handle_window(s, c, q[..])
+    q[0] = 8
+    handle_window(s, c, q[..8])
+    return find_window(s, id)
+}
+
+fn fm_raw_word(c: *Client, off: i64) -> u32 {
+    if c.output == null || off < 0 || off + 4 > c.out_len { return 0xffffffff }
+    return read32(c.output[0..c.out_len], off, c.big)
+}
+
+fn fm_raw_i32(c: *Client, off: i64) -> i32 {
+    if c.output == null || off < 0 || off + 4 > c.out_len { return 0x7fffffff }
+    return read32(c.output[0..c.out_len], off, c.big) as i32
+}
+
+fn fm_raw_count(c: *Client, kind: u16, want_size: i64) -> i64 {
+    if c.output == null { return 0 }
+    let b = c.output[0..c.out_len]
+    var off: i64
+    var count: i64
+    while off + 32 <= c.out_len {
+        var size: i64 = 32
+        var evkind: i64 = -1
+        if b[off] == 35 {
+            size = 32 + read32(b, off + 4, c.big) as i64 * 4
+            evkind = read16(b, off + 8, c.big) as i64
+        }
+        if evkind == kind as i64 && (want_size == 0 || size == want_size) { count += 1 }
+        if size < 32 || off + size > c.out_len { break }
+        off += size
+    }
+    return count
+}
+
+fn fm_pair_at(c: *Client, base: i64, dx: i64, dy: i64) -> bool {
+    return fm_raw_i32(c, base + 36) == dx as i32 &&
+        fm_raw_i32(c, base + 44) == dy as i32 &&
+        fm_raw_i32(c, base + 52) == dx as i32 &&
+        fm_raw_i32(c, base + 60) == dy as i32
+}
+
+fn fm_axis_word(c: *Client, off: i64, high: u32, low: u32) -> bool {
+    return fm_raw_word(c, off) == high && fm_raw_word(c, off + 4) == low
+}
+
+fn fm_ungrabbed_control(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "ungrabbed absolute control server"); return }
+    defer server_free(s)
+    let sender = &s.clients[0]
+    let raw = &s.clients[1]
+    sender.active = true
+    sender.big = big
+    raw.active = true
+    raw.big = big
+    s.pointer_x = 100
+    s.pointer_y = 100
+    fm_raw_observer(s, raw, 0x20000)
+    fm_fake_motion(s, sender, 0, 110, 105)
+    fm_fake_motion(s, sender, 0, 120, 110)
+    fm_fake_motion(s, sender, 0, 115, 107)
+    test_expect(s.pointer_x == 115 && s.pointer_y == 107 &&
+        fm_raw_count(raw, 17, 68) == 3 && raw.out_len == 3 * 68 &&
+        fm_pair_at(raw, 0, 10, 5) && fm_pair_at(raw, 68, 10, 5) &&
+        fm_pair_at(raw, 136, -5, -3),
+        "ungrabbed absolute raw deltas use current pointer baseline")
+    fm_fake_motion(s, sender, 1, 5, -2)
+    test_expect(s.pointer_x == 120 && s.pointer_y == 105 &&
+        fm_raw_count(raw, 17, 68) == 4 && raw.out_len == 4 * 68 &&
+        fm_pair_at(raw, 204, 5, -2),
+        "ungrabbed relative raw deltas remain sample deltas")
+}
+
+fn fm_xtest_frozen(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "frozen XTEST absolute server"); return }
+    defer server_free(s)
+    let grabber = &s.clients[0]
+    let raw = &s.clients[1]
+    grabber.active = true
+    grabber.big = big
+    raw.active = true
+    raw.big = big
+    let state = s.input as *InputState
+    s.pointer_x = 100
+    s.pointer_y = 100
+    fm_raw_observer(s, raw, 0x20000)
+    test_expect(fm_grab_sync(s, grabber, 0) && input_frozen(state, false) && !input_frozen(state, true),
+        "frozen XTEST absolute grab freezes pointer")
+    fm_fake_motion(s, grabber, 0, 110, 105)
+    fm_fake_motion(s, grabber, 0, 120, 110)
+    fm_fake_motion(s, grabber, 0, 115, 107)
+    test_expect(state.held_count == 3 && s.pointer_x == 100 && s.pointer_y == 100 &&
+        fm_raw_count(raw, 17, 68) == 3 && raw.out_len == 3 * 68 &&
+        fm_pair_at(raw, 0, 10, 5) && fm_pair_at(raw, 68, 10, 5) &&
+        fm_pair_at(raw, 136, -5, -3),
+        "frozen XTEST absolute raw deltas use queued baseline")
+    fm_ungrab(s, grabber)
+    test_expect(state.held_count == 0 && s.pointer_x == 115 && s.pointer_y == 107 &&
+        fm_raw_count(raw, 17, 68) == 3 && raw.out_len == 3 * 68,
+        "frozen XTEST absolute thaw preserves endpoint without duplicate raw")
+}
+
+fn fm_native_absolute_frozen(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "frozen native absolute server"); return }
+    defer server_free(s)
+    let grabber = &s.clients[0]
+    let raw = &s.clients[1]
+    grabber.active = true
+    grabber.big = big
+    raw.active = true
+    raw.big = big
+    let state = s.input as *InputState
+    var n = NativeInput { server: s }
+    let source = native_source(&n, 10, true)
+    s.pointer_x = 100
+    s.pointer_y = 100
+    fm_raw_observer(s, raw, 0x20000)
+    test_expect(fm_grab_sync(s, grabber, 0) && input_frozen(state, false),
+        "frozen native absolute grab freezes pointer")
+    native_absolute(&n, source, 110.0, 105.0)
+    var relative = DeviceEvent { kind: 6, detail: 1, x: 5, y: -2 }
+    var accepted = input_inject(s, &relative)
+    native_absolute(&n, source, 108.0, 107.0)
+    var warp = DeviceEvent { kind: 6, warp: true, x: 40, y: 50 }
+    accepted = accepted && input_inject(s, &warp)
+    native_absolute(&n, source, 47.0, 46.0)
+    relative = DeviceEvent { kind: 6, detail: 1, x: -2, y: 5 }
+    accepted = accepted && input_inject(s, &relative)
+    native_absolute(&n, source, 35.0, 70.0)
+    var scroll = DeviceEvent { kind: 6, scroll_axis: XI_SCROLL_V, scroll_delta: -1.0 }
+    accepted = accepted && input_inject(s, &scroll)
+    native_absolute(&n, source, 40.0, 65.0)
+    test_expect(accepted && state.held_count == 9 && s.pointer_x == 100 && s.pointer_y == 100 &&
+        state.held[3].warp && state.held[3].x == 40 && state.held[3].y == 50 &&
+        state.held[7].scroll_axis == XI_SCROLL_V && state.held_x == 40 && state.held_y == 65 &&
+        fm_raw_count(raw, 17, 68) == 7 && fm_raw_count(raw, 17, 52) == 1 &&
+        raw.out_len == 7 * 68 + 52 &&
+        fm_pair_at(raw, 0, 10, 5) && fm_pair_at(raw, 68, 5, -2) &&
+        fm_pair_at(raw, 136, -7, 4) && fm_pair_at(raw, 204, 7, -4) &&
+        fm_pair_at(raw, 272, -2, 5) && fm_pair_at(raw, 340, -10, 19) &&
+        fm_pair_at(raw, 460, 5, -5) &&
+        raw.output[408 + 32] == (1u8 << XI_SCROLL_V) &&
+        fm_axis_word(raw, 408 + 36, 0xffffffff, 0) &&
+        fm_axis_word(raw, 408 + 44, 0xffffffff, 0),
+        "frozen native absolute, relative, warp and scroll preserve raw deltas")
+    fm_ungrab(s, grabber)
+    test_expect(state.held_count == 0 && s.pointer_x == 40 && s.pointer_y == 65 &&
+        fm_raw_count(raw, 17, 68) == 7 && fm_raw_count(raw, 17, 52) == 1 &&
+        raw.out_len == 7 * 68 + 52,
+        "frozen native transitions thaw without phantom warp or duplicate raw")
+}
+
+fn fm_confine_frozen(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "frozen confined absolute server"); return }
+    defer server_free(s)
+    let grabber = &s.clients[0]
+    let raw = &s.clients[1]
+    grabber.active = true
+    grabber.big = big
+    raw.active = true
+    raw.big = big
+    let w = fm_box(s, grabber, grabber.base + 2, 85, 85, 50, 50)
+    if w == null { test_expect(false, "frozen confined absolute window"); return }
+    let state = s.input as *InputState
+    s.pointer_x = 100
+    s.pointer_y = 100
+    fm_raw_observer(s, raw, 0x20000)
+    test_expect(fm_grab_sync(s, grabber, w.id) && input_frozen(state, false),
+        "frozen confined absolute grab freezes pointer")
+    fm_fake_motion(s, grabber, 0, 140, 140)
+    fm_fake_motion(s, grabber, 0, 140, 140)
+    fm_fake_motion(s, grabber, 0, 130, 130)
+    fm_fake_motion(s, grabber, 1, -60, 0)
+    fm_fake_motion(s, grabber, 0, 90, 125)
+    test_expect(state.held_count == 5 && s.pointer_x == 100 && s.pointer_y == 100 &&
+        fm_raw_count(raw, 17, 68) == 5 && raw.out_len == 5 * 68 &&
+        fm_pair_at(raw, 0, 40, 40) && fm_pair_at(raw, 68, 6, 6) &&
+        fm_pair_at(raw, 136, -4, -4) && fm_pair_at(raw, 204, -60, 0) &&
+        fm_pair_at(raw, 272, 5, -5),
+        "frozen confined absolute raw deltas use clipped queued baseline")
+    fm_ungrab(s, grabber)
+    test_expect(state.held_count == 0 && s.pointer_x == 90 && s.pointer_y == 125 &&
+        fm_raw_count(raw, 17, 68) == 5 && raw.out_len == 5 * 68,
+        "frozen confined absolute thaw preserves clipped endpoint without duplicates")
+}
+
+fn fm_compaction_frozen(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "frozen compaction absolute server"); return }
+    defer server_free(s)
+    let grabber = &s.clients[0]
+    let raw = &s.clients[1]
+    grabber.active = true
+    grabber.big = big
+    raw.active = true
+    raw.big = big
+    let state = s.input as *InputState
+    s.pointer_x = 100
+    s.pointer_y = 109
+    fm_raw_observer(s, raw, 0x20000)
+    test_expect(fm_grab_sync(s, grabber, 0) && input_frozen(state, false),
+        "frozen compaction absolute grab freezes pointer")
+    let n: i64 = INPUT_HELD_LIMIT + 1
+    var accepted = true
+    for i in 0..n {
+        var move = DeviceEvent { kind: 6, x: 101 + (i % 200), y: 109 }
+        if !input_inject(s, &move) { accepted = false }
+    }
+    var ok = accepted && state.held_count == 2 && state.held[0].x == 196 &&
+        state.held[1].x == 197 && state.held_x == 197 && state.held_y == 109 &&
+        s.pointer_x == 100 && s.pointer_y == 109 &&
+        fm_raw_count(raw, 17, 68) == n && raw.out_len == n * 68
+    if ok {
+        var prev: i64 = 100
+        for i in 0..n {
+            let ax: i64 = 101 + (i % 200)
+            if !fm_pair_at(raw, i * 68, ax - prev, 0) { ok = false }
+            prev = ax
+        }
+    }
+    test_expect(ok, "frozen absolute pressure compacts with incremental raw deltas")
+    fm_ungrab(s, grabber)
+    test_expect(state.held_count == 0 && s.pointer_x == 197 && s.pointer_y == 109 &&
+        fm_raw_count(raw, 17, 68) == n && raw.out_len == n * 68,
+        "compacted frozen absolute thaw preserves endpoint without duplicate raw")
+}
+
+fn fm_precise_frozen(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "frozen precise absolute server"); return }
+    defer server_free(s)
+    let grabber = &s.clients[0]
+    let raw = &s.clients[1]
+    grabber.active = true
+    grabber.big = big
+    raw.active = true
+    raw.big = big
+    let state = s.input as *InputState
+    s.pointer_x = 100
+    s.pointer_y = 109
+    fm_raw_observer(s, raw, 0x20000)
+    test_expect(fm_grab_sync(s, grabber, 0) && input_frozen(state, false),
+        "frozen precise absolute grab freezes pointer")
+    var move = DeviceEvent {
+        kind: 6, precise: true, x: 130, y: 120,
+        dx: 0.25, dy: -0.5, raw_dx: -1.5, raw_dy: 0.125,
+    }
+    var accepted = input_inject(s, &move)
+    move = DeviceEvent {
+        kind: 6, detail: 1, precise: true, x: 5, y: -2,
+        dx: 1.5, dy: 2.0, raw_dx: 3.0, raw_dy: -0.5,
+    }
+    accepted = accepted && input_inject(s, &move)
+    fm_fake_motion(s, grabber, 0, 125, 110)
+    test_expect(accepted && state.held_count == 3 && state.held_x == 125 &&
+        state.held_y == 110 && s.pointer_x == 100 && s.pointer_y == 109 &&
+        fm_raw_count(raw, 17, 68) == 3 && raw.out_len == 3 * 68 &&
+        raw.output[32] == 3 && raw.output[68 + 32] == 3 &&
+        fm_axis_word(raw, 36, 0, 0x40000000) &&
+        fm_axis_word(raw, 44, 0xffffffff, 0x80000000) &&
+        fm_axis_word(raw, 52, 0xfffffffe, 0x80000000) &&
+        fm_axis_word(raw, 60, 0, 0x20000000) &&
+        fm_axis_word(raw, 68 + 36, 1, 0x80000000) &&
+        fm_axis_word(raw, 68 + 44, 2, 0) &&
+        fm_axis_word(raw, 68 + 52, 3, 0) &&
+        fm_axis_word(raw, 68 + 60, 0xffffffff, 0x80000000) &&
+        fm_pair_at(raw, 136, -10, -8),
+        "frozen precise raw deltas and queued baseline remain intact")
+    fm_ungrab(s, grabber)
+    test_expect(state.held_count == 0 && s.pointer_x == 125 && s.pointer_y == 110 &&
+        fm_raw_count(raw, 17, 68) == 3 && raw.out_len == 3 * 68,
+        "frozen precise thaw preserves endpoint without duplicate raw")
+    raw.out_len = 0
+    move = DeviceEvent {
+        kind: 6, precise: true, x: 90, y: 80,
+        dx: 0.25, dy: -0.5, raw_dx: -1.5, raw_dy: 0.125,
+    }
+    test_expect(input_inject(s, &move) && s.pointer_x == 90 && s.pointer_y == 80 &&
+        raw.out_len == 68 && fm_axis_word(raw, 36, 0, 0x40000000) &&
+        fm_axis_word(raw, 44, 0xffffffff, 0x80000000) &&
+        fm_axis_word(raw, 52, 0xfffffffe, 0x80000000) &&
+        fm_axis_word(raw, 60, 0, 0x20000000),
+        "ungrabbed precise raw deltas remain unchanged")
+}
+
+fn frozen_motion_cases() {
+    for big in [false, true] {
+        fm_ungrabbed_control(big)
+        fm_xtest_frozen(big)
+        fm_native_absolute_frozen(big)
+        fm_confine_frozen(big)
+        fm_compaction_frozen(big)
+        fm_precise_frozen(big)
+    }
+}
