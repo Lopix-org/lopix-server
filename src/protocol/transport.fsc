@@ -1,0 +1,564 @@
+// Linux x86-64 AF_UNIX transport. Level-triggered epoll plus bounded,
+// time-sliced batches so buffered requests keep running fairly without
+// requiring another read edge.
+import std.os
+import std.io
+import std.mem
+import std.fs
+import protocol.paths
+import core.model
+import protocol.wire
+import protocol.setup
+import protocol.dispatch
+import protocol.ancillary
+import backends.nested.nested
+import display.frameclock
+import display.scanout
+import input.input
+import core.syncproto
+import display.present
+import gpu.dri3
+import backends.native.native_display
+import display.saver
+
+@packed struct PollEvent { flags: u32, token: u64 }
+struct Timespec { sec: i64, nsec: i64 }
+const TOKEN_LISTENER: u64 = 64
+const TOKEN_ABSTRACT: u64 = 65
+const TOKEN_STOP: u64 = 66
+const TOKEN_HOST: u64 = 67
+const REQUEST_SLICE_NS: i64 = 2000000
+// High-refresh frames and input should not wait behind a full 2ms request slice.
+const REFRESH_SLICE_DIVISOR: i64 = 32
+const MIN_REQUEST_SLICE_NS: i64 = 100000
+const TIME_MAX: i64 = 0x7fffffffffffffff
+const EPOLL_MS_MAX: i64 = 2147483647
+
+// Batch outcomes. Yield means this client used part of the shared slice;
+// Expired means the slice was already gone before any request of this call.
+const BATCH_IDLE: i64 = 0
+const BATCH_QUOTA: i64 = 1
+const BATCH_YIELD: i64 = 2
+const BATCH_EXPIRED: i64 = 3
+
+struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64 }
+
+fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
+    var event = PollEvent { flags: flags, token: token }
+    return @syscall(233, ep, op, fd, &event) == 0
+}
+
+fn listen_local(path: *const u8, abstract: bool) -> i64 {
+    var address: [110]u8
+    let n = str_len(path)
+    if n > 107 { return -1 }
+    address[0] = 1
+    var off: i64 = 2
+    if abstract { off = 3 }
+    mem_copy_bytes(&address[off], path, n)
+    let fd = @syscall(41, 1, 0x80801, 0)
+    if fd < 0 { return -1 }
+    if @syscall(49, fd, &address[0], n + 3) != 0 {
+        os_close(fd)
+        return -1
+    }
+    if @syscall(50, fd, 64) != 0 {
+        os_close(fd)
+        if !abstract { fs_unlink(path) }
+        return -1
+    }
+    return fd
+}
+
+fn accept_client(s: *Server, ep: i64, listener: i64) {
+    let fd = @syscall(288, listener, null, null, 0x80800)
+    if fd < 0 { return }
+    var cred: [3]u32
+    var len: u32 = 12
+    if @syscall(55, fd, 1, 17, &cred[0], &len) != 0 || len != 12 { os_close(fd); return }
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if c.fd >= 0 || c.retained { continue }
+        if !watch_fd(ep, 1, fd, 1, i as u64) { break }
+        c.fd = fd
+        c.uid = cred[1]
+        c.pid = cred[0]
+        c.deadline = os_clock_ns() + 10000000000
+        return
+    }
+    os_close(fd)
+}
+
+fn receive(c: *Client) {
+    if c.start > 0 {
+        c.in_len -= c.start
+        if c.in_len > 0 { mem_move_bytes(c.input, c.input + c.start, c.in_len) }
+        c.start = 0
+    }
+    if c.in_len == c.in_cap {
+        let previous = c.in_cap
+        if previous < 0 || previous > MAX_REQUEST / 2 { c.failed = true; return }
+        var cap: i64 = 8192
+        if previous > 0 { cap = previous * 2 }
+        // recvmsg fills a nested iovec outside the verifier. Start with defined bytes.
+        let data = heap_alloc_zeroed(cap)
+        if data == null { c.failed = true; return }
+        if c.input != null {
+            mem_copy_bytes(data, c.input, c.in_len)
+            heap_free(c.input)
+        }
+        c.input = data
+        c.in_cap = cap
+    }
+    var n = c.in_cap - c.in_len
+    if n > 65536 { n = 65536 }
+    let got = receive_packet(c, c.input + c.in_len, n)
+    if got > 0 { c.in_len += got }
+    else if got != -11 && got != -4 { c.failed = true }
+}
+
+fn flush_client(c: *Client) {
+    if c.written < c.out_len {
+        // MSG_NOSIGNAL avoids process-wide signal handling for broken sockets.
+        let n = send_packet(c)
+        if n > 0 { c.written += n }
+        else if n != -11 && n != -4 { c.failed = true }
+    }
+    if c.written == c.out_len {
+        c.out_len = 0
+        c.written = 0
+        if c.closing { c.failed = true }
+    } else if c.written > c.out_cap / 2 {
+        c.out_len -= c.written
+        for i in 0..c.outgoing_count { c.offsets[i] -= c.written }
+        mem_move_bytes(c.output, c.output + c.written, c.out_len)
+        c.written = 0
+    }
+}
+
+fn deadline_earlier(current: i64, candidate: i64) -> i64 {
+    if candidate < 0 { return current }
+    if current < 0 || candidate < current { return candidate }
+    return current
+}
+
+fn delay_deadline_ns(now_ns: i64, delay_ms: i64) -> i64 {
+    if delay_ms < 0 { return -1 }
+    if delay_ms == 0 { return now_ns }
+    if delay_ms > TIME_MAX / 1000000 { return TIME_MAX }
+    let add = delay_ms * 1000000
+    if now_ns > TIME_MAX - add { return TIME_MAX }
+    return now_ns + add
+}
+
+fn monotonic_from_u64(value: u64) -> i64 {
+    if value > 0x7fffffffffffffffu64 { return TIME_MAX }
+    return value as i64
+}
+
+fn wait_timeout_ns(deadline_ns: i64, now_ns: i64) -> i64 {
+    if deadline_ns < 0 { return -1 }
+    if deadline_ns <= now_ns { return 0 }
+    return deadline_ns - now_ns
+}
+
+fn wait_timeout_ms(deadline_ns: i64, now_ns: i64) -> i64 {
+    let wait = wait_timeout_ns(deadline_ns, now_ns)
+    if wait < 0 { return -1 }
+    if wait == 0 { return 0 }
+    var ms = wait / 1000000
+    if wait % 1000000 != 0 { ms += 1 }
+    if ms > EPOLL_MS_MAX { return EPOLL_MS_MAX }
+    return ms
+}
+
+fn epoll_wait_ms(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64) -> i64 {
+    let timeout = wait_timeout_ms(deadline_ns, os_clock_ns())
+    return @syscall(232, ep, events, max, timeout)
+}
+
+fn epoll_wait_until(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64, precise: *bool) -> i64 {
+    if precise[0] {
+        if deadline_ns < 0 {
+            let count = @syscall(441, ep, events, max, null, null, 8)
+            if count == -38 || count == -1 {
+                precise[0] = false
+                return @syscall(232, ep, events, max, -1)
+            }
+            return count
+        }
+        let remaining = wait_timeout_ns(deadline_ns, os_clock_ns())
+        var ts = Timespec { sec: remaining / 1000000000, nsec: remaining % 1000000000 }
+        let count = @syscall(441, ep, events, max, &ts, null, 8)
+        if count == -38 || count == -1 {
+            precise[0] = false
+            return epoll_wait_ms(ep, events, max, deadline_ns)
+        }
+        return count
+    }
+    return epoll_wait_ms(ep, events, max, deadline_ns)
+}
+
+fn wake_deadlines(s: *Server, current: i64) -> i64 {
+    var best = current
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if c.fd < 0 || c.failed { continue }
+        let can_run = s.grab < 0 || s.grab == i || c.impervious
+        if c.wake_ns != 0 && can_run {
+            best = deadline_earlier(best, c.wake_ns)
+        }
+        if !c.active {
+            best = deadline_earlier(best, c.deadline)
+        }
+    }
+    return best
+}
+
+fn request_slice_ns(s: *Server) -> i64 {
+    let rate = frame_rate(&s.frame_clock)
+    let period = frame_scale(1000000000u64, rate.denominator, rate.numerator, false)
+    if period > 0x7fffffffffffffffu64 { return REQUEST_SLICE_NS }
+    var limit = (period / REFRESH_SLICE_DIVISOR as u64) as i64
+    if limit > REQUEST_SLICE_NS { limit = REQUEST_SLICE_NS }
+    if limit < MIN_REQUEST_SLICE_NS { limit = MIN_REQUEST_SLICE_NS }
+    return limit
+}
+
+fn slice_expired_with(budget: *BatchBudget, limit_ns: i64) -> bool {
+    if !budget.started {
+        if limit_ns < 0 { limit_ns = REQUEST_SLICE_NS }
+        budget.start_ns = os_clock_ns()
+        budget.deadline_ns = budget.start_ns + limit_ns
+        budget.started = true
+        return false
+    }
+    return os_clock_ns() >= budget.deadline_ns
+}
+
+fn slice_expired(budget: *BatchBudget) -> bool {
+    return slice_expired_with(budget, REQUEST_SLICE_NS)
+}
+
+fn flush_one(s: *Server, c: *Client) -> bool {
+    if c.fd < 0 || c.failed { return false }
+    let throttled = c.out_len > MAX_OUTPUT / 2
+    if c.written < c.out_len || c.closing { flush_client(c) }
+    if c.failed { return true }
+    return throttled && c.out_len <= MAX_OUTPUT / 2 && c.start < c.in_len &&
+        !c.closing && !c.sync_wait && c.wake_ns == 0 &&
+        (s.grab < 0 || s.grab == c.slot || c.impervious)
+}
+
+fn flush_outputs(s: *Server) -> bool {
+    var more: bool
+    for i in 0..MAX_CLIENTS {
+        if flush_one(s, &s.clients[i]) { more = true }
+    }
+    return more
+}
+
+fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
+    let priority = sync_priority(s, c.slot)
+    var quota: i64 = 128
+    if priority < 0 { quota = 64 }
+    if priority > 0 { quota = 192 }
+    let slice_ns = request_slice_ns(s)
+    var ran: bool
+    for i in 0..quota {
+        if c.sync_wait || c.wake_ns != 0 { return BATCH_IDLE }
+        if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { return BATCH_IDLE }
+        let b = c.input[c.start..c.in_len]
+        if !c.active {
+            let n = accept_setup(s, c, b)
+            if n == 0 { return BATCH_IDLE }
+            c.start += n
+            ran = true
+            continue
+        }
+        if s.grab >= 0 && s.grab != c.slot && !c.impervious { return BATCH_IDLE }
+        if b.len < 4 { return BATCH_IDLE }
+        var len = read16(b, 2, c.big) as i64 * 4
+        var skip: i64
+        if len == 0 {
+            if !c.large {
+                if slice_expired_with(budget, slice_ns) {
+                    if ran { return BATCH_YIELD }
+                    return BATCH_EXPIRED
+                }
+                c.seq += 1
+                c.minor = b[1] as u16
+                send_error(c, b[0], 16, 0)
+                c.start += 4
+                ran = true
+                continue
+            }
+            if b.len < 8 { return BATCH_IDLE }
+            len = read32(b, 4, c.big) as i64 * 4
+            if len < 8 || len > MAX_REQUEST {
+                if slice_expired_with(budget, slice_ns) {
+                    if ran { return BATCH_YIELD }
+                    return BATCH_EXPIRED
+                }
+                c.seq += 1
+                c.minor = b[1] as u16
+                send_error(c, b[0], 16, 0)
+                c.closing = true
+                return BATCH_IDLE
+            }
+            skip = 4
+        }
+        if b.len < len { return BATCH_IDLE }
+        if slice_expired_with(budget, slice_ns) {
+            if ran { return BATCH_YIELD }
+            return BATCH_EXPIRED
+        }
+        // Move the opcode to the extended length word to normalize in place.
+        if skip != 0 {
+            b[4] = b[0]
+            b[5] = b[1]
+            write16(b, 6, ((len - 4) / 4) as u16, c.big)
+        }
+        c.seq += 1
+        c.minor = b[1] as u16
+        dispatch_request(s, c, b[skip..len])
+        c.start += len
+        ran = true
+    }
+    return BATCH_QUOTA
+}
+
+fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay, native: *NativeDisplay) -> i64 {
+    var events: [71]PollEvent
+    var watched_fd: [MAX_CLIENTS]i64
+    var watched_flags: [MAX_CLIENTS]u32
+    for i in 0..MAX_CLIENTS { watched_fd[i] = -1 }
+    var next_slot: i64 = 0
+    var poll_now: bool
+    var precise_wait: bool = true
+    loop {
+        var deadline: i64 = -1
+        let present_deadline = present_poll_ns(s, os_clock_ns())
+        if present_deadline == 0 { poll_now = true }
+        else if present_deadline > 0 { deadline = deadline_earlier(deadline, present_deadline) }
+        // Handle nested input before backend ticks or a full-frame upload.
+        if s.nested {
+            if !host_events(s, host) { return 0 }
+            if flush_outputs(s) { poll_now = true }
+        }
+        let saver_delay = saver_tick(s)
+        if saver_delay == 0 { poll_now = true }
+        else if saver_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), saver_delay)) }
+        if saver_delay == 0 && flush_outputs(s) { poll_now = true }
+        if s.native_path != null {
+            let native_delay = native_tick(s, native, ep)
+            if native_delay == 0 { poll_now = true }
+            else if native_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), native_delay)) }
+            if flush_outputs(s) { poll_now = true }
+        }
+        if s.nested {
+            let cursor_delay = scanout_cursor_tick(s, &host.cursor, host.inside)
+            if cursor_delay == 0 { poll_now = true }
+            else if cursor_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), cursor_delay)) }
+            if s.repaint || host.cursor.dirty {
+                // The host can become readable while backend ticks run; let
+                // input and its replies go out before a large upload.
+                if !host_events(s, host) { return 0 }
+                if flush_outputs(s) { poll_now = true }
+                let upload_ns = os_clock_ns()
+                let due_ns = frame_upload_deadline_ns(&s.frame_clock, host.last_frame_us)
+                if due_ns == 0 || due_ns <= upload_ns as u64 {
+                    let now = upload_ns as u64 / 1000
+                    host_paint(s, host, now)
+                    // Xlib can read events while flushing a large upload.
+                    // The host fd may no longer be readable in that case.
+                    if host.pending(host.dpy) > 0 {
+                        if !host_events(s, host) { return 0 }
+                        if flush_outputs(s) { poll_now = true }
+                        poll_now = true
+                    }
+                } else { deadline = deadline_earlier(deadline, monotonic_from_u64(due_ns)) }
+            }
+        }
+        let sync_delay = sync_tick(s)
+        if sync_delay == 0 { poll_now = true }
+        else if sync_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), sync_delay)) }
+        // A request, a timer, or a nested input event can enqueue output
+        // for any client. Flush and rearm before sleeping, but leave idle
+        // clients' epoll registrations alone.
+        for i in 0..MAX_CLIENTS {
+            let c = &s.clients[i]
+            if c.fd < 0 {
+                watched_fd[i] = -1
+                continue
+            }
+            let throttled = c.out_len > MAX_OUTPUT / 2
+            flush_client(c)
+            if throttled && c.out_len <= MAX_OUTPUT / 2 { poll_now = true }
+            var flags: u32 = 1
+            if c.closing || c.sync_wait || c.wake_ns != 0 || c.out_len > MAX_OUTPUT / 2 || (s.grab >= 0 && s.grab != i && c.active && !c.impervious) { flags = 0 }
+            if c.out_len > 0 { flags |= 4 }
+            if c.failed {
+                server_disconnect(s, i)
+                watched_fd[i] = -1
+                poll_now = true
+                continue
+            }
+            if watched_fd[i] != c.fd || watched_flags[i] != flags {
+                if !watch_fd(ep, 3, c.fd, flags, i as u64) {
+                    server_disconnect(s, i)
+                    watched_fd[i] = -1
+                    poll_now = true
+                    continue
+                }
+                watched_fd[i] = c.fd
+                watched_flags[i] = flags
+            }
+        }
+        // Include wake deadlines created during the previous dispatch pass,
+        // independent of round-robin turn order or grabs.
+        deadline = wake_deadlines(s, deadline)
+        if s.reset_pending && !reset_session(s) { return 1 }
+        if poll_now { deadline = deadline_earlier(deadline, os_clock_ns()) }
+        let count = epoll_wait_until(ep, &events[0], 71, deadline, &precise_wait)
+        if count == -4 { continue }
+        if count < 0 { return 1 }
+        poll_now = false
+        if s.native_path != null && !native_event_batch(s, native, ep, events[..count]) { return 1 }
+        var host_ready: bool
+        for i in 0..count {
+            let token = events[i].token
+            if token >= TOKEN_SEAT { continue }
+            if token == TOKEN_STOP { return 0 }
+            if token == TOKEN_HOST {
+                if (events[i].flags & 24) != 0 { return 0 }
+                host_ready = true
+                continue
+            }
+            if token == TOKEN_LISTENER { accept_client(s, ep, listener); continue }
+            if token == TOKEN_ABSTRACT { accept_client(s, ep, abstract); continue }
+            let c = &s.clients[token as i64]
+            if (events[i].flags & 1) != 0 && !c.closing { receive(c) }
+            else if (events[i].flags & 24) != 0 { c.failed = true }
+        }
+        if host_ready && s.nested {
+            if !host_events(s, host) { return 0 }
+        }
+        if flush_outputs(s) { poll_now = true }
+        var budget = BatchBudget { started: false, start_ns: 0, deadline_ns: 0 }
+        var stopped: bool
+        var worked: bool
+        let start_slot = next_slot
+        let before = s.grab
+        var offset: i64 = 0
+        while offset < MAX_CLIENTS {
+            let i = (start_slot + offset) % MAX_CLIENTS
+            offset += 1
+            let c = &s.clients[i]
+            if c.fd < 0 { continue }
+            let can_run = s.grab < 0 || s.grab == i || c.impervious
+            let grab_before = s.grab
+            if !c.failed && can_run && c.wake_ns != 0 {
+                let now = os_clock_ns()
+                if c.wake_ns <= now {
+                    input_wake(s, c)
+                    worked = true
+                    if flush_one(s, c) { poll_now = true }
+                }
+            }
+            if !stopped && !c.failed {
+                let before_start = c.start
+                let result = run_batch(s, c, &budget)
+                if c.start != before_start { worked = true }
+                if result == BATCH_QUOTA {
+                    poll_now = true
+                    worked = true
+                } else if result == BATCH_YIELD {
+                    poll_now = true
+                    worked = true
+                    stopped = true
+                    next_slot = (i + 1) % MAX_CLIENTS
+                } else if result == BATCH_EXPIRED {
+                    poll_now = true
+                    stopped = true
+                    next_slot = i
+                }
+                if !c.failed && flush_one(s, c) { poll_now = true }
+            }
+            if s.grab != grab_before { poll_now = true }
+            if !c.failed && !c.active {
+                if os_clock_ns() >= c.deadline { c.failed = true }
+            }
+            if c.failed {
+                server_disconnect(s, i)
+                watched_fd[i] = -1
+                poll_now = true
+            }
+            if s.reset_pending && !reset_session(s) { return 1 }
+        }
+        if !stopped && worked { next_slot = (start_slot + 1) % MAX_CLIENTS }
+        if flush_outputs(s) { poll_now = true }
+        if before != s.grab { poll_now = true }
+    }
+}
+
+// SIGINT and SIGTERM are normal epoll events so all owned resources unwind.
+fn run_server(s: *Server, display: *const u8, auth: *const u8, software: bool) -> i64 {
+    var signals: u64 = (1u64 << 1) | (1u64 << 14)
+    if @syscall(14, 0, &signals, null, 8) != 0 { return 1 }
+    let signal_fd = @syscall(289, -1, &signals, 8, 0x80800)
+    if signal_fd < 0 { return 1 }
+    defer os_close(signal_fd)
+    // Worker threads created by the driver must inherit the signal mask.
+    if !software && s.render_path != null {
+        if !dri3_device(s, s.render_path) {
+            io_eprintln("Requested DRM render node cannot provide DRI3")
+            return 1
+        }
+    } else if !software && s.native_path == null { dri3_init(s) }
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { return 1 }
+    defer os_close(ep)
+    var host: HostDisplay
+    defer host_close(&host)
+    if s.nested {
+        if !host_open(s, &host) || !watch_fd(ep, 1, host.fd, 1, TOKEN_HOST) {
+            io_eprintln("Cannot open 24-bit nested host on the parent DISPLAY")
+            return 1
+        }
+    }
+    var path: [108]u8
+    if !socket_path(path[..], display) { return 1 }
+    let sock = &path[0]
+    if !fs_exists("/tmp/.X11-unix") { fs_mkdir("/tmp/.X11-unix", 1023) }
+    let abstract = listen_local(sock, true)
+    if abstract < 0 { io_eprintln("Cannot claim abstract X11 socket. Is this display in use?"); return 1 }
+    defer os_close(abstract)
+    let listener = listen_local(sock, false)
+    if listener < 0 { io_eprintln("Cannot claim X11 socket. Existing paths are never removed."); return 1 }
+    defer fs_unlink(sock)
+    defer os_close(listener)
+    if !create_authority(s, auth, display[0..str_len(display)]) {
+        io_eprintln("Cannot create private authority file. Choose a new --auth-out path.")
+        return 1
+    }
+    defer fs_unlink(auth)
+    if !watch_fd(ep, 1, listener, 1, TOKEN_LISTENER) ||
+        !watch_fd(ep, 1, abstract, 1, TOKEN_ABSTRACT) ||
+        !watch_fd(ep, 1, signal_fd, 1, TOKEN_STOP) { return 1 }
+    var native: NativeDisplay
+    native.output.fd = -1
+    native.devices.fd = -1
+    defer native_close(s, &native)
+    if s.native_path != null && !native_open(s, &native, ep) { return 1 }
+    // Native auto-selection follows the acquired KMS card. A display-only
+    // adapter must not silently hand clients an unrelated render device.
+    if !software && s.native_path != null && s.render_path == null {
+        dri3_native(s, native.output.fd)
+    }
+    io_print("Lopix ready on :")
+    io_print(display)
+    io_print("   XAUTHORITY=")
+    io_println(auth)
+    return service(s, ep, listener, abstract, &host, &native)
+}

@@ -1,0 +1,417 @@
+// Common XRGB8888 scanout. The caller owns the destination and its row
+// padding. The optional software cursor is never drawn into X11 storage.
+import std.mem
+import std.math
+import core.model
+import graphics.draw
+import core.windows
+import graphics.render
+import graphics.regions
+import display.composite
+import graphics.pixman
+import gpu.dri3
+
+// Backend state only. Keep the frame number, never a pointer into a cursor
+// allocation which a client might free between two event loop iterations.
+struct ScanCursor { x: i16, y: i16, serial: u32, frame: i64, visible: bool, dirty: bool, native_dirty: bool }
+
+struct ScanRect { x: i64, y: i64, width: i64, height: i64 }
+
+struct ScanCursorBox { x: i64, y: i64, width: i64, height: i64, frame: *Item }
+
+// Native and nested scanout consume cursor updates separately from a full
+// scene repaint so buffers can redraw only the clipped cursor footprints.
+fn scanout_cursor_mark(s: *Server, cursor: *ScanCursor) {
+    if s.nested { cursor.dirty = true } else { cursor.native_dirty = true }
+}
+
+fn scanout_cursor_tick(s: *Server, old: *ScanCursor, inside: bool) -> i64 {
+    let visible = inside && scanout_cursor_shown(s)
+    if !visible {
+        if old.visible { old.visible = false; scanout_cursor_mark(s, old) }
+        return -1
+    }
+    var next = ScanCursor { x: s.pointer_x, y: s.pointer_y, serial: active_serial(s),
+        visible: true, dirty: old.dirty, native_dirty: old.native_dirty }
+    var delay: i64 = -1
+    let it = active_cursor_item(s)
+    if it != null && it.value == CURSOR_ANIM && it.cursor_bits != null {
+        let anim = it.cursor_bits as *CursorAnimation
+        let phase = (now_ms() - anim.start) as i64 % anim.duration
+        let steps = (it.cursor_bits + sizeof(CursorAnimation)) as *CursorStep
+        for i in 0..anim.count {
+            if steps[i].end <= phase { continue }
+            next.frame = i
+            // Bound redraw frequency for very short animation steps.
+            delay = min_i64(1000000, max_i64(16, steps[i].end - phase))
+            break
+        }
+    }
+    if !old.visible || old.x != next.x || old.y != next.y || old.serial != next.serial || old.frame != next.frame {
+        if s.nested { next.dirty = true } else { next.native_dirty = true }
+        old[0] = next
+    }
+    return delay
+}
+
+fn scanout_cursor_shown(s: *Server) -> bool {
+    return regions_cursor_visible(s) && (!s.saver.active || s.windows[0].meta.saver != null)
+}
+
+fn scanout_over(dst: u32, src: u32) -> u32 {
+    let alpha = src >> 24
+    if alpha == 0 { return dst }
+    if alpha == 255 { return src & 0xffffff }
+    // RENDER cursor samples already contain premultiplied RGB.
+    let inv = 255 - alpha
+    var result: u32
+    for shift in 0..24 by 8 {
+        var value = ((src >> shift) & 255) + (((dst >> shift) & 255) * inv + 127) / 255
+        if value > 255 { value = 255 }
+        result |= value << shift
+    }
+    return result
+}
+
+fn scanout_cursor_box(s: *Server, time_ms: u32) -> ScanCursorBox {
+    let frame = render_cursor_frame(active_cursor_item(s), time_ms)
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    var width: i64 = 16
+    var height: i64 = 16
+    if frame != null {
+        if frame.cursor_bits != null {
+            width = frame.cursor_width as i64
+            height = frame.cursor_height as i64
+            x -= frame.hotspot_x as i64
+            y -= frame.hotspot_y as i64
+        } else {
+            let glyph = frame.value & 255
+            if glyph == 30 || glyph == 34 || glyph == 90 || glyph == 152 { x -= 7; y -= 7 }
+        }
+    }
+    return ScanCursorBox { x: x, y: y, width: width, height: height, frame: frame }
+}
+
+// The full cursor footprint clipped to a viewport, in root coordinates.
+// Return an empty rectangle when no cursor pixel can be shown there.
+fn scanout_cursor_rect(s: *Server, time_ms: u32, left: i64, top: i64, w: i64, h: i64) -> ScanRect {
+    if w <= 0 || h <= 0 || !scanout_cursor_shown(s) { return ScanRect {} }
+    let box = scanout_cursor_box(s, time_ms)
+    let x1 = max_i64(left, box.x)
+    let y1 = max_i64(top, box.y)
+    let x2 = min_i64(left + w, box.x + box.width)
+    let y2 = min_i64(top + h, box.y + box.height)
+    if x2 <= x1 || y2 <= y1 { return ScanRect {} }
+    return ScanRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+}
+
+fn scanout_cursor(s: *Server, pixels: *u32, pitch: i64) {
+    scanout_cursor_view(s, pixels, pitch, 0, 0, s.windows[0].width, s.windows[0].height)
+}
+
+fn scanout_cursor_view_at(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    if !scanout_cursor_shown(s) { return }
+    let box = scanout_cursor_box(s, time_ms)
+    let x = box.x - left as i64
+    let y = box.y - top as i64
+    let right = min_i64(w as i64, x + box.width)
+    let bottom = min_i64(h as i64, y + box.height)
+    for row in max_i64(0, y)..bottom {
+        for col in max_i64(0, x)..right {
+            let index = row * pitch + col
+            pixels[index] = scanout_over(pixels[index], regions_cursor_pixel(box.frame, col - x, row - y))
+        }
+    }
+}
+
+fn scanout_cursor_view(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16, w: u16, h: u16) {
+    scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, now_ms())
+}
+
+fn scanout_paint(s: *Server, pixels: *u32, pitch: i64, cursor: bool) {
+    scanout_view(s, pixels, pitch, cursor, 0, 0, s.windows[0].width, s.windows[0].height)
+}
+
+// Render only the visible part of the root. A modeset can expand the
+// viewport before the new root drawable is committed.
+fn scanout_view(s: *Server, pixels: *u32, pitch: i64, cursor: bool, left: u16, top: u16, w: u16, h: u16) {
+    scanout_render(s, pixels, pitch, null, cursor, left, top, w, h)
+}
+
+fn scanout_view_at(s: *Server, pixels: *u32, pitch: i64, cursor: bool, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    scanout_render_at(s, pixels, pitch, null, cursor, left, top, w, h, time_ms)
+}
+
+// Color correction is the last stage, after the software cursor. Drawable
+// storage, XGetImage and saved backgrounds remain in logical X11 colors.
+fn scanout_correct(s: *Server, dst: *u32, stride: i64, src: *u32, pitch: i64, w: i64, h: i64) {
+    let table = &s.monitor.correction
+    for row in 0..h {
+        let input = src + row * pitch
+        let output = dst + row * stride
+        for x in 0..w {
+            let p = input[x]
+            output[x] = (p & 0xff000000) | table.red[(p >> 16) & 255] |
+                table.green[(p >> 8) & 255] | table.blue[p & 255]
+        }
+    }
+}
+
+fn scanout_render(s: *Server, dst: *u32, stride: i64, staging: *u32,
+                  cursor: bool, left: u16, top: u16, w: u16, h: u16) {
+    scanout_render_impl(s, dst, stride, staging, cursor, left, top, w, h, 0, false)
+}
+
+fn scanout_render_at(s: *Server, dst: *u32, stride: i64, staging: *u32,
+                     cursor: bool, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    scanout_render_impl(s, dst, stride, staging, cursor, left, top, w, h, time_ms, true)
+}
+
+fn scanout_render_impl(s: *Server, dst: *u32, stride: i64, staging: *u32,
+                       cursor: bool, left: u16, top: u16, w: u16, h: u16,
+                       time_ms: u32, fixed_time: bool) {
+    defer dri3_finish(s)
+    let root = &s.windows[0]
+    let width = w as i64
+    let height = h as i64
+    if dst == null || stride < width || width == 0 || height == 0 { return }
+    if s.saver.active && root.meta.saver == null {
+        scanout_solid(dst, width, height, stride, 0)
+        return
+    }
+    var pixels = dst
+    var pitch = stride
+    if s.monitor.correction.active && staging != null {
+        pixels = staging
+        pitch = width
+    }
+    var output = ScanOutput { pixels: pixels, pitch: pitch }
+    if left != 0 || top != 0 || w != root.width || h != root.height {
+        output.x = left as i32
+        output.y = top as i32
+        output.width = w as u32
+        output.height = h as u32
+        if width + left as i64 > root.width as i64 || height + top as i64 > root.height as i64 {
+            scanout_solid(pixels, width, height, pitch, 0)
+        }
+    }
+    if !scanout_tree(root, &output) {
+        for y in 0..min_i64(height, root.height as i64 - top as i64) {
+            for x in 0..min_i64(width, root.width as i64 - left as i64) {
+                pixels[y * pitch + x] = draw_window_pixel(root, x + left as i64, y + top as i64)
+            }
+        }
+    }
+    if cursor {
+        if fixed_time { scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, time_ms) }
+        else { scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, now_ms()) }
+    }
+    if s.monitor.correction.active { scanout_correct(s, dst, stride, pixels, pitch, width, height) }
+}
+
+// Each active layer owns the still-visible region in its interior coordinates.
+// Process upper siblings first and remove their coverage before visiting the
+// next sibling. A full-screen child therefore skips painting its entire parent.
+struct ScanLayer {
+    window: *Window, next: *Window, x: i64, y: i64, area: PxRegion,
+}
+
+struct ScanOutput {
+    pixels: *u32, pitch: i64,
+    // A nonzero depth selects a clipped capture in the parent's coordinates.
+    depth: u8, first: *Window, x: i32, y: i32, width: u32, height: u32,
+}
+
+// Core Background=None leaves the previous same-depth image in place.
+// Capture the affected rectangle once, before changing stacking or geometry.
+// Later repainting a covered sibling must not alter the newly exposed window.
+fn scanout_previous(w: *Window, first: *Window, x: i32, y: i32, width: u16, height: u16, pixels: *u32) -> bool {
+    var capture = ScanOutput { pixels: pixels, pitch: width as i64, depth: w.depth,
+        first: first, x: x, y: y, width: width as u32, height: height as u32 }
+    return scanout_tree(w.meta.parent, &capture)
+}
+
+fn scanout_solid(dst: *u32, width: i64, height: i64, pitch: i64, pixel: u32) {
+    if pixel == 0 {
+        if width == pitch { mem_set_bytes(dst as *u8, 0, width * height * 4) }
+        else {
+            for y in 0..height { mem_set_bytes((dst + y * pitch) as *u8, 0, width * 4) }
+        }
+        return
+    }
+    // Native framebuffer mappings may be write-combined. Reuse a cached
+    // source span in ordinary RAM instead of reading the last output row.
+    var span: [256]u32
+    let length = min_i64(width, span[..].len)
+    for i in 0..length { span[i] = pixel }
+    for y in 0..height {
+        for x in 0..width by 256 {
+            mem_copy_bytes((dst + y * pitch + x) as *u8, (&span[0]) as *u8, min_i64(width - x, length) * 4)
+        }
+    }
+}
+
+fn scanout_tile(dst: *u32, pitch: i64, width: i64, height: i64, tile: *Pixmap, x: i64, y: i64) {
+    if !pixmap_access(tile) { scanout_solid(dst, width, height, pitch, 0); return }
+    let src = &tile.surface
+    let stride = surface_pitch(src)
+    var first = x % src.width
+    if first < 0 { first += src.width }
+    var row = y % src.height
+    if row < 0 { row += src.height }
+    var cache: [256]u32
+    for i in 0..min_i64(height, src.height) {
+        var pattern = src.pixels + row * stride
+        var span = src.width
+        if span < width && span <= cache[..].len / 2 {
+            mem_copy_bytes((&cache[0]) as *u8, pattern as *u8, span * 4)
+            pattern = &cache[0]
+            while span < width && span <= cache[..].len / 2 {
+                mem_copy_bytes((pattern + span) as *u8, pattern as *u8, span * 4)
+                span *= 2
+            }
+        }
+        var line = i
+        while line < height {
+            let output = dst + line * pitch
+            var done: i64
+            var start = first
+            while done < width {
+                let n = min_i64(span - start, width - done)
+                mem_copy_bytes((output + done) as *u8, (pattern + start) as *u8, n * 4)
+                done += n
+                start = 0
+            }
+            line += src.height
+        }
+        row += 1
+        if row == src.height { row = 0 }
+    }
+}
+
+fn scanout_rows(target: *ScanOutput, layer: *ScanLayer, area: *PxRegion, border: bool) {
+    let w = layer.window
+    if target.depth != 0 && target.depth != w.depth { return }
+    var pixels = w.pixels
+    var tile: *Pixmap
+    var color: u32
+    var dx: i64
+    var dy: i64
+    if border {
+        pixels = null
+        tile = w.meta.border_pixmap
+        color = w.meta.border_pixel
+    } else if pixels == null {
+        var at = w
+        while at.meta.parent_relative {
+            dx += at.x as i64 + at.border as i64
+            dy += at.y as i64 + at.border as i64
+            at = at.meta.parent
+        }
+        tile = at.meta.background_pixmap
+        color = at.background
+    }
+    var count: i32
+    let boxes = pixman_region32_rectangles(area, &count)
+    let pitch = target.pitch
+    for i in 0..count as i64 {
+        let box = boxes[i]
+        let x = box.x1 as i64
+        let y = box.y1 as i64
+        let width = box.x2 as i64 - x
+        let height = box.y2 as i64 - y
+        let dst = target.pixels + (layer.y + y) * pitch + (layer.x + x)
+        if pixels != null {
+            let stride = w.width as i64
+            let src = pixels + y * stride + x
+            if width == pitch && width == stride {
+                mem_copy_bytes(dst as *u8, src as *u8, width * height * 4)
+            } else {
+                for row in 0..height {
+                    mem_copy_bytes((dst + row * pitch) as *u8, (src + row * stride) as *u8, width * 4)
+                }
+            }
+        } else if tile == null {
+            scanout_solid(dst, width, height, pitch, color)
+        } else {
+            scanout_tile(dst, pitch, width, height, tile, x + dx, y + dy)
+        }
+    }
+}
+
+fn scanout_enter(target: *ScanOutput, layer: *ScanLayer, w: *Window, parent: *ScanLayer) -> bool {
+    layer[0] = ScanLayer { window: w, next: composite_overlay(w) }
+    if w.meta.saver != null { layer.next = w.meta.saver }
+    if layer.next == null { layer.next = w.meta.top }
+    let area = &layer.area
+    if target.width != 0 && parent == null {
+        if target.depth != 0 { layer.next = target.first }
+        layer.x = -(target.x as i64)
+        layer.y = -(target.y as i64)
+        pixman_region32_init_rect(area, target.x, target.y, target.width, target.height)
+        return shape_intersect(w, area)
+    }
+    shape_default(w, 0, area)
+    if parent != null {
+        let dx = w.x as i32 + w.border as i32
+        let dy = w.y as i32 + w.border as i32
+        layer.x = parent.x + dx as i64
+        layer.y = parent.y + dy as i64
+        let bounds = shape_part(w, 0)
+        if bounds != null && pixman_region32_intersect(area, area, bounds) == 0 { return false }
+        pixman_region32_translate(area, dx, dy)
+        if pixman_region32_intersect(area, area, &parent.area) == 0 { return false }
+        if area.extents.x1 == area.extents.x2 { return true }
+        if pixman_region32_subtract(&parent.area, &parent.area, area) == 0 { return false }
+        pixman_region32_translate(area, -dx, -dy)
+    }
+    if w.border != 0 || w.shape != null {
+        var frame: PxRegion
+        pixman_region32_init(&frame)
+        defer pixman_region32_fini(&frame)
+        if pixman_region32_copy(&frame, area) == 0 || !shape_intersect(w, area) ||
+            pixman_region32_subtract(&frame, &frame, area) == 0 { return false }
+        scanout_rows(target, layer, &frame, true)
+    }
+    return true
+}
+
+// Keep the typical stack local. The protocol permits deep window trees, so
+// grow into bounded heap storage instead of descending the native call stack.
+fn scanout_tree(root: *Window, target: *ScanOutput) -> bool {
+    var local: [32]ScanLayer
+    if scanout_stack(root, target, &local[0], local[..].len) { return true }
+    let large = heap_alloc(MAX_WINDOWS * sizeof(ScanLayer)) as *ScanLayer
+    if large == null { return false }
+    defer heap_free(large as *u8)
+    return scanout_stack(root, target, large, MAX_WINDOWS)
+}
+
+fn scanout_stack(root: *Window, target: *ScanOutput, stack: *ScanLayer, capacity: i64) -> bool {
+    var depth: i64
+    var ok = scanout_enter(target, stack, root, null)
+    while depth >= 0 {
+        let layer = &stack[depth]
+        if ok && layer.area.extents.x1 != layer.area.extents.x2 {
+            let child = layer.next
+            if child != null {
+                layer.next = child.meta.below
+                if child == layer.window.meta.saver {
+                    layer.next = composite_overlay(layer.window)
+                    if layer.next == null { layer.next = layer.window.meta.top }
+                }
+                if child.id == OVERLAY_ID { layer.next = layer.window.meta.top }
+                if !child.mapped || child.input_only || composite_manual(child) { continue }
+                if depth + 1 == capacity { ok = false; continue }
+                depth += 1
+                ok = scanout_enter(target, &stack[depth], child, &stack[depth - 1])
+                continue
+            }
+            scanout_rows(target, layer, &layer.area, false)
+        }
+        pixman_region32_fini(&layer.area)
+        depth -= 1
+    }
+    return ok
+}
