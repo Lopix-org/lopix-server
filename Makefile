@@ -106,6 +106,12 @@ PROTON_ROOT ?=
 proton: $(BINARY) build/test-wine_live
 	timeout 75 build/test-wine_live --proton $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 
+STEAM_LIB32 ?= /usr/lib32
+.PHONY: steam-bootstrap
+build/test-steam_bootstrap: tests/app_display.fsc tests/clipboard_live.fsc
+steam-bootstrap: $(BINARY) build/test-steam_bootstrap
+	timeout 30 build/test-steam_bootstrap "$(STEAM_LIB32)"
+
 build/test-electron_live: tests/clipboard_live.fsc tests/app_display.fsc
 
 .PHONY: electron
