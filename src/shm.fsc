@@ -18,6 +18,17 @@ const MAX_SEGMENTS = 512
 const MAX_SEGMENT_BYTES = 512 * 1024 * 1024
 // A CARD16 width, rounded up to 32 bits per plane across at most 32 planes.
 const SHM_ROW_LIMIT = 65536 * 4
+// Bound bulk window readback staging to 64 KiB of complete rows.
+const SHM_STAGE_BYTES = 65536
+const SHM_READ_DIRECT: u8 = 1
+const SHM_READ_TREE: u8 = 2
+const SHM_READ_SCALAR: u8 = 3
+
+struct ShmReadPlan {
+    path: u8,
+    rows: i64,
+    bytes: i64,
+}
 
 struct ShmSegment {
     id: u32,
@@ -356,6 +367,28 @@ fn shm_visible(d: *Surface, x: i64, y: i64, width: i64, height: i64) -> bool {
            y + height <= d.height + border
 }
 
+// Choose the cheapest GetImage readback path and a row workspace bounded to
+// the rows a tree strip can actually use. Sharable surfaces copy directly,
+// window trees render in strips, and shapes, borders and other formats fall
+// back to the per-pixel path.
+fn shm_read_plan(d: *Surface, format: u8, x: i64, y: i64, width: i64, height: i64,
+    stride: i64) -> ShmReadPlan {
+    if format == 2 && draw_read_words(d, format, x, y, width, height) {
+        return ShmReadPlan { path: SHM_READ_DIRECT, rows: 1, bytes: stride }
+    }
+    if format == 2 && draw_bulk_ready(d, format, x, y, width, height) {
+        var rows: i64 = 1
+        if stride > 0 && stride <= SHM_STAGE_BYTES {
+            rows = SHM_STAGE_BYTES / stride
+            if rows < 1 { rows = 1 }
+        }
+        if height > 0 && rows > height { rows = height }
+        if rows < 1 { rows = 1 }
+        return ShmReadPlan { path: SHM_READ_TREE, rows: rows, bytes: rows * stride }
+    }
+    return ShmReadPlan { path: SHM_READ_SCALAR, rows: 1, bytes: stride }
+}
+
 fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
     let x = read16(q, 8, c.big) as i16 as i64
     let y = read16(q, 10, c.big) as i16 as i64
@@ -379,43 +412,75 @@ fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
     if !shm_check(seg, c, offset, bytes, true) { return }
     if bytes > 0 {
         if stride <= 0 || stride > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
-        let buffer = heap_alloc(stride)
+        let plan = shm_read_plan(d, format, x, y, width, height, stride)
+        let stage_bytes = plan.bytes
+        if stage_bytes <= 0 || stage_bytes > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
+        let buffer = heap_alloc(stage_bytes)
         if buffer == null { shm_error(c, 11, 0); return }
         defer heap_free(buffer)
-        let row = buffer[0..stride]
-        var plane: i64 = 32
         var position = offset
-        let linear = draw_read_words(d, format, x, y, width, height)
-        for p in 0..layers {
-            var selected = mask
-            if format == 1 {
-                // XYPixmap orders the selected planes from most significant
-                // to least significant, independently of machine byte order.
-                loop {
-                    plane -= 1
-                    selected = 1u32 << plane
-                    if (mask & selected) != 0 { break }
+        if plan.path == SHM_READ_TREE {
+            let staged = buffer as *u32
+            var done: i64
+            while done < height {
+                let rows = min_i64(plan.rows, height - done)
+                if draw_bulk_render(d, x, y + done, width, rows, staged, width) {
+                    if mask != 0xffffffff {
+                        for j in 0..rows {
+                            draw_word_row(staged + j * width, (staged + j * width) as *const u8, width, mask)
+                        }
+                    }
+                } else {
+                    for j in 0..rows {
+                        let base = j * width
+                        for i in 0..width {
+                            staged[base + i] = draw_read(d, x + i, y + done + j) & mask
+                        }
+                    }
                 }
-            }
-            for j in 0..height {
-                if linear {
-                    let source = d.pixels + (y + j) * surface_pitch(d) + x
-                    draw_word_row(buffer as *u32, source as *u8, width, mask)
+                for j in 0..rows {
+                    let row = buffer[j * stride .. (j + 1) * stride]
                     if !shm_transfer(seg, position, row, true) { shm_error(c, 10, 0); return }
                     position += stride
-                    continue
                 }
-                mem_set_bytes(buffer, 0, stride)
-                for i in 0..width {
-                    let pixel = draw_read(d, x + i, y + j) & selected
-                    if format == 1 || d.depth == 1 {
-                        if pixel != 0 { row[i / 8] |= 1u8 << (i & 7) }
-                    } else if d.depth == 4 || d.depth == 8 { row[i] = pixel as u8 }
-                    else if d.depth == 16 { write16(row, i * 2, pixel as u16, false) }
-                    else { write32(row, i * 4, pixel, false) }
-                }
+                done += rows
+            }
+        } else if plan.path == SHM_READ_DIRECT {
+            let row = buffer[0..stride]
+            let pitch = surface_pitch(d)
+            for j in 0..height {
+                let source = d.pixels + (y + j) * pitch + x
+                draw_word_row(buffer as *u32, source as *u8, width, mask)
                 if !shm_transfer(seg, position, row, true) { shm_error(c, 10, 0); return }
                 position += stride
+            }
+        } else {
+            let row = buffer[0..stride]
+            var plane: i64 = 32
+            for p in 0..layers {
+                var selected = mask
+                if format == 1 {
+                    // XYPixmap orders the selected planes from most significant
+                    // to least significant, independently of machine byte order.
+                    loop {
+                        plane -= 1
+                        selected = 1u32 << plane
+                        if (mask & selected) != 0 { break }
+                    }
+                }
+                for j in 0..height {
+                    mem_set_bytes(buffer, 0, stride)
+                    for i in 0..width {
+                        let pixel = draw_read(d, x + i, y + j) & selected
+                        if format == 1 || d.depth == 1 {
+                            if pixel != 0 { row[i / 8] |= 1u8 << (i & 7) }
+                        } else if d.depth == 4 || d.depth == 8 { row[i] = pixel as u8 }
+                        else if d.depth == 16 { write16(row, i * 2, pixel as u16, false) }
+                        else { write32(row, i * 4, pixel, false) }
+                    }
+                    if !shm_transfer(seg, position, row, true) { shm_error(c, 10, 0); return }
+                    position += stride
+                }
             }
         }
     }

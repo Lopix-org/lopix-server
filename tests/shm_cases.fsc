@@ -6,6 +6,9 @@ import std.mem
 import model
 import draw
 import wire
+import windows
+import regions
+import pixman
 import shm
 import ancillary
 
@@ -224,6 +227,342 @@ fn resized_test(s: *Server, c: *Client) {
     test_expect(!shm_has_id(s, id) && @syscall(72, fd, 1) == -9, "disconnect closes owned descriptors")
 }
 
+fn bulk_shm_window(s: *Server, slot: i64, id: u32, parent: *Window, x: i16, y: i16,
+    width: u16, height: u16, border: u16, depth: u8, background: u32) -> *Window {
+    var visual = VISUAL
+    if depth == 32 { visual = ARGB_VISUAL }
+    let w = &s.windows[slot]
+    w[0] = Window { id: id, owner: -1, parent: parent.id, x: x, y: y, width: width,
+        height: height, border: border, depth: depth, visual: visual, colormap: COLORMAP,
+        background: background & depth_mask(depth), mapped: true }
+    w.meta.parent = parent
+    w.meta.win_gravity = 1
+    w.meta.planes = 0xffffffff
+    w.meta.solid_background = true
+    win_insert(parent, w, parent.meta.top)
+    return w
+}
+
+fn bulk_shm_fill(s: *Server, w: *Window, base: u32) -> bool {
+    var surface: Surface
+    if draw_surface(s, w.id, &surface) != 0 { return false }
+    let mask = depth_mask(surface.depth)
+    let pitch = surface_pitch(&surface)
+    for y in 0..surface.height {
+        for x in 0..surface.width {
+            surface.pixels[y * pitch + x] =
+                (base + (y as u32) * 0x103 + (x as u32) * 0x5) & mask
+        }
+    }
+    return true
+}
+
+fn bulk_shm_shape(w: *Window, kind: u8, boxes: *PxBox, count: i64) -> bool {
+    let shape = shape_ensure(w)
+    if shape == null { return false }
+    shape.parts[kind] = region_from_boxes(boxes, count)
+    return shape.parts[kind] != null
+}
+
+fn bulk_shm_matches(s: *Server, c: *Client, seg: *ShmSegment, seg_id: u32,
+    offset: i64, drawable: u32, x: i64, y: i64, w: i64, h: i64,
+    mask_in: u32, big: bool) -> bool {
+    var surface: Surface
+    if draw_surface(s, drawable, &surface) != 0 { return false }
+    c.big = big
+    var guard: [4]u8
+    write32(guard[..], 0, 0x51a7c0de, false)
+    let tail = offset + w * h * 4
+    if offset < 4 || !shm_transfer(seg, offset - 4, guard[..], true) ||
+       !shm_transfer(seg, tail, guard[..], true) { return false }
+    var q: [32]u8
+    q[1] = 4
+    write32(q[..], 4, drawable, big)
+    write16(q[..], 8, x as u16, big)
+    write16(q[..], 10, y as u16, big)
+    write16(q[..], 12, w as u16, big)
+    write16(q[..], 14, h as u16, big)
+    write32(q[..], 16, mask_in, big)
+    q[20] = 2
+    write32(q[..], 24, seg_id, big)
+    write32(q[..], 28, offset as u32, big)
+    let reply = request_shm(s, c, q[..])
+    if reply.len != 32 || reply[0] != 1 || reply[1] != surface.depth { return false }
+    if read32(reply, 8, big) != surface.visual || read32(reply, 12, big) as i64 != w * h * 4 {
+        return false
+    }
+    let mask = mask_in & depth_mask(surface.depth)
+    var row: [1024]u8
+    for j in 0..h {
+        if !shm_transfer(seg, offset + j * w * 4, row[0..w * 4], false) { return false }
+        for i in 0..w {
+            let expected = draw_read(&surface, x + i, y + j) & mask
+            if read32(row[..], i * 4, false) != expected { return false }
+        }
+    }
+    if !shm_transfer(seg, offset - 4, guard[..], false) || read32(guard[..], 0, false) != 0x51a7c0de {
+        return false
+    }
+    if !shm_transfer(seg, tail, guard[..], false) || read32(guard[..], 0, false) != 0x51a7c0de {
+        return false
+    }
+    return true
+}
+
+fn bulk_shm_cases() {
+    let s = server_new(200, 96)
+    if s == null { test_expect(false, "bulk SHM server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    root.background = 0x112233
+    root.meta.solid_background = true
+    var root_surface: Surface
+    if draw_surface(s, ROOT, &root_surface) != 0 { test_expect(false, "bulk SHM root"); return }
+    for y in 0..96 {
+        for x in 0..200 {
+            root_surface.pixels[y * 200 + x] = 0x200000 + (y as u32) * 0x200 + x as u32
+        }
+    }
+    let tile = draw_allocate_pixmap(s, c, c.base + 0x80, 5, 4, 24, null)
+    if tile == null { test_expect(false, "bulk SHM tile"); return }
+    for i in 0..20 { tile.surface.pixels[i] = 0x900000 + i as u32 }
+    let a = bulk_shm_window(s, 1, c.base + 0x201, root, 8, 6, 120, 70, 3, 24, 0x334455)
+    a.meta.border_pixel = 0xabcdef
+    if !bulk_shm_fill(s, a, 0x510000) { test_expect(false, "bulk SHM child A"); return }
+    let b = bulk_shm_window(s, 2, c.base + 0x202, a, 10, 8, 70, 40, 1, 32, 0x806040)
+    b.meta.border_pixel = 0x00cafe
+    if !bulk_shm_fill(s, b, 0x5a000000) { test_expect(false, "bulk SHM child B"); return }
+    let cw = bulk_shm_window(s, 3, c.base + 0x203, root, 140, 10, 50, 70, 2, 24, 0)
+    cw.meta.solid_background = false
+    cw.meta.background_pixmap = tile
+    cw.meta.border_pixmap = tile
+    tile.refs += 2
+    var bounds: [1]PxBox = [PxBox { x1: -2, y1: -2, x2: 54, y2: 74 }]
+    var clip: [1]PxBox = [PxBox { x1: 4, y1: 4, x2: 46, y2: 64 }]
+    if !bulk_shm_shape(cw, 0, &bounds[0], 1) || !bulk_shm_shape(cw, 1, &clip[0], 1) {
+        test_expect(false, "bulk SHM shape"); return
+    }
+    let d = bulk_shm_window(s, 4, c.base + 0x204, cw, 6, 8, 24, 30, 1, 24, 0x665544)
+    if !bulk_shm_fill(s, d, 0x640000) { test_expect(false, "bulk SHM child D"); return }
+    let sysv = @syscall(29, 0, 80000, 384)
+    test_expect(sysv >= 0, "bulk SHM SysV create")
+    if sysv < 0 { return }
+    var marked = false
+    defer { if !marked { @syscall(31, sysv, 0, 0) } }
+    let sysv_id = c.base + 0x400
+    var q: [16]u8
+    c.big = false
+    q[1] = 1
+    write32(q[..], 4, sysv_id, c.big)
+    write32(q[..], 8, sysv as u32, c.big)
+    test_expect(request_shm(s, c, q[..]).len == 0 && shm_has_id(s, sysv_id), "bulk SHM SysV attach")
+    marked = @syscall(31, sysv, 0, 0) == 0
+    let sysv_seg = shm_lookup(s, sysv_id)
+    if sysv_seg != null {
+        test_expect(bulk_shm_matches(s, c, sysv_seg, sysv_id, 64, ROOT, 2, 1, 196, 93,
+            0xffffff, false), "SHM SysV bulk window-tree readback matches draw_read")
+        test_expect(bulk_shm_matches(s, c, sysv_seg, sysv_id, 64, ROOT, 2, 1, 196, 93,
+            0x00ff00, true), "SHM SysV cropped partial mask both byte orders")
+        test_expect(bulk_shm_matches(s, c, sysv_seg, sysv_id, 64, a.id, 1, 2, 116, 66,
+            0x0f0f0f, false), "SHM SysV child window bulk readback matches draw_read")
+        test_expect(bulk_shm_matches(s, c, sysv_seg, sysv_id, 64, cw.id, 0, 0, 50, 70,
+            0xffffff, true), "SHM SysV shaped tiled child readback matches draw_read")
+    }
+    test_expect(shm_fault(c, image_readback(s, c, sysv_id, 65, 2, 1), 4, 2),
+        "SHM bulk path keeps offset alignment check")
+    test_expect(shm_fault(c, image_readback(s, c, sysv_id, 79996, 2, 1), 4, 2),
+        "SHM bulk path keeps segment end check")
+    detach_test(s, c, sysv_id)
+    test_expect(shm_sysv_size(sysv, c.uid) == -1, "bulk SysV detach releases segment")
+    let fd = @syscall(319, "lopix-bulk-shm", 1)
+    test_expect(fd >= 0, "bulk SHM memfd create")
+    if fd < 0 { return }
+    test_expect(@syscall(77, fd, 80000) == 0, "bulk SHM memfd resize")
+    let fd_id = c.base + 0x401
+    var attach: [12]u8
+    c.big = false
+    attach[1] = 6
+    write32(attach[..], 4, fd_id, c.big)
+    attach[8] = 0
+    c.received[0] = fd
+    c.received_count = 1
+    test_expect(request_shm(s, c, attach[..]).len == 0 && shm_has_id(s, fd_id),
+        "bulk SHM fd attach")
+    let fd_seg = shm_lookup(s, fd_id)
+    if fd_seg != null {
+        test_expect(bulk_shm_matches(s, c, fd_seg, fd_id, 64, ROOT, 3, 1, 195, 94,
+            0xffffff, true), "SHM fd bulk window-tree readback matches draw_read")
+        test_expect(bulk_shm_matches(s, c, fd_seg, fd_id, 64, b.id, 0, 0, 70, 40,
+            0xffffffff, false), "SHM fd 32-bit child readback matches draw_read")
+    }
+    test_expect(@syscall(77, fd, 4) == 0, "shrink bulk SHM fd")
+    test_expect(shm_fault(c, image_readback(s, c, fd_id, 0, 2, 1), 4, 10),
+        "SHM bulk fd shrink safeguard rejects read")
+    detach_test(s, c, fd_id)
+    test_expect(@syscall(72, fd, 1) == -9, "bulk fd detach closes owned descriptor")
+}
+
+fn plan_case(s: *Server, drawable: u32, format: u8, x: i64, y: i64, w: i64, h: i64,
+    path: u8, rows: i64, bytes: i64, name: *const u8) {
+    var surface: Surface
+    if draw_surface(s, drawable, &surface) != 0 { test_expect(false, name); return }
+    var stride = image_stride(w, surface.depth)
+    if format == 1 { stride = image_stride(w, 1) }
+    let plan = shm_read_plan(&surface, format, x, y, w, h, stride)
+    test_expect(plan.path == path && plan.rows == rows && plan.bytes == bytes, name)
+}
+
+fn read_plan_cases() {
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "read plan server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    let leaf = bulk_shm_window(s, 1, c.base + 0x601, root, 4, 4, 8, 6, 1, 24, 0x102030)
+    let leaf32 = bulk_shm_window(s, 2, c.base + 0x602, root, 14, 4, 6, 5, 0, 32, 0x203040)
+    let tree = bulk_shm_window(s, 3, c.base + 0x606, root, 22, 4, 12, 10, 1, 24, 0x304050)
+    bulk_shm_window(s, 4, c.base + 0x607, tree, 2, 2, 4, 3, 0, 24, 0x405060)
+    let wide = bulk_shm_window(s, 5, c.base + 0x608, root, 0, 20, 16400, 2, 0, 24, 0x506070)
+    bulk_shm_window(s, 6, c.base + 0x609, wide, 1, 0, 1, 1, 0, 24, 0x607080)
+    let shaped = bulk_shm_window(s, 7, c.base + 0x60a, root, 4, 24, 6, 5, 0, 24, 0x708090)
+    var box: [1]PxBox = [PxBox { x1: 0, y1: 0, x2: 6, y2: 5 }]
+    test_expect(bulk_shm_shape(shaped, 0, &box[0], 1), "read plan shape")
+    let pix24 = draw_allocate_pixmap(s, c, c.base + 0x603, 5, 4, 24, null)
+    let pix32 = draw_allocate_pixmap(s, c, c.base + 0x604, 4, 3, 32, null)
+    let pix8 = draw_allocate_pixmap(s, c, c.base + 0x605, 5, 4, 8, null)
+    test_expect(pix24 != null && pix32 != null && pix8 != null, "read plan pixmaps")
+    plan_case(s, leaf.id, 2, 1, 1, 2, 1, SHM_READ_DIRECT, 1, 8,
+        "planner small leaf direct")
+    plan_case(s, leaf.id, 2, 0, 0, 8, 6, SHM_READ_DIRECT, 1, 32,
+        "planner linear leaf uses one-row workspace")
+    plan_case(s, leaf32.id, 2, 1, 1, 3, 2, SHM_READ_DIRECT, 1, 12,
+        "planner 32-bit leaf direct")
+    plan_case(s, pix24.id, 2, 1, 1, 2, 2, SHM_READ_DIRECT, 1, 8,
+        "planner 24-bit pixmap direct")
+    plan_case(s, pix32.id, 2, 0, 0, 3, 1, SHM_READ_DIRECT, 1, 12,
+        "planner 32-bit pixmap direct")
+    plan_case(s, tree.id, 2, 0, 0, 2, 1, SHM_READ_TREE, 1, 8,
+        "planner tiny tree minimal workspace")
+    plan_case(s, tree.id, 2, 0, 0, 4, 3, SHM_READ_TREE, 3, 48,
+        "planner tiny tree allocates only available rows")
+    plan_case(s, tree.id, 2, 0, 0, 1, 4, SHM_READ_TREE, 4, 16,
+        "planner narrow tree bounds")
+    plan_case(s, tree.id, 2, 0, 0, 12, 10, SHM_READ_TREE, 10, 480,
+        "planner tree uses all available rows")
+    plan_case(s, wide.id, 2, 0, 0, 16384, 2, SHM_READ_TREE, 1, 65536,
+        "planner tree caps workspace at 64 KiB")
+    plan_case(s, wide.id, 2, 0, 0, 16385, 1, SHM_READ_TREE, 1, 65540,
+        "planner wide tree row exceeds 64 KiB")
+    plan_case(s, wide.id, 2, 0, 0, 16385, 2, SHM_READ_TREE, 1, 65540,
+        "planner wide tree still uses one row")
+    plan_case(s, leaf.id, 2, -1, 0, 3, 1, SHM_READ_SCALAR, 1, 12,
+        "planner border fallback scalar")
+    plan_case(s, leaf32.id, 2, -1, 0, 3, 1, SHM_READ_SCALAR, 1, 12,
+        "planner 32-bit border fallback scalar")
+    plan_case(s, shaped.id, 2, 0, 0, 3, 2, SHM_READ_SCALAR, 1, 12,
+        "planner shaped fallback scalar")
+    plan_case(s, leaf.id, 1, 0, 0, 2, 1, SHM_READ_SCALAR, 1, 4,
+        "planner XY format fallback scalar")
+    plan_case(s, pix8.id, 2, 0, 0, 5, 2, SHM_READ_SCALAR, 1, 8,
+        "planner 8-bit pixmap fallback scalar")
+}
+
+fn bulk_shm_multistrip(depth: u8, use_fd: bool, big: bool) {
+    let s = server_new(200, 204)
+    if s == null { test_expect(false, "multi-strip SHM server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    c.big = big
+    let root = &s.windows[0]
+    root.background = 0x101010
+    root.meta.solid_background = true
+    let top = bulk_shm_window(s, 1, c.base + 0x551, root, 0, 0, 200, 202, 0, depth, 0x203040)
+    var base: u32 = 0x5c0000
+    if depth == 32 { base = 0x5c000000 }
+    if !bulk_shm_fill(s, top, base) { test_expect(false, "multi-strip top pixels"); return }
+    let w1 = bulk_shm_window(s, 2, c.base + 0x552, top, 4, 72, 60, 28, 2, 24, 0x112233)
+    w1.meta.border_pixel = 0xabcdef
+    if !bulk_shm_fill(s, w1, 0x610000) { test_expect(false, "multi-strip child A"); return }
+    let w2 = bulk_shm_window(s, 3, c.base + 0x553, top, 38, 150, 80, 30, 1, 32, 0x445566)
+    w2.meta.border_pixel = 0x00cafe
+    if !bulk_shm_fill(s, w2, 0x5d000000) { test_expect(false, "multi-strip child B"); return }
+    let w3 = bulk_shm_window(s, 4, c.base + 0x554, top, 130, 50, 60, 120, 2, 24, 0x778899)
+    w3.meta.border_pixel = 0x13579b
+    if !bulk_shm_fill(s, w3, 0x620000) { test_expect(false, "multi-strip child C"); return }
+    let w4 = bulk_shm_window(s, 5, c.base + 0x555, top, 100, 158, 40, 24, 1, 24, 0x334455)
+    w4.meta.border_pixel = 0x2468ac
+    if !bulk_shm_fill(s, w4, 0x630000) { test_expect(false, "multi-strip child D"); return }
+    var bounds: [1]PxBox = [PxBox { x1: -1, y1: -1, x2: 41, y2: 25 }]
+    var clip: [1]PxBox = [PxBox { x1: 4, y1: 2, x2: 34, y2: 20 }]
+    if !bulk_shm_shape(w4, 0, &bounds[0], 1) || !bulk_shm_shape(w4, 1, &clip[0], 1) {
+        test_expect(false, "multi-strip shaped child"); return
+    }
+    var top_surface: Surface
+    if draw_surface(s, top.id, &top_surface) != 0 { test_expect(false, "multi-strip top surface"); return }
+    let top_plan = shm_read_plan(&top_surface, 2, 0, 0, 200, 200,
+        image_stride(200, top_surface.depth))
+    test_expect(top_plan.path == SHM_READ_TREE && top_plan.rows == 81 &&
+                top_plan.bytes == 64800, "multi-strip planner selects full 64 KiB row strips")
+    var partial: u32 = 0x00ff00
+    if depth == 32 { partial = 0xff00ff00 }
+    let seg_id = c.base + 0x560
+    if use_fd {
+        let fd = @syscall(319, "lopix-multistrip-shm", 1)
+        test_expect(fd >= 0, "multi-strip memfd create")
+        if fd < 0 { return }
+        if @syscall(77, fd, 200000) != 0 {
+            os_close(fd)
+            test_expect(false, "multi-strip memfd resize")
+            return
+        }
+        var attach: [12]u8
+        c.big = big
+        attach[1] = 6
+        write32(attach[..], 4, seg_id, big)
+        attach[8] = 0
+        c.received[0] = fd
+        c.received_count = 1
+        test_expect(request_shm(s, c, attach[..]).len == 0 && shm_has_id(s, seg_id),
+            "multi-strip fd attach")
+        let seg = shm_lookup(s, seg_id)
+        if seg != null {
+            test_expect(bulk_shm_matches(s, c, seg, seg_id, 64, top.id, 0, 0, 200, 200,
+                0xffffffff, big), "multi-strip fd full mask guarded read matches every pixel")
+            test_expect(bulk_shm_matches(s, c, seg, seg_id, 64, top.id, 0, 0, 200, 200,
+                partial, !big), "multi-strip fd partial mask guarded read matches every pixel")
+        }
+        detach_test(s, c, seg_id)
+        test_expect(@syscall(72, fd, 1) == -9, "multi-strip fd detach closes descriptor")
+    } else {
+        let sysv = @syscall(29, 0, 200000, 384)
+        test_expect(sysv >= 0, "multi-strip SysV create")
+        if sysv < 0 { return }
+        var marked = false
+        defer { if !marked { @syscall(31, sysv, 0, 0) } }
+        var q: [16]u8
+        c.big = big
+        q[1] = 1
+        write32(q[..], 4, seg_id, big)
+        write32(q[..], 8, sysv as u32, big)
+        test_expect(request_shm(s, c, q[..]).len == 0 && shm_has_id(s, seg_id),
+            "multi-strip SysV attach")
+        marked = @syscall(31, sysv, 0, 0) == 0
+        let seg = shm_lookup(s, seg_id)
+        if seg != null {
+            test_expect(bulk_shm_matches(s, c, seg, seg_id, 64, top.id, 0, 0, 200, 200,
+                0xffffffff, big), "multi-strip SysV full mask guarded read matches every pixel")
+            test_expect(bulk_shm_matches(s, c, seg, seg_id, 64, top.id, 0, 0, 200, 200,
+                partial, !big), "multi-strip SysV partial mask guarded read matches every pixel")
+        }
+        detach_test(s, c, seg_id)
+        test_expect(shm_sysv_size(sysv, c.uid) == -1, "multi-strip SysV detach releases segment")
+    }
+}
+
 fn main() -> i64 {
     let s = server_new(8, 6)
     if s == null { return 1 }
@@ -246,5 +585,9 @@ fn main() -> i64 {
     c.big = true
     fd_test(s, c, peer)
     resized_test(s, c)
+    bulk_shm_cases()
+    bulk_shm_multistrip(24, false, false)
+    bulk_shm_multistrip(32, true, true)
+    read_plan_cases()
     return test_finish()
 }
