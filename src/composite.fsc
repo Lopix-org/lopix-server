@@ -396,17 +396,53 @@ fn damage_aliases(s: *Server, back: *CompositeBacking, changed: *PxRegion, skip:
     }
 }
 
+fn backing_refresh(s: *Server, back: *CompositeBacking) {
+    if back.window == null { return }
+    let b = back.border as i32
+    var all: PxRegion
+    pixman_region32_init_rect(&all, -b, -b, back.surface.width as u32, back.surface.height as u32)
+    backing_update(back, &all.extents)
+    pixman_region32_translate(&all, b, b)
+    damage_aliases(s, back, &all, 0)
+    pixman_region32_fini(&all)
+}
+
 fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
     if s.composite == null { return }
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
+    var w = find_window(s, drawable)
     var geometry: PxBox
-    if !damage_geometry(s, drawable, &geometry) { return }
     var changed: PxRegion
-    pixman_region32_init_rect(&changed, 0, 0, (geometry.x2 - geometry.x1) as u32, (geometry.y2 - geometry.y1) as u32)
+    if w != null {
+        if w.input_only { return }
+        var x: i64
+        var y: i64
+        window_origin(w, &x, &y)
+        geometry = PxBox { x1: x as i32, y1: y as i32,
+            x2: x as i32 + w.width as i32, y2: y as i32 + w.height as i32 }
+        pixman_region32_init_rect(&changed, 0, 0, w.width as u32, w.height as u32)
+    } else {
+        let pm = pixmap_lookup(s, drawable)
+        if pm == null { return }
+        geometry = PxBox { x2: pm.surface.width as i32, y2: pm.surface.height as i32 }
+        pixman_region32_init_rect(&changed, 0, 0, pm.surface.width as u32, pm.surface.height as u32)
+    }
     defer pixman_region32_fini(&changed)
     if pixman_region32_intersect(&changed, &changed, area) == 0 || changed.extents.x1 == changed.extents.x2 { return }
-    var w = find_window(s, drawable)
+    // Off-screen changes still refresh named backing storage and its pixmap
+    // observers, but unviewable windows produce no window damage.
+    if w != null && !window_viewable(w) {
+        if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
+        let r = w.composite as *Redirect
+        if r != null && r.backing != null {
+            backing_update(r.backing, &changed.extents)
+            let border = r.backing.border as i32
+            pixman_region32_translate(&changed, border, border)
+            damage_aliases(s, r.backing, &changed, 0)
+        }
+        return
+    }
     var source: *CompositeBacking
     if w == null {
         damage_at(s, drawable, &changed, &geometry)
@@ -436,6 +472,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
                     (pm.surface.pixels + y * pm.surface.width + left) as *u8, (right - left) * 4)
             }
         }
+        if !window_viewable(w) { return }
         pixman_region32_translate(&changed, -b as i32, -b as i32)
         if !damage_geometry(s, w.id, &geometry) { return }
     }
@@ -481,41 +518,114 @@ fn window_outer(w: *Window) -> PxBox {
     return PxBox { x1: x, y1: y, x2: x + w.width as i32 + b, y2: y + w.height as i32 + b }
 }
 
-fn composite_window_changed(s: *Server, w: *Window, detach: bool) {
-    if detach { backing_detach(s, w) }
-    composite_transition(s, w, window_outer(w))
+fn window_occupancy(box: PxBox, out: *PxRegion) {
+    pixman_region32_init_rect(out, box.x1, box.y1,
+        (box.x2 - box.x1) as u32, (box.y2 - box.y1) as u32)
 }
 
-fn composite_transition(s: *Server, w: *Window, old: PxBox) {
+fn damage_window_full(s: *Server, w: *Window) {
+    var geometry: PxBox
+    if !damage_geometry(s, w.id, &geometry) { return }
+    var changed: PxRegion
+    pixman_region32_init_rect(&changed, 0, 0, w.width as u32, w.height as u32)
+    defer pixman_region32_fini(&changed)
+    if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
+    damage_at(s, w.id, &changed, &geometry)
+}
+
+fn composite_window_changed(s: *Server, w: *Window, detach: bool) {
+    if detach { backing_detach(s, w) }
+    let viewable = window_viewable(w)
+    composite_transition(s, w, window_outer(w), viewable, viewable)
+}
+
+fn composite_window_unmapped(s: *Server, w: *Window) {
+    backing_detach(s, w)
+    let parent = w.meta.parent
+    let was = parent != null && window_viewable(parent)
+    composite_transition(s, w, window_outer(w), was, false)
+}
+
+// Walk newly viewable descendants iteratively while tracking absolute origins.
+// Each node's own full region is damaged once in O(subtree), without walking
+// its ancestors again.
+fn composite_damage_descendants(s: *Server, root: *Window) {
+    if root.meta.bottom == null { return }
+    var ox: i64
+    var oy: i64
+    window_origin(root, &ox, &oy)
+    var at = root
+    var ax = ox
+    var ay = oy
+    loop {
+        if at != root {
+            let r = at.composite as *Redirect
+            if r != null && r.backing != null { backing_refresh(s, r.backing) }
+            if at.mapped && !at.input_only {
+                var changed: PxRegion
+                pixman_region32_init_rect(&changed, 0, 0, at.width as u32, at.height as u32)
+                if shape_intersect(at, &changed) && changed.extents.x1 != changed.extents.x2 {
+                    var geometry = PxBox { x1: ax as i32, y1: ay as i32,
+                        x2: ax as i32 + at.width as i32, y2: ay as i32 + at.height as i32 }
+                    damage_at(s, at.id, &changed, &geometry)
+                }
+                pixman_region32_fini(&changed)
+            }
+        }
+        if at.mapped && at.meta.bottom != null {
+            let child = at.meta.bottom
+            ax += child.x as i64 + child.border as i64
+            ay += child.y as i64 + child.border as i64
+            at = child
+            continue
+        }
+        loop {
+            if at == root { return }
+            let child = at
+            let parent = at.meta.parent
+            ax -= child.x as i64 + child.border as i64
+            ay -= child.y as i64 + child.border as i64
+            if child.meta.above != null {
+                at = child.meta.above
+                ax += at.x as i64 + at.border as i64
+                ay += at.y as i64 + at.border as i64
+                break
+            }
+            at = parent
+        }
+    }
+}
+
+fn composite_window_mapped(s: *Server, w: *Window) {
+    let viewable = window_viewable(w)
+    composite_transition(s, w, window_outer(w), false, viewable)
+    if viewable { composite_damage_descendants(s, w) }
+}
+
+fn composite_transition(s: *Server, w: *Window, old: PxBox, was_viewable: bool, now_viewable: bool) {
     if s.composite == null || w.input_only { return }
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
-    if w.mapped {
-        var geometry: PxBox
-        if damage_geometry(s, w.id, &geometry) {
-            var changed: PxRegion
-            pixman_region32_init_rect(&changed, 0, 0, w.width as u32, w.height as u32)
-            damage_at(s, w.id, &changed, &geometry)
-            pixman_region32_fini(&changed)
-        }
-        let r = w.composite as *Redirect
-        if r != null && r.backing != null {
-            var all: PxRegion
-            let b = w.border as i32
-            pixman_region32_init_rect(&all, -b, -b, r.backing.surface.width as u32, r.backing.surface.height as u32)
-            backing_update(r.backing, &all.extents)
-            pixman_region32_translate(&all, b, b)
-            damage_aliases(s, r.backing, &all, 0)
-            pixman_region32_fini(&all)
-        }
-    }
-    if w.meta.parent != null && !composite_manual(w) {
+    let r = w.composite as *Redirect
+    if w.mapped && r != null && r.backing != null { backing_refresh(s, r.backing) }
+    if now_viewable { damage_window_full(s, w) }
+    if (was_viewable || now_viewable) && w.meta.parent != null && !composite_manual(w) {
         let current = window_outer(w)
-        let left = min_i64(current.x1 as i64, old.x1 as i64)
-        let top = min_i64(current.y1 as i64, old.y1 as i64)
-        let right = max_i64(current.x2 as i64, old.x2 as i64)
-        let bottom = max_i64(current.y2 as i64, old.y2 as i64)
-        damage_post(s, w.parent, left as i32, top as i32, (right - left) as u32, (bottom - top) as u32)
+        var old_occ: PxRegion
+        var new_occ: PxRegion
+        var parent_area: PxRegion
+        pixman_region32_init(&old_occ)
+        pixman_region32_init(&new_occ)
+        pixman_region32_init(&parent_area)
+        defer pixman_region32_fini(&old_occ)
+        defer pixman_region32_fini(&new_occ)
+        defer pixman_region32_fini(&parent_area)
+        if was_viewable { window_occupancy(old, &old_occ) }
+        if w.mapped && now_viewable { window_occupancy(current, &new_occ) }
+        pixman_region32_union(&parent_area, &old_occ, &new_occ)
+        if parent_area.extents.x1 != parent_area.extents.x2 {
+            damage_region(s, w.meta.parent.id, &parent_area)
+        }
     }
 }
 
@@ -891,7 +1001,7 @@ fn overlay_request(s: *Server, c: *Client, get: bool) {
         for i in 0..MAX_CLIENTS { if state.overlay_users[i] != 0 { return } }
         if r.overlay != null {
             r.overlay.mapped = false
-            composite_window_changed(s, r.overlay, true)
+            composite_window_unmapped(s, r.overlay)
         }
         s.repaint = true
         return
@@ -917,7 +1027,7 @@ fn overlay_request(s: *Server, c: *Client, get: bool) {
     state.overlay_users[c.slot] += 1
     if !r.overlay.mapped {
         r.overlay.mapped = true
-        composite_window_changed(s, r.overlay, false)
+        composite_window_mapped(s, r.overlay)
     }
     s.repaint = true
     var reply: [32]u8
