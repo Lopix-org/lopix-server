@@ -1,13 +1,204 @@
 // Public clients on an authenticated virtual display. No device access.
 import std.io
 import std.mem
+import std.os
 import std.process
 import std.testing
 import app_display as app
 import clipboard_live as x
 import vkms.timing as t
 
+const SERIES_FRAMES = 48
+const MOTION_WAIT_NS = 1000000000
+const MOTION_START_X = 97
+const MOTION_START_Y = 109
+const MOTION_FIRST_X = 211
+const MOTION_FIRST_Y = 223
+const MOTION_SECOND_X = 331
+const MOTION_SECOND_Y = 347
+
+struct RefreshPoll { fd: i32, events: i16, revents: i16 }
+struct RefreshMotion {
+    kind: i32, serial: u64, synthetic: i32, display: *void,
+    window: u64, root: u64, subwindow: u64, time: u64,
+    x: i32, y: i32, x_root: i32, y_root: i32,
+    state: u32, detail: u32, same_screen: i32,
+}
+
+extern "libc.so.6" fn poll(fds: *RefreshPoll, n: u64, timeout: i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+
 var desired: u64
+
+fn refresh_next_motion(d: *void, root: u64, deadline: i64, raw: *u64, arrived: *i64) -> bool {
+    loop {
+        while XPending(d) > 0 {
+            XNextEvent(d, raw)
+            let ev = raw as *RefreshMotion
+            if ev.kind != 6 || ev.synthetic != 0 || ev.window != root || ev.root != root { continue }
+            arrived[0] = os_clock_ns()
+            return true
+        }
+        let now = os_clock_ns()
+        if now >= deadline { return false }
+        var remain = (deadline - now + 999999) / 1000000
+        if remain < 1 { remain = 1 }
+        if remain > 1000000 { remain = 1000000 }
+        var p = RefreshPoll { fd: XConnectionNumber(d), events: 1, revents: 0 }
+        if poll(&p, 1, remain as i32) < 0 { os_sleep_ms(1) }
+    }
+}
+
+fn refresh_position(d: *void, root: u64) -> bool {
+    let deadline = os_clock_ns() + MOTION_WAIT_NS
+    if XTestFakeMotionEvent(d, 0, MOTION_START_X, MOTION_START_Y, 0) == 0 { return false }
+    XFlush(d)
+    var raw: [24]u64
+    var arrived: i64
+    if !refresh_next_motion(d, root, deadline, &raw[0], &arrived) { return false }
+    let ev = &raw[0] as *RefreshMotion
+    return ev.x == MOTION_START_X && ev.y == MOTION_START_Y &&
+           ev.x_root == MOTION_START_X && ev.y_root == MOTION_START_Y
+}
+
+// No request traffic is sent after the flush until both delayed events arrive
+// or the bounded deadline expires. Waiting also avoids blocking Xlib calls.
+fn check_idle_motion(d: *void, root: u64) {
+    test_expect(XSelectInput(d, root, 64) != 0, "select root motion events")
+    if !refresh_position(d, root) {
+        test_expect(false, "position pointer before delayed motion")
+        let code = test_finish()
+        os_exit(code)
+        return
+    }
+    let started = os_clock_ns()
+    let sent = XTestFakeMotionEvent(d, 0, MOTION_FIRST_X, MOTION_FIRST_Y, 25) != 0 &&
+               XTestFakeMotionEvent(d, 0, MOTION_SECOND_X, MOTION_SECOND_Y, 25) != 0
+    test_expect(sent, "queue two delayed motion events")
+    if !sent { return }
+    XFlush(d)
+    let deadline = started + MOTION_WAIT_NS
+    var at: [2]i64
+    var stamp: [2]u64
+    var pos_x: [2]i32
+    var pos_y: [2]i32
+    var root_x: [2]i32
+    var root_y: [2]i32
+    var got: i64
+    var raw: [24]u64
+    while got < 2 {
+        var arrived: i64
+        if !refresh_next_motion(d, root, deadline, &raw[0], &arrived) { break }
+        let ev = &raw[0] as *RefreshMotion
+        at[got] = arrived
+        stamp[got] = ev.time
+        pos_x[got] = ev.x
+        pos_y[got] = ev.y
+        root_x[got] = ev.x_root
+        root_y[got] = ev.y_root
+        got += 1
+    }
+    test_expect(got == 2, "both delayed motion events arrive before deadline")
+    if got != 2 {
+        // A stuck display may never answer the round trip in XCloseDisplay.
+        let code = test_finish()
+        os_exit(code)
+        return
+    }
+    let first_ok = pos_x[0] == MOTION_FIRST_X && pos_y[0] == MOTION_FIRST_Y &&
+                   root_x[0] == MOTION_FIRST_X && root_y[0] == MOTION_FIRST_Y
+    let second_ok = pos_x[1] == MOTION_SECOND_X && pos_y[1] == MOTION_SECOND_Y &&
+                    root_x[1] == MOTION_SECOND_X && root_y[1] == MOTION_SECOND_Y
+    test_expect(first_ok && second_ok, "delayed motion preserves both positions and order")
+    let first_elapsed = at[0] - started
+    let second_elapsed = at[1] - started
+    test_expect(first_elapsed >= 15000000 && first_elapsed <= MOTION_WAIT_NS,
+                "first delayed motion honors its delay within bound")
+    test_expect(second_elapsed >= 40000000 && second_elapsed <= MOTION_WAIT_NS,
+                "second buffered motion honors its delay within bound")
+    let gap = stamp[1] as i64 - stamp[0] as i64
+    test_expect(at[1] >= at[0] && gap >= 10 && gap <= 1000,
+                "second buffered motion schedules its own delay")
+}
+
+fn sort_i64(values: *i64, n: i64) {
+    for i in 1..n {
+        let next = values[i]
+        var j = i
+        while j > 0 && values[j - 1] > next {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = next
+    }
+}
+
+fn check_series(clock: *t.GuestTiming) -> bool {
+    let nominal_us = (1000000000 / desired) as i64
+    var jitter: [SERIES_FRAMES]i64
+    let first_msc = clock.msc
+    let first_ust = clock.ust
+    var skipped: i64
+    var monotonic = true
+    var targets = true
+    var samples: i64
+    for i in 0..SERIES_FRAMES {
+        let target = clock.msc + 1
+        let before_msc = clock.msc
+        let before_ust = clock.ust
+        if !t.notify_msc(clock, target) {
+            test_expect(false, "Present series frame clock")
+            return false
+        }
+        let delta_msc = (clock.msc - before_msc) as i64
+        let delta_ust = (clock.ust - before_ust) as i64
+        if clock.msc <= before_msc || clock.ust < before_ust { monotonic = false }
+        if clock.msc < target { targets = false }
+        if delta_msc > 1 { skipped += delta_msc - 1 }
+        jitter[i] = delta_ust - nominal_us
+        samples += 1
+    }
+    let frames = clock.msc - first_msc
+    let span_us = (clock.ust - first_ust) as i64
+    let expected_us = (frames * 1000000000u64 / desired) as i64
+    let tolerance = nominal_us * 4
+    let timing_ok = span_us + tolerance >= expected_us && span_us <= expected_us + tolerance
+    sort_i64(&jitter[0], SERIES_FRAMES)
+    let median = (jitter[(SERIES_FRAMES - 1) / 2] + jitter[SERIES_FRAMES / 2]) / 2
+    let p95 = jitter[(95 * SERIES_FRAMES + 99) / 100 - 1]
+    io_print("Present series mHz ")
+    io_print_i64(desired as i64)
+    io_print(" samples ")
+    io_print_i64(samples)
+    io_print(" frames ")
+    io_print_i64(frames as i64)
+    io_print(" skipped ")
+    io_print_i64(skipped)
+    io_print(" span_us ")
+    io_print_i64(span_us)
+    io_print(" expected_us ")
+    io_print_i64(expected_us)
+    io_print(" jitter_min_us ")
+    io_print_i64(jitter[0])
+    io_print(" jitter_p50_us ")
+    io_print_i64(median)
+    io_print(" jitter_p95_us ")
+    io_print_i64(p95)
+    io_print(" jitter_max_us ")
+    io_print_i64(jitter[SERIES_FRAMES - 1])
+    io_println("")
+    test_expect(samples == SERIES_FRAMES && frames as i64 >= SERIES_FRAMES,
+                "Present series collects consecutive frame samples")
+    test_expect(monotonic && targets, "Present series stamps stay monotonic and meet each MSC target")
+    test_expect(timing_ok, "Present series span matches requested refresh within tolerant bound")
+    test_expect(skipped * 4 <= SERIES_FRAMES, "Present series keeps skipped MSC bounded")
+    return true
+}
 
 fn check_rate(opts: *ProcOpts, d: *void) {
     let root = x.XDefaultRootWindow(d)
@@ -41,6 +232,8 @@ fn check_rate(opts: *ProcOpts, d: *void) {
     io_println("")
     test_expect(n >= 24 && us + interval >= expected && us <= expected + interval,
                 "Present clock follows the requested mode within one refresh")
+    if !check_series(&clock) { return }
+    check_idle_motion(d, root)
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
