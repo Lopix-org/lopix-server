@@ -102,13 +102,20 @@ zen-media: $(BINARY) build/test-zen_media
 build/test-zen_media: tests/app_display.fsc tests/clipboard_live.fsc
 
 build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
+build/test-browser_live: tests/focus_replay.fsc
 build/test-scroll_live: tests/scroll_alpha.fsc
-.PHONY: nested-scroll preview-scroll composited-scroll alpha-scroll
+.PHONY: nested-scroll browser-replay preview-scroll composited-scroll alpha-scroll
 SCROLL_APPS ?= chromium firefox $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
 nested-scroll: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 nested-scroll: $(BINARY) build/test-scroll_live
 	@set -e; for app in $(SCROLL_APPS); do \
 	    echo "Nested browser $$app"; $(SOFTWARE_SESSION) timeout 50 build/test-scroll_live "$$app"; done
+
+# Opt-in click-to-focus replay check in private software sessions.
+browser-replay: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
+browser-replay: $(BINARY) build/test-browser_live
+	@set -e; for app in $(SCROLL_APPS); do \
+	    echo "Focus replay browser $$app"; $(SOFTWARE_SESSION) timeout 50 build/test-browser_live "$$app" --focus-replay; done
 
 JWM_BIN ?= /usr/bin/jwm
 XCOMPMGR ?= /usr/bin/xcompmgr
