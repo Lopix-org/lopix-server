@@ -1,0 +1,544 @@
+// Nested pointer input regression. The private host comes from tests/live.fsc
+// and the nested server is a separate Lopix process; no input reaches the
+// developer's desktop.
+import std.os
+import std.fs
+import std.mem
+import std.env
+import std.fmt
+import std.process
+import std.testing
+import nested_live as nested
+import nested_sparse as sparse
+
+extern "libX11.so.6" fn XWarpPointer(d: *void, source: u64, dest: u64, sx: i32, sy: i32,
+    sw: u32, sh: u32, dx: i32, dy: i32) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, win: u64, owner: i32, mask: u32,
+    pointer_mode: i32, keyboard_mode: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+
+struct PointerRawEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64, device: i32, source: i32, detail: i32, flags: i32,
+    axes: nested.WheelAxes, raw: *f64,
+}
+
+const RAW_LOG_MOTIONS: i64 = 8
+const RAW_LOG_BUTTONS: i64 = 8
+const RAW_WAIT_NS: i64 = 2000000000
+const RAW_DRAIN_NS: i64 = 1000000000
+const RAW_DRAIN_EVENTS: i64 = 64
+const RAW_WAIT_STEPS: i64 = 1000
+
+struct PointerRawLog {
+    motions: i64, presses: i64, releases: i64, bad: i64,
+    button_presses: [8]i64, button_releases: [8]i64,
+    dx: [8]f64, dy: [8]f64,
+}
+
+fn pointer_query(d: *void, win: u64, x: *i32, y: *i32) -> bool {
+    var root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    if nested.XQueryPointer(d, win, &root, &child, &rx, &ry, &wx, &wy, &mask) == 0 {
+        return false
+    }
+    x[0] = rx
+    y[0] = ry
+    return true
+}
+
+fn pointer_wait(d: *void, win: u64, x: i32, y: i32) -> bool {
+    let deadline = os_clock_ns() + 2000000000
+    var px: i32
+    var py: i32
+    loop {
+        if pointer_query(d, win, &px, &py) && px == x && py == y { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(2)
+    }
+}
+
+fn pointer_expect(d: *void, win: u64, x: i32, y: i32, label: *const u8) {
+    var px: i32
+    var py: i32
+    let ok = pointer_query(d, win, &px, &py) && px == x && py == y
+    if ok {
+        test_expect(true, label)
+        return
+    }
+    var msg: StrBuf
+    strbuf_init(&msg, 160)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " got=")
+    strbuf_push_i64(&msg, px as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, py as i64)
+    strbuf_push_cstr(&msg, " want=")
+    strbuf_push_i64(&msg, x as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, y as i64)
+    test_expect(false, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+// Count- and time-bounded drain of queued XI2 raw events. A malformed raw
+// valuator mask or missing pointer is rejected before raw coordinates are read.
+fn raw_drain(d: *void, log: *PointerRawLog, deadline: i64) -> bool {
+    var processed: i64
+    while nested.XPending(d) > 0 {
+        if processed >= RAW_DRAIN_EVENTS || os_clock_ns() >= deadline {
+            log.bad += 1
+            return false
+        }
+        var event: [24]u64
+        nested.XNextEvent(d, &event[0])
+        processed += 1
+        let cookie = (&event[0]) as *nested.WheelCookie
+        if cookie.kind != 35 {
+            log.bad += 1
+            continue
+        }
+        if cookie.event != 15 && cookie.event != 16 && cookie.event != 17 {
+            log.bad += 1
+            continue
+        }
+        if nested.XGetEventData(d, cookie as *void) == 0 {
+            log.bad += 1
+            continue
+        }
+        if cookie.data == null {
+            log.bad += 1
+            nested.XFreeEventData(d, cookie as *void)
+            continue
+        }
+        if cookie.event == 17 {
+            let ev = cookie.data as *PointerRawEvent
+            var valid = false
+            if ev.device == 2 && ev.axes.bytes > 0 && ev.axes.bits != null &&
+               ev.axes.values != null && ev.raw != null {
+                let mask = ev.axes.bits[0]
+                if (mask & 3) == 3 { valid = true }
+            }
+            if !valid {
+                log.bad += 1
+            } else if log.motions < RAW_LOG_MOTIONS {
+                log.dx[log.motions] = ev.raw[0]
+                log.dy[log.motions] = ev.raw[1]
+            } else {
+                log.bad += 1
+            }
+            log.motions += 1
+        } else if cookie.event == 15 {
+            let ev = cookie.data as *PointerRawEvent
+            if ev.device != 2 { log.bad += 1 }
+            let detail = ev.detail as i64
+            if detail >= 1 && detail < RAW_LOG_BUTTONS {
+                log.button_presses[detail] += 1
+            } else {
+                log.bad += 1
+            }
+            log.presses += 1
+        } else {
+            let ev = cookie.data as *PointerRawEvent
+            if ev.device != 2 { log.bad += 1 }
+            let detail = ev.detail as i64
+            if detail >= 1 && detail < RAW_LOG_BUTTONS {
+                log.button_releases[detail] += 1
+            } else {
+                log.bad += 1
+            }
+            log.releases += 1
+        }
+        nested.XFreeEventData(d, cookie as *void)
+    }
+    return true
+}
+
+fn raw_drain_now(d: *void, log: *PointerRawLog) {
+    nested.XSync(d, 0)
+    raw_drain(d, log, os_clock_ns() + RAW_DRAIN_NS)
+}
+
+fn raw_settle(d: *void, log: *PointerRawLog) {
+    nested.XSync(d, 0)
+    raw_drain(d, log, os_clock_ns() + RAW_DRAIN_NS)
+}
+
+fn raw_wait_motions(d: *void, log: *PointerRawLog, want: i64) -> bool {
+    let deadline = os_clock_ns() + RAW_WAIT_NS
+    var steps: i64
+    loop {
+        nested.XSync(d, 0)
+        if !raw_drain(d, log, deadline) { return false }
+        if log.motions >= want {
+            nested.XSync(d, 0)
+            raw_drain(d, log, deadline)
+            return true
+        }
+        if log.bad != 0 || os_clock_ns() >= deadline || steps >= RAW_WAIT_STEPS { return false }
+        steps += 1
+        os_sleep_ms(2)
+    }
+}
+
+fn raw_button_pairs_seen(log: *PointerRawLog) -> bool {
+    return log.button_presses[1] >= 1 && log.button_releases[1] >= 1 &&
+        log.button_presses[3] >= 1 && log.button_releases[3] >= 1
+}
+
+fn raw_wait_button_pairs(d: *void, log: *PointerRawLog) -> bool {
+    let deadline = os_clock_ns() + RAW_WAIT_NS
+    var steps: i64
+    loop {
+        nested.XSync(d, 0)
+        if !raw_drain(d, log, deadline) { return false }
+        if raw_button_pairs_seen(log) {
+            nested.XSync(d, 0)
+            raw_drain(d, log, deadline)
+            return raw_button_pairs_seen(log)
+        }
+        if log.bad != 0 || os_clock_ns() >= deadline || steps >= RAW_WAIT_STEPS { return false }
+        steps += 1
+        os_sleep_ms(2)
+    }
+}
+
+fn raw_expect_delta(log: *PointerRawLog, want_dx: f64, want_dy: f64, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 224)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " motions=")
+    strbuf_push_i64(&msg, log.motions)
+    if log.motions > 0 {
+        strbuf_push_cstr(&msg, " raw=")
+        strbuf_push_i64(&msg, log.dx[0] as i64)
+        strbuf_push_byte(&msg, 44)
+        strbuf_push_i64(&msg, log.dy[0] as i64)
+    }
+    strbuf_push_cstr(&msg, " want=")
+    strbuf_push_i64(&msg, want_dx as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, want_dy as i64)
+    strbuf_push_cstr(&msg, " bad=")
+    strbuf_push_i64(&msg, log.bad)
+    let ok = log.motions == 1 && log.bad == 0 &&
+        log.dx[0] == want_dx && log.dy[0] == want_dy
+    test_expect(ok, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+fn raw_expect_no_motion(log: *PointerRawLog, quiet: bool, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 224)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " motions=")
+    strbuf_push_i64(&msg, log.motions)
+    if log.motions > 0 {
+        strbuf_push_cstr(&msg, " raw=")
+        strbuf_push_i64(&msg, log.dx[0] as i64)
+        strbuf_push_byte(&msg, 44)
+        strbuf_push_i64(&msg, log.dy[0] as i64)
+    }
+    strbuf_push_cstr(&msg, " presses=")
+    strbuf_push_i64(&msg, log.presses)
+    strbuf_push_cstr(&msg, " releases=")
+    strbuf_push_i64(&msg, log.releases)
+    strbuf_push_cstr(&msg, " bad=")
+    strbuf_push_i64(&msg, log.bad)
+    var ok = log.motions == 0 && log.bad == 0
+    if quiet { ok = ok && log.presses == 0 && log.releases == 0 }
+    test_expect(ok, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+fn raw_expect_stationary_pairs(log: *PointerRawLog, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 256)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " b1=")
+    strbuf_push_i64(&msg, log.button_presses[1])
+    strbuf_push_byte(&msg, 47)
+    strbuf_push_i64(&msg, log.button_releases[1])
+    strbuf_push_cstr(&msg, " b3=")
+    strbuf_push_i64(&msg, log.button_presses[3])
+    strbuf_push_byte(&msg, 47)
+    strbuf_push_i64(&msg, log.button_releases[3])
+    strbuf_push_cstr(&msg, " presses=")
+    strbuf_push_i64(&msg, log.presses)
+    strbuf_push_cstr(&msg, " releases=")
+    strbuf_push_i64(&msg, log.releases)
+    strbuf_push_cstr(&msg, " bad=")
+    strbuf_push_i64(&msg, log.bad)
+    let ok = log.bad == 0 &&
+        log.button_presses[1] == 1 && log.button_releases[1] == 1 &&
+        log.button_presses[3] == 1 && log.button_releases[3] == 1 &&
+        log.presses == 2 && log.releases == 2
+    test_expect(ok, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+// The nested backend receives absolute host pointer coordinates while the
+// child pointer can be recentered by a client warp. Raw deltas belong to the
+// host motion, not to the child's preceding warp position.
+fn nested_pointer_work(parent: *void, display: *const u8, auth: *const u8) {
+    if !str_equal(nested.XServerVendor(parent), "Lopix") {
+        test_expect(false, "nested warp regression requires a private Lopix host")
+        return
+    }
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + (@syscall(39) + 277) % 10000)
+    let child_display = strbuf_cstr(&name)
+    var path: StrBuf
+    strbuf_init(&path, 128)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, auth)
+    strbuf_push_cstr(&path, ".nested-pointer")
+    let child_auth = strbuf_cstr(&path)
+    let child_env: [2]ProcEnvPair = [
+        ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: auth }
+    ]
+    let args: [10]*const u8 = ["build/lopix-server", child_display, "--nested", "--software",
+        "--width", "320", "--height", "240", "--auth-out", child_auth]
+    let opts = ProcOpts { env_overrides: child_env[..], stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..], &opts)
+    if server == null { test_expect(false, "start nested warp display"); return }
+    var child: *void = null
+    var ready = sparse.nested_sparse_ready(server, 5000) && fs_exists(child_auth)
+    test_expect(ready, "fresh nested display ready for warp input")
+    if ready {
+        env_set("XAUTHORITY", child_auth)
+        child = nested.XOpenDisplay(child_display)
+        env_set("XAUTHORITY", auth)
+        if child != null {
+            nested.XSetIOErrorExitHandler(child, nested.nested_ignore_io_error, null)
+        }
+        let lopix_child = child != null && str_equal(nested.XServerVendor(child), "Lopix")
+        test_expect(lopix_child, "nested warp regression connects to a Lopix inner display")
+        if lopix_child {
+            var major = 2i32
+            var minor = 4i32
+            var selected: bool
+            let inner = nested.XDefaultRootWindow(child)
+            if nested.XIQueryVersion(child, &major, &minor) == 0 && major == 2 && minor == 1 {
+                var bits: [4]u8 = [0, 128, 3, 0]
+                var mask = nested.WheelMask { device: 2, bytes: 4, bits: &bits[0] }
+                selected = nested.XISelectEvents(child, inner, &mask, 1) == 0
+            } else {
+                test_expect(false, "nested warp observer negotiates XI2.1")
+            }
+            test_expect(selected, "nested warp observer selects master raw motion and buttons")
+            if selected {
+                nested.XSync(child, 0)
+                var log = PointerRawLog {}
+                nested.XTestFakeMotionEvent(parent, 0, 400, 300, 0)
+                nested.XSync(parent, 0)
+                nested.XTestFakeMotionEvent(parent, 0, 75, 90, 0)
+                nested.XSync(parent, 0)
+                let entered_pointer = pointer_wait(child, inner, 75, 90)
+                let entered_raw = raw_wait_motions(child, &log, 1)
+                raw_settle(child, &log)
+                log = PointerRawLog {}
+                test_expect(entered_pointer && entered_raw,
+                    "outer move into nested host places pointer at 75,90")
+
+                nested.XTestFakeMotionEvent(parent, 0, 79, 89, 0)
+                nested.XSync(parent, 0)
+                let moved_raw = raw_wait_motions(child, &log, 1)
+                raw_settle(child, &log)
+                let moved = moved_raw && pointer_wait(child, inner, 79, 89)
+                test_expect(moved, "outer motion places inner pointer at 79,89")
+                raw_expect_delta(&log, 4.0, -1.0, "outer entry motion reports raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                nested.XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters pointer to 210,150")
+                raw_drain_now(child, &log)
+                raw_expect_no_motion(&log, true, "inner warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                nested.XTestFakeMotionEvent(parent, 0, 83, 88, 0)
+                nested.XSync(parent, 0)
+                let followed_raw = raw_wait_motions(child, &log, 1)
+                raw_settle(child, &log)
+                let followed = followed_raw && pointer_wait(child, inner, 83, 88)
+                test_expect(followed, "inner pointer follows outer to 83,88 after warp")
+                raw_expect_delta(&log, 4.0, -1.0, "first post-warp motion emits only raw +4,-1")
+
+                log = PointerRawLog {}
+                nested.XTestFakeMotionEvent(parent, 0, 87, 87, 0)
+                nested.XSync(parent, 0)
+                let followed_next_raw = raw_wait_motions(child, &log, 1)
+                raw_settle(child, &log)
+                let followed_next = followed_next_raw && pointer_wait(child, inner, 87, 87)
+                test_expect(followed_next, "inner pointer follows outer to 87,87")
+                raw_expect_delta(&log, 4.0, -1.0, "second post-warp motion emits raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                nested.XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters before stationary button")
+                raw_drain_now(child, &log)
+                raw_expect_no_motion(&log, true, "stationary button warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                nested.XTestFakeButtonEvent(parent, 1, 1, 0)
+                nested.XTestFakeButtonEvent(parent, 1, 0, 0)
+                nested.XTestFakeButtonEvent(parent, 3, 1, 0)
+                nested.XTestFakeButtonEvent(parent, 3, 0, 0)
+                nested.XSync(parent, 0)
+                let button_seen = raw_wait_button_pairs(child, &log)
+                raw_settle(child, &log)
+                test_expect(button_seen, "stationary outer button reaches inner raw observer")
+                raw_expect_no_motion(&log, false, "stationary button after warp emits no raw motion")
+                raw_expect_stationary_pairs(&log,
+                    "stationary button after warp emits one exact press and release pair")
+                pointer_expect(child, inner, 210, 150, "stationary button after warp preserves warped pointer")
+
+                log = PointerRawLog {}
+                nested.XTestFakeMotionEvent(parent, 0, 91, 86, 0)
+                nested.XSync(parent, 0)
+                let after_button_raw = raw_wait_motions(child, &log, 1)
+                raw_settle(child, &log)
+                let after_button = after_button_raw && pointer_wait(child, inner, 91, 86)
+                test_expect(after_button, "inner pointer follows outer to 91,86 after stationary button")
+                raw_expect_delta(&log, 4.0, -1.0, "motion after stationary button emits raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                nested.XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters before leave and reentry")
+                raw_drain_now(child, &log)
+                raw_expect_no_motion(&log, true, "reentry setup warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                nested.XTestFakeMotionEvent(parent, 0, 400, 300, 0)
+                nested.XSync(parent, 0)
+                nested.XTestFakeMotionEvent(parent, 0, 91, 86, 0)
+                nested.XSync(parent, 0)
+                nested.XTestFakeMotionEvent(parent, 0, 95, 85, 0)
+                nested.XSync(parent, 0)
+                let reentry_raw = raw_wait_motions(child, &log, 1)
+                let reentry_pointer = pointer_wait(child, inner, 95, 85)
+                raw_settle(child, &log)
+                let after_reentry = reentry_raw && reentry_pointer
+                test_expect(after_reentry, "inner pointer follows outer to 95,85 after leave and reentry")
+                raw_expect_delta(&log, 4.0, -1.0,
+                    "leave and reentry adds no raw delta before next +4,-1 motion")
+
+                log = PointerRawLog {}
+                let confine = nested.XCreateSimpleWindow(child, inner, 90, 75, 40, 30, 0, 0, 0x336699)
+                if confine != 0 { nested.XMapWindow(child, confine) }
+                nested.XSync(child, 0)
+                test_expect(confine != 0, "create small mapped confinement child on inner display")
+                if confine != 0 {
+                    nested.XTestFakeMotionEvent(parent, 0, 110, 90, 0)
+                    nested.XSync(parent, 0)
+                    let start_raw = raw_wait_motions(child, &log, 1)
+                    raw_settle(child, &log)
+                    let start_ok = start_raw && pointer_wait(child, inner, 110, 90)
+                    test_expect(start_ok, "outer cursor starts comfortably inside the nested host")
+                    log = PointerRawLog {}
+
+                    let grabbed = XGrabPointer(child, inner, 0, 0, 1, 1, confine, 0, 0)
+                    nested.XSync(child, 0)
+                    test_expect(grabbed == 0, "public XGrabPointer confines pointer to the inner child")
+                    if grabbed == 0 {
+                        log = PointerRawLog {}
+                        nested.XTestFakeMotionEvent(parent, 0, 127, 102, 0)
+                        nested.XSync(parent, 0)
+                        let near_raw = raw_wait_motions(child, &log, 1)
+                        raw_settle(child, &log)
+                        test_expect(near_raw && pointer_wait(child, inner, 127, 102),
+                            "confined motion to the near edge places inner pointer at 127,102")
+                        raw_expect_delta(&log, 17.0, 12.0, "near-edge confined motion reports raw +17,+12")
+
+                        log = PointerRawLog {}
+                        nested.XTestFakeMotionEvent(parent, 0, 145, 120, 0)
+                        nested.XSync(parent, 0)
+                        let beyond_raw = raw_wait_motions(child, &log, 1)
+                        raw_settle(child, &log)
+                        test_expect(beyond_raw && pointer_wait(child, inner, 129, 104),
+                            "confined motion beyond the child clamps inner pointer to 129,104")
+                        raw_expect_delta(&log, 18.0, 18.0, "beyond-edge confined motion reports raw +18,+18")
+
+                        log = PointerRawLog {}
+                        nested.XTestFakeMotionEvent(parent, 0, 141, 123, 0)
+                        nested.XSync(parent, 0)
+                        let clamp_a_raw = raw_wait_motions(child, &log, 1)
+                        raw_settle(child, &log)
+                        test_expect(clamp_a_raw,
+                            "first signed clamped motion reaches the raw observer with a fixed inner pointer")
+                        raw_expect_delta(&log, -4.0, 3.0, "clamped negative motion reports signed host delta -4,+3")
+                        pointer_expect(child, inner, 129, 104, "clamped negative motion keeps inner pointer at 129,104")
+
+                        log = PointerRawLog {}
+                        nested.XTestFakeMotionEvent(parent, 0, 147, 118, 0)
+                        nested.XSync(parent, 0)
+                        let clamp_b_raw = raw_wait_motions(child, &log, 1)
+                        raw_settle(child, &log)
+                        test_expect(clamp_b_raw,
+                            "second signed clamped motion reaches the raw observer with a fixed inner pointer")
+                        raw_expect_delta(&log, 6.0, -5.0, "clamped positive motion reports signed host delta +6,-5")
+                        pointer_expect(child, inner, 129, 104, "clamped positive motion keeps inner pointer at 129,104")
+
+                        log = PointerRawLog {}
+                        XUngrabPointer(child, 0)
+                        nested.XSync(child, 0)
+                        raw_drain_now(child, &log)
+                        raw_expect_no_motion(&log, true, "releasing confined grab emits no fake raw input")
+
+                        log = PointerRawLog {}
+                        nested.XTestFakeMotionEvent(parent, 0, 155, 110, 0)
+                        nested.XSync(parent, 0)
+                        let free_raw = raw_wait_motions(child, &log, 1)
+                        raw_settle(child, &log)
+                        let free_pointer = pointer_wait(child, inner, 155, 110)
+                        test_expect(free_raw && free_pointer,
+                            "next ordinary move after grab release reaches 155,110")
+                        raw_expect_delta(&log, 8.0, -8.0,
+                            "next ordinary move after grab release reports host delta +8,-8")
+                    }
+                    nested.XDestroyWindow(child, confine)
+                    nested.XSync(child, 0)
+                }
+            }
+        }
+    }
+    if child != null {
+        sparse.nested_sparse_close(child)
+        child = null
+    }
+    let stopped = sparse.nested_sparse_stop(server)
+    test_expect(stopped && !fs_exists(child_auth), "fresh nested warp display shuts down cleanly")
+}
+
+fn nested_pointer_live(display: *const u8, auth: *const u8) {
+    if !fs_exists(auth) {
+        test_expect(false, "nested pointer probe requires private host authority")
+        return
+    }
+    env_set("XAUTHORITY", auth)
+    let parent = nested.XOpenDisplay(display)
+    if parent == null {
+        test_expect(false, "open parent display for nested pointer probe")
+        return
+    }
+    nested.XSetIOErrorExitHandler(parent, nested.nested_ignore_io_error, null)
+    if !str_equal(nested.XServerVendor(parent), "Lopix") {
+        test_expect(false, "nested warp regression requires a private Lopix host")
+        sparse.nested_sparse_close(parent)
+        return
+    }
+    nested_pointer_work(parent, display, auth)
+    sparse.nested_sparse_close(parent)
+}
