@@ -139,7 +139,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/guest_devices.fsc
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/guest_devices.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
@@ -187,6 +187,8 @@ endif
 	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+	grep -q '^Guest RandR observed disconnect and reconnect' build/vm/console.log
+	grep -q '^Guest RandR tracked unplug while away from VT' build/vm/console.log
 ifeq ($(VKMS_GROUPS),1)
 	grep -q '^Guest layout switching passed' build/vm/console.log
 endif
@@ -213,7 +215,7 @@ ifneq ($(VIRGL_APP_DMA),1)
 $(error VIRGL_APP_DMA must be 0 or 1)
 endif
 ifeq ($(VIRGL_APP),none)
-$(error VIRGL_APP_DMA=1 requires VIRGL_APP=chromium, firefox or code)
+$(error VIRGL_APP_DMA=1 requires VIRGL_APP=chromium, firefox, zen or code)
 endif
 endif
 VIRGL_RAM = 1792M
@@ -246,6 +248,8 @@ ifeq ($(VIRGL_APP),chromium)
 VIRGL_APP_EXTRA = /usr/lib/chromium/chromium /usr/lib/chromium/libEGL.so /usr/lib/chromium/libGLESv2.so
 else ifeq ($(VIRGL_APP),firefox)
 VIRGL_APP_EXTRA = /usr/lib/firefox/firefox /usr/lib/firefox/libxul.so /usr/lib/firefox/libmozgtk.so /usr/lib/firefox/libmozavcodec.so
+else ifeq ($(VIRGL_APP),zen)
+VIRGL_APP_EXTRA = $(addprefix $(ZEN_ROOT)/,zen-bin libxul.so libmozgtk.so libmozavcodec.so)
 else ifeq ($(VIRGL_APP),code)
 VIRGL_RAM = 6144M
 VIRGL_APP_TEST = build/test-electron_live
@@ -253,7 +257,7 @@ VIRGL_APP_TOOLS += /usr/bin/bash /usr/bin/rg /usr/bin/env
 VIRGL_APP_LIBS += /usr/lib/libsecret-1.so.0 /usr/lib/libxkbfile.so.1
 VIRGL_APP_EXTRA = /usr/lib/electron42/electron /usr/lib/electron42/libEGL.so /usr/lib/electron42/libGLESv2.so
 else
-$(error VIRGL_APP must be none, chromium, firefox or code)
+$(error VIRGL_APP must be none, chromium, firefox, zen or code)
 endif
 VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_APP_TEST)
 virgl: $(VIRGL_APP_TEST)
@@ -295,6 +299,11 @@ ifneq ($(VIRGL_APP),none)
 	cp /usr/share/hwdata/pci.ids $(VKMS_ROOT)/usr/share/hwdata/
 	cp -rL /usr/share/X11/xkb /usr/share/X11/locale $(VKMS_ROOT)/usr/share/X11/
 	cp /usr/share/glib-2.0/schemas/gschemas.compiled $(VKMS_ROOT)/usr/share/glib-2.0/schemas/
+ifeq ($(VIRGL_APP),zen)
+	mkdir -p $(VKMS_ROOT)/opt
+	cp -a "$(ZEN_ROOT)/." $(VKMS_ROOT)/opt/zen-browser-bin/
+	ln -s /opt/zen-browser-bin/zen-bin $(VKMS_ROOT)/usr/bin/zen-browser
+else
 	cp -a /usr/lib/$(VIRGL_APP) $(VKMS_ROOT)/usr/lib/
 ifeq ($(VIRGL_APP),code)
 	cp -a /usr/lib/electron42 $(VKMS_ROOT)/usr/lib/
@@ -303,6 +312,7 @@ ifeq ($(VIRGL_APP),code)
 	ln -s bash $(VKMS_ROOT)/bin/sh
 else
 	ln -s ../lib/$(VIRGL_APP)/$(VIRGL_APP) $(VKMS_ROOT)/usr/bin/$(VIRGL_APP)
+endif
 endif
 	cp $(VIRGL_APP_TEST) $(VKMS_ROOT)/bin/test-app
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
@@ -324,6 +334,9 @@ endif
 ifneq ($(VIRGL_APP),none)
 	grep -q '^LOPIX_VIRGL_APP_PASS $(VIRGL_APP)' build/virgl/console.log
 	grep -q '^Guest input via libinput passed' build/virgl/console.log
+ifneq ($(VIRGL_APP),code)
+	grep -q '^Virtual monitor saw navigation, scrolling both ways and keyboard history' build/virgl/console.log
+endif
 endif
 ifeq ($(VIRGL_APP_DMA),1)
 	grep -q '^LOPIX_VIRGL_APP_DMA_PASS' build/virgl/console.log
@@ -342,8 +355,9 @@ qualify-virtual:
 	$(MAKE) virgl VIRGL_GAME=1 VIRGL_VULKAN=1
 
 # Serialize the guests. Each gets its own clean profile, VM and server.
+VIRGL_APPS ?= chromium firefox code $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
 qualify-virtual-apps:
-	@set -e; for app in chromium firefox code; do \
+	@set -e; for app in $(VIRGL_APPS); do \
 	  for dma in 0 1; do \
 	    echo "Testing $$app VIRGL_APP_DMA=$$dma"; \
 	    $(MAKE) virgl VIRGL_APP=$$app VIRGL_APP_DMA=$$dma; \

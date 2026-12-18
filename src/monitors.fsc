@@ -17,6 +17,7 @@ const ROTATION_0: u16 = 1
 const ROTATION_SET: u16 = 1
 const SUBPIXEL_UNKNOWN: u8 = 0
 const CONNECTED: u8 = 0
+const DISCONNECTED: u8 = 1
 const GAMMA_SIZE: i64 = 256
 const MAX_MONITORS: i64 = 8
 const MAX_OUT_PROPS: i64 = 16
@@ -81,8 +82,11 @@ struct MonView {
     mmh: u32,
 }
 
+struct PanelInfo { mmw: u16, mmh: u16, connection: u8, subpixel: u8 }
+
 struct MonState {
     ready: bool,
+    panel: PanelInfo,
     list: DisplayModes,
     timing: [32]u8,
     timestamp: u32,
@@ -112,8 +116,12 @@ fn state_init(s: *Server) -> *MonState {
     mon_state.config_timestamp = t
     mon_state.monitor_timestamp = t
     let root = &s.windows[0]
-    mon_state.list.mmw = mm_of(root.width)
-    mon_state.list.mmh = mm_of(root.height)
+    if mon_state.panel.mmw == 0 {
+        mon_state.panel.mmw = mm_of(root.width)
+        mon_state.panel.mmh = mm_of(root.height)
+    }
+    mon_state.list.mmw = mon_state.panel.mmw
+    mon_state.list.mmh = mon_state.panel.mmh
     modes_init(&mon_state.list, s.virtual_width != 0 && s.native_path == null,
         root.width, root.height, frame_rate(&s.frame_clock))
     fill_mode_info(s, mon_state.timing[..], 0, false)
@@ -258,27 +266,66 @@ fn randr_select_input(s: *Server, c: *Client, q: []const u8) {
     window.randr_masks[c.slot] = enable
 }
 
-fn monitor_timing_changed(s: *Server) {
+fn refresh_timing(s: *Server) -> bool {
     let st = &s.monitor
-    if !st.ready { return }
+    if !st.ready { return false }
     var timing: [32]u8
     fill_mode_info(s, timing[..], 0, false)
-    if mem_cmp_bytes(&timing[0], &st.timing[0], 32) == 0 { return }
+    if mem_cmp_bytes(&timing[0], &st.timing[0], 32) == 0 { return false }
     mem_copy_bytes(&st.timing[0], &timing[0], 32)
     st.list.entries[0].rate = frame_rate(&s.frame_clock)
-    monitor_change(s, st, true, true, true, true)
+    return true
 }
 
-// A larger framebuffer and a smaller output can coexist. Only a change
-// of available resources invalidates an existing configuration token.
+// Connection status and physical panel size are distinct from the logical
+// screen. Preserve the desktop and its last size while the cable is out.
+fn monitor_connector(s: *Server, connected: bool, mmw: u32, mmh: u32, subpixel: u8) {
+    let st = state_init(s)
+    let panel = &st.panel
+    var next = panel[0]
+    if connected {
+        next.connection = CONNECTED
+        next.subpixel = SUBPIXEL_UNKNOWN
+        if subpixel <= 5 { next.subpixel = subpixel }
+        if mmw > 0 && mmh > 0 && mmw <= 65535 && mmh <= 65535 {
+            next.mmw = mmw as u16
+            next.mmh = mmh as u16
+        } else {
+            next.mmw = mm_of(s.windows[0].width)
+            next.mmh = mm_of(s.windows[0].height)
+        }
+    } else {
+        next.connection = DISCONNECTED
+        next.subpixel = SUBPIXEL_UNKNOWN
+    }
+    let changed = next.connection != panel.connection || next.subpixel != panel.subpixel ||
+        next.mmw != panel.mmw || next.mmh != panel.mmh
+    let timing = connected && refresh_timing(s)
+    if !changed && !timing { return }
+    if panel.mmw != next.mmw || panel.mmh != next.mmh {
+        st.list.mmw = next.mmw
+        st.list.mmh = next.mmh
+    }
+    panel[0] = next
+    // A cable transition invalidates configuration tokens without adding
+    // or removing a CRTC, output, or mode from the resource list.
+    if !timing { advance_configuration(st, mon_now()) }
+    monitor_change(s, st, true, timing, true, timing)
+}
+
+fn advance_configuration(st: *MonState, time: u32) {
+    var stamp = time
+    if !time_before(st.config_timestamp, stamp) { stamp = st.config_timestamp + 1 }
+    if stamp == 0 { stamp = 1 }
+    st.config_timestamp = stamp
+}
+
+// Moving the viewport within a framebuffer retains its configuration token.
 fn monitor_change(s: *Server, st: *MonState, screen: bool, crtc: bool, output: bool, resources: bool) {
     var time = mon_now()
     if time_before(time, st.timestamp) { time = st.timestamp }
-    if resources {
-        if !time_before(st.config_timestamp, time) { time = st.config_timestamp + 1 }
-        if time == 0 { time = 1 }
-        st.config_timestamp = time
-    }
+    if resources { advance_configuration(st, time) }
+    if time_before(time, st.config_timestamp) { time = st.config_timestamp }
     st.timestamp = time
     st.monitor_timestamp = time
     if screen { emit_screen_change(s, st, time) }
@@ -340,7 +387,7 @@ fn emit_screen_change(s: *Server, st: *MonState, timestamp: u32) {
             write32(b[..], 12, ROOT, cl.big)
             write32(b[..], 16, window.id, cl.big)
             write16(b[..], 20, sizes.active as u16, cl.big)
-            write16(b[..], 22, SUBPIXEL_UNKNOWN as u16, cl.big)
+            write16(b[..], 22, st.panel.subpixel as u16, cl.big)
             write16(b[..], 24, root.width, cl.big)
             write16(b[..], 26, root.height, cl.big)
             write16(b[..], 28, st.list.mmw, cl.big)
@@ -370,8 +417,8 @@ fn emit_output_change(s: *Server, st: *MonState, timestamp: u32) {
                 write32(b[..], 24, m.id, cl.big)
             }
             write16(b[..], 28, ROTATION_0, cl.big)
-            b[30] = CONNECTED
-            b[31] = SUBPIXEL_UNKNOWN
+            b[30] = st.panel.connection
+            b[31] = st.panel.subpixel
             send_event(cl, b[..])
         }
     }
@@ -508,7 +555,7 @@ fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
     write32(b[..], 8, st.timestamp, c.big)
     write32(b[..], 12, st.config_timestamp, c.big)
     write32(b[..], 16, ROOT, c.big)
-    write16(b[..], 20, SUBPIXEL_UNKNOWN as u16, c.big)
+    write16(b[..], 20, st.panel.subpixel as u16, c.big)
     send_bytes(c, b[..])
 }
 
@@ -620,10 +667,12 @@ fn randr_get_output_info(s: *Server, c: *Client, q: []const u8) {
     reply_header(c, b[..], 0, total - 32)
     write32(b[..], 8, st.timestamp, c.big)
     if st.list.current >= 0 { write32(b[..], 12, CRTC_ID, c.big) }
-    write32(b[..], 16, mm_of(st.list.entries[0].width) as u32, c.big)
-    write32(b[..], 20, mm_of(st.list.entries[0].height) as u32, c.big)
-    b[24] = CONNECTED
-    b[25] = SUBPIXEL_UNKNOWN
+    if st.panel.connection == CONNECTED {
+        write32(b[..], 16, st.panel.mmw as u32, c.big)
+        write32(b[..], 20, st.panel.mmh as u32, c.big)
+    }
+    b[24] = st.panel.connection
+    b[25] = st.panel.subpixel
     write16(b[..], 26, 1, c.big)
     write16(b[..], 28, ((pos-40)/4) as u16, c.big)
     write16(b[..], 30, 1, c.big)
@@ -1279,8 +1328,8 @@ fn fill_output_geometry(st: *MonState, out: *MonView) {
     out.y = st.list.y as i16
     out.width = m.width
     out.height = m.height
-    out.mmw = mm_of(st.list.entries[0].width) as u32
-    out.mmh = mm_of(st.list.entries[0].height) as u32
+    out.mmw = st.panel.mmw as u32
+    out.mmh = st.panel.mmh as u32
 }
 
 fn fill_auto_view(s: *Server, st: *MonState, out: *MonView) {

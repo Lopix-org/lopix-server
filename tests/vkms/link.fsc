@@ -1,0 +1,103 @@
+// One RandR client watches the guest's single VKMS output while the Present
+// client independently checks the display clock, including while unplugged.
+import std.io
+import timing as t
+
+const CONNECTED = 0u16
+const DISCONNECTED = 1u16
+
+// Public libXrandr XRROutputInfo prefix and XRROutputChangeNotifyEvent.
+struct LinkOutput {
+    time: u64, crtc: u64, name: *const u8, length: i32, mm_width: u64, mm_height: u64,
+    connection: u16,
+}
+struct LinkEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, subtype: i32,
+    output: u64, crtc: u64, mode: u64, rotation: u16, connection: u16, subpixel: u16,
+}
+struct LinkState {
+    output: u64, mode: u64, width: u32, height: u32,
+}
+struct LinkObserver {
+    display: *void, root: u64, base: i32, initial: LinkState,
+}
+
+extern "libXrandr.so.2" fn XRRQueryExtension(d: *void, event: *i32, error: *i32) -> i32
+extern "libXrandr.so.2" fn XRRQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
+extern "libXrandr.so.2" fn XRRSelectInput(d: *void, window: u64, mask: i32)
+extern "libXrandr.so.2" fn XRRGetOutputInfo(d: *void, r: *t.RRResources, output: u64) -> *LinkOutput
+extern "libXrandr.so.2" fn XRRFreeOutputInfo(info: *LinkOutput)
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, event: *u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, window: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+
+fn query(o: *LinkObserver, expected: u16, state: *LinkState) -> bool {
+    let d = o.display
+    var root: u64
+    var x: i32
+    var y: i32
+    var border: u32
+    var depth: u32
+    // Read the actual root rather than Xlib's cached screen dimensions.
+    if XGetGeometry(d, o.root, &root, &x, &y, &state.width, &state.height, &border, &depth) == 0 ||
+       root != o.root || state.width == 0 || state.height == 0 { return false }
+    let r = t.XRRGetScreenResourcesCurrent(d, o.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    if r.noutput != 1 || r.outputs == null || r.outputs[0] == 0 { return false }
+    state.output = r.outputs[0]
+    let info = XRRGetOutputInfo(d, r, state.output)
+    if info == null { return false }
+    defer XRRFreeOutputInfo(info)
+    if info.connection != expected { return false }
+    // Losing a physical sink need not disable the logical CRTC.
+    if expected == DISCONNECTED { return true }
+    if info.crtc == 0 { return false }
+    let crtc = t.XRRGetCrtcInfo(d, r, info.crtc)
+    if crtc == null { return false }
+    defer t.XRRFreeCrtcInfo(crtc)
+    state.mode = crtc.mode
+    return state.mode != 0 && crtc.noutput == 1 && crtc.outputs != null && crtc.outputs[0] == state.output
+}
+
+fn arm(o: *LinkObserver, d: *void, root: u64) -> bool {
+    o.display = d
+    o.root = root
+    var error: i32
+    var major: i32
+    var minor: i32
+    if XRRQueryExtension(d, &o.base, &error) == 0 || XRRQueryVersion(d, &major, &minor) == 0 ||
+       major != 1 || minor < 3 || !query(o, CONNECTED, &o.initial) { return false }
+    XRRSelectInput(d, root, 4) // RROutputChangeNotifyMask
+    XSync(d, 1) // Discard any initial notifications before forcing the first transition.
+    return true
+}
+
+fn changed(o: *LinkObserver, expected: u16) -> bool {
+    var current: LinkState
+    let reported = query(o, expected, &current)
+    var raw: [24]u64
+    var notified = false
+    // The queries above round-trip after the existing guest settle interval.
+    // Drain all output notifications so none can satisfy the next transition.
+    while XCheckTypedEvent(o.display, o.base + 1, &raw[0]) != 0 {
+        let e = &raw[0] as *LinkEvent
+        if e.subtype == 1 && e.synthetic == 0 && e.window == o.root &&
+           e.output == o.initial.output && e.connection == expected { notified = true }
+    }
+    if !notified { io_eprintln("Guest RandR output change notification missing") }
+    if !reported || current.output != o.initial.output {
+        io_eprintln("Guest RandR output identity or connection state incorrect")
+        return false
+    }
+    if current.width != o.initial.width || current.height != o.initial.height {
+        io_eprintln("Guest X11 root resized during connector cycle")
+        return false
+    }
+    if expected == CONNECTED && current.mode != o.initial.mode {
+        io_eprintln("Guest RandR mode changed after reconnection")
+        return false
+    }
+    return notified
+}
