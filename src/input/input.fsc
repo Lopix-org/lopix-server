@@ -21,6 +21,7 @@ struct DeviceGrab {
     window: *Window, confine: *Window, cursor: u32, mask: u16,
     owner_events: bool, sync_pointer: bool, sync_keyboard: bool,
     passive: bool, trigger: u8, implicit: bool,
+    thaw_pointer: bool, thaw_keyboard: bool,
 }
 
 struct PassiveGrab {
@@ -53,12 +54,22 @@ struct InputState {
     latched_group: i16, locked_group: u8, group: u8,
     symbols: [256 * INPUT_KEYSYMS]u32, per_code: u8,
     control: KeyboardControl, numerator: u16, denominator: u16, threshold: u16,
+    pointer_step_owner: i64, keyboard_step_owner: i64, step_both: bool,
+    pointer_step_released: bool, keyboard_step_released: bool,
+}
+
+struct StepSnapshot {
+    pointer: bool, keyboard: bool, both: bool,
+    pointer_owner: i64, keyboard_owner: i64,
+    pointer_released: bool, keyboard_released: bool,
 }
 
 fn input_init(s: *Server) -> bool {
     let state = heap_alloc_zeroed(sizeof(InputState)) as *InputState
     if state == null { return false }
     s.input = state as *void
+    state.pointer_step_owner = -1
+    state.keyboard_step_owner = -1
     input_us_layout(state)
     state.numerator = 1
     state.denominator = 1
@@ -93,8 +104,8 @@ fn input_disconnect(s: *Server, slot: i64) {
         if state.passive[i].owner == slot { input_clear_passive(s, &state.passive[i]) }
     }
     state.pending[slot] = DeviceEvent {}
-    if !state.pointer.sync_pointer && !state.keyboard.sync_pointer { state.step_pointer = false }
-    if !state.pointer.sync_keyboard && !state.keyboard.sync_keyboard { state.step_keyboard = false }
+    input_forget_owner_steps(state, slot)
+    input_prune_steps(s, state)
     input_drain(s)
 }
 
@@ -645,8 +656,7 @@ fn input_stop_grab(s: *Server, key: bool) {
         input_cross(s, g.window, pointer_window(s), 2)
     }
     input_clear_grab(s, g)
-    if !state.pointer.sync_pointer && !state.keyboard.sync_pointer { state.step_pointer = false }
-    if !state.pointer.sync_keyboard && !state.keyboard.sync_keyboard { state.step_keyboard = false }
+    input_prune_steps(s, state)
 }
 
 fn input_unmapped(s: *Server, w: *Window) {
@@ -687,6 +697,8 @@ fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32
     let cursor = cursor_assign(s, active.cursor, g.cursor)
     if cursor != active.cursor { s.repaint = true }
     active[0] = g[0]
+    active.thaw_pointer = false
+    active.thaw_keyboard = false
     active.cursor = cursor
     if key {
         var from = s.focus
@@ -700,6 +712,7 @@ fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32
         state.last_pointer = time
         input_cross(s, old, g.window, 1)
     }
+    input_forget_owner_thaw(s, state, owner)
 }
 
 fn input_source(s: *Server, key: bool, p: *Window) -> *Window {
@@ -741,11 +754,11 @@ fn input_event_mask(s: *Server, kind: u8) -> u32 {
     return mask
 }
 
-fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) {
-    input_deliver_event(s, kind, detail, t, null)
+fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) -> u64 {
+    return input_deliver_event(s, kind, detail, t, null)
 }
 
-fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) {
+fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> u64 {
     let key = kind == 2 || kind == 3
     let p = pointer_window(s)
     let src = input_source(s, key, p)
@@ -754,6 +767,7 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
         input_activate_passive(s, src, key, detail, t)
     }
     let xi_sent = xi_deliver(s, src, p, kind, detail, t, event)
+    var sent = xi_sent
     let owner = input_owner(s, key)
     let g = input_grab(state, key)
     var mask = input_event_mask(s, kind)
@@ -773,16 +787,19 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
                 input_start_grab(s, false, i, &implicit, t)
             }
             input_packet(s, &s.clients[i], at, input_child(at, p), kind, detail, 0, t)
+            sent |= 1u64 << i
             matched = true
         }
-        if matched { return }
+        if matched { return sent }
         if key && at.id == s.focus { break }
         mask &= ~(at.do_not_propagate as u32)
         at = at.meta.parent
     }
     if owner >= 0 && !g.xi && (key || (g.mask as u32 & input_event_mask(s, kind)) != 0) {
         input_packet(s, &s.clients[owner], g.window, input_child(g.window, p), kind, detail, 0, t)
+        sent |= 1u64 << owner
     }
+    return sent
 }
 
 fn input_depressed_modifiers(s: *Server) -> u8 {
@@ -852,8 +869,225 @@ fn input_motion(s: *Server, x: i64, y: i64) {
 }
 
 fn input_frozen(state: *InputState, key: bool) -> bool {
-    if key { return !state.step_keyboard && (state.keyboard.sync_keyboard || state.pointer.sync_keyboard) }
-    return !state.step_pointer && (state.pointer.sync_pointer || state.keyboard.sync_pointer)
+    if key {
+        if state.pointer.sync_keyboard && !state.pointer.thaw_keyboard { return true }
+        if state.keyboard.sync_keyboard && !state.keyboard.thaw_keyboard { return true }
+    } else {
+        if state.pointer.sync_pointer && !state.pointer.thaw_pointer { return true }
+        if state.keyboard.sync_pointer && !state.keyboard.thaw_pointer { return true }
+    }
+    return false
+}
+
+fn input_frozen_by_slot(s: *Server, state: *InputState, key: bool, slot: i64) -> bool {
+    if s.pointer_grab == slot {
+        if key && state.pointer.sync_keyboard { return true }
+        if !key && state.pointer.sync_pointer { return true }
+    }
+    if s.keyboard_grab == slot {
+        if key && state.keyboard.sync_keyboard { return true }
+        if !key && state.keyboard.sync_pointer { return true }
+    }
+    return false
+}
+
+fn input_prune_steps(s: *Server, state: *InputState) {
+    if state.pointer_step_owner >= 0 {
+        var keep: bool
+        let owner = state.pointer_step_owner
+        if s.pointer_grab == owner && state.pointer.thaw_pointer { keep = true }
+        if s.keyboard_grab == owner && state.keyboard.thaw_pointer { keep = true }
+        if !keep {
+            state.step_pointer = false
+            state.pointer_step_owner = -1
+            state.pointer_step_released = false
+        }
+    }
+    if state.keyboard_step_owner >= 0 {
+        var keep: bool
+        let owner = state.keyboard_step_owner
+        if s.pointer_grab == owner && state.pointer.thaw_keyboard { keep = true }
+        if s.keyboard_grab == owner && state.keyboard.thaw_keyboard { keep = true }
+        if !keep {
+            state.step_keyboard = false
+            state.keyboard_step_owner = -1
+            state.keyboard_step_released = false
+        }
+    }
+    if !state.step_pointer && !state.step_keyboard {
+        state.step_both = false
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
+    }
+}
+
+fn input_forget_owner_steps(state: *InputState, slot: i64) {
+    if state.pointer_step_owner == slot {
+        state.step_pointer = false
+        state.pointer_step_owner = -1
+        state.pointer_step_released = false
+    }
+    if state.keyboard_step_owner == slot {
+        state.step_keyboard = false
+        state.keyboard_step_owner = -1
+        state.keyboard_step_released = false
+    }
+    if !state.step_pointer && !state.step_keyboard {
+        state.step_both = false
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
+    }
+}
+
+fn input_forget_owner_thaw(s: *Server, state: *InputState, slot: i64) {
+    if s.pointer_grab == slot {
+        state.pointer.thaw_pointer = false
+        state.pointer.thaw_keyboard = false
+    }
+    if s.keyboard_grab == slot {
+        state.keyboard.thaw_pointer = false
+        state.keyboard.thaw_keyboard = false
+    }
+    input_forget_owner_steps(state, slot)
+    input_prune_steps(s, state)
+}
+
+fn input_refreeze_device(s: *Server, state: *InputState, key: bool, owner: i64) {
+    if key {
+        var keep = -1
+        if s.keyboard_grab == owner && state.keyboard.sync_keyboard { keep = 1 }
+        else if s.pointer_grab == owner && state.pointer.sync_keyboard { keep = 0 }
+        if s.pointer_grab == owner {
+            state.pointer.thaw_keyboard = false
+            if keep != 0 { state.pointer.sync_keyboard = false }
+        }
+        if s.keyboard_grab == owner {
+            state.keyboard.thaw_keyboard = false
+            if keep != 1 { state.keyboard.sync_keyboard = false }
+        }
+    } else {
+        var keep = -1
+        if s.pointer_grab == owner && state.pointer.sync_pointer { keep = 0 }
+        else if s.keyboard_grab == owner && state.keyboard.sync_pointer { keep = 1 }
+        if s.pointer_grab == owner {
+            state.pointer.thaw_pointer = false
+            if keep != 0 { state.pointer.sync_pointer = false }
+        }
+        if s.keyboard_grab == owner {
+            state.keyboard.thaw_pointer = false
+            if keep != 1 { state.keyboard.sync_pointer = false }
+        }
+    }
+}
+
+fn input_release_freeze_device(s: *Server, state: *InputState, key: bool, owner: i64) {
+    if key {
+        if s.pointer_grab == owner { state.pointer.sync_keyboard = false; state.pointer.thaw_keyboard = false }
+        if s.keyboard_grab == owner { state.keyboard.sync_keyboard = false; state.keyboard.thaw_keyboard = false }
+    } else {
+        if s.pointer_grab == owner { state.pointer.sync_pointer = false; state.pointer.thaw_pointer = false }
+        if s.keyboard_grab == owner { state.keyboard.sync_pointer = false; state.keyboard.thaw_pointer = false }
+    }
+}
+
+fn input_clear_step_device(state: *InputState, key: bool, owner: i64) {
+    if key {
+        if state.step_keyboard && state.keyboard_step_owner == owner {
+            state.step_keyboard = false
+            state.keyboard_step_owner = -1
+            state.keyboard_step_released = false
+        }
+    } else {
+        if state.step_pointer && state.pointer_step_owner == owner {
+            state.step_pointer = false
+            state.pointer_step_owner = -1
+            state.pointer_step_released = false
+        }
+    }
+    if !state.step_pointer && !state.step_keyboard {
+        state.step_both = false
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
+    }
+}
+
+fn input_step_snapshot(state: *InputState) -> StepSnapshot {
+    return StepSnapshot {
+        pointer: state.step_pointer, keyboard: state.step_keyboard, both: state.step_both,
+        pointer_owner: state.pointer_step_owner, keyboard_owner: state.keyboard_step_owner,
+        pointer_released: state.pointer_step_released, keyboard_released: state.keyboard_step_released,
+    }
+}
+
+fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64,
+                      before_pointer: i64, before_keyboard: i64, snap: StepSnapshot) {
+    var owner: i64 = -1
+    if key {
+        if !snap.keyboard { return }
+        owner = snap.keyboard_owner
+    } else {
+        if !snap.pointer { return }
+        owner = snap.pointer_owner
+    }
+    if owner < 0 || owner >= MAX_CLIENTS { return }
+    if (recipients & (1u64 << owner)) == 0 { return }
+    if snap.both {
+        let released_pointer = before_pointer == owner && s.pointer_grab != owner
+        let released_keyboard = before_keyboard == owner && s.keyboard_grab != owner
+        if released_pointer || released_keyboard {
+            if s.pointer_grab != owner && s.keyboard_grab != owner {
+                input_release_freeze_device(s, state, false, owner)
+                input_release_freeze_device(s, state, true, owner)
+                state.step_pointer = false
+                state.step_keyboard = false
+                state.step_both = false
+                state.pointer_step_owner = -1
+                state.keyboard_step_owner = -1
+                state.pointer_step_released = false
+                state.keyboard_step_released = false
+                return
+            }
+            state.step_pointer = true
+            state.step_keyboard = true
+            state.step_both = true
+            state.pointer_step_owner = owner
+            state.keyboard_step_owner = owner
+            if released_pointer { state.pointer_step_released = true }
+            if released_keyboard { state.keyboard_step_released = true }
+            return
+        }
+        if snap.pointer_released || snap.keyboard_released {
+            if key && s.keyboard_grab != owner { return }
+            if !key && s.pointer_grab != owner { return }
+        }
+        input_refreeze_device(s, state, false, owner)
+        input_refreeze_device(s, state, true, owner)
+        state.step_pointer = false
+        state.step_keyboard = false
+        state.step_both = false
+        state.pointer_step_owner = -1
+        state.keyboard_step_owner = -1
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
+        return
+    }
+    if key {
+        if before_keyboard == owner && s.keyboard_grab != owner {
+            input_release_freeze_device(s, state, true, owner)
+            input_clear_step_device(state, true, owner)
+            return
+        }
+        input_refreeze_device(s, state, true, owner)
+        input_clear_step_device(state, true, owner)
+    } else {
+        if before_pointer == owner && s.pointer_grab != owner {
+            input_release_freeze_device(s, state, false, owner)
+            input_clear_step_device(state, false, owner)
+            return
+        }
+        input_refreeze_device(s, state, false, owner)
+        input_clear_step_device(state, false, owner)
+    }
 }
 
 // Repeats are logical events. They do not release the physical key, toggle
@@ -861,12 +1095,16 @@ fn input_frozen(state: *InputState, key: bool) -> bool {
 fn input_repeat_key(s: *Server, code: u8) {
     let state = s.input as *InputState
     if !input_key_down(s, code) || input_frozen(state, true) { return }
+    let snap = input_step_snapshot(state)
+    let before_pointer = s.pointer_grab
+    let before_keyboard = s.keyboard_grab
     let time = now_ms()
     state.repeating = true
-    input_deliver(s, 3, code, time)
-    input_deliver(s, 2, code, time)
+    let release_sent = input_deliver(s, 3, code, time)
+    let press_sent = input_deliver(s, 2, code, time)
     state.repeating = false
-    state.step_keyboard = false
+    input_step_trigger(s, state, true, release_sent | press_sent,
+        before_pointer, before_keyboard, snap)
 }
 
 fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
@@ -913,6 +1151,9 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         return true
     }
     let time = now_ms()
+    let snap = input_step_snapshot(state)
+    let before_pointer = s.pointer_grab
+    let before_keyboard = s.keyboard_grab
     if key {
         let code = event.detail
         let bit = 1u8 << (code & 7)
@@ -923,11 +1164,11 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             return true
         }
         xi_raw(s, event, 0, 0, time, false)
-        input_deliver(s, kind, code, time)
+        let sent = input_deliver(s, kind, code, time)
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
         xkb_key_transition(s, code, kind)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true) }
-        state.step_keyboard = false
+        input_step_trigger(s, state, true, sent, before_pointer, before_keyboard, snap)
         if state.held_count > 0 { input_drain(s) }
     } else {
         if event.detail < 1 || event.detail > INPUT_BUTTONS as u8 { return false }
@@ -936,7 +1177,8 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         if state.down[i] == (kind == 4) { return true }
         xi_raw(s, event, 0, 0, time, false)
         xi_legacy_scroll(s, event, time, false)
-        if logical != 0 { input_deliver_event(s, kind, logical, time, event) }
+        var sent: u64
+        if logical != 0 { sent = input_deliver_event(s, kind, logical, time, event) }
         state.down[i] = kind == 4
         if logical >= 1 && logical <= 5 {
             let bit = 1u16 << (logical + 7)
@@ -948,7 +1190,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             for j in 0..INPUT_BUTTONS { if state.down[j] { any = true } }
             if !any { input_stop_grab(s, false) }
         }
-        state.step_pointer = false
+        input_step_trigger(s, state, false, sent, before_pointer, before_keyboard, snap)
         if state.held_count > 0 { input_drain(s) }
     }
     return true
@@ -1124,6 +1366,62 @@ fn input_change_grab(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
+fn input_async_device(s: *Server, state: *InputState, key: bool, slot: i64) {
+    if key {
+        if s.pointer_grab == slot {
+            state.pointer.sync_keyboard = false
+            state.pointer.thaw_keyboard = false
+        }
+        if s.keyboard_grab == slot {
+            state.keyboard.sync_keyboard = false
+            state.keyboard.thaw_keyboard = false
+        }
+        if state.step_both && state.keyboard_step_owner == slot { state.step_both = false }
+        if state.keyboard_step_owner == slot {
+            state.step_keyboard = false
+            state.keyboard_step_owner = -1
+            state.keyboard_step_released = false
+        }
+    } else {
+        if s.pointer_grab == slot {
+            state.pointer.sync_pointer = false
+            state.pointer.thaw_pointer = false
+        }
+        if s.keyboard_grab == slot {
+            state.keyboard.sync_pointer = false
+            state.keyboard.thaw_pointer = false
+        }
+        if state.step_both && state.pointer_step_owner == slot { state.step_both = false }
+        if state.pointer_step_owner == slot {
+            state.step_pointer = false
+            state.pointer_step_owner = -1
+            state.pointer_step_released = false
+        }
+    }
+    if !state.step_pointer && !state.step_keyboard {
+        state.step_both = false
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
+    }
+    input_prune_steps(s, state)
+}
+
+fn input_sync_device(s: *Server, state: *InputState, key: bool, slot: i64) {
+    if key {
+        if s.pointer_grab == slot && state.pointer.sync_keyboard { state.pointer.thaw_keyboard = true }
+        if s.keyboard_grab == slot && state.keyboard.sync_keyboard { state.keyboard.thaw_keyboard = true }
+        state.step_keyboard = true
+        state.keyboard_step_owner = slot
+        state.keyboard_step_released = false
+    } else {
+        if s.pointer_grab == slot && state.pointer.sync_pointer { state.pointer.thaw_pointer = true }
+        if s.keyboard_grab == slot && state.keyboard.sync_pointer { state.keyboard.thaw_pointer = true }
+        state.step_pointer = true
+        state.pointer_step_owner = slot
+        state.pointer_step_released = false
+    }
+}
+
 fn input_allow(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { send_error(c, 35, 16, 0); return }
     let mode = q[1]
@@ -1142,21 +1440,33 @@ fn input_allow(s: *Server, c: *Client, q: []const u8) {
         input_stop_grab(s, key)
         if key { input_deliver(s, 2, trigger, now) } else { input_deliver(s, 4, trigger, now) }
         state.replay = null
-    } else {
-        let pointer = mode < 3 || mode >= 6
-        let keyboard = mode >= 3
-        let step = mode == 1 || mode == 4 || mode == 7
-        for i in 0..2 {
-            let key = i != 0
-            if input_owner(s, key) != c.slot { continue }
-            let grab = input_grab(state, key)
-            if pointer && grab.sync_pointer {
-                if step { state.step_pointer = true } else { grab.sync_pointer = false }
-            }
-            if keyboard && grab.sync_keyboard {
-                if step { state.step_keyboard = true } else { grab.sync_keyboard = false }
-            }
+    } else if mode == 0 || mode == 3 || mode == 6 {
+        if mode == 0 {
+            input_async_device(s, state, false, c.slot)
+        } else if mode == 3 {
+            input_async_device(s, state, true, c.slot)
+        } else if input_frozen_by_slot(s, state, false, c.slot) &&
+                  input_frozen_by_slot(s, state, true, c.slot) {
+            input_async_device(s, state, false, c.slot)
+            input_async_device(s, state, true, c.slot)
         }
+    } else if mode == 1 {
+        if s.pointer_grab == c.slot && input_frozen_by_slot(s, state, false, c.slot) {
+            input_sync_device(s, state, false, c.slot)
+        }
+    } else if mode == 4 {
+        if s.keyboard_grab == c.slot && input_frozen_by_slot(s, state, true, c.slot) {
+            input_sync_device(s, state, true, c.slot)
+        }
+    } else if input_frozen_by_slot(s, state, false, c.slot) &&
+              input_frozen_by_slot(s, state, true, c.slot) {
+        input_sync_device(s, state, false, c.slot)
+        input_sync_device(s, state, true, c.slot)
+        state.step_both = true
+        state.pointer_step_owner = c.slot
+        state.keyboard_step_owner = c.slot
+        state.pointer_step_released = false
+        state.keyboard_step_released = false
     }
     input_drain(s)
 }
