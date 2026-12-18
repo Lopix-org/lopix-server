@@ -6,6 +6,7 @@ import std.io
 import core.model
 import display.scanout
 import input.input
+import input.xkb
 import graphics.regions
 import display.modes
 import backends.nested.nested_scroll
@@ -66,6 +67,7 @@ struct HostDisplay {
     cursor: ScanCursor, inside: bool, lopix_host: bool,
     close_atom: u64, protocols: u64, fd: i64, last_frame_us: u64,
     width: u32, height: u32, scroll: HostScroll,
+    detectable: extern fn(*void, i32, *i32) -> i32, keys: [32]u8,
     hints: extern fn(*void, u64, *i32),
     resize: extern fn(*void, u64, u32, u32) -> i32,
     pending: extern fn(*void) -> i32,
@@ -91,6 +93,13 @@ fn host_close(host: *HostDisplay) {
     host_scroll_close(&host.scroll)
     dynlib_close_pinned(host.lib)
     host[0] = HostDisplay {}
+}
+
+fn host_enable_detectable(h: *HostDisplay) -> bool {
+    if h.detectable == null || h.dpy == null { return false }
+    var supported: i32 = 0
+    if h.detectable(h.dpy, 1, &supported) == 0 { return false }
+    return supported != 0
 }
 
 fn host_size(h: *HostDisplay, width: u32, height: u32) {
@@ -129,6 +138,11 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     let d = open(null)
     if d == null { return false }
     h.dpy = d
+    let detectable = dynlib_sym(lib, "XkbSetDetectableAutoRepeat")
+    if detectable != null {
+        h.detectable = detectable as extern fn(*void, i32, *i32) -> i32
+        let _ = host_enable_detectable(h)
+    }
     let server_vendor = dynlib_sym(lib, "XServerVendor") as extern fn(*void) -> *const u8
     h.lopix_host = str_equal(server_vendor(d), "Lopix")
     let default_screen = dynlib_sym(lib, "XDefaultScreen") as extern fn(*void) -> i32
@@ -367,6 +381,24 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
     return true
 }
 
+fn host_key_pressed(h: *HostDisplay, code: u8) -> bool {
+    return (h.keys[code >> 3] & (1u8 << (code & 7))) != 0
+}
+
+fn host_key_mark(h: *HostDisplay, code: u8, down: bool) {
+    let bit = 1u8 << (code & 7)
+    if down { h.keys[code >> 3] |= bit }
+    else { h.keys[code >> 3] &= ~bit }
+}
+
+fn host_key_repeatable(s: *Server, code: u8) -> bool {
+    let state = s.input as *InputState
+    return state.control.auto_repeat != 0 &&
+        (state.control.repeats[code >> 3] & (1u8 << (code & 7))) != 0 &&
+        state.held_mods[code] == 0 &&
+        xkb_action(state, code as i64, state.group) == 0
+}
+
 fn host_events(s: *Server, h: *HostDisplay) -> bool {
     var data: [24]u64
     let key = (&data[0]) as *HostKey
@@ -378,10 +410,13 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
         if kind == 12 { h.valid = false; s.repaint = true }
         if kind == 10 {
             for code in 8..256 {
-                if !input_key_down(s, code as u8) { continue }
-                var up = DeviceEvent { kind: 3, detail: code as u8 }
+                let held = code as u8
+                if !host_key_pressed(h, held) { continue }
+                host_key_mark(h, held, false)
+                var up = DeviceEvent { kind: 3, detail: held }
                 input_inject(s, &up)
             }
+            mem_set_bytes(&h.keys[0], 0, 32)
         }
         if kind == 35 {
             if !host_xi_event(s, h, (&data[0]) as *HostCookie) { return false }
@@ -404,7 +439,23 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
             }
         }
         if kind < 6 {
-            var ev = DeviceEvent { kind: kind as u8, detail: key.detail as u8 }
+            let code = key.detail as u8
+            if kind == 2 || kind == 3 {
+                if code >= 8 {
+                    if kind == 2 {
+                        let repeated = host_key_pressed(h, code)
+                        host_key_mark(h, code, true)
+                        if repeated && (!host_key_repeatable(s, code) ||
+                            !input_key_down(s, code) || input_frozen(s.input as *InputState, true)) {
+                            continue
+                        }
+                    } else {
+                        if !host_key_pressed(h, code) { continue }
+                        host_key_mark(h, code, false)
+                    }
+                }
+            }
+            var ev = DeviceEvent { kind: kind as u8, detail: code }
             input_inject(s, &ev)
         }
     }
