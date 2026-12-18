@@ -79,12 +79,20 @@ zen-software: $(BINARY) build/test-browser_live
 	@$(SOFTWARE_SESSION) timeout 50 build/test-browser_live zen
 
 build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
-.PHONY: nested-scroll
+.PHONY: nested-scroll preview-scroll
 SCROLL_APPS ?= chromium firefox $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
 nested-scroll: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 nested-scroll: $(BINARY) build/test-scroll_live
 	@set -e; for app in $(SCROLL_APPS); do \
 	    echo "Nested browser $$app"; $(SOFTWARE_SESSION) timeout 50 build/test-scroll_live "$$app"; done
+
+JWM_BIN ?= /usr/bin/jwm
+PREVIEW_HZ ?= 60
+preview-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(JWM_BIN))" /fixtures/jwm $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
+preview-scroll: $(BINARY) build/test-scroll_live
+	@test -x "$(JWM_BIN)" || { echo "Set JWM_BIN to the path of a JWM executable"; exit 1; }
+	@set -e; for app in $(SCROLL_APPS); do \
+	    echo "Preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)"; done
 
 .PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
 build/test-raster_live: tests/arc_compare.fsc
