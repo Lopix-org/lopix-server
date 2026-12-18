@@ -1,0 +1,184 @@
+// Diskless VKMS guest only. Use public libdrm, libXrandr and libXpresent
+// interfaces to compare the active scanout and an independent X11 client.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import present_live as p
+
+struct GuestDrmVersion {
+    major: i32, minor: i32, patch: i32, name_len: i32, name: *const u8,
+}
+struct GuestDrmResources {
+    fb_count: i32, fbs: *u32, crtc_count: i32, crtcs: *u32,
+}
+struct GuestMode {
+    khz: u32, width: u16, h_start: u16, h_end: u16, h_total: u16, skew: u16,
+    height: u16, v_start: u16, v_end: u16, v_total: u16, scan: u16,
+    refresh: u32, flags: u32, kind: u32, name: [32]u8,
+}
+struct GuestCrtc {
+    id: u32, fb: u32, x: u32, y: u32, width: u32, height: u32,
+    active: i32, mode: GuestMode, gamma_size: i32,
+}
+struct RRMode {
+    id: u64, width: u32, height: u32, hz: u64, h_start: u32, h_end: u32,
+    h_total: u32, skew: u32, v_start: u32, v_end: u32, v_total: u32,
+    name: *const u8, name_len: u32, flags: u64,
+}
+struct RRResources {
+    time: u64, config_time: u64, ncrtc: i32, crtcs: *u64, noutput: i32, outputs: *u64,
+    nmode: i32, modes: *RRMode,
+}
+struct RRCrtc {
+    time: u64, x: i32, y: i32, width: u32, height: u32, mode: u64,
+    rotation: u16, noutput: i32, outputs: *u64,
+}
+struct GuestTiming {
+    display: *void, root: u64, eid: u64, opcode: i32, serial: u32, mode: GuestMode,
+    msc: u64, ust: u64,
+}
+
+extern "libdrm.so.2" fn drmGetVersion(fd: i32) -> *GuestDrmVersion
+extern "libdrm.so.2" fn drmFreeVersion(version: *GuestDrmVersion)
+extern "libdrm.so.2" fn drmModeGetResources(fd: i32) -> *GuestDrmResources
+extern "libdrm.so.2" fn drmModeFreeResources(resources: *GuestDrmResources)
+extern "libdrm.so.2" fn drmModeGetCrtc(fd: i32, id: u32) -> *GuestCrtc
+extern "libdrm.so.2" fn drmModeFreeCrtc(crtc: *GuestCrtc)
+extern "libXrandr.so.2" fn XRRGetScreenResourcesCurrent(d: *void, root: u64) -> *RRResources
+extern "libXrandr.so.2" fn XRRFreeScreenResources(resources: *RRResources)
+extern "libXrandr.so.2" fn XRRGetCrtcInfo(d: *void, resources: *RRResources, crtc: u64) -> *RRCrtc
+extern "libXrandr.so.2" fn XRRFreeCrtcInfo(crtc: *RRCrtc)
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libXpresent.so.1" fn XPresentQueryExtension(d: *void, opcode: *i32, events: *i32, errors: *i32) -> i32
+
+fn vkms_mode(out: *GuestMode) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    let fd = os_open("/dev/dri/card0", 0xa0000, 0) // O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let version = drmGetVersion(fd as i32)
+    if version == null { return false }
+    defer drmFreeVersion(version)
+    if version.name_len != 4 || version.name == null || mem_cmp_bytes(version.name, "vkms", 4) != 0 {
+        return false
+    }
+    let resources = drmModeGetResources(fd as i32)
+    if resources == null { return false }
+    defer drmModeFreeResources(resources)
+    if resources.crtc_count != 1 || resources.crtcs == null { return false }
+    let crtc = drmModeGetCrtc(fd as i32, resources.crtcs[0])
+    if crtc == null { return false }
+    defer drmModeFreeCrtc(crtc)
+    if crtc.active == 0 || crtc.fb == 0 || crtc.x != 0 || crtc.y != 0 ||
+       crtc.width != 640 || crtc.height != 480 || crtc.mode.width != 640 || crtc.mode.height != 480 ||
+       crtc.mode.h_total < 640 || crtc.mode.v_total < 480 || crtc.mode.khz == 0 || crtc.mode.scan > 1 {
+        return false
+    }
+    out[0] = crtc.mode
+    return true
+}
+
+fn randr_matches(t: *GuestTiming) -> bool {
+    let r = XRRGetScreenResourcesCurrent(t.display, t.root)
+    if r == null { return false }
+    defer XRRFreeScreenResources(r)
+    if r.ncrtc != 1 || r.noutput != 1 || r.nmode < 1 || r.crtcs == null ||
+       r.outputs == null || r.modes == null { return false }
+    let c = XRRGetCrtcInfo(t.display, r, r.crtcs[0])
+    if c == null { return false }
+    defer XRRFreeCrtcInfo(c)
+    let m = &t.mode
+    if c.mode == 0 || c.x != 0 || c.y != 0 || c.width != m.width as u32 || c.height != m.height as u32 ||
+       c.noutput != 1 || c.outputs == null || c.outputs[0] != r.outputs[0] { return false }
+    for i in 0..(r.nmode as i64) {
+        let rr = &r.modes[i]
+        if rr.id != c.mode { continue }
+        return rr.width == c.width && rr.height == c.height && rr.hz == m.khz as u64 * 1000 &&
+            rr.h_start == m.h_start as u32 && rr.h_end == m.h_end as u32 &&
+            rr.h_total == m.h_total as u32 && rr.skew == m.skew as u32 &&
+            rr.v_start == m.v_start as u32 && rr.v_end == m.v_end as u32 &&
+            rr.v_total == m.v_total as u32 && rr.flags == (m.flags & 0x3fff) as u64
+    }
+    return false
+}
+
+fn timing_open(t: *GuestTiming, d: *void, root: u64) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    var events: i32
+    var errors: i32
+    var major: i32
+    var minor: i32
+    if XPresentQueryExtension(d, &t.opcode, &events, &errors) == 0 ||
+       p.XPresentQueryVersion(d, &major, &minor) == 0 || major != 1 { return false }
+    t.display = d
+    t.root = root
+    t.eid = p.XPresentSelectInput(d, root, 2)
+    p.XSync(d, 1)
+    return t.eid != 0
+}
+
+fn timing_close(t: *GuestTiming) {
+    p.XPresentFreeInput(t.display, t.root, t.eid)
+}
+
+// No drawing or round trips while waiting. Present must wake the idle
+// display loop at the requested MSC and preserve the serial and event ID.
+fn notify_msc(t: *GuestTiming, target: u64) -> bool {
+    t.serial += 1
+    let d = t.display
+    let started = os_clock_ns() as u64 / 1000
+    p.XPresentNotifyMSC(d, t.root, t.serial, target, 0, 0)
+    XFlush(d)
+    var raw: [24]u64
+    for i in 0..600 {
+        if p.XPending(d) == 0 { os_sleep_ms(2); continue }
+        p.XNextEvent(d, &raw[0])
+        let cookie = &raw[0] as *p.Cookie
+        if cookie.kind != 35 || cookie.extension != t.opcode ||
+           cookie.event != 1 || p.XGetEventData(d, cookie) == 0 { continue }
+        let notice = cookie.data as *p.Notice
+        if notice == null { p.XFreeEventData(d, cookie); return false }
+        let arrived = os_clock_ns() as u64 / 1000
+        let ok = notice.synthetic == 0 && notice.id == t.eid as u32 && notice.window == t.root &&
+                 notice.source == 1 && notice.serial == t.serial && notice.msc >= target &&
+                 notice.msc >= t.msc && notice.ust >= t.ust && notice.ust > 0 &&
+                 notice.ust <= arrived && notice.ust + 100000 >= started
+        t.ust = notice.ust
+        t.msc = notice.msc
+        p.XFreeEventData(d, cookie)
+        return ok
+    }
+    return false
+}
+
+fn guest_clock(t: *GuestTiming, phase: *const u8, active: bool) -> bool {
+    if active && !vkms_mode(&t.mode) { io_eprintln("Guest active VKMS CRTC missing"); return false }
+    if !randr_matches(t) { io_eprintln("Guest RandR disagrees with the VKMS mode"); return false }
+    if !notify_msc(t, 0) { io_eprintln("Guest MSC or UST regressed"); return false }
+    let initial = t.msc
+    let stamp = t.ust
+    let start = os_clock_ns() as u64 / 1000
+    if !notify_msc(t, initial + 8) { io_eprintln("Guest MSC target failed"); return false }
+    let elapsed = os_clock_ns() as u64 / 1000 - start
+    let frames = t.msc - initial
+    let ticks = t.ust - stamp
+    // The VKMS mode clock is in kHz. A request may begin between two
+    // refreshes and the guest may be descheduled before reading the event.
+    let dot_us = t.mode.h_total as u64 * t.mode.v_total as u64 * 1000
+    let period = dot_us / t.mode.khz as u64
+    let expected = frames * dot_us / t.mode.khz as u64
+    io_print("Guest RandR 640x480 kHz ")
+    io_print_i64(t.mode.khz as i64)
+    io_print(" ")
+    io_print(phase)
+    io_print(" MSC delta ")
+    io_print_i64(frames as i64)
+    io_print(" UST us ")
+    io_print_i64(ticks as i64)
+    io_print(" idle us ")
+    io_print_i64(elapsed as i64)
+    io_println("")
+    return period > 0 && ticks + period * 2 >= expected && ticks <= expected + period * 2 &&
+           elapsed + period * 2 >= expected && elapsed <= expected + 150000
+}

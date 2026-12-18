@@ -29,12 +29,14 @@ build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc t
 build/test-%: tests/%.fsc $(SOURCES) Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
+RENDER_NODE ?=
+RENDER_ARG = $(if $(RENDER_NODE),--render-node "$(RENDER_NODE)")
 .PHONY: test integration
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
 
 integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_live
-	timeout 30 build/test-live
+	timeout 30 build/test-live $(RENDER_ARG)
 	timeout 30 build/test-layout_live
 
 # A private /dev keeps automatic render-node discovery out of software CI.
@@ -56,10 +58,14 @@ applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live bu
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
 	    echo "$$client"; $(SOFTWARE_SESSION) timeout 75 build/test-$$client; done
 
-.PHONY: raster perf editors gtk-editor qt-editor
+.PHONY: raster raster-arcs perf editors gtk-editor qt-editor
+build/test-raster_live: tests/arc_compare.fsc
 build/test-raster_live build/test-gtk_workflow_live build/test-qt_workflow_live: tests/app_display.fsc tests/clipboard_live.fsc
 raster: $(BINARY) build/test-raster_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-raster_live
+
+raster-arcs: $(BINARY) build/test-raster_live
+	$(SOFTWARE_SESSION) timeout 90 build/test-raster_live --arcs
 
 perf: $(BINARY) build/test-perf_live
 	$(SOFTWARE_SESSION) timeout 75 build/test-perf_live
@@ -75,7 +81,7 @@ qt-editor: $(BINARY) build/test-qt_workflow_live
 
 .PHONY: gpu
 gpu: $(BINARY) build/test-live
-	timeout 40 build/test-live --vulkan
+	timeout 40 build/test-live --vulkan $(RENDER_ARG)
 
 # Optional diskless KVM regression. VKMS_TOOLS may point at an extracted
 # directory containing usr/bin, usr/lib and usr/share/qemu.
@@ -89,7 +95,7 @@ VKMS_QEMU = $(VKMS_BIN)/qemu-system-x86_64
 VKMS_FIRMWARE = $(VKMS_TOOLS)/usr/share/qemu
 VKMS_LIBS = /usr/lib/libkmod.so.2 /usr/lib/libinput.so.10 /usr/lib/libudev.so.1 $(VKMS_LIB)/libseat.so.1
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc Makefile | build
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
 	mkdir -p build/vm
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
@@ -143,7 +149,12 @@ proton: $(BINARY) build/test-wine_live
 	timeout 75 build/test-wine_live --proton $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 
 BROGUE_ZIP ?=
-.PHONY: proton-game proton-game-radv
+BLOBBY_ROOT ?=
+.PHONY: native-game proton-game proton-game-radv
+build/test-native_game_live: tests/app_display.fsc tests/clipboard_live.fsc
+native-game: $(BINARY) build/test-native_game_live
+	timeout 45 build/test-native_game_live $(if $(BLOBBY_ROOT),"$(BLOBBY_ROOT)")
+
 build/test-proton_game_live: tests/app_display.fsc tests/clipboard_live.fsc
 proton-game: $(BINARY) build/test-proton_game_live
 	timeout 75 build/test-proton_game_live "$(BROGUE_ZIP)" $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
