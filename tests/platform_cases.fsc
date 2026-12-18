@@ -5,6 +5,9 @@ import paths
 import std.os
 import wire
 import model
+import draw
+import render
+import scanout
 import kms as drm
 import gbm
 import saver
@@ -256,6 +259,416 @@ fn output_limits() {
     test_expect(c.failed && c.out_len == MAX_OUTPUT && c.out_cap == 2048, "output limit checked before growth")
 }
 
+
+const KMS_PAD: u32 = 0xabcdefff
+
+fn kms_test_scene(s: *Server, offset: u32) {
+    let root = &s.windows[0]
+    root.background = 0x123456
+    var d: Surface
+    if draw_surface(s, ROOT, &d) != 0 { return }
+    let pitch = surface_pitch(&d)
+    for y in 0..d.height {
+        for x in 0..d.width {
+            let v = ((x * 37 + y * 59 + offset as i64) & 0xff) as u32
+            d.pixels[y * pitch + x] = 0x102030 + (v << 8) + (v << 16) + v
+        }
+    }
+}
+
+fn kms_test_cursor(s: *Server, id: u32) -> bool {
+    let c = &s.clients[0]
+    c.active = true
+    if !new_item(s, c, id, 93, CURSOR_ARGB) { return false }
+    let cursor = find_item(s, id, 93)
+    if cursor == null { return false }
+    cursor.cursor_width = 3
+    cursor.cursor_height = 2
+    cursor.hotspot_x = 1
+    cursor.hotspot_y = 1
+    cursor.cursor_bits = heap_alloc_zeroed(24)
+    if cursor.cursor_bits == null { return false }
+    let bits = cursor.cursor_bits as *u32
+    bits[0] = 0xffffffff
+    bits[1] = 0x80ff0000
+    bits[2] = 0xff00ff00
+    bits[3] = 0x4022aa44
+    bits[4] = 0x80800000
+    bits[5] = 0xff0000ff
+    s.windows[0].meta.cursor = id
+    return true
+}
+
+fn kms_test_buffers(k: *Kms, s: *Server, m: *Mode, pitch: i64,
+                    store0: *u32, store1: *u32, state: *ScanCursor,
+                    view_x: u16, view_y: u16) {
+    k[0] = Kms { fd: -1 }
+    k.active = true
+    k.previous.id = 12
+    k.cursor = state
+    k.available[0] = Mode { width: s.windows[0].width, height: s.windows[0].height }
+    k.available[1] = m[0]
+    k.mode = m[0]
+    s.monitor.list.x = view_x
+    s.monitor.list.y = view_y
+    let total = pitch * m.height as i64
+    for i in 0..total {
+        store0[i] = KMS_PAD
+        store1[i] = KMS_PAD
+    }
+    k.screens[0] = ScanBuffer { pitch: (pitch * 4) as u32, size: (total as u64) * 4u64, pixels: store0 }
+    k.screens[1] = ScanBuffer { pitch: (pitch * 4) as u32, size: (total as u64) * 4u64, pixels: store1 }
+}
+
+fn kms_test_frame_matches(k: *Kms, s: *Server, slot: i64, x: u16, y: u16,
+                          m: *Mode, pitch: i64) -> bool {
+    var ref: [192]u32
+    for i in 0..192 { ref[i] = KMS_PAD }
+    scanout_render(s, &ref[0], pitch, null, true, x, y, m.width, m.height)
+    let pixels = k.screens[slot].pixels
+    for row in 0..m.height as i64 {
+        for col in 0..m.width as i64 {
+            if pixels[row * pitch + col] != ref[row * pitch + col] { return false }
+        }
+        for col in m.width as i64..pitch {
+            if pixels[row * pitch + col] != KMS_PAD { return false }
+        }
+    }
+    return true
+}
+
+fn kms_test_buffer_same(k: *Kms, slot: i64, copy: *u32, total: i64) -> bool {
+    let pixels = k.screens[slot].pixels
+    for i in 0..total {
+        if pixels[i] != copy[i] { return false }
+    }
+    return true
+}
+
+fn kms_test_flip(k: *Kms, sequence: u32) -> bool {
+    var event: [32]u8
+    write32(event[..], 0, 2, false)
+    write32(event[..], 4, 32, false)
+    write32(event[..], 16, 1, false)
+    write32(event[..], 20, 16000, false)
+    write32(event[..], 24, sequence, false)
+    write32(event[..], 28, 12, false)
+    return kms_events_at(k, event[..], 0)
+}
+
+fn kms_test_present(k: *Kms, s: *Server) -> i64 {
+    let action = kms_prepare_present(k, s)
+    if action > 0 { kms_commit_present(k, s) }
+    return action
+}
+
+fn kms_cursor_alternation() {
+    let s = server_new(12, 8)
+    if s == null { test_expect(false, "cursor incremental test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    kms_test_scene(s, 0)
+    if !kms_test_cursor(s, c.base + 30) {
+        test_expect(false, "cursor incremental cursor fixture")
+        return
+    }
+    var k: Kms
+    var state: ScanCursor
+    var store0: [160]u32
+    var store1: [160]u32
+    var m = Mode { width: 10, height: 7, clock: 25000, h_total: 10, v_total: 7, refresh: 60 }
+    let pitch: i64 = 13
+    let total = pitch * 7
+    kms_test_buffers(&k, s, &m, pitch, &store0[0], &store1[0], &state, 1, 1)
+    s.nested = false
+    s.pointer_x = 4
+    s.pointer_y = 4
+    s.repaint = true
+    scanout_cursor_tick(s, &state, true)
+    test_expect(state.native_dirty && !state.dirty && s.repaint,
+        "native cursor tick marks native dirty separately from repaint")
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && k.pending &&
+                !s.repaint && !state.native_dirty,
+        "initial native present paints full and commits one flip")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "initial full buffer matches full frame and row padding")
+    test_expect(!k.screens[0].valid, "non-cursor repaint invalidates the other buffer")
+    test_expect(kms_test_flip(&k, 1) && !k.pending && k.front == 1,
+        "simulated vblank completes the first flip")
+    test_expect(kms_test_frame_matches(&k, s, k.front, 1, 1, &m, pitch),
+        "displayed buffer matches full frame after first flip")
+    test_expect(kms_prepare_present(&k, s) == KMS_PRESENT_IDLE && !k.pending,
+        "idle native output schedules no flip")
+    s.pointer_x = 6
+    s.pointer_y = 4
+    scanout_cursor_tick(s, &state, true)
+    test_expect(state.native_dirty && !s.repaint, "native motion marks only native dirty")
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL &&
+                k.screens[0].valid && k.screens[1].valid,
+        "cursor catch-up full paint refreshes stale buffer and keeps matching front valid")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "cursor catch-up full paint matches every pixel")
+    test_expect(kms_test_flip(&k, 2) && k.front == 0, "second vblank alternates front buffer")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "catch-up buffer matches full frame after flip")
+    var front_copy: [160]u32
+    s.pointer_x = 8
+    s.pointer_y = 5
+    scanout_cursor_tick(s, &state, true)
+    for i in 0..total { front_copy[i] = k.screens[0].pixels[i] }
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR && k.pending && !state.native_dirty,
+        "valid back buffer takes cursor-only present path")
+    test_expect(kms_test_buffer_same(&k, 0, &front_copy[0], total),
+        "cursor-only present never writes displayed front buffer")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "cursor-only back buffer matches full frame and padding")
+    test_expect(kms_test_flip(&k, 3) && k.front == 1, "cursor-only flip swaps buffers")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "cursor-only result matches full frame on front")
+    s.pointer_x = 2
+    s.pointer_y = 1
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "alternate buffer takes cursor-only present path")
+    test_expect(kms_test_flip(&k, 4) && k.front == 0, "alternate cursor-only vblank")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "alternate cursor-only frame matches full frame")
+    s.pointer_x = 7
+    s.pointer_y = 6
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "second alternate buffer takes cursor-only present path")
+    test_expect(kms_test_flip(&k, 5) && k.front == 1, "second alternate cursor-only vblank")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "second alternate cursor-only frame matches full frame")
+    s.pointer_x = 5
+    s.pointer_y = 5
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR && k.pending,
+        "cursor move submits one pending flip")
+    var pend0: [160]u32
+    var pend1: [160]u32
+    for i in 0..total {
+        pend0[i] = k.screens[0].pixels[i]
+        pend1[i] = k.screens[1].pixels[i]
+    }
+    s.pointer_x = 9
+    s.pointer_y = 2
+    scanout_cursor_tick(s, &state, true)
+    s.pointer_x = 3
+    s.pointer_y = 6
+    scanout_cursor_tick(s, &state, true)
+    test_expect(state.native_dirty && kms_prepare_present(&k, s) == KMS_PRESENT_IDLE && k.pending,
+        "pending flip coalesces cursor motion without another flip")
+    test_expect(state.native_dirty && !s.repaint &&
+                kms_test_buffer_same(&k, 0, &pend0[0], total) &&
+                kms_test_buffer_same(&k, 1, &pend1[0], total),
+        "pending flip leaves displayed and pending buffers untouched")
+    test_expect(kms_test_flip(&k, 6) && !k.pending && k.front == 0,
+        "vblank releases the pending buffer")
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR && !state.native_dirty,
+        "coalesced cursor motion paints latest state once after vblank")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "coalesced cursor-only frame matches full frame")
+    test_expect(kms_test_flip(&k, 7) && k.front == 1, "coalesced flip swaps once")
+    s.pointer_x = 20
+    s.pointer_y = 4
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR && !s.repaint,
+        "cursor leaving viewport uses cursor-only erasure")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "hidden cursor footprint restores scene pixels")
+    test_expect(kms_test_flip(&k, 8) && k.front == 0, "hide flip swaps")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "hidden cursor frame matches full frame")
+    s.pointer_x = 5
+    s.pointer_y = 4
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR && !s.repaint,
+        "cursor re-entry uses cursor-only drawing")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "shown cursor footprint matches full frame")
+    test_expect(kms_test_flip(&k, 9) && k.front == 1, "show flip swaps")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "shown cursor frame matches full frame after flip")
+    kms_test_scene(s, 40)
+    s.repaint = true
+    s.pointer_x = 6
+    s.pointer_y = 3
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && !k.screens[k.front].valid,
+        "scene repaint is full and invalidates the other buffer")
+    test_expect(kms_test_frame_matches(&k, s, 1 - k.front, 1, 1, &m, pitch),
+        "scene repaint buffer matches new full frame")
+    test_expect(kms_test_flip(&k, 10) && k.front == 0, "scene repaint flip swaps")
+    test_expect(kms_test_frame_matches(&k, s, 0, 1, 1, &m, pitch),
+        "front shows new scene after flip")
+    s.pointer_x = 8
+    s.pointer_y = 6
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL &&
+                k.screens[1].valid && k.screens[0].valid,
+        "scene change forces full refresh instead of reusing stale content")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "refreshed buffer has no stale scene pixels")
+    test_expect(kms_test_flip(&k, 11) && k.front == 1, "refresh flip swaps")
+    test_expect(kms_test_frame_matches(&k, s, 1, 1, 1, &m, pitch),
+        "refresh front matches new scene")
+    s.pointer_x = 4
+    s.pointer_y = 2
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "cursor-only resumes after both buffers hold new scene")
+    test_expect(kms_test_flip(&k, 12) && k.front == 0, "resume cursor-only flip")
+    s.monitor.list.x = 2
+    s.monitor.list.y = 0
+    s.repaint = true
+    let moved = kms_test_present(&k, s)
+    test_expect(moved == KMS_PRESENT_FULL && !k.screens[0].valid,
+        "viewport change repaints full and invalidates other buffer")
+    test_expect(kms_test_frame_matches(&k, s, 1, 2, 0, &m, pitch),
+        "viewport repaint matches full shifted frame")
+    test_expect(kms_test_flip(&k, 13) && k.front == 1, "viewport flip swaps")
+    test_expect(kms_test_frame_matches(&k, s, 1, 2, 0, &m, pitch),
+        "viewport front matches shifted full frame")
+    s.pointer_x = 7
+    s.pointer_y = 3
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL,
+        "cursor after viewport repaint refreshes stale buffer")
+    test_expect(kms_test_flip(&k, 14), "viewport catch-up flip")
+    test_expect(kms_test_frame_matches(&k, s, 0, 2, 0, &m, pitch),
+        "viewport catch-up matches shifted full frame")
+    s.pointer_x = 6
+    s.pointer_y = 5
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "viewport cursor-only path matches scene identity")
+    test_expect(kms_test_frame_matches(&k, s, 1, 2, 0, &m, pitch),
+        "viewport cursor-only matches shifted full frame")
+    test_expect(kms_test_flip(&k, 15), "viewport cursor-only flip")
+    // Simulate reconnect/new buffers: both contents and metadata are new.
+    for i in 0..total {
+        k.screens[0].pixels[i] = KMS_PAD
+        k.screens[1].pixels[i] = KMS_PAD
+    }
+    kms_buffer_invalidate(&k.screens[0])
+    kms_buffer_invalidate(&k.screens[1])
+    s.pointer_x = 5
+    s.pointer_y = 6
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && k.screens[0].valid && !k.screens[1].valid,
+        "new buffers reject cursor-only reuse after reconnect")
+    test_expect(kms_test_frame_matches(&k, s, 0, 2, 0, &m, pitch),
+        "fresh buffer matches full frame without stale pixels")
+    test_expect(kms_test_flip(&k, 16), "new buffer flip")
+}
+
+fn kms_cursor_gamma_saver() {
+    let s = server_new(10, 7)
+    if s == null { test_expect(false, "cursor gamma test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    kms_test_scene(s, 0)
+    if !kms_test_cursor(s, c.base + 31) {
+        test_expect(false, "cursor gamma fixture")
+        return
+    }
+    var k: Kms
+    var state: ScanCursor
+    var store0: [160]u32
+    var store1: [160]u32
+    var m = Mode { width: 10, height: 7, clock: 25000, h_total: 10, v_total: 7, refresh: 60 }
+    let pitch: i64 = 13
+    kms_test_buffers(&k, s, &m, pitch, &store0[0], &store1[0], &state, 0, 0)
+    defer {
+        if k.staging != null { heap_free(k.staging as *u8) }
+    }
+    s.nested = false
+    s.pointer_x = 4
+    s.pointer_y = 4
+    let st = rr.state_init(s)
+    for i in 0..256 {
+        st.gamma_red[i] = ((255 - i) * 257) as u16
+        st.gamma_green[i] = ((255 - i) * 257) as u16
+        st.gamma_blue[i] = ((255 - i) * 257) as u16
+    }
+    rr.monitor_gamma_changed(s)
+    test_expect(s.monitor.correction.active && s.repaint,
+        "gamma change requests a non-cursor repaint")
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && !k.screens[0].valid,
+        "gamma full present invalidates other buffer")
+    test_expect(kms_test_frame_matches(&k, s, 1, 0, 0, &m, pitch),
+        "gamma full paint matches corrected reference with padding")
+    test_expect(kms_test_flip(&k, 1) && k.front == 1, "gamma initial flip")
+    s.pointer_x = 6
+    s.pointer_y = 5
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && k.screens[1].valid,
+        "gamma cursor catch-up keeps matching front valid")
+    test_expect(kms_test_frame_matches(&k, s, 0, 0, 0, &m, pitch),
+        "gamma catch-up matches corrected reference")
+    test_expect(kms_test_flip(&k, 2) && k.front == 0, "gamma catch-up flip")
+    s.pointer_x = 7
+    s.pointer_y = 2
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "gamma cursor-only present uses corrected partial redraw")
+    test_expect(kms_test_frame_matches(&k, s, 1, 0, 0, &m, pitch),
+        "gamma cursor-only frame matches corrected reference")
+    test_expect(kms_test_flip(&k, 3) && k.front == 1, "gamma cursor-only flip")
+    // Saver change without repaint must force a full fallback, not reuse content.
+    s.saver.active = true
+    s.pointer_x = 3
+    s.pointer_y = 3
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && !k.screens[1].valid,
+        "uncertain saver change falls back to full and invalidates other buffer")
+    test_expect(kms_test_frame_matches(&k, s, 0, 0, 0, &m, pitch),
+        "saver fallback paints blank corrected frame")
+    test_expect(kms_test_flip(&k, 4) && k.front == 0, "saver fallback flip")
+    s.saver.active = false
+    s.pointer_x = 5
+    s.pointer_y = 2
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && !k.screens[0].valid,
+        "saver restore falls back to full paint")
+    test_expect(kms_test_frame_matches(&k, s, 1, 0, 0, &m, pitch),
+        "saver restore matches full scene")
+    test_expect(kms_test_flip(&k, 5) && k.front == 1, "saver restore flip")
+    s.pointer_x = 6
+    s.pointer_y = 4
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL, "post-saver catch-up full paint")
+    test_expect(kms_test_flip(&k, 6), "post-saver catch-up flip")
+    s.pointer_x = 4
+    s.pointer_y = 5
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_CURSOR,
+        "cursor-only resumes after saver restore")
+    test_expect(kms_test_frame_matches(&k, s, 1, 0, 0, &m, pitch),
+        "post-saver cursor-only matches full frame")
+    test_expect(kms_test_flip(&k, 7), "post-saver cursor-only flip")
+    // Change gamma again while active.
+    for i in 0..256 {
+        st.gamma_red[i] = (i * 257) as u16
+        st.gamma_green[i] = (i * 257) as u16
+        st.gamma_blue[i] = (i * 257) as u16
+    }
+    rr.monitor_gamma_changed(s)
+    test_expect(s.repaint && !s.monitor.correction.active,
+        "gamma restore requests non-cursor repaint")
+    scanout_cursor_tick(s, &state, true)
+    test_expect(kms_test_present(&k, s) == KMS_PRESENT_FULL && !k.screens[1].valid,
+        "gamma restore paints full and invalidates other buffer")
+    test_expect(kms_test_frame_matches(&k, s, 0, 0, 0, &m, pitch),
+        "gamma restore matches uncorrected full frame")
+    test_expect(kms_test_flip(&k, 8), "gamma restore flip")
+}
+
 fn main() -> i64 {
     local_paths()
     output_limits()
@@ -266,5 +679,7 @@ fn main() -> i64 {
     synthetic_flips()
     saver_case(false)
     saver_case(true)
+    kms_cursor_alternation()
+    kms_cursor_gamma_saver()
     return test_finish()
 }

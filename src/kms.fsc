@@ -4,6 +4,7 @@
 import std.mem
 import std.os
 import std.io
+import std.math
 import wire
 import seat
 import model
@@ -54,15 +55,25 @@ extern "libdrm.so.2" fn drmModeAddFB(fd: i32, width: u32, height: u32,
 extern "libdrm.so.2" fn drmModeRmFB(fd: i32, id: u32) -> i32
 extern "libdrm.so.2" fn drmModePageFlip(fd: i32, crtc: u32, fb: u32, flags: u32, tag: *void) -> i32
 
-struct ScanBuffer { handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32 }
+struct ScanBuffer {
+    handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32,
+    valid: bool, stride: u32, view_x: u16, view_y: u16, view_width: u16, view_height: u16,
+    frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
+    painted: ScanRect,
+}
 struct Kms {
     fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
     available: [rr.MAX_MODES]Mode, options: rr.DisplayModes, count: i64, disabled: bool,
     mm_w: u32, mm_h: u32, subpixel: u8, unplugged: bool,
     screens: [2]ScanBuffer, front: i64, active: bool, pending: bool, sent_ns: i64,
     staging: *u32, capacity: i64,
-    poll_ns: i64, flips: i64, clock: *FrameClock,
+    poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor,
 }
+
+const KMS_PRESENT_ERROR: i64 = -1
+const KMS_PRESENT_IDLE: i64 = 0
+const KMS_PRESENT_FULL: i64 = 1
+const KMS_PRESENT_CURSOR: i64 = 2
 
 // libdrm numbers Unknown through None from 1 to 6. RENDER and RandR
 // use the same ordering from 0 to 5. Never retain a pointer into libdrm.
@@ -294,6 +305,7 @@ fn kms_buffer(k: *Kms, buf: *ScanBuffer, mode: *Mode) -> bool {
     let fd = k.fd as i32
     let w = mode.width as u32
     let h = mode.height as u32
+    buf[0] = ScanBuffer {}
     if drmModeCreateDumbBuffer(fd, w, h, 32, 0, &buf.handle, &buf.pitch, &buf.size) != 0 ||
         !kms_buffer_valid(buf, w, h) { return false }
     var offset: u64
@@ -445,6 +457,41 @@ fn kms_finish_flip(k: *Kms) -> bool {
     return true
 }
 
+fn kms_buffer_invalidate(buf: *ScanBuffer) {
+    buf.valid = false
+    buf.painted = ScanRect {}
+}
+
+// A partial cursor repaint is only safe when this exact buffer already holds
+// the current scene for the same viewport, gamma, saver and stride.
+fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16) -> bool {
+    if !buf.valid || buf.pixels == null { return false }
+    let root = &s.windows[0]
+    if buf.view_x != x || buf.view_y != y || buf.view_width != w || buf.view_height != h { return false }
+    if buf.frame_width != root.width || buf.frame_height != root.height { return false }
+    if buf.gamma != s.monitor.correction.active { return false }
+    if buf.saver != s.saver.active || buf.saver_window != (root.meta.saver != null) { return false }
+    if buf.stride != buf.pitch || (buf.pitch & 3) != 0 { return false }
+    if buf.pitch < (w as u32) * 4 { return false }
+    if buf.size < (buf.pitch as u64) * (h as u64) { return false }
+    return true
+}
+
+fn kms_record_scene(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, time_ms: u32) {
+    buf.valid = true
+    buf.stride = buf.pitch
+    buf.view_x = x
+    buf.view_y = y
+    buf.view_width = w
+    buf.view_height = h
+    buf.frame_width = s.windows[0].width
+    buf.frame_height = s.windows[0].height
+    buf.gamma = s.monitor.correction.active
+    buf.saver = s.saver.active
+    buf.saver_window = s.windows[0].meta.saver != null
+    buf.painted = scanout_cursor_rect(s, time_ms, x as i64, y as i64, w as i64, h as i64)
+}
+
 fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     let stride = buf.pitch as i64 / 4
     let count = m.width as i64 * m.height as i64
@@ -460,7 +507,73 @@ fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
         k.staging = heap_alloc_zeroed(count * 4) as *u32
         if k.staging != null { k.capacity = count }
     }
-    scanout_render(s, buf.pixels, stride, k.staging, true, x, y, m.width, m.height)
+    let time = now_ms()
+    scanout_render_at(s, buf.pixels, stride, k.staging, true, x, y, m.width, m.height, time)
+    kms_record_scene(s, buf, x, y, m.width, m.height, time)
+}
+
+fn kms_paint_cursor_rect(s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode,
+                         rect: ScanRect, time_ms: u32) {
+    let left = max_i64(rect.x, x as i64)
+    let top = max_i64(rect.y, y as i64)
+    let right = min_i64(rect.x + rect.width, x as i64 + m.width as i64)
+    let bottom = min_i64(rect.y + rect.height, y as i64 + m.height as i64)
+    if right <= left || bottom <= top { return }
+    let stride = buf.pitch as i64 / 4
+    let dst = buf.pixels + (top - y as i64) * stride + (left - x as i64)
+    scanout_view_at(s, dst, stride, true, left as u16, top as u16,
+        (right - left) as u16, (bottom - top) as u16, time_ms)
+}
+
+fn kms_paint_cursor(s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
+    let time = now_ms()
+    let old = buf.painted
+    let next = scanout_cursor_rect(s, time, x as i64, y as i64, m.width as i64, m.height as i64)
+    let old_empty = old.width <= 0 || old.height <= 0
+    let next_empty = next.width <= 0 || next.height <= 0
+    let same = old.x == next.x && old.y == next.y && old.width == next.width && old.height == next.height
+    if !old_empty { kms_paint_cursor_rect(s, buf, x, y, m, old, time) }
+    if !same && !next_empty { kms_paint_cursor_rect(s, buf, x, y, m, next, time) }
+    buf.painted = next
+}
+
+// Paint the next buffer with either the clipped cursor footprints or a full
+// frame. A non-cursor scene repaint invalidates the other buffer; a cursor
+// catch-up full paint keeps it only if that buffer already matches the scene.
+fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
+                    m: *Mode, scene_change: bool) -> bool {
+    if !scene_change && kms_scene_same(s, buf, x, y, m.width, m.height) {
+        kms_paint_cursor(s, buf, x, y, m)
+        return true
+    }
+    kms_paint(k, s, buf, x, y, m)
+    let other = &k.screens[k.front]
+    if scene_change || !kms_scene_same(s, other, x, y, m.width, m.height) {
+        kms_buffer_invalidate(other)
+    }
+    return false
+}
+
+fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
+    if k.pending || !k.active || k.disabled { return KMS_PRESENT_IDLE }
+    let dirty = k.cursor != null && k.cursor.native_dirty
+    if !s.repaint && !dirty { return KMS_PRESENT_IDLE }
+    if s.windows[0].width > k.available[0].width || s.windows[0].height > k.available[0].height {
+        return KMS_PRESENT_ERROR
+    }
+    let x = s.monitor.list.x
+    let y = s.monitor.list.y
+    let buf = &k.screens[1 - k.front]
+    let cursor_only = kms_paint_target(k, s, buf, x, y, &k.mode, s.repaint)
+    if cursor_only { return KMS_PRESENT_CURSOR }
+    return KMS_PRESENT_FULL
+}
+
+fn kms_commit_present(k: *Kms, s: *Server) {
+    k.pending = true
+    k.sent_ns = os_clock_ns()
+    s.repaint = false
+    if k.cursor != null { k.cursor.native_dirty = false }
 }
 
 fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
@@ -470,6 +583,9 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
     if slot < 0 {
         if drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) != 0 { return false }
         k.disabled = true
+        kms_buffer_invalidate(&k.screens[0])
+        kms_buffer_invalidate(&k.screens[1])
+        if k.cursor != null { k.cursor.native_dirty = false }
         frame_detach(&s.frame_clock)
         return true
     }
@@ -493,6 +609,7 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
     kms_paint(k, s, back, x, y, m)
     if drmModeSetCrtc(k.fd as i32, k.previous.id, back.id, 0, 0, &k.connector, 1, m) != 0 {
         if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }
+        else { kms_buffer_invalidate(back) }
         return false
     }
     if resize {
@@ -501,7 +618,12 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
             k.screens[i] = pair[i]
         }
         k.front = 0
-    } else { k.front = 1 - k.front }
+        kms_buffer_invalidate(&k.screens[1])
+    } else {
+        kms_buffer_invalidate(&k.screens[k.front])
+        k.front = 1 - k.front
+    }
+    if k.cursor != null { k.cursor.native_dirty = false }
     k.disabled = false
     k.mode = m[0]
     var timing = kms_timing(m)
@@ -510,13 +632,11 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
 }
 
 fn kms_present(k: *Kms, s: *Server) -> bool {
-    if !s.repaint || k.pending || !k.active || k.disabled { return true }
-    if s.windows[0].width > k.available[0].width || s.windows[0].height > k.available[0].height { return false }
+    let action = kms_prepare_present(k, s)
+    if action == KMS_PRESENT_ERROR { return false }
+    if action == KMS_PRESENT_IDLE { return true }
     let next = &k.screens[1 - k.front]
-    kms_paint(k, s, next, s.monitor.list.x, s.monitor.list.y, &k.mode)
     if drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, null) != 0 { return false }
-    k.pending = true
-    k.sent_ns = os_clock_ns()
-    s.repaint = false
+    kms_commit_present(k, s)
     return true
 }
