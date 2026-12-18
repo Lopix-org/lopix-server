@@ -5,6 +5,8 @@ import std.io
 import std.mem
 import std.os
 import std.process
+import crc
+import process_stats
 import timing as t
 import link as rr
 
@@ -21,6 +23,10 @@ struct CrtcEvent {
 struct Probe { d: *void, root: u64, fd: i32, pipe: u32, output: u64, crtc: u64, base: i32 }
 
 extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, width: u32, height: u32, border: u32, frame: u64, color: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XMoveWindow(d: *void, w: u64, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
 extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dst: u64, x: i32, y: i32,
     width: u32, height: u32, dest_x: i32, dest_y: i32) -> i32
 extern "libX11.so.6" fn XQueryPointer(d: *void, w: u64, root: *u64, child: *u64,
@@ -171,7 +177,7 @@ fn scanout(p: *Probe, mode: u64, x: i32, y: i32) -> bool {
     if mode == 0 { return c.noutput == 0 && o.crtc == 0 && k.active == 0 && k.fb == 0 }
     if c.noutput != 1 || c.outputs == null || c.outputs[0] != p.output || o.crtc != p.crtc ||
        c.x != x || c.y != y || c.rotation != 1 || k.active == 0 || k.fb == 0 ||
-       k.x != x as u32 || k.y != y as u32 || k.width != c.width || k.height != c.height ||
+       k.x != 0 || k.y != 0 || k.width != c.width || k.height != c.height ||
        k.mode.width as u32 != c.width || k.mode.height as u32 != c.height ||
        k.mode.khz == 0 || k.mode.scan > 1 || r.modes == null { return false }
     for i in 0..(r.nmode as i64) {
@@ -232,6 +238,40 @@ fn cursor_at(p: *Probe, x: i32, y: i32) -> bool {
         root == p.root && rx == x && ry == y
 }
 
+fn settled_crc(p: *Probe, fd: i64) -> u64 {
+    rr.XSync(p.d, 0)
+    os_sleep_ms(75)
+    var last = crc_sample(fd)
+    for i in 0..8 {
+        os_sleep_ms(35)
+        let next = crc_sample(fd)
+        if last != 0 && last == next { return last }
+        last = next
+    }
+    return 0
+}
+
+// Moving the viewport changes scanout. Moving the window and cursor by
+// exactly the same offset must reproduce the original kernel checksum.
+fn shifted_view(p: *Probe, mode: u64) -> bool {
+    let fd = crc_open()
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let w = XCreateSimpleWindow(p.d, p.root, 40, 70, 50, 20, 0, 0, 0x4aba75)
+    defer XDestroyWindow(p.d, w)
+    XMapWindow(p.d, w)
+    XWarpPointer(p.d, 0, p.root, 0, 0, 0, 0, 340, 300)
+    let initial = settled_crc(p, fd)
+    if initial == 0 || !configure(p, mode, 80, 32) { return false }
+    let shifted = settled_crc(p, fd)
+    if shifted == 0 || shifted == initial { return false }
+    XMoveWindow(p.d, w, 120, 102)
+    XWarpPointer(p.d, 0, p.root, 0, 0, 0, 0, 420, 332)
+    if settled_crc(p, fd) != initial { return false }
+    io_println("Guest VKMS offset window and pointer reproduced the original checksum")
+    return true
+}
+
 fn paused(d: *void, root: u64) -> bool {
     let r = t.XRRGetScreenResourcesCurrent(d, root)
     if r == null { return false }
@@ -239,6 +279,39 @@ fn paused(d: *void, root: u64) -> bool {
     if r.ncrtc != 1 || r.crtcs == null { return false }
     // A client can still connect while another session owns the seat.
     return XRRSetCrtcConfig(d, r, r.crtcs[0], 0, 0, 0, 0, 1, null, 0) == 3
+}
+
+// Exercise the allocation and page flip handoff repeatedly. Keep the
+// client and root alive, and compare process counters at the same mode.
+fn repeat_modes(d: *void, root: u64, pid: i64) -> bool {
+    var p = Probe { d: d, root: root, fd: -1 }
+    defer close_card(&p)
+    if !open_card(&p) { return false }
+    let a = offered(&p, 640, 480)
+    let b = offered(&p, 800, 600)
+    let initial = offered(&p, 1024, 768)
+    if a == 0 || b == 0 || initial == 0 { return false }
+    rr.XRRSelectInput(d, root, 2)
+    defer rr.XRRSelectInput(d, root, 0)
+    rr.XSync(d, 1)
+    var first_rss: i64
+    var first_fds: i64
+    var rss: i64
+    var fds: i64
+    let start = os_clock_ns()
+    for i in 0..33 {
+        if !configure(&p, a, 0, 0) || !configure(&p, b, 80, 32) || !configure(&p, initial, 0, 0) ||
+           !root_size(&p, 1024, 768) || !read_process_rss_kb(pid, &rss) || !count_process_fds(pid, &fds) {
+            io_eprintln("Guest repeated VKMS transitions failed")
+            return false
+        }
+        if i == 0 { first_rss = rss; first_fds = fds }
+    }
+    io_print("Guest VKMS 99 switches ms "); io_print_i64((os_clock_ns() - start) / 1000000)
+    io_print(" RSS_KiB first/last "); io_print_i64(first_rss); io_print(" "); io_print_i64(rss)
+    io_print(" FDs first/last "); io_print_i64(first_fds); io_print(" "); io_print_i64(fds)
+    io_println("")
+    return first_fds == fds
 }
 
 fn reset_test(d: *void, root: u64, stage: i64) -> bool {
@@ -285,7 +358,7 @@ fn start_modes(d: *void, root: u64) -> bool {
         return false
     }
     XRRSetScreenSize(d, root, 1024, 768, 271, 203)
-    if !root_size(&p, 1024, 768) || !configure(&p, medium, 80, 32) {
+    if !root_size(&p, 1024, 768) || !shifted_view(&p, medium) {
         io_eprintln("Guest VKMS missed 800x600+80+32 in expanded root")
         return false
     }

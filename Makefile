@@ -149,7 +149,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
@@ -209,6 +209,8 @@ endif
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
 	grep -q '^Guest RandR native modes 1024x768 -> 800x600 -> 640x480' build/vm/console.log
 	grep -q '^Guest RandR legacy restore 1024x768' build/vm/console.log
+	grep -q '^Guest VKMS offset window and pointer reproduced the original checksum' build/vm/console.log
+	grep -q '^Guest VKMS 99 switches' build/vm/console.log
 ifeq ($(VKMS_SDL),1)
 	grep -q '^Guest xrandr changed and restored VKMS' build/vm/console.log
 	grep -q '^Guest SDL3 exclusive' build/vm/console.log
@@ -261,8 +263,8 @@ VIRGL_LIBS += $(VENUS_LIBS) /usr/bin/vkcube /usr/bin/timeout
 endif
 ifeq ($(VIRGL_GAME),1)
 VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 $(SDL_X11_LIBS) $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
-VIRGL_LIBS += $(VIRGL_GAME_LIBS) build/test-native_game_live
-virgl: build/test-native_game_live
+VIRGL_LIBS += $(VIRGL_GAME_LIBS) build/test-native_game_live build/test-fullscreen_live
+virgl: build/test-native_game_live build/test-fullscreen_live
 endif
 ifneq ($(VIRGL_APP),none)
 VIRGL_RAM = 4096M
@@ -326,6 +328,7 @@ endif
 ifeq ($(VIRGL_GAME),1)
 	mkdir -p $(VKMS_ROOT)/usr/bin
 	cp build/test-native_game_live $(VKMS_ROOT)/bin/test-game
+	cp build/test-fullscreen_live $(VKMS_ROOT)/bin/test-fullscreen
 	cp $(BLOBBY_ROOT)/usr/bin/blobby $(VKMS_ROOT)/usr/bin/
 	cp -r $(BLOBBY_ROOT)/usr/share/blobby $(VKMS_ROOT)/usr/share/
 	cp -L $(VIRGL_GAME_LIBS) $(VKMS_ROOT)/usr/lib/
@@ -410,6 +413,8 @@ ifeq ($(VIRGL_APP_DMA),1)
 endif
 ifeq ($(VIRGL_GAME),1)
 	grep -q '^LOPIX_VIRGL_GAME_PASS' build/virgl/console.log
+	grep -q '^LOPIX_VIRGL_FULLSCREEN_PASS' build/virgl/console.log
+	grep -q '^Virtual monitor saw SDL3 frame 5 size 320x240' build/virgl/console.log
 endif
 ifeq ($(VIRGL_VULKAN),1)
 	grep -q '^LOPIX_VENUS_PASS' build/virgl/console.log

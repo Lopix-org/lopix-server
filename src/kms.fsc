@@ -180,7 +180,7 @@ fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
     return false
 }
 
-// The first slot bounds both scanout buffers throughout the session.
+// The first slot bounds the logical framebuffer throughout the session.
 // Never generate hardware timings from a client's modeline. Keep complete
 // DRM mode records privately and give unchanged timings stable XIDs.
 fn kms_add_mode(k: *Kms, source: *Mode, old: *rr.DisplayModes) -> i64 {
@@ -289,10 +289,10 @@ fn kms_buffer_valid(buf: *ScanBuffer, width: u32, height: u32) -> bool {
         buf.size >= buf.pitch as u64 * height as u64 && buf.size <= 536870912
 }
 
-fn kms_buffer(k: *Kms, buf: *ScanBuffer) -> bool {
+fn kms_buffer(k: *Kms, buf: *ScanBuffer, mode: *Mode) -> bool {
     let fd = k.fd as i32
-    let w = k.available[0].width as u32
-    let h = k.available[0].height as u32
+    let w = mode.width as u32
+    let h = mode.height as u32
     if drmModeCreateDumbBuffer(fd, w, h, 32, 0, &buf.handle, &buf.pitch, &buf.size) != 0 ||
         !kms_buffer_valid(buf, w, h) { return false }
     var offset: u64
@@ -302,6 +302,14 @@ fn kms_buffer(k: *Kms, buf: *ScanBuffer) -> bool {
     buf.pixels = p as *u32
     mem_set_bytes(p as *u8, 0, buf.size as i64)
     return drmModeAddFB(fd, w, h, 24, 32, buf.pitch, buf.handle, &buf.id) == 0
+}
+
+fn kms_free_buffer(k: *Kms, buf: *ScanBuffer) {
+    let fd = k.fd as i32
+    if buf.id != 0 { drmModeRmFB(fd, buf.id) }
+    if buf.pixels != null { @syscall(11, buf.pixels, buf.size) }
+    if buf.handle != 0 { drmModeDestroyDumbBuffer(fd, buf.handle) }
+    buf[0] = ScanBuffer {}
 }
 
 fn kms_close(k: *Kms, session: *Seat) {
@@ -315,12 +323,7 @@ fn kms_close(k: *Kms, session: *Seat) {
         } else { result = drmModeSetCrtc(fd, old.id, 0, 0, 0, null, 0, null) }
         if result != 0 { io_eprintln("KMS could not restore the previous CRTC") }
     }
-    for i in 0..2 {
-        let buf = &k.screens[i]
-        if buf.id != 0 { drmModeRmFB(fd, buf.id) }
-        if buf.pixels != null { @syscall(11, buf.pixels, buf.size) }
-        if buf.handle != 0 { drmModeDestroyDumbBuffer(fd, buf.handle) }
-    }
+    for i in 0..2 { kms_free_buffer(k, &k.screens[i]) }
     seat_close_device(session, k.fd)
     k[0] = Kms { fd: -1 }
 }
@@ -336,15 +339,15 @@ fn kms_open(k: *Kms, session: *Seat, path: *const u8, s: *Server, preferred: boo
     let old = &s.monitor.list
     if old.native { width = old.entries[0].width; height = old.entries[0].height }
     if !kms_choose(k, width, height, s.requested_millihz, old) ||
-       !kms_buffer(k, &k.screens[0]) || !kms_buffer(k, &k.screens[1]) {
+       !kms_buffer(k, &k.screens[0], &k.mode) || !kms_buffer(k, &k.screens[1], &k.mode) {
         return false
     }
     let list = &k.options
     k.disabled = list.current < 0
     if k.disabled {
         if drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) != 0 { return false }
-    } else if drmModeSetCrtc(k.fd as i32, k.previous.id, k.screens[0].id, list.x as u32,
-        list.y as u32, &k.connector, 1, &k.mode) != 0 { return false }
+    } else if drmModeSetCrtc(k.fd as i32, k.previous.id, k.screens[0].id, 0,
+        0, &k.connector, 1, &k.mode) != 0 { return false }
     k.active = true
     k.poll_ns = os_clock_ns() + 2000000000
     if preferred {
@@ -454,16 +457,31 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
     if !kms_connected(k) { k.poll_ns = 0; return false }
     if m.width as u32 + x as u32 > k.available[0].width as u32 ||
        m.height as u32 + y as u32 > k.available[0].height as u32 { return false }
-    let back = &k.screens[1 - k.front]
-    // Never expose padding left behind by an earlier, larger root.
-    if m.width as u32 + x as u32 > s.windows[0].width as u32 ||
-       m.height as u32 + y as u32 > s.windows[0].height as u32 {
-        mem_set_bytes(back.pixels as *u8, 0, back.size as i64)
+    // The output buffer must have the exact mode size. Presenting a
+    // smaller viewport of a large BO can cause a second scale on virtio.
+    // Keep the old pair mapped and usable until the new CRTC is active.
+    let resize = m.width != k.mode.width || m.height != k.mode.height
+    var pair: [2]ScanBuffer
+    var back = &k.screens[1 - k.front]
+    if resize {
+        if !kms_buffer(k, &pair[0], m) || !kms_buffer(k, &pair[1], m) {
+            for i in 0..2 { kms_free_buffer(k, &pair[i]) }
+            return false
+        }
+        back = &pair[0]
     }
-    scanout_paint(s, back.pixels, back.pitch as i64 / 4, true)
-    if drmModeSetCrtc(k.fd as i32, k.previous.id, back.id, x as u32, y as u32,
-        &k.connector, 1, m) != 0 { return false }
-    k.front = 1 - k.front
+    scanout_view(s, back.pixels, back.pitch as i64 / 4, true, x, y, m.width, m.height)
+    if drmModeSetCrtc(k.fd as i32, k.previous.id, back.id, 0, 0, &k.connector, 1, m) != 0 {
+        if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }
+        return false
+    }
+    if resize {
+        for i in 0..2 {
+            kms_free_buffer(k, &k.screens[i])
+            k.screens[i] = pair[i]
+        }
+        k.front = 0
+    } else { k.front = 1 - k.front }
     k.disabled = false
     k.mode = m[0]
     var timing = kms_timing(m)
@@ -475,7 +493,8 @@ fn kms_present(k: *Kms, s: *Server) -> bool {
     if !s.repaint || k.pending || !k.active || k.disabled { return true }
     if s.windows[0].width > k.available[0].width || s.windows[0].height > k.available[0].height { return false }
     let next = &k.screens[1 - k.front]
-    scanout_paint(s, next.pixels, next.pitch as i64 / 4, true)
+    scanout_view(s, next.pixels, next.pitch as i64 / 4, true,
+        s.monitor.list.x, s.monitor.list.y, k.mode.width, k.mode.height)
     if drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, null) != 0 { return false }
     k.pending = true
     k.sent_ns = os_clock_ns()
