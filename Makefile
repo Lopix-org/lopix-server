@@ -12,7 +12,7 @@ all: $(BINARY)
 build:
 	mkdir -p build
 
-$(BINARY): $(SOURCES) Makefile | build
+$(BINARY): $(SOURCES) VERSION Makefile | build
 	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 check:
@@ -109,3 +109,48 @@ build/test-layout_live: tests/xkb_live.fsc
 
 .PHONY: applications
 applications: toolkits browsers electron wine
+
+XCOMPMGR ?= /usr/bin/xcompmgr
+.PHONY: compositor
+compositor: $(BINARY) build/test-compositor_live
+	timeout 40 build/test-compositor_live "$(XCOMPMGR)"
+
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+DOCDIR ?= $(PREFIX)/share/doc/lopix-server
+
+.PHONY: install
+install: $(BINARY)
+	install -Dm755 $(BINARY) "$(DESTDIR)$(BINDIR)/lopix-server"
+	install -Dm644 docs/lopix-server.1 "$(DESTDIR)$(MANDIR)/man1/lopix-server.1"
+	install -dm755 "$(DESTDIR)$(DOCDIR)"
+	install -m644 README.md docs/*.md "$(DESTDIR)$(DOCDIR)/"
+
+# Build both archives from one local commit, even with a dirty working tree.
+ifneq ($(filter dist package,$(MAKECMDGOALS)),)
+REVISION := $(shell git rev-parse --verify HEAD)
+SNAPSHOT := lopix-server-$(shell git show $(REVISION):VERSION)-$(shell git rev-parse --short=12 $(REVISION))
+SOURCE_DATE_EPOCH ?= $(shell git show -s --format=%ct $(REVISION))
+endif
+.PHONY: dist package
+dist: | build
+	@set -eu; name="$(SNAPSHOT)"; test -n "$(REVISION)"; \
+	 stage=$$(mktemp -d "$$PWD/build/dist.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	 git archive --format=tar --prefix="$$name/" "$(REVISION)" > "$$stage/source.tar"; \
+	 gzip -n -9 < "$$stage/source.tar" > "$$stage/source.tar.gz"; \
+	 mv "$$stage/source.tar.gz" "build/$$name.tar.gz"; \
+	 sha256sum "build/$$name.tar.gz"
+
+package: dist
+	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
+	 stage=$$(mktemp -d "$$PWD/build/package.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	 export SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C TZ=UTC; umask 022; \
+	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
+	 $(MAKE) -C "$$stage/$$name" install DESTDIR="$$stage/image" PREFIX=/usr; \
+	 test "$$("$$stage/image/usr/bin/lopix-server" --version)" = "lopix-server $$(cat "$$stage/$$name/VERSION")"; \
+	 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$SOURCE_DATE_EPOCH" \
+	     -cf "$$stage/image.tar" -C "$$stage/image" usr; \
+	 gzip -n -9 < "$$stage/image.tar" > "$$stage/image.tar.gz"; \
+	 mv "$$stage/image.tar.gz" "build/$$name-$$platform.tar.gz"; \
+	 sha256sum "build/$$name-$$platform.tar.gz"
