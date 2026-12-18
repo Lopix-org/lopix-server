@@ -38,6 +38,7 @@ build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_keys_live: tests/app_display.fsc tests/clipboard_live.fsc
+build/test-xi_pointer_live: tests/app_display.fsc tests/clipboard_live.fsc
 
 build/test-live build/test-modes_live: tests/vkms/timing.fsc tests/present_live.fsc
 build/test-modes_live: tests/app_display.fsc tests/clipboard_live.fsc tests/vidmode_live.fsc
@@ -72,7 +73,7 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-xi_keys_live $(MODE_CLIENTS)
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-xi_keys_live build/test-xi_pointer_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
 	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live build/test-groups_live build/test-xi_keys_live $(MODE_CLIENTS); do \
@@ -80,6 +81,7 @@ test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_clie
 	@echo "build/test-nested_repeat"; $(SOFTWARE_SESSION) timeout 45 build/test-nested_repeat
 	@echo "build/test-nested_sdl"; $(SOFTWARE_SESSION) timeout 45 build/test-nested_sdl
 	@echo "build/test-allow_events_live"; $(SOFTWARE_SESSION) timeout 45 build/test-allow_events_live
+	@echo "build/test-xi_pointer_live"; $(SOFTWARE_SESSION) timeout 45 build/test-xi_pointer_live
 
 applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
@@ -726,7 +728,7 @@ verify-virtual-package: verify-package
 	 done
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
-check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-xi_keys_live $(MODE_CLIENTS)
+check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-xi_keys_live build/test-xi_pointer_live $(MODE_CLIENTS)
 	@test -x "$(INSTALLED_SERVER)"
 	$(SOFTWARE_SESSION) timeout 45 build/test-live
 	$(SOFTWARE_SESSION) timeout 45 build/test-layout_live
@@ -737,6 +739,7 @@ check-installed: build/test-live build/test-wire_client build/test-layout_live b
 	@echo "build/test-nested_sdl"; $(SOFTWARE_SESSION) timeout 45 build/test-nested_sdl
 	@echo "build/test-allow_events_live"; $(SOFTWARE_SESSION) timeout 45 build/test-allow_events_live
 	@echo "build/test-xi_keys_live"; $(SOFTWARE_SESSION) timeout 45 build/test-xi_keys_live
+	@echo "build/test-xi_pointer_live"; $(SOFTWARE_SESSION) timeout 45 build/test-xi_pointer_live
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
 include tests/vkms/xhost.mk
