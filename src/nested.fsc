@@ -8,6 +8,8 @@ import model
 import scanout
 import input
 import regions
+import frameclock
+import modes
 
 // Public prefixes of the LP64 XImage and XKeyEvent ABI. XMotionEvent and
 // XButtonEvent have the same common prefix up through state.
@@ -27,6 +29,9 @@ struct HostDisplay {
     lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
     cursor: ScanCursor, inside: bool,
     close_atom: u64, protocols: u64, fd: i64, next_frame: i64,
+    width: u32, height: u32,
+    hints: extern fn(*void, u64, *i32),
+    resize: extern fn(*void, u64, u32, u32) -> i32,
     pending: extern fn(*void) -> i32,
     next: extern fn(*void, *u64) -> i32,
     flush: extern fn(*void) -> i32,
@@ -50,16 +55,30 @@ fn host_close(host: *HostDisplay) {
     host[0] = HostDisplay {}
 }
 
+fn host_size(h: *HostDisplay, width: u32, height: u32) {
+    if h.width == width && h.height == height { return }
+    var hints: [20]i32
+    hints[0] = 48 // PMinSize | PMaxSize
+    hints[6] = width as i32
+    hints[7] = height as i32
+    hints[8] = width as i32
+    hints[9] = height as i32
+    h.hints(h.dpy, h.window, &hints[0])
+    if h.width != 0 { h.resize(h.dpy, h.window, width, height) }
+    h.width = width
+    h.height = height
+}
+
 fn host_open(s: *Server, h: *HostDisplay) -> bool {
     let lib = dynlib_open_pinned("libX11.so.6", DYNLIB_NOW | DYNLIB_LOCAL)
     if lib == null { return false }
     h.lib = lib
-    let symbols: [25]*const u8 = [
+    let symbols: [26]*const u8 = [
         "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XDefaultVisual", "XDefaultDepth",
         "XDefaultRootWindow", "XDefaultGC", "XCreateSimpleWindow", "XCreateImage", "XDestroyImage",
         "XStoreName", "XSelectInput", "XMapWindow", "XConnectionNumber", "XPending", "XNextEvent",
         "XFlush", "XPutImage", "XInternAtom", "XSetWMProtocols", "XSetWMNormalHints",
-        "XCreateBitmapFromData", "XCreatePixmapCursor", "XDefineCursor", "XFreePixmap",
+        "XCreateBitmapFromData", "XCreatePixmapCursor", "XDefineCursor", "XFreePixmap", "XResizeWindow",
     ]
     for symbol in symbols { if dynlib_sym(lib, symbol) == null { return false } }
     let open = dynlib_sym(lib, "XOpenDisplay") as extern fn(*const u8) -> *void
@@ -79,7 +98,8 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     let connection = dynlib_sym(lib, "XConnectionNumber") as extern fn(*void) -> i32
     let atom = dynlib_sym(lib, "XInternAtom") as extern fn(*void, *const u8, i32) -> u64
     let set_protocols = dynlib_sym(lib, "XSetWMProtocols") as extern fn(*void, u64, *u64, i32) -> i32
-    let set_hints = dynlib_sym(lib, "XSetWMNormalHints") as extern fn(*void, u64, *i32)
+    h.hints = dynlib_sym(lib, "XSetWMNormalHints") as extern fn(*void, u64, *i32)
+    h.resize = dynlib_sym(lib, "XResizeWindow") as extern fn(*void, u64, u32, u32) -> i32
     h.pending = dynlib_sym(lib, "XPending") as extern fn(*void) -> i32
     h.next = dynlib_sym(lib, "XNextEvent") as extern fn(*void, *u64) -> i32
     h.put = dynlib_sym(lib, "XPutImage") as extern fn(*void, u64, *void, *HostImage, i32, i32, i32, i32, u32, u32) -> i32
@@ -112,13 +132,7 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     if transparent == 0 { return false }
     define(d, h.window, transparent)
     title(d, h.window, "Lopix Server")
-    var hints: [20]i32
-    hints[0] = 48 // PMinSize | PMaxSize
-    hints[6] = width as i32
-    hints[7] = height as i32
-    hints[8] = width as i32
-    hints[9] = height as i32
-    set_hints(d, h.window, &hints[0])
+    host_size(h, width, height)
     h.protocols = atom(d, "WM_PROTOCOLS", 0)
     h.close_atom = atom(d, "WM_DELETE_WINDOW", 0)
     set_protocols(d, h.window, &h.close_atom, 1)
@@ -149,7 +163,8 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
         if kind < 2 || kind > 7 { continue }
         if kind >= 4 {
             h.inside = true
-            var move = DeviceEvent { kind: 6, x: key.x as i64, y: key.y as i64 }
+            var move = DeviceEvent { kind: 6, x: key.x as i64 + s.monitor.list.x as i64,
+                y: key.y as i64 + s.monitor.list.y as i64 }
             input_inject(s, &move)
             regions_cursor_changed(s)
         }
@@ -163,9 +178,28 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
 
 fn host_paint(s: *Server, h: *HostDisplay) {
     let root = &s.windows[0]
-    scanout_paint(s, h.pixels, h.image.stride as i64 / 4, h.inside)
-    h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, root.width as u32, root.height as u32)
+    let list = &s.monitor.list
+    let pitch = h.image.stride as i64 / 4
+    // Retain the initial image and its stride. A mode can cover only
+    // part of the current framebuffer, but never exceed the allocation.
+    if list.virtual && list.current < 0 {
+        scanout_solid(h.pixels, h.width as i64, h.height as i64, pitch, 0)
+        h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, h.width, h.height)
+    } else {
+        var width = root.width
+        var height = root.height
+        if list.virtual {
+            let m = mode_active(list)
+            width = m.width
+            height = m.height
+        }
+        host_size(h, width as u32, height as u32)
+        scanout_paint(s, h.pixels, pitch, h.inside)
+        h.put(h.dpy, h.window, h.gc, h.image, list.x as i32, list.y as i32,
+            0, 0, width as u32, height as u32)
+    }
     h.flush(h.dpy)
     s.repaint = false
-    h.next_frame = os_clock_ns() + 16666667
+    let rate = frame_rate(&s.frame_clock)
+    h.next_frame = os_clock_ns() + frame_scale(1000000000, rate.denominator, rate.numerator, true) as i64
 }

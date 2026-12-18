@@ -1,17 +1,18 @@
 import std.mem
+import std.os
 import model
 import wire
 import properties
 import frameclock
+import windows
+import modes
 
 const RANDR_MAJOR: u32 = 1
 const RANDR_MINOR: u32 = 5
 const XINERAMA_MINOR: u32 = 1
 const OUTPUT_ID: u32 = 0x104
 const CRTC_ID: u32 = 0x105
-const MODE_ID: u32 = 0x106
 const OUTPUT_NAME = "Lopix-0"
-const MODE_NAME = "Lopix"
 const ROTATION_0: u16 = 1
 const ROTATION_SET: u16 = 1
 const SUBPIXEL_UNKNOWN: u8 = 0
@@ -58,6 +59,7 @@ struct MonUser {
     name: u32,
     primary: bool,
     has_output: bool,
+    follow_output: bool,
     x: i16,
     y: i16,
     width: u16,
@@ -81,6 +83,7 @@ struct MonView {
 
 struct MonState {
     ready: bool,
+    list: DisplayModes,
     timing: [32]u8,
     timestamp: u32,
     config_timestamp: u32,
@@ -108,6 +111,11 @@ fn state_init(s: *Server) -> *MonState {
     mon_state.timestamp = t
     mon_state.config_timestamp = t
     mon_state.monitor_timestamp = t
+    let root = &s.windows[0]
+    mon_state.list.mmw = mm_of(root.width)
+    mon_state.list.mmh = mm_of(root.height)
+    modes_init(&mon_state.list, s.virtual_width != 0 && s.native_path == null,
+        root.width, root.height, frame_rate(&s.frame_clock))
     fill_mode_info(s, mon_state.timing[..], 0, false)
     for i in 0..GAMMA_SIZE {
         let v = (i * 257) as u16
@@ -155,20 +163,6 @@ fn do_randr_error(c: *Client, code: u8, value: u32) {
     send_error(c, 130, code, value)
 }
 
-fn mode_hblank(w: u16) -> i64 {
-    var blank = (w as i64) / 5
-    if blank < 32 { blank = 32 }
-    if (w as i64) + blank > 65535 { blank = 65535 - (w as i64) }
-    return blank
-}
-
-fn mode_vblank(h: u16) -> i64 {
-    var blank = (h as i64) / 25
-    if blank < 4 { blank = 4 }
-    if (h as i64) + blank > 65535 { blank = 65535 - (h as i64) }
-    return blank
-}
-
 fn mode_name_len() -> i64 {
     return str_len(MODE_NAME)
 }
@@ -176,6 +170,12 @@ fn mode_name_len() -> i64 {
 // The modeline is shared by both RandR resource requests and VidMode.
 // A server with no active seat keeps its latest timings across VT changes.
 fn fill_mode_info(s: *Server, b: []u8, off: i64, big: bool) {
+    if s.monitor.list.virtual {
+        var active = mode_active(&s.monitor.list)
+        if active == null { active = &s.monitor.list.entries[0] }
+        mode_write(active, b, off, big)
+        return
+    }
     let w = s.windows[0].width
     let h = s.windows[0].height
     write32(b, off, MODE_ID, big)
@@ -265,47 +265,67 @@ fn monitor_timing_changed(s: *Server) {
     fill_mode_info(s, timing[..], 0, false)
     if mem_cmp_bytes(&timing[0], &st.timing[0], 32) == 0 { return }
     mem_copy_bytes(&st.timing[0], &timing[0], 32)
+    st.list.entries[0].rate = frame_rate(&s.frame_clock)
+    monitor_change(s, st, true, true, true, true)
+}
+
+// A larger framebuffer and a smaller output can coexist. Only a change
+// of available resources invalidates an existing configuration token.
+fn monitor_change(s: *Server, st: *MonState, screen: bool, crtc: bool, output: bool, resources: bool) {
     var time = mon_now()
-    if !time_before(st.config_timestamp, time) { time = st.config_timestamp + 1 }
-    if time == 0 { time = 1 }
+    if time_before(time, st.timestamp) { time = st.timestamp }
+    if resources {
+        if !time_before(st.config_timestamp, time) { time = st.config_timestamp + 1 }
+        if time == 0 { time = 1 }
+        st.config_timestamp = time
+    }
     st.timestamp = time
-    st.config_timestamp = time
     st.monitor_timestamp = time
-    emit_screen_change(s, st, time)
-    for j in 0..MAX_WINDOWS {
-        let w = &s.windows[j]
-        if w.id == 0 { continue }
-        for i in 0..MAX_CLIENTS {
-            let c = &s.clients[i]
-            let mask = w.randr_masks[i]
-            if !c.active || c.failed || (mask & 66) == 0 { continue }
-            if (mask & 2) != 0 {
-                var crtc: [32]u8
-                crtc[0] = EVENT_BASE + 1
-                write32(crtc[..], 4, time, c.big)
-                write32(crtc[..], 8, w.id, c.big)
-                write32(crtc[..], 12, CRTC_ID, c.big)
-                write32(crtc[..], 16, MODE_ID, c.big)
-                write16(crtc[..], 20, ROTATION_0, c.big)
-                write16(crtc[..], 28, s.windows[0].width, c.big)
-                write16(crtc[..], 30, s.windows[0].height, c.big)
-                send_event(c, crtc[..])
-            }
-            if (mask & 64) != 0 {
-                var resource: [32]u8
-                resource[0] = EVENT_BASE + 1
-                resource[1] = 5
-                write32(resource[..], 4, time, c.big)
-                write32(resource[..], 8, w.id, c.big)
-                send_event(c, resource[..])
+    if screen { emit_screen_change(s, st, time) }
+    let active = mode_active(&st.list)
+    if crtc || resources {
+        for j in 0..MAX_WINDOWS {
+            let w = &s.windows[j]
+            if w.id == 0 { continue }
+            for i in 0..MAX_CLIENTS {
+                let c = &s.clients[i]
+                let mask = w.randr_masks[i]
+                if !c.active || c.failed || (mask & 66) == 0 { continue }
+                if crtc && (mask & 2) != 0 {
+                    var event: [32]u8
+                    event[0] = EVENT_BASE + 1
+                    write32(event[..], 4, time, c.big)
+                    write32(event[..], 8, w.id, c.big)
+                    write32(event[..], 12, CRTC_ID, c.big)
+                    write16(event[..], 20, ROTATION_0, c.big)
+                    if active != null {
+                        write32(event[..], 16, active.id, c.big)
+                        write16(event[..], 24, st.list.x, c.big)
+                        write16(event[..], 26, st.list.y, c.big)
+                        write16(event[..], 28, active.width, c.big)
+                        write16(event[..], 30, active.height, c.big)
+                    }
+                    send_event(c, event[..])
+                }
+                if resources && (mask & 64) != 0 {
+                    var resource: [32]u8
+                    resource[0] = EVENT_BASE + 1
+                    resource[1] = 5
+                    write32(resource[..], 4, time, c.big)
+                    write32(resource[..], 8, w.id, c.big)
+                    send_event(c, resource[..])
+                }
             }
         }
     }
-    emit_output_change(s, st, time)
+    if output { emit_output_change(s, st, time) }
+    if crtc || screen { s.repaint = true }
 }
 
 fn emit_screen_change(s: *Server, st: *MonState, timestamp: u32) {
     let root = &s.windows[0]
+    var sizes: LegacySizes
+    mode_sizes(&st.list, &sizes)
     for j in 0..MAX_WINDOWS {
         let window = &s.windows[j]
         if window.id == 0 { continue }
@@ -319,12 +339,12 @@ fn emit_screen_change(s: *Server, st: *MonState, timestamp: u32) {
             write32(b[..], 8, st.config_timestamp, cl.big)
             write32(b[..], 12, ROOT, cl.big)
             write32(b[..], 16, window.id, cl.big)
-            write16(b[..], 20, 0, cl.big)
+            write16(b[..], 20, sizes.active as u16, cl.big)
             write16(b[..], 22, SUBPIXEL_UNKNOWN as u16, cl.big)
             write16(b[..], 24, root.width, cl.big)
             write16(b[..], 26, root.height, cl.big)
-            write16(b[..], 28, mm_of(root.width), cl.big)
-            write16(b[..], 30, mm_of(root.height), cl.big)
+            write16(b[..], 28, st.list.mmw, cl.big)
+            write16(b[..], 30, st.list.mmh, cl.big)
             send_event(cl, b[..])
         }
     }
@@ -344,8 +364,11 @@ fn emit_output_change(s: *Server, st: *MonState, timestamp: u32) {
             write32(b[..], 8, st.config_timestamp, cl.big)
             write32(b[..], 12, window.id, cl.big)
             write32(b[..], 16, OUTPUT_ID, cl.big)
-            write32(b[..], 20, CRTC_ID, cl.big)
-            write32(b[..], 24, MODE_ID, cl.big)
+            let m = mode_active(&st.list)
+            if m != null {
+                write32(b[..], 20, CRTC_ID, cl.big)
+                write32(b[..], 24, m.id, cl.big)
+            }
             write16(b[..], 28, ROTATION_0, cl.big)
             b[30] = CONNECTED
             b[31] = SUBPIXEL_UNKNOWN
@@ -377,51 +400,108 @@ fn emit_output_property(s: *Server, st: *MonState, output: u32, atom: u32, statu
 
 fn randr_get_screen_info(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
     let st = state_init(s)
-    let root = &s.windows[0]
-    var b: [48]u8
-    reply_header(c, b[..], ROTATION_SET as u8, 12)
+    let list = &st.list
+    var sizes: LegacySizes
+    mode_sizes(list, &sizes)
+    var b: [32 + MAX_MODES * 12]u8
+    let start = 32 + sizes.count * 8
+    var off = start
+    for i in 0..sizes.count {
+        let m = &list.entries[sizes.modes[i]]
+        let pos = 32 + 8 * i
+        write16(b[..], pos, m.width, c.big)
+        write16(b[..], pos+2, m.height, c.big)
+        var mmw = mm_of(m.width)
+        var mmh = mm_of(m.height)
+        if m.width == s.windows[0].width && m.height == s.windows[0].height {
+            mmw = list.mmw
+            mmh = list.mmh
+        }
+        write16(b[..], pos+4, mmw, c.big)
+        write16(b[..], pos+6, mmh, c.big)
+        let base = off
+        off += 2
+        for j in 0..MAX_MODES {
+            let item = &list.entries[j]
+            if !item.linked || sizes.groups[j] != i { continue }
+            let hz = mode_hz(item)
+            var seen: bool
+            for k in (base+2)..off by 2 { if read16(b[..], k, c.big) == hz { seen = true } }
+            if !seen { write16(b[..], off, hz, c.big); off += 2 }
+        }
+        write16(b[..], base, ((off-base-2)/2) as u16, c.big)
+    }
+    reply_header(c, b[..], ROTATION_SET as u8, pad4(off) - 32)
     write32(b[..], 8, ROOT, c.big)
     write32(b[..], 12, st.timestamp, c.big)
     write32(b[..], 16, st.config_timestamp, c.big)
-    write16(b[..], 20, 1, c.big)
-    write16(b[..], 22, 0, c.big)
+    write16(b[..], 20, sizes.count as u16, c.big)
+    write16(b[..], 22, sizes.active as u16, c.big)
     write16(b[..], 24, ROTATION_0, c.big)
-    write16(b[..], 26, frame_hz(&s.frame_clock), c.big)
-    write16(b[..], 28, 2, c.big)
-    write16(b[..], 30, 0, c.big)
-    write16(b[..], 32, root.width, c.big)
-    write16(b[..], 34, root.height, c.big)
-    write16(b[..], 36, mm_of(root.width), c.big)
-    write16(b[..], 38, mm_of(root.height), c.big)
-    write16(b[..], 40, 1, c.big)
-    write16(b[..], 42, frame_hz(&s.frame_clock), c.big)
-    send_bytes(c, b[..44])
+    if list.current >= 0 { write16(b[..], 26, frame_hz(&s.frame_clock), c.big) }
+    write16(b[..], 28, ((off-start)/2) as u16, c.big)
+    send_bytes(c, b[..pad4(off)])
+}
+
+fn apply_crtc(s: *Server, st: *MonState, slot: i64, x: u16, y: u16, resized: bool) {
+    let list = &st.list
+    let changed = list.current != slot || list.x != x || list.y != y
+    list.current = slot
+    list.x = x
+    list.y = y
+    if slot >= 0 && list.virtual {
+        frame_virtual_rate(&s.frame_clock, list.entries[slot].rate, (os_clock_ns() / 1000) as u64)
+    }
+    if slot >= 0 {
+        for i in 0..MAX_OUT_PROPS {
+            let p = &st.props[i]
+            if !p.used || !p.pending { continue }
+            if p.pend_bytes > 0 { mem_copy_bytes(&p.cur[0], &p.pend[0], p.pend_bytes) }
+            p.cur_bytes = p.pend_bytes
+        }
+    }
+    if changed || resized { monitor_change(s, st, true, changed, changed, false) }
+    else if time_before(st.timestamp, mon_now()) { st.timestamp = mon_now() }
 }
 
 fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
-    if q.len != 24 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
+    if q.len != 24 && q.len != 20 { bad_len(c, 130); return }
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
     let timestamp = read32(q, 8, c.big)
     let config_timestamp = read32(q, 12, c.big)
     let size_id = read16(q, 16, c.big)
     let rotation = read16(q, 18, c.big)
-    let rate = read16(q, 20, c.big)
-    if size_id != 0 { do_randr_error(c, ERR_VALUE, size_id as u32); return }
-    if rotation != ROTATION_0 { do_randr_error(c, ERR_VALUE, rotation as u32); return }
-    if rate != 0 && rate != frame_hz(&s.frame_clock) { do_randr_error(c, ERR_VALUE, rate as u32); return }
+    var rate: u16
+    if q.len == 24 { rate = read16(q, 20, c.big) }
     let st = state_init(s)
+    let list = &st.list
+    var sizes: LegacySizes
+    mode_sizes(list, &sizes)
+    if size_id as i64 >= sizes.count { do_randr_error(c, ERR_VALUE, size_id as u32); return }
+    if rotation != ROTATION_0 { do_randr_error(c, ERR_VALUE, rotation as u32); return }
+    var slot: i64 = -1
+    for i in 0..MAX_MODES {
+        let m = &list.entries[i]
+        if !m.linked || sizes.groups[i] != size_id as i64 { continue }
+        if rate == 0 || rate == mode_hz(m) { slot = i; break }
+    }
+    if slot < 0 { do_randr_error(c, ERR_VALUE, rate as u32); return }
     var status: u8
     if timestamp != 0 && time_before(timestamp, st.timestamp) {
         status = 2
     } else if config_timestamp != st.config_timestamp {
         status = 1
     } else {
-        status = 0
-        st.timestamp = mon_now()
+        let m = &list.entries[slot]
+        let resized = s.windows[0].width != m.width || s.windows[0].height != m.height
+        if resized && !win_screen_resize(s, m.width, m.height) {
+            status = 3
+        } else {
+            if resized { list.mmw = mm_of(m.width); list.mmh = mm_of(m.height) }
+            apply_crtc(s, st, slot, 0, 0, resized)
+        }
     }
     var b: [32]u8
     reply_header(c, b[..], status, 0)
@@ -434,98 +514,122 @@ fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
 
 fn randr_get_screen_size_range(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
-    let root = &s.windows[0]
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
+    let st = state_init(s)
+    let max = &st.list.entries[0]
     var b: [32]u8
     reply_header(c, b[..], 0, 0)
-    write16(b[..], 8, root.width, c.big)
-    write16(b[..], 10, root.height, c.big)
-    write16(b[..], 12, root.width, c.big)
-    write16(b[..], 14, root.height, c.big)
+    if st.list.virtual {
+        write16(b[..], 8, 1, c.big)
+        write16(b[..], 10, 1, c.big)
+    } else {
+        write16(b[..], 8, max.width, c.big)
+        write16(b[..], 10, max.height, c.big)
+    }
+    write16(b[..], 12, max.width, c.big)
+    write16(b[..], 14, max.height, c.big)
     send_bytes(c, b[..])
 }
 
 fn randr_set_screen_size(s: *Server, c: *Client, q: []const u8) {
     if q.len != 20 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
-    let root = &s.windows[0]
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
+    let st = state_init(s)
+    let list = &st.list
     let width = read16(q, 8, c.big)
     let height = read16(q, 10, c.big)
     let mmw = read32(q, 12, c.big)
     let mmh = read32(q, 16, c.big)
-    if width != root.width {
-        do_randr_error(c, ERR_VALUE, width as u32)
-        return
+    let max = &list.entries[0]
+    if width == 0 || width > max.width || (!list.virtual && width != max.width) {
+        do_randr_error(c, ERR_VALUE, width as u32); return
     }
-    if height != root.height {
-        do_randr_error(c, ERR_VALUE, height as u32)
-        return
+    if height == 0 || height > max.height || (!list.virtual && height != max.height) {
+        do_randr_error(c, ERR_VALUE, height as u32); return
     }
-    if mmw == 0 {
-        do_randr_error(c, ERR_VALUE, 0)
-        return
+    if mmw == 0 || mmw > 65535 { do_randr_error(c, ERR_VALUE, mmw); return }
+    if mmh == 0 || mmh > 65535 { do_randr_error(c, ERR_VALUE, mmh); return }
+    let m = mode_active(list)
+    if m != null && (list.x as u32 + m.width as u32 > width as u32 ||
+                     list.y as u32 + m.height as u32 > height as u32) {
+        do_randr_error(c, ERR_MATCH, 0); return
     }
-    if mmh == 0 {
-        do_randr_error(c, ERR_VALUE, 0)
-        return
-    }
+    if s.windows[0].width == width && s.windows[0].height == height &&
+       list.mmw == mmw as u16 && list.mmh == mmh as u16 { return }
+    if !win_screen_resize(s, width, height) { do_randr_error(c, ERR_ALLOC, 0); return }
+    list.mmw = mmw as u16
+    list.mmh = mmh as u16
+    monitor_change(s, st, true, false, false, false)
 }
 
 fn randr_screen_resources(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
     let st = state_init(s)
-    var b: [128]u8
-    let name_len = mode_name_len()
-    let total = 72 + pad4(name_len)
-    reply_header(c, b[..], 0, total - 32)
+    var b: [40 + MAX_MODES * (32 + MODE_BYTES)]u8
+    var n: i64
+    var bytes: i64
+    for i in 0..MAX_MODES {
+        let m = &st.list.entries[i]
+        if m.id == 0 { continue }
+        if st.list.virtual { mode_write(m, b[..], 40 + n * 32, c.big) }
+        else { fill_mode_info(s, b[..], 40, c.big) }
+        n += 1
+        bytes += m.length as i64
+    }
+    var pos = 40 + n * 32
+    for i in 0..MAX_MODES {
+        let m = &st.list.entries[i]
+        if m.id == 0 { continue }
+        mem_copy_bytes(&b[pos], &m.name[0], m.length as i64)
+        pos += m.length as i64
+    }
+    reply_header(c, b[..], 0, pad4(pos) - 32)
     write32(b[..], 8, st.timestamp, c.big)
     write32(b[..], 12, st.config_timestamp, c.big)
     write16(b[..], 16, 1, c.big)
     write16(b[..], 18, 1, c.big)
-    write16(b[..], 20, 1, c.big)
-    write16(b[..], 22, name_len as u16, c.big)
+    write16(b[..], 20, n as u16, c.big)
+    write16(b[..], 22, bytes as u16, c.big)
     write32(b[..], 32, CRTC_ID, c.big)
     write32(b[..], 36, OUTPUT_ID, c.big)
-    fill_mode_info(s, b[..], 40, c.big)
-    let _ = str_copy_at(b[..], 72, MODE_NAME)
-    send_bytes(c, b[..total])
+    send_bytes(c, b[..pad4(pos)])
 }
 
 fn randr_get_output_info(s: *Server, c: *Client, q: []const u8) {
     if q.len != 12 { bad_len(c, 130); return }
     let output = read32(q, 4, c.big)
     if output != OUTPUT_ID { do_randr_error(c, ERR_OUTPUT, output); return }
-    let config_timestamp = read32(q, 8, c.big)
     let st = state_init(s)
-    if config_timestamp != st.config_timestamp {
+    if read32(q, 8, c.big) != st.config_timestamp {
         var bad: [32]u8
         reply_header(c, bad[..], 1, 0)
         send_bytes(c, bad[..])
         return
     }
-    let root = &s.windows[0]
     let name_len = str_len(OUTPUT_NAME)
-    var b: [64]u8
-    let total = 44 + pad4(name_len)
+    var b: [64 + MAX_MODES * 4]u8
+    var pos: i64 = 40
+    for i in 0..MAX_MODES {
+        let m = &st.list.entries[i]
+        if !m.linked { continue }
+        write32(b[..], pos, m.id, c.big)
+        pos += 4
+    }
+    let total = pos + pad4(name_len)
     reply_header(c, b[..], 0, total - 32)
     write32(b[..], 8, st.timestamp, c.big)
-    write32(b[..], 12, CRTC_ID, c.big)
-    write32(b[..], 16, mm_of(root.width) as u32, c.big)
-    write32(b[..], 20, mm_of(root.height) as u32, c.big)
+    if st.list.current >= 0 { write32(b[..], 12, CRTC_ID, c.big) }
+    write32(b[..], 16, mm_of(st.list.entries[0].width) as u32, c.big)
+    write32(b[..], 20, mm_of(st.list.entries[0].height) as u32, c.big)
     b[24] = CONNECTED
     b[25] = SUBPIXEL_UNKNOWN
     write16(b[..], 26, 1, c.big)
-    write16(b[..], 28, 1, c.big)
+    write16(b[..], 28, ((pos-40)/4) as u16, c.big)
     write16(b[..], 30, 1, c.big)
-    write16(b[..], 32, 0, c.big)
     write16(b[..], 34, name_len as u16, c.big)
     write32(b[..], 36, CRTC_ID, c.big)
-    write32(b[..], 40, MODE_ID, c.big)
-    let _ = str_copy_at(b[..], 44, OUTPUT_NAME)
+    let _ = str_copy_at(b[..], pos, OUTPUT_NAME)
     send_bytes(c, b[..total])
 }
 
@@ -782,73 +886,102 @@ fn randr_get_output_property(s: *Server, c: *Client, q: []const u8) {
 }
 
 fn randr_create_mode(s: *Server, c: *Client, q: []const u8) {
-    if q.len < 40 || (q.len - 40) % 4 != 0 { bad_len(c, 130); return }
-    let win = read32(q, 4, c.big)
-    if !window_ok(s, c, 130, win) { return }
+    if q.len < 40 { bad_len(c, 130); return }
+    if !window_ok(s, c, 130, read32(q, 4, c.big)) { return }
     let n = read16(q, 34, c.big) as i64
     if q.len != 40 + pad4(n) { bad_len(c, 130); return }
-    if n == mode_name_len() && mem_cmp_bytes(q.ptr + 40, MODE_NAME, n) == 0 {
-        do_randr_error(c, ERR_NAME, 0)
-        return
+    let st = state_init(s)
+    let list = &st.list
+    var slot: i64 = -1
+    for i in 0..MAX_MODES {
+        let m = &list.entries[i]
+        if m.id == 0 { if slot < 0 { slot = i }; continue }
+        if n == m.length as i64 && mem_cmp_bytes(q.ptr + 40, &m.name[0], n) == 0 {
+            do_randr_error(c, ERR_NAME, 0)
+            return
+        }
     }
-    do_randr_error(c, ERR_VALUE, 0)
+    var mode: ScreenMode
+    if !list.virtual || !mode_decode(&mode, q, c.big) {
+        do_randr_error(c, ERR_VALUE, 0); return
+    }
+    if slot < 0 || list.next_id > ID_MASK { do_randr_error(c, ERR_ALLOC, 0); return }
+    mode.id = list.next_id
+    list.next_id += 1
+    list.entries[slot] = mode
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    write32(b[..], 8, mode.id, c.big)
+    send_bytes(c, b[..])
+    monitor_change(s, st, false, false, false, true)
 }
 
 fn randr_destroy_mode(s: *Server, c: *Client, q: []const u8) {
-    let _ = s
     if q.len != 8 { bad_len(c, 130); return }
-    let mode = read32(q, 4, c.big)
-    if mode != MODE_ID { do_randr_error(c, ERR_MODE, mode); return }
-    do_randr_error(c, ERR_MATCH, 0)
+    let id = read32(q, 4, c.big)
+    let st = state_init(s)
+    let slot = mode_index(&st.list, id)
+    if slot < 0 { do_randr_error(c, ERR_MODE, id); return }
+    let m = &st.list.entries[slot]
+    if !m.custom { do_randr_error(c, ERR_MATCH, 0); return }
+    if m.linked || st.list.current == slot { do_randr_error(c, ERR_ACCESS, 0); return }
+    m[0] = ScreenMode {}
+    monitor_change(s, st, false, false, false, true)
 }
 
-fn randr_add_output_mode(s: *Server, c: *Client, q: []const u8) {
-    let _ = s
+fn randr_output_mode(s: *Server, c: *Client, q: []const u8, add: bool) {
     if q.len != 12 { bad_len(c, 130); return }
     let output = read32(q, 4, c.big)
     if output != OUTPUT_ID { do_randr_error(c, ERR_OUTPUT, output); return }
-    let mode = read32(q, 8, c.big)
-    if mode != MODE_ID { do_randr_error(c, ERR_MODE, mode); return }
-}
-
-fn randr_delete_output_mode(s: *Server, c: *Client, q: []const u8) {
-    let _ = s
-    if q.len != 12 { bad_len(c, 130); return }
-    let output = read32(q, 4, c.big)
-    if output != OUTPUT_ID { do_randr_error(c, ERR_OUTPUT, output); return }
-    let mode = read32(q, 8, c.big)
-    if mode != MODE_ID { do_randr_error(c, ERR_MODE, mode); return }
-    do_randr_error(c, ERR_ACCESS, 0)
+    let st = state_init(s)
+    let id = read32(q, 8, c.big)
+    let slot = mode_index(&st.list, id)
+    if slot < 0 { do_randr_error(c, ERR_MODE, id); return }
+    let m = &st.list.entries[slot]
+    if add {
+        if m.linked { return }
+        if m.width > s.virtual_width || m.height > s.virtual_height {
+            do_randr_error(c, ERR_MATCH, 0); return
+        }
+    } else {
+        if !m.custom || !m.linked { do_randr_error(c, ERR_ACCESS, 0); return }
+        if st.list.current == slot { do_randr_error(c, ERR_MATCH, 0); return }
+    }
+    m.linked = add
+    monitor_change(s, st, false, false, true, true)
 }
 
 fn randr_get_crtc_info(s: *Server, c: *Client, q: []const u8) {
     if q.len != 12 { bad_len(c, 130); return }
     let crtc = read32(q, 4, c.big)
     if crtc != CRTC_ID { do_randr_error(c, ERR_CRTC, crtc); return }
-    let config_timestamp = read32(q, 8, c.big)
     let st = state_init(s)
-    if config_timestamp != st.config_timestamp {
+    if read32(q, 8, c.big) != st.config_timestamp {
         var bad: [32]u8
         reply_header(c, bad[..], 1, 0)
         send_bytes(c, bad[..])
         return
     }
-    let root = &s.windows[0]
     var b: [40]u8
-    reply_header(c, b[..], 0, 8)
+    let m = mode_active(&st.list)
+    var total: i64 = 36
+    if m != null {
+        total = 40
+        write16(b[..], 12, st.list.x, c.big)
+        write16(b[..], 14, st.list.y, c.big)
+        write16(b[..], 16, m.width, c.big)
+        write16(b[..], 18, m.height, c.big)
+        write32(b[..], 20, m.id, c.big)
+        write16(b[..], 28, 1, c.big)
+        write32(b[..], 32, OUTPUT_ID, c.big)
+    }
+    reply_header(c, b[..], 0, total - 32)
     write32(b[..], 8, st.timestamp, c.big)
-    write16(b[..], 12, 0, c.big)
-    write16(b[..], 14, 0, c.big)
-    write16(b[..], 16, root.width, c.big)
-    write16(b[..], 18, root.height, c.big)
-    write32(b[..], 20, MODE_ID, c.big)
     write16(b[..], 24, ROTATION_0, c.big)
     write16(b[..], 26, ROTATION_SET, c.big)
-    write16(b[..], 28, 1, c.big)
     write16(b[..], 30, 1, c.big)
-    write32(b[..], 32, OUTPUT_ID, c.big)
-    write32(b[..], 36, OUTPUT_ID, c.big)
-    send_bytes(c, b[..])
+    write32(b[..], total-4, OUTPUT_ID, c.big)
+    send_bytes(c, b[..total])
 }
 
 fn set_config_reply(c: *Client, status: u8, timestamp: u32) {
@@ -878,7 +1011,9 @@ fn randr_set_crtc_config(s: *Server, c: *Client, q: []const u8) {
     let mode = read32(q, 20, c.big)
     let rotation = read16(q, 24, c.big)
     if rotation != ROTATION_0 { do_randr_error(c, ERR_VALUE, rotation as u32); return }
-    if mode != 0 && mode != MODE_ID { do_randr_error(c, ERR_VALUE, mode); return }
+    let slot = mode_index(&st.list, mode)
+    if mode != 0 && slot < 0 { do_randr_error(c, ERR_VALUE, mode); return }
+
     let nout = (q.len - 28) / 4
     var have_output: bool
     for i in 0..nout {
@@ -889,24 +1024,18 @@ fn randr_set_crtc_config(s: *Server, c: *Client, q: []const u8) {
     }
     if mode == 0 {
         if have_output { do_randr_error(c, ERR_MATCH, 0); return }
-        set_config_reply(c, 3, st.timestamp)
-        return
+        if !st.list.virtual { set_config_reply(c, 3, st.timestamp); return }
+        apply_crtc(s, st, -1, 0, 0, false)
+    } else {
+        let m = &st.list.entries[slot]
+        if !have_output || !m.linked { do_randr_error(c, ERR_MATCH, 0); return }
+        let rw = s.windows[0].width as i64
+        let rh = s.windows[0].height as i64
+        if x < 0 || x >= rw { do_randr_error(c, ERR_VALUE, x as u32); return }
+        if y < 0 || y >= rh { do_randr_error(c, ERR_VALUE, y as u32); return }
+        if x + m.width as i64 > rw || y + m.height as i64 > rh { do_randr_error(c, ERR_MATCH, 0); return }
+        apply_crtc(s, st, slot, x as u16, y as u16, false)
     }
-    if !have_output { do_randr_error(c, ERR_MATCH, 0); return }
-    let root = &s.windows[0]
-    let rw = root.width as i64
-    let rh = root.height as i64
-    if x < 0 || x >= rw { do_randr_error(c, ERR_VALUE, x as u32); return }
-    if y < 0 || y >= rh { do_randr_error(c, ERR_VALUE, y as u32); return }
-    if x + rw > rw || y + rh > rh { do_randr_error(c, ERR_MATCH, 0); return }
-    for i in 0..MAX_OUT_PROPS {
-        if st.props[i].used && st.props[i].pending {
-            let bytes = st.props[i].pend_bytes
-            if bytes > 0 { mem_copy_bytes(&st.props[i].cur[0], &st.props[i].pend[0], bytes) }
-            st.props[i].cur_bytes = bytes
-        }
-    }
-    st.timestamp = mon_now()
     set_config_reply(c, 0, st.timestamp)
 }
 
@@ -1062,6 +1191,7 @@ fn randr_set_output_primary(s: *Server, c: *Client, q: []const u8) {
     }
     st.monitor_timestamp = mon_now()
     if changed {
+        win_notify(s, &s.windows[0], 22, 0)
         emit_screen_change(s, st, st.monitor_timestamp)
         emit_output_change(s, st, st.monitor_timestamp)
     }
@@ -1134,25 +1264,44 @@ fn user_primary_index(st: *MonState) -> i64 {
     return -1
 }
 
+fn fill_output_geometry(st: *MonState, out: *MonView) {
+    let m = mode_active(&st.list)
+    if m == null {
+        out.x = 0
+        out.y = 0
+        out.width = 0
+        out.height = 0
+        out.mmw = 0
+        out.mmh = 0
+        return
+    }
+    out.x = st.list.x as i16
+    out.y = st.list.y as i16
+    out.width = m.width
+    out.height = m.height
+    out.mmw = mm_of(st.list.entries[0].width) as u32
+    out.mmh = mm_of(st.list.entries[0].height) as u32
+}
+
 fn fill_auto_view(s: *Server, st: *MonState, out: *MonView) {
-    let root = &s.windows[0]
     out.automatic = true
     out.name = atom_intern(s, text_slice(OUTPUT_NAME), false)
     out.primary = user_primary_index(st) < 0 && st.primary_output == OUTPUT_ID
     out.has_output = true
-    out.x = 0
-    out.y = 0
-    out.width = root.width
-    out.height = root.height
-    out.mmw = mm_of(root.width) as u32
-    out.mmh = mm_of(root.height) as u32
+    fill_output_geometry(st, out)
 }
 
-fn fill_user_view(u: *MonUser, out: *MonView) {
+fn fill_user_view(st: *MonState, u: *MonUser, out: *MonView) {
     out.automatic = false
     out.name = u.name
     out.primary = u.primary
     out.has_output = u.has_output
+    if u.follow_output {
+        fill_output_geometry(st, out)
+        if u.mmw != 0 { out.mmw = u.mmw }
+        if u.mmh != 0 { out.mmh = u.mmh }
+        return
+    }
     out.x = u.x
     out.y = u.y
     out.width = u.width
@@ -1175,14 +1324,14 @@ fn effective_get(s: *Server, st: *MonState, idx: i64, out: *MonView) -> bool {
     let auto_present = !user_output_present(st)
     if pidx >= 0 {
         if idx == 0 {
-            fill_user_view(&st.users[pidx], out)
+            fill_user_view(st, &st.users[pidx], out)
             return true
         }
         var pos: i64 = 1
         for i in 0..MAX_MONITORS {
             if !st.users[i].used || i == pidx { continue }
             if idx == pos {
-                fill_user_view(&st.users[i], out)
+                fill_user_view(st, &st.users[i], out)
                 return true
             }
             pos += 1
@@ -1202,7 +1351,7 @@ fn effective_get(s: *Server, st: *MonState, idx: i64, out: *MonView) -> bool {
         for i in 0..MAX_MONITORS {
             if !st.users[i].used { continue }
             if idx == pos {
-                fill_user_view(&st.users[i], out)
+                fill_user_view(st, &st.users[i], out)
                 return true
             }
             pos += 1
@@ -1220,7 +1369,7 @@ fn effective_get(s: *Server, st: *MonState, idx: i64, out: *MonView) -> bool {
     for i in 0..MAX_MONITORS {
         if !st.users[i].used { continue }
         if idx == pos {
-            fill_user_view(&st.users[i], out)
+            fill_user_view(st, &st.users[i], out)
             return true
         }
         pos += 1
@@ -1343,7 +1492,6 @@ fn randr_set_monitor(s: *Server, c: *Client, q: []const u8) {
     }
     if slot < 0 { do_randr_error(c, ERR_ALLOC, 0); return }
     let old_primary = st.users[slot].used && st.users[slot].primary
-    let root = &s.windows[0]
     var rec: MonUser
     rec.used = true
     rec.name = name
@@ -1355,14 +1503,8 @@ fn randr_set_monitor(s: *Server, c: *Client, q: []const u8) {
     rec.height = read16(q, 22, c.big)
     rec.mmw = read32(q, 24, c.big)
     rec.mmh = read32(q, 28, c.big)
-    if has_output && rec.x == 0 && rec.y == 0 && rec.width == 0 && rec.height == 0 {
-        rec.x = 0
-        rec.y = 0
-        rec.width = root.width
-        rec.height = root.height
-        if rec.mmw == 0 { rec.mmw = mm_of(rec.width) as u32 }
-        if rec.mmh == 0 { rec.mmh = mm_of(rec.height) as u32 }
-    }
+    // RandR 1.5 defines all-zero geometry as following the active CRTCs.
+    rec.follow_output = has_output && rec.x == 0 && rec.y == 0 && rec.width == 0 && rec.height == 0
     if rec.primary {
         for i in 0..MAX_MONITORS { st.users[i].primary = false }
         if has_output { st.primary_output = OUTPUT_ID } else { st.primary_output = 0 }
@@ -1371,6 +1513,7 @@ fn randr_set_monitor(s: *Server, c: *Client, q: []const u8) {
     }
     st.users[slot] = rec
     st.monitor_timestamp = mon_now()
+    win_notify(s, &s.windows[0], 22, 0)
 }
 
 fn randr_delete_monitor(s: *Server, c: *Client, q: []const u8) {
@@ -1387,6 +1530,7 @@ fn randr_delete_monitor(s: *Server, c: *Client, q: []const u8) {
             st.users[i].primary = false
             if was_primary && st.primary_output == OUTPUT_ID { st.primary_output = 0 }
             st.monitor_timestamp = mon_now()
+            win_notify(s, &s.windows[0], 22, 0)
             return
         }
     }
@@ -1411,8 +1555,8 @@ fn randr_request(s: *Server, c: *Client, q: []const u8) {
         15 => { randr_get_output_property(s, c, q) }
         16 => { randr_create_mode(s, c, q) }
         17 => { randr_destroy_mode(s, c, q) }
-        18 => { randr_add_output_mode(s, c, q) }
-        19 => { randr_delete_output_mode(s, c, q) }
+        18 => { randr_output_mode(s, c, q, true) }
+        19 => { randr_output_mode(s, c, q, false) }
         20 => { randr_get_crtc_info(s, c, q) }
         21 => { randr_set_crtc_config(s, c, q) }
         22 => { randr_get_crtc_gamma_size(s, c, q) }

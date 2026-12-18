@@ -7,6 +7,10 @@ import std.env
 import std.fmt
 import std.process
 import std.testing
+import vkms.timing as timing
+
+extern "libXrandr.so.2" fn XRRSetCrtcConfig(d: *void, r: *timing.RRResources, crtc: u64, time: u64,
+    x: i32, y: i32, mode: u64, rotation: u16, outputs: *u64, count: i32) -> i32
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
@@ -15,6 +19,8 @@ extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
 extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, frame: u64, color: u64) -> u64
 extern "libX11.so.6" fn XMapWindow(d: *void, win: u64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, id: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
 extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
 extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
@@ -78,6 +84,110 @@ fn nested_check(parent: *void, child: *void) {
     test_expect(px == 21 && py == 18 && target == tile, "nested pointer targets inner window")
 }
 
+fn nested_size(d: *void, id: u64, width: u32, height: u32) -> bool {
+    var root: u64
+    var x: i32
+    var y: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    for i in 0..100 {
+        if XGetGeometry(d, id, &root, &x, &y, &w, &h, &border, &depth) != 0 &&
+           w == width && h == height { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn nested_target(d: *void, root: u64, x: i32, y: i32) -> u64 {
+    var screen: u64
+    var target: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    for i in 0..100 {
+        if XQueryPointer(d, root, &screen, &target, &rx, &ry, &wx, &wy, &mask) != 0 &&
+           rx == x && ry == y && target != 0 { return target }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn nested_randr(opts: *const ProcOpts, args: []const *const u8) -> bool {
+    var status: ProcStatus
+    return proc_run(args, opts, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+// xrandr normalizes a lone output's --pos to +0+0. Use the public
+// CRTC API to exercise a real offset within the larger framebuffer.
+fn nested_offset(d: *void, root: u64) -> bool {
+    let r = timing.XRRGetScreenResourcesCurrent(d, root)
+    if r == null { return false }
+    defer timing.XRRFreeScreenResources(r)
+    if r.ncrtc != 1 || r.noutput != 1 { return false }
+    let crtc = timing.XRRGetCrtcInfo(d, r, r.crtcs[0])
+    if crtc == null { return false }
+    defer timing.XRRFreeCrtcInfo(crtc)
+    return crtc.width == 800 && crtc.height == 600 &&
+        XRRSetCrtcConfig(d, r, r.crtcs[0], 0, 80, 32, crtc.mode, 1, r.outputs, 1) == 0
+}
+
+// The host root is only 640x480. Measure the nested output window directly
+// while sampling its visible part through the host root. Two child windows
+// occupy the same scanout coordinates before and after a CRTC offset.
+fn nested_modes(parent: *void, child: *void, display: *const u8, auth: *const u8) {
+    let outer = XDefaultRootWindow(parent)
+    let inner = XDefaultRootWindow(child)
+    let host = nested_target(parent, outer, 21, 18)
+    test_expect(host != 0 && nested_size(parent, host, 960, 640) && nested_size(child, inner, 960, 640),
+        "initial nested output and child root both measure 960x640")
+    if host == 0 { return }
+    let left = XCreateSimpleWindow(child, inner, 120, 130, 40, 20, 0, 0, 0x23c686)
+    let right = XCreateSimpleWindow(child, inner, 200, 162, 40, 20, 0, 0, 0xca316b)
+    XMapWindow(child, left)
+    XMapWindow(child, right)
+    XSync(child, 0)
+    test_expect(nested_pixel(parent, outer, 125, 135, 0x23c686), "initial nested marker visible")
+
+    // Only xrandr sees the child's display and cookie. Keep the caller's
+    // environment pointing at the isolated parent for subsequent tests.
+    let settings: [2]ProcEnvPair = [ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: auth }]
+    let opts = ProcOpts { env_overrides: settings[..] }
+    let reduce: [7]*const u8 = ["timeout", "3", "xrandr", "--output", "Lopix-0", "--mode", "800x600"]
+    let offset: [5]*const u8 = ["timeout", "3", "xrandr", "--fb", "960x640"]
+    let restore: [8]*const u8 = ["timeout", "3", "xrandr", "--output", "Lopix-0", "--preferred", "--pos", "0x0"]
+    let reduced = nested_randr(&opts, reduce[..])
+    test_expect(reduced, "stock xrandr switches nested output to 800x600")
+    if reduced {
+        test_expect(nested_size(parent, host, 800, 600) && nested_size(child, inner, 800, 600),
+            "host window and child root shrink to 800x600")
+        test_expect(nested_pixel(parent, outer, 125, 135, 0x23c686), "resized output preserves child pixels")
+        let moved = nested_randr(&opts, offset[..]) && nested_offset(child, inner)
+        test_expect(moved, "place nested output at +80+32 in a larger child framebuffer")
+        if moved {
+            test_expect(nested_size(parent, host, 800, 600) && nested_size(child, inner, 960, 640),
+                "host tracks the CRTC size independently of the framebuffer")
+            test_expect(nested_pixel(child, inner, 125, 135, 0x23c686) &&
+                        nested_pixel(parent, outer, 125, 135, 0xca316b),
+                "host displays the offset rectangle while child root coordinates stay fixed")
+            XTestFakeMotionEvent(parent, 0, 125, 135, 0)
+            XSync(parent, 0)
+            test_expect(nested_target(child, inner, 205, 167) == right,
+                "host pointer reaches the offset child window at translated coordinates")
+        }
+    }
+    let restored = nested_randr(&opts, restore[..])
+    test_expect(restored && nested_size(parent, host, 960, 640) && nested_size(child, inner, 960, 640),
+        "preferred mode restores the original host and child dimensions")
+    XTestFakeMotionEvent(parent, 0, 21, 18, 0)
+    XSync(parent, 0)
+    test_expect(nested_pixel(parent, outer, 125, 135, 0x23c686), "preferred mode restores the unshifted output")
+}
+
 fn nested_live(display: *const u8, auth: *const u8) {
     let parent = XOpenDisplay(display)
     if parent == null { test_expect(false, "open parent display"); return }
@@ -95,7 +205,8 @@ fn nested_live(display: *const u8, auth: *const u8) {
     strbuf_push_cstr(&path, auth)
     strbuf_push_cstr(&path, ".nested")
     let child_auth = strbuf_cstr(&path)
-    let args: [9]*const u8 = ["build/lopix-server", child_display, "--nested", "--width", "320", "--height", "240", "--auth-out", child_auth]
+    let args: [10]*const u8 = ["build/lopix-server", child_display, "--nested", "--software",
+        "--width", "960", "--height", "640", "--auth-out", child_auth]
     let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
     let server = proc_spawn(args[..], &opts)
     if server == null { test_expect(false, "start nested display"); return }
@@ -107,7 +218,11 @@ fn nested_live(display: *const u8, auth: *const u8) {
     let child = XOpenDisplay(child_display)
     env_set("XAUTHORITY", auth)
     test_expect(child != null, "connect to second Lopix server")
-    if child != null { nested_check(parent, child); XCloseDisplay(child) }
+    if child != null {
+        nested_check(parent, child)
+        nested_modes(parent, child, child_display, child_auth)
+        XCloseDisplay(child)
+    }
     @syscall(62, proc_pid(server), 15)
     var status: ProcStatus
     test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0, "nested server shuts down cleanly")

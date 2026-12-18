@@ -1,0 +1,177 @@
+// SDL3 exclusive fullscreen on a private 960x640 software display. An
+// independent Xlib connection inspects the active CRTC and the visible image
+// after each transition, without relying on SDL's cached display state.
+import std.env
+import std.io
+import std.mem
+import std.process
+import std.testing
+import app_display as app
+import clipboard_live as x
+import sdl_live as sdl
+import fullscreen_wm as wm
+
+struct Mode {
+    display: u32, format: u32, w: i32, h: i32, density: f32, rate: f32,
+    numerator: i32, denominator: i32, internal: *void,
+}
+struct Surface { flags: u32, format: u32, w: i32, h: i32 }
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+
+extern "libSDL3.so.0" fn SDL_GetError() -> *const u8
+extern "libSDL3.so.0" fn SDL_GetDisplayForWindow(win: *void) -> u32
+extern "libSDL3.so.0" fn SDL_GetDesktopDisplayMode(display: u32) -> *Mode
+extern "libSDL3.so.0" fn SDL_GetCurrentDisplayMode(display: u32) -> *Mode
+extern "libSDL3.so.0" fn SDL_GetFullscreenDisplayModes(display: u32, count: *i32) -> **Mode
+extern "libSDL3.so.0" fn SDL_free(ptr: *void)
+extern "libSDL3.so.0" fn SDL_SetWindowFullscreenMode(win: *void, mode: *Mode) -> bool
+extern "libSDL3.so.0" fn SDL_GetWindowFullscreenMode(win: *void) -> *Mode
+extern "libSDL3.so.0" fn SDL_SetWindowFullscreen(win: *void, on: bool) -> bool
+extern "libSDL3.so.0" fn SDL_SyncWindow(win: *void) -> bool
+extern "libSDL3.so.0" fn SDL_GetWindowFlags(win: *void) -> u64
+extern "libSDL3.so.0" fn SDL_GetWindowSizeInPixels(win: *void, w: *i32, h: *i32) -> bool
+extern "libSDL3.so.0" fn SDL_GetWindowSurface(win: *void) -> *Surface
+extern "libSDL3.so.0" fn SDL_MapSurfaceRGB(surface: *Surface, r: u8, g: u8, b: u8) -> u32
+extern "libSDL3.so.0" fn SDL_FillSurfaceRect(surface: *Surface, rect: *Rect, pixel: u32) -> bool
+extern "libSDL3.so.0" fn SDL_UpdateWindowSurface(win: *void) -> bool
+
+extern "libX11.so.6" fn XTranslateCoordinates(d: *void, src: u64, dst: u64, x: i32, y: i32,
+    dx: *i32, dy: *i32, child: *u64) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+
+fn active_mode(d: *void, root: u64, width: u32, height: u32) -> bool {
+    var c: app.AppGeometry
+    if !wm.viewport(d, root, &c) { return false }
+    io_print("Active CRTC "); io_print_i64(c.width as i64); io_print("x"); io_print_i64(c.height as i64)
+    io_print(" at "); io_print_i64(c.x as i64); io_print(","); io_print_i64(c.y as i64); io_println("")
+    return c.x == 0 && c.y == 0 && c.width == width && c.height == height
+}
+
+fn paint(win: *void, w: i32, h: i32, red: u8) -> bool {
+    // A resize invalidates the previous window surface. Vary the color
+    // every frame and mark the lower-right quadrant to catch stale pixels.
+    let surface = SDL_GetWindowSurface(win)
+    if surface == null || surface.w != w || surface.h != h { return false }
+    var mark = Rect { x: w/2, y: h/2, w: w/2, h: h/2 }
+    return SDL_FillSurfaceRect(surface, null, SDL_MapSurfaceRGB(surface, red, 0x49, 0xcb)) &&
+           SDL_FillSurfaceRect(surface, &mark, SDL_MapSurfaceRGB(surface, red, 0xc1, 0x23)) &&
+           SDL_UpdateWindowSurface(win)
+}
+
+fn visible(d: *void, root: u64, px: i32, py: i32, w: i32, h: i32, red: u8) -> bool {
+    let image = XGetImage(d, root, px, py, w as u32, h as u32, 0xffffff, 2)
+    if image == null { return false }
+    defer XDestroyImage(image)
+    for row in 0..(h as i64) {
+        for col in 0..(w as i64) {
+            var rgb = (red as u64 << 16) | 0x49cb
+            if col >= (w as i64)/2 && row >= (h as i64)/2 { rgb = (red as u64 << 16) | 0xc123 }
+            if XGetPixel(image, col as i32, row as i32) != rgb { return false }
+        }
+    }
+    return true
+}
+
+fn matches(mode: *Mode, w: i32, h: i32) -> bool {
+    return mode != null && mode.w == w && mode.h == h
+}
+
+fn frame(win: *void, display: u32, w: i32, h: i32, fullscreen: bool, red: u8, initial: *app.AppGeometry) {
+    test_expect(SDL_SyncWindow(win), "SDL window transition completed")
+    sdl.SDL_PumpEvents()
+    var width: i32
+    var height: i32
+    var mw: i32 = 960
+    var mh: i32 = 640
+    if fullscreen { mw = w; mh = h }
+    test_expect(((SDL_GetWindowFlags(win) & 1) != 0) == fullscreen &&
+                SDL_GetWindowSizeInPixels(win, &width, &height) && width == w && height == h,
+                "SDL reports the requested window state and pixel dimensions")
+    test_expect(matches(SDL_GetDesktopDisplayMode(display), 960, 640) &&
+                matches(SDL_GetCurrentDisplayMode(display), mw, mh), "SDL desktop and active modes")
+    if fullscreen {
+        test_expect(matches(SDL_GetWindowFullscreenMode(win), w, h), "SDL uses an exclusive display mode")
+    }
+    let drawn = paint(win, w, h, red)
+    test_expect(drawn, "fill and publish the resized SDL software surface")
+    let props = sdl.SDL_GetWindowProperties(win)
+    let id = sdl.SDL_GetNumberProperty(props, "SDL.window.x11.window", 0) as u64
+    let client = sdl.SDL_GetPointerProperty(props, "SDL.window.x11.display", null)
+    if client == null || id == 0 { test_expect(false, "SDL X11 handles"); return }
+    x.XSync(client, 0)
+    let d = x.XOpenDisplay(null)
+    if d == null { test_expect(false, "fresh Xlib observer"); return }
+    defer x.XCloseDisplay(d)
+    if !str_equal(x.XServerVendor(d), "Lopix") { test_expect(false, "observer on private Lopix display"); return }
+    let root = x.XDefaultRootWindow(d)
+    let state = x.XInternAtom(d, "_NET_WM_STATE", 0)
+    let full = x.XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", 0)
+    test_expect(app.app_window_type(d, id, state, full) == fullscreen, "manager published actual EWMH state")
+    var focus: u64
+    var revert: i32
+    app.XGetInputFocus(d, &focus, &revert)
+    test_expect(focus == id, "SDL keeps keyboard focus across mode changes")
+    test_expect(active_mode(d, root, mw as u32, mh as u32), "RandR active mode and CRTC viewport")
+    var screen: app.AppGeometry
+    var g: app.AppGeometry
+    var px: i32
+    var py: i32
+    var child: u64
+    // A CRTC may select a smaller viewport within a fixed root pixmap.
+    let bounds = app.app_geometry(d, root, &screen) && app.app_geometry(d, id, &g) && g.root == root &&
+        g.width == w as u32 && g.height == h as u32 &&
+        XTranslateCoordinates(d, id, root, 0, 0, &px, &py, &child) != 0 &&
+        px >= 0 && py >= 0 && (px + w) as u32 <= screen.width && (py + h) as u32 <= screen.height
+    if !fullscreen && bounds && initial.root == 0 { initial[0] = g }
+    test_expect(bounds && ((fullscreen && px == 0 && py == 0) ||
+                (!fullscreen && screen.width == 960 && screen.height == 640 &&
+                 px == initial.x && py == initial.y)),
+                "X11 window covers viewport or returns to windowed desktop")
+    test_expect(bounds && drawn && visible(d, root, px, py, w, h, red), "root readback matches every SDL pixel")
+}
+
+fn cycle(win: *void, display: u32, w: i32, h: i32, red: u8, initial: *app.AppGeometry) {
+    io_print("Requesting exclusive "); io_print_i64(w as i64); io_print("x"); io_print_i64(h as i64); io_println("")
+    var count: i32
+    let modes = SDL_GetFullscreenDisplayModes(display, &count)
+    if modes == null { test_expect(false, "enumerate SDL display modes"); return }
+    defer SDL_free(modes as *void)
+    var chosen: *Mode
+    for i in 0..(count as i64) {
+        if matches(modes[i], w, h) { chosen = modes[i]; break }
+    }
+    test_expect(chosen != null, "SDL enumerates the exact fullscreen resolution")
+    if chosen == null { return }
+    let entered = SDL_SetWindowFullscreenMode(win, chosen) && SDL_SetWindowFullscreen(win, true)
+    if !entered { io_eprintln(SDL_GetError()) }
+    test_expect(entered, "SDL enters exclusive fullscreen")
+    if entered { frame(win, display, w, h, true, red, initial) }
+    test_expect(SDL_SetWindowFullscreen(win, false), "exit exclusive fullscreen")
+    frame(win, display, 320, 240, false, red + 1, initial)
+}
+
+fn application() {
+    env_set("SDL_VIDEO_DRIVER", "x11")
+    env_set("SDL_FRAMEBUFFER_ACCELERATION", "0")
+    if !sdl.SDL_Init(32) { io_eprintln(SDL_GetError()); test_expect(false, "SDL X11 video"); return }
+    defer sdl.SDL_Quit()
+    let win = sdl.SDL_CreateWindow("Lopix exclusive fullscreen", 320, 240, 0)
+    if win == null { io_eprintln(SDL_GetError()); test_expect(false, "create SDL window"); return }
+    defer sdl.SDL_DestroyWindow(win)
+    let display = SDL_GetDisplayForWindow(win)
+    if display == 0 { test_expect(false, "SDL window display"); return }
+    var initial: app.AppGeometry
+    frame(win, display, 320, 240, false, 0x13, &initial)
+    cycle(win, display, 800, 600, 0x97, &initial)
+    cycle(win, display, 640, 480, 0xde, &initial)
+}
+
+fn exercise(opts: *ProcOpts, d: *void) { wm.with_manager(opts, d, application) }
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "--wm") { return wm.run() }
+    if argc != 1 { return 2 }
+    return app.with_display(true, exercise)
+}
