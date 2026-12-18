@@ -1,0 +1,499 @@
+// Present 1.2, or 1.4 with DRM timelines. The output clock supplies UST
+// and MSC. Queued jobs retain the object even if its XID is reassigned.
+import std.mem
+import std.os
+import protocol.wire
+import core.model
+import display.monitors
+import core.syncproto
+import graphics.draw
+import display.composite
+import gpu.dri3
+import gpu.timeline
+import display.frameclock
+import graphics.transfer
+import graphics.pixman
+import graphics.regions
+
+const PRESENT_OPCODE: u8 = 144
+const PRESENT_JOBS = 256
+const PRESENT_LISTENERS = 1024
+const PRESENT_EXTRA = 128
+
+struct PresentNotice { window: u32, serial: u32 }
+struct PresentListener { id: u32, window: u32, slot: i64, mask: u32 }
+struct PresentJob {
+    slot: i64, due: u64, ust_target: bool, target: PresentNotice,
+    extra: [PRESENT_EXTRA]PresentNotice, count: i64,
+    pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
+    acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
+    x: i32, y: i32, update: PxRegion,
+}
+struct PresentState {
+    listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
+    queue: [PRESENT_JOBS]*PresentJob, count: i64,
+}
+
+fn present_init(s: *Server) -> bool {
+    s.present = heap_alloc_zeroed(sizeof(PresentState)) as *void
+    return s.present != null
+}
+
+fn present_find(s: *Server, id: u32) -> *PresentListener {
+    let state = s.present as *PresentState
+    if state == null || state.used == 0 || id == 0 { return null }
+    for i in 0..PRESENT_LISTENERS {
+        if state.listeners[i].id == id { return &state.listeners[i] }
+    }
+    return null
+}
+
+fn present_has_id(s: *Server, id: u32) -> bool { return present_find(s, id) != null }
+
+fn present_select(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let window = read32(q, 8, c.big)
+    let mask = read32(q, 12, c.big)
+    if mask > 7 { send_error(c, PRESENT_OPCODE, 2, mask); return }
+    if find_window(s, window) == null { send_error(c, PRESENT_OPCODE, 3, window); return }
+    let state = s.present as *PresentState
+    let old = present_find(s, id)
+    if old != null {
+        if old.slot != c.slot { send_error(c, PRESENT_OPCODE, 10, id); return }
+        if old.window != window { send_error(c, PRESENT_OPCODE, 8, window); return }
+        old.mask = mask
+        if mask == 0 { old.id = 0; state.used -= 1 }
+        return
+    }
+    if !valid_new_id(s, c, id) { send_error(c, PRESENT_OPCODE, 14, id); return }
+    if mask == 0 { return }
+    for i in 0..PRESENT_LISTENERS {
+        if state.listeners[i].id == 0 {
+            state.listeners[i] = PresentListener { id: id, window: window, slot: c.slot, mask: mask }
+            state.used += 1
+            return
+        }
+    }
+    send_error(c, PRESENT_OPCODE, 11, id)
+}
+
+// Present uses native CARD64 byte order, distinct from the two-word SYNC INT64.
+fn present_read64(q: []const u8, offset: i64, big: bool) -> u64 {
+    let a = read32(q, offset, big) as u64
+    let b = read32(q, offset + 4, big) as u64
+    if big { return (a << 32) | b }
+    return (b << 32) | a
+}
+
+fn present_write64(b: []u8, offset: i64, value: u64, big: bool) {
+    if big {
+        write32(b, offset, (value >> 32) as u32, true)
+        write32(b, offset + 4, value as u32, true)
+    } else {
+        write32(b, offset, value as u32, false)
+        write32(b, offset + 4, (value >> 32) as u32, false)
+    }
+}
+
+fn present_due(now: u64, target: u64, divisor: u64, remainder: u64, asynchronous: bool) -> u64 {
+    if target > now { return target }
+    if asynchronous { return now }
+    if divisor == 0 { return frame_add(now, 1) }
+    let base = now - now % divisor
+    if base > 0xffffffffffffffffu64 - remainder { return 0xffffffffffffffffu64 }
+    let aligned = base + remainder
+    if aligned > now { return aligned }
+    if aligned > 0xffffffffffffffffu64 - divisor { return 0xffffffffffffffffu64 }
+    return aligned + divisor
+}
+
+fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job: *PresentJob,
+    stamp: *FrameSample, mode: u8) {
+    let state = s.present as *PresentState
+    if state == null || state.used == 0 || notice.window == 0 { return }
+    for i in 0..PRESENT_LISTENERS {
+        let sub = &state.listeners[i]
+        if sub.id == 0 || sub.window != notice.window || (sub.mask & (1u32 << kind)) == 0 { continue }
+        let c = &s.clients[sub.slot]
+        if !c.active || c.failed { continue }
+        var b: [40]u8
+        b[0] = 35
+        b[1] = PRESENT_OPCODE
+        write16(b[..], 8, kind, c.big)
+        write32(b[..], 12, sub.id, c.big)
+        write32(b[..], 16, notice.window, c.big)
+        if kind == 2 {
+            write32(b[..], 20, notice.serial, c.big)
+            write32(b[..], 24, job.pixmap_id, c.big)
+            write32(b[..], 28, job.idle_id, c.big)
+            send_event(c, b[..32])
+            continue
+        }
+        write32(b[..], 4, 2, c.big)
+        if kind == 0 {
+            write16(b[..], 20, w.x as u16, c.big)
+            write16(b[..], 22, w.y as u16, c.big)
+            write16(b[..], 24, w.width, c.big)
+            write16(b[..], 26, w.height, c.big)
+            write16(b[..], 32, w.width, c.big)
+            write16(b[..], 34, w.height, c.big)
+        } else {
+            if job.pixmap == null { b[10] = 1 }
+            b[11] = mode
+            write32(b[..], 20, notice.serial, c.big)
+            present_write64(b[..], 24, stamp.ust, c.big)
+            present_write64(b[..], 32, stamp.msc, c.big)
+        }
+        send_event(c, b[..])
+    }
+}
+
+fn present_configure(s: *Server, w: *Window) {
+    var notice = PresentNotice { window: w.id }
+    present_event(s, 0, &notice, w, null, null, 0)
+}
+
+// Unlink destroyed resources immediately. A client may recycle any XID
+// before the next timer tick, including a fence or an extra notify window.
+fn present_fence_gone(s: *Server, id: u32) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    for i in 0..state.count {
+        let job = state.queue[i]
+        if job.wait == id { job.wait = 0 }
+        if job.idle == id { job.idle = 0 }
+    }
+}
+
+fn present_drop(s: *Server, @consume job: *PresentJob) {
+    pixman_region32_fini(&job.update)
+    if job.idle != 0 { sync_trigger_fence(s, job.idle) }
+    pixmap_drop(s, job.pixmap)
+    if job.release != null {
+        // Both completed copies and cancelled jobs have now relinquished
+        // the image. Cancellation needs no wait because it never reads it.
+        timeline_signal(job.release, job.release_point)
+        timeline_drop(job.acquire)
+        timeline_drop(job.release)
+    }
+    heap_free(job as *u8)
+}
+
+fn present_forget(s: *Server, slot: i64, window: u32) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    if state.used != 0 {
+        for i in 0..PRESENT_LISTENERS {
+            let sub = &state.listeners[i]
+            if sub.id != 0 && (sub.slot == slot || sub.window == window) {
+                sub.id = 0
+                state.used -= 1
+            }
+        }
+    }
+    var n: i64
+    for i in 0..state.count {
+        let job = state.queue[i]
+        if job.slot == slot || job.target.window == window { present_drop(s, job); continue }
+        for j in 0..job.count {
+            if job.extra[j].window == window { job.extra[j].window = 0 }
+        }
+        state.queue[n] = job
+        n += 1
+    }
+    state.count = n
+}
+
+fn present_destroy(s: *Server) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    for i in 0..state.count { present_drop(s, state.queue[i]) }
+    heap_free(state as *u8)
+    s.present = null
+}
+
+// Snapshot the client regions at submission, clip to the live window at
+// presentation time. Both XFixes regions are relative to the source pixmap.
+fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *PresentJob) -> bool {
+    let id = read32(q, 8, c.big)
+    let pm = pixmap_lookup(s, id)
+    if pm == null { send_error(c, PRESENT_OPCODE, 4, id); return false }
+    if w.input_only || w.depth != pm.surface.depth { send_error(c, PRESENT_OPCODE, 8, id); return false }
+    let crtc = read32(q, 28, c.big)
+    if crtc != 0 && crtc != CRTC_ID { send_error(c, PRESENT_OPCODE, 129, crtc); return false }
+    let wait = read32(q, 32, c.big)
+    let idle = read32(q, 36, c.big)
+    var tail: i64 = 72
+    if q[1] == 5 {
+        tail = 88
+        job.acquire = dri3_timeline(s, wait)
+        job.release = dri3_timeline(s, idle)
+        job.acquire_point = present_read64(q, 40, c.big)
+        job.release_point = present_read64(q, 48, c.big)
+        if job.acquire == null { send_error(c, PRESENT_OPCODE, 2, wait); return false }
+        if job.release == null { send_error(c, PRESENT_OPCODE, 2, idle); return false }
+        if job.acquire_point == 0 || job.release_point == 0 { send_error(c, PRESENT_OPCODE, 2, 0); return false }
+        if job.acquire == job.release && job.acquire_point >= job.release_point {
+            send_error(c, PRESENT_OPCODE, 2, job.release_point as u32)
+            return false
+        }
+    } else {
+        if wait != 0 && sync_fence_state(s, wait) < 0 { send_error(c, PRESENT_OPCODE, SYNC_BAD_FENCE, wait); return false }
+        if idle != 0 && sync_fence_state(s, idle) < 0 { send_error(c, PRESENT_OPCODE, SYNC_BAD_FENCE, idle); return false }
+    }
+    job.x = read16(q, 24, c.big) as i16 as i32
+    job.y = read16(q, 26, c.big) as i16 as i32
+    job.count = (q.len - tail) / 8
+    for i in 0..job.count {
+        let win = read32(q, tail + i * 8, c.big)
+        if find_window(s, win) == null { send_error(c, PRESENT_OPCODE, 3, win); return false }
+        job.extra[i] = PresentNotice { window: win, serial: read32(q, tail + 4 + i * 8, c.big) }
+    }
+    pixman_region32_init_rect(&job.update, 0, 0, pm.surface.width as u32, pm.surface.height as u32)
+    for i in 0..2 {
+        let rid = read32(q, 16 + i * 4, c.big)
+        if rid == 0 { continue }
+        let r = region_find(s, rid)
+        if r == null { send_error(c, PRESENT_OPCODE, BAD_REGION, rid); return false }
+        if pixman_region32_intersect(&job.update, &job.update, &r.data) == 0 {
+            send_error(c, PRESENT_OPCODE, 11, rid)
+            return false
+        }
+    }
+    pixman_region32_translate(&job.update, job.x, job.y)
+    if job.acquire != null {
+        job.acquire.refs += 1
+        job.release.refs += 1
+    } else {
+        job.wait = wait
+        job.idle = idle
+        job.idle_id = idle
+    }
+    job.pixmap = pm
+    job.pixmap_id = id
+    pm.refs += 1
+    return true
+}
+
+fn present_queue(s: *Server, c: *Client, q: []const u8) {
+    let synced = q[1] == 5
+    let pixmap = q[1] == 1 || synced
+    if synced && !dri3_explicit_sync(s) { send_error(c, PRESENT_OPCODE, 2, 0); return }
+    let state = s.present as *PresentState
+    let window = read32(q, 4, c.big)
+    let w = find_window(s, window)
+    if w == null { send_error(c, PRESENT_OPCODE, 3, window); return }
+    var offset: i64 = 16
+    if pixmap { offset = 48 }
+    if synced { offset = 64 }
+    if state.count == PRESENT_JOBS || (pixmap && q.len > offset + 24 + PRESENT_EXTRA * 8) {
+        send_error(c, PRESENT_OPCODE, 11, window)
+        return
+    }
+    var options: u32
+    var serial = read32(q, 8, c.big)
+    if pixmap {
+        options = read32(q, offset - 8, c.big)
+        var known: u32 = 15
+        // AsyncMayTear is recognized in 1.4. This copy-only backend does
+        // not advertise that capability, so it cannot grant that hint.
+        if dri3_explicit_sync(s) { known = 31 }
+        if (options & ~known) != 0 { send_error(c, PRESENT_OPCODE, 2, options); return }
+        serial = read32(q, 12, c.big)
+    }
+    let target = present_read64(q, offset, c.big)
+    let divisor = present_read64(q, offset + 8, c.big)
+    let remainder = present_read64(q, offset + 16, c.big)
+    if remainder != 0 && remainder >= divisor { send_error(c, PRESENT_OPCODE, 2, remainder as u32); return }
+    let stamp = frame_sample(&s.frame_clock, os_clock_ns() as u64 / 1000)
+    var now = stamp.msc
+    if (options & 4) != 0 { now = stamp.ust }
+    let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
+    if job == null { send_error(c, PRESENT_OPCODE, 11, window); return }
+    job.slot = c.slot
+    job.target = PresentNotice { window: window, serial: serial }
+    job.ust_target = (options & 4) != 0
+    job.due = present_due(now, target, divisor, remainder, (options & 1) != 0)
+    if job.ust_target && job.due == stamp.ust && (options & 1) != 0 {
+        job.ust_target = false
+        job.due = stamp.msc
+    }
+    if pixmap {
+        if !present_prepare(s, c, w, q, job) {
+            pixman_region32_fini(&job.update)
+            heap_free(job as *u8)
+            return
+        }
+    } else { pixman_region32_init(&job.update) }
+    state.queue[state.count] = job
+    state.count += 1
+}
+
+fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
+    var dst: Surface
+    if !shape_intersect(w, &job.update) || draw_surface(s, w.id, &dst) != 0 { return false }
+    let src = &job.pixmap.surface
+    // A read-only GBM transfer cannot queue a staging-buffer writeback
+    // after the CPU copy and before the release timeline is signaled.
+    if !dri3_map(job.pixmap, true) { return false }
+    defer dri3_finish(s)
+    let pitch = surface_pitch(src)
+    var pixels = src.pixels
+    // A named Composite pixmap may alias this very window. A translated
+    // copy must preserve source pixels across all region rectangles.
+    var snapshot: *u8
+    if pixels == dst.pixels && (job.x != 0 || job.y != 0) {
+        let height = src.height
+        if height <= 0 || height > DRAW_DIMENSION_LIMIT || pitch <= 0 || pitch > DRAW_PIXEL_LIMIT { return false }
+        let size = pitch * height * 4
+        if size <= 0 || size > DRAW_PIXEL_LIMIT * 4 { return false }
+        snapshot = heap_alloc(size)
+        if snapshot == null { return false }
+        mem_copy_bytes(snapshot, pixels as *u8, size)
+        pixels = snapshot as *u32
+    }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&job.update, &count)
+    if pixels != dst.pixels {
+        let stride = surface_pitch(&dst)
+        var engine: *Transfer
+        if job.pixmap.dma != null { engine = &(s.dri3 as *DriState).transfer }
+        for i in 0..(count as i64) {
+            let box = &boxes[i]
+            let x = box.x1 as i64
+            let len = (box.x2 as i64 - x) * 4
+            let row = box.y1 as i64
+            let offset = (row - job.y as i64) * pitch + x - job.x as i64
+            transfer_rows(engine, (dst.pixels + row * stride + x) as *u8, stride * 4,
+                (pixels + offset) as *u8, pitch * 4, len, box.y2 as i64 - row)
+        }
+    }
+    if snapshot != null { heap_free(snapshot) }
+    if count > 0 {
+        s.frames += 1
+        if job.pixmap.dma != null { s.dma_frames += 1 }
+        damage_region(s, w.id, &job.update)
+        if composite_window_needs_repaint(w) { s.repaint = true }
+    }
+    return true
+}
+
+fn present_complete(s: *Server, job: *PresentJob) {
+    let w = find_window(s, job.target.window)
+    if w == null { return }
+    var mode: u8
+    if job.pixmap != null {
+        if !present_copy(s, w, job) { mode = 2 }
+        if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
+        if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
+    }
+    var stamp = frame_completion(&s.frame_clock, os_clock_ns() as u64 / 1000, job.pixmap != null)
+    present_event(s, 1, &job.target, null, job, &stamp, mode)
+    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
+}
+
+fn present_deadline(clock: *FrameClock, job: *PresentJob, now: FrameSample) -> u64 {
+    // This periodic output does not advertise arbitrary-time scanout.
+    // Select the first refresh at or after the original UST target.
+    if job.ust_target { return frame_at_or_after(clock, job.due) }
+    if job.due <= now.msc { return now.ust }
+    return frame_ust(clock, job.due)
+}
+
+fn present_poll_deadline(now_ns: i64) -> i64 {
+    if now_ns > 0x7fffffffffffffff - 2000000 { return 0x7fffffffffffffff }
+    return now_ns + 2000000
+}
+
+// Convert a pending Present UST target to an absolute monotonic nanosecond
+// deadline. Distant targets retain the bounded poll used by the old ms path.
+fn present_wait_deadline_ns(deadline: u64, now_us: u64, now_ns: i64) -> i64 {
+    if deadline <= now_us { return now_ns }
+    let diff = deadline - now_us
+    if diff >= 1000000000u64 {
+        if now_ns > 0x7fffffffffffffff - 1000000000000 { return 0x7fffffffffffffff }
+        return now_ns + 1000000000000
+    }
+    if deadline > 0x7fffffffffffffffu64 / 1000 { return 0x7fffffffffffffff }
+    return (deadline * 1000) as i64
+}
+
+// Advance the queue and return an absolute monotonic nanosecond epoll
+// deadline, or -1 when no jobs remain. Zero asks the caller to poll again.
+fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
+    let state = s.present as *PresentState
+    if state == null || state.count == 0 { return -1 }
+    var timeout: i64 = -1
+    var n: i64
+    var progressed: bool
+    let now_us = (now_ns / 1000) as u64
+    for i in 0..state.count {
+        let job = state.queue[i]
+        let now = frame_sample(&s.frame_clock, now_us)
+        let deadline = present_deadline(&s.frame_clock, job, now)
+        var wait: i64 = -1
+        if deadline > now.ust {
+            wait = present_wait_deadline_ns(deadline, now.ust, now_ns)
+        } else if job.acquire != null && !timeline_ready(job.acquire, job.acquire_point) {
+            wait = present_poll_deadline(now_ns)
+        } else if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
+            if sync_fence_shared(s, job.wait) { wait = present_poll_deadline(now_ns) }
+        } else {
+            present_complete(s, job)
+            present_drop(s, job)
+            progressed = true
+            continue
+        }
+        state.queue[n] = job
+        n += 1
+        if wait >= 0 && (timeout < 0 || wait < timeout) { timeout = wait }
+    }
+    state.count = n
+    if progressed && n > 0 { return 0 }
+    return timeout
+}
+
+// Existing millisecond API for tests and callers. Ordinary fences wake
+// through dispatch. External shared-memory fences and DRM timelines use a
+// short poll interval.
+fn present_tick(s: *Server) -> i64 {
+    let now = os_clock_ns()
+    let deadline = present_poll_ns(s, now)
+    if deadline < 0 { return -1 }
+    if deadline <= now { return 0 }
+    let diff = deadline - now
+    let wait = diff / 1000000
+    if diff % 1000000 != 0 { return wait + 1 }
+    return wait
+}
+
+fn handle_present(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != PRESENT_OPCODE { return false }
+    let op = q[1]
+    c.minor = op as u16
+    if op > 5 { send_error(c, PRESENT_OPCODE, 1, 0); return true }
+    let sizes: [6]i64 = [12, 72, 40, 16, 8, 88]
+    let pixmap = op == 1 || op == 5
+    if (!pixmap && q.len != sizes[op]) || (pixmap && (q.len < sizes[op] || q.len % 8 != 0)) {
+        send_error(c, PRESENT_OPCODE, 16, 0)
+        return true
+    }
+    if pixmap || op == 2 { present_queue(s, c, q); return true }
+    if op == 3 { present_select(s, c, q); return true }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    let target = read32(q, 4, c.big)
+    if op == 0 {
+        var minor: u32 = 2
+        if dri3_explicit_sync(s) { minor = 4 }
+        if target == 1 && read32(q, 8, c.big) < minor { minor = read32(q, 8, c.big) }
+        if target > 0 { write32(b[..], 8, 1, c.big); write32(b[..], 12, minor, c.big) }
+    } else {
+        if target != CRTC_ID && find_window(s, target) == null { send_error(c, PRESENT_OPCODE, 3, target); return true }
+        var caps: u32 = 3 // asynchronous copies and SYNC fences
+        if dri3_explicit_sync(s) { caps |= 16 }
+        write32(b[..], 8, caps, c.big)
+    }
+    send_bytes(c, b[..])
+    return true
+}

@@ -4,7 +4,7 @@ FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc
 FLAGS ?= -O2 --memory=fast
 COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
 MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
-SOURCES := $(wildcard src/*.fsc)
+SOURCES := $(shell find src -type f -name '*.fsc')
 BINARY := build/lopix-server
 
 .PHONY: all check clean
@@ -198,11 +198,11 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
 build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
-build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc tests/process_stats.fsc
+build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
-build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc VERSION Makefile | build
+build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build

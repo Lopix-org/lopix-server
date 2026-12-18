@@ -1,0 +1,266 @@
+// Core screen saving and MIT-SCREEN-SAVER 1.1 share a single display
+// timer. Inhibitors restart the timeout without changing reported idle time.
+import std.os
+import std.mem
+import core.model
+import protocol.wire
+import graphics.draw
+import core.windows
+import graphics.colors
+
+const SAVER_OPCODE: u8 = 148
+const SAVER_NOTIFY: u8 = 100
+const SAVER_ID: u32 = 0x301
+
+struct Saver {
+    timeout: u16, interval: u16, blank: u8, exposures: u8,
+    active: bool, last_input: i64, armed: i64, since: i64, cycle: i64,
+    masks: [MAX_CLIENTS]u8, holds: [MAX_CLIENTS]u32, inhibitors: i64,
+    attributes: Window, previous_map: u32, external_owner: i64,
+}
+
+fn saver_kind(s: *Server) -> u8 {
+    if s.saver.active {
+        if s.windows[0].meta.saver != null { return 2 }
+    } else if s.saver.attributes.id != 0 && (s.grab < 0 || s.grab == s.saver.attributes.owner) { return 2 }
+    return 1
+}
+
+fn saver_notify(s: *Server, state: u8, forced: bool) {
+    let kind = saver_kind(s)
+    let time = now_ms()
+    var mask: u8 = 1
+    if state == 2 { mask = 2 }
+    for slot in 0..MAX_CLIENTS {
+        let recipient = &s.clients[slot]
+        if !recipient.active || (s.saver.masks[slot] & mask) == 0 { continue }
+        var event: [32]u8
+        event[0] = SAVER_NOTIFY
+        event[1] = state
+        write32(event[..], 4, time, recipient.big)
+        write32(event[..], 8, ROOT, recipient.big)
+        write32(event[..], 12, SAVER_ID, recipient.big)
+        event[16] = kind
+        if forced { event[17] = 1 }
+        send_event(recipient, event[..])
+    }
+}
+
+fn saver_deactivate(s: *Server, forced: bool) {
+    if !s.saver.active { return }
+    saver_notify(s, 0, forced)
+    s.saver.active = false
+    s.repaint = true
+    let w = s.windows[0].meta.saver
+    if w != null {
+        let restore = s.saver.previous_map
+        if valid_colormap(s, restore, 0) { set_installed(s, restore) }
+        else { set_installed(s, COLORMAP) }
+        win_destroy(s, w)
+    }
+}
+
+fn saver_reset(s: *Server) {
+    saver_deactivate(s, false)
+    s.saver.last_input = os_clock_ns()
+}
+
+fn saver_activate(s: *Server, forced: bool) {
+    if s.saver.active {
+        if s.windows[0].meta.saver != null || s.saver.attributes.id == 0 { return }
+        saver_deactivate(s, forced)
+    }
+    let ext = saver_kind(s) == 2
+    s.saver.active = true
+    s.saver.since = os_clock_ns()
+    s.saver.cycle = s.saver.since
+    s.repaint = true
+    if ext {
+        for i in 1..MAX_WINDOWS {
+            let w = &s.windows[i]
+            if w.id != 0 { continue }
+            win_commit(s, w, &s.saver.attributes)
+            s.saver.external_owner = w.owner
+            w.owner = -1
+            // This special window sits above the composite overlay. Keep it
+            // outside the normal sibling list and the root QueryTree reply.
+            s.windows[0].meta.saver = w
+            s.saver.previous_map = current_colormap(s)
+            if !valid_colormap(s, w.colormap, 0) { w.colormap = COLORMAP }
+            if !w.input_only { set_installed(s, w.colormap) }
+            win_notify_at(s, &s.windows[0], w, MASK_SUBSTRUCTURE, 16, 0)
+            win_map(s, w, -1)
+            break
+        }
+    }
+    saver_notify(s, 1, forced)
+}
+
+fn saver_clear(s: *Server) {
+    var empty: Window
+    win_commit(s, &s.saver.attributes, &empty)
+}
+
+fn saver_drop_owner(s: *Server, slot: i64) {
+    if s.saver.attributes.id != 0 && s.saver.attributes.owner == slot { saver_clear(s) }
+    if s.windows[0].meta.saver != null && s.saver.external_owner == slot {
+        saver_deactivate(s, false)
+        saver_activate(s, false)
+    }
+}
+
+fn saver_disconnect(s: *Server, slot: i64) {
+    s.saver.masks[slot] = 0
+    if s.saver.holds[slot] != 0 {
+        s.saver.holds[slot] = 0
+        s.saver.inhibitors -= 1
+        if s.saver.inhibitors == 0 { s.saver.armed = os_clock_ns() }
+    }
+}
+
+fn saver_remaining(s: *Server, now: i64) -> i64 {
+    var at = s.saver.last_input
+    if at < s.saver.armed { at = s.saver.armed }
+    return at + s.saver.timeout as i64 * 1000000000 - now
+}
+
+fn saver_tick(s: *Server) -> i64 {
+    let now = os_clock_ns()
+    if s.saver.active {
+        if s.saver.interval == 0 { return -1 }
+        let interval = s.saver.interval as i64 * 1000000000
+        let elapsed = now - s.saver.cycle
+        if elapsed < interval { return (interval - elapsed + 999999) / 1000000 }
+        s.saver.cycle += elapsed / interval * interval
+        saver_notify(s, 2, false)
+        return 0
+    }
+    if s.saver.timeout == 0 || s.saver.inhibitors != 0 { return -1 }
+    let remaining = saver_remaining(s, now)
+    if remaining <= 0 {
+        saver_activate(s, false)
+        // The service loop must flush notifications before sleeping again.
+        return 0
+    }
+    return (remaining + 999999) / 1000000
+}
+
+fn saver_info(s: *Server, c: *Client) {
+    var reply: [32]u8
+    let now = os_clock_ns()
+    var state: u8
+    var duration: i64
+    if s.saver.active {
+        state = 1
+        duration = (now - s.saver.since) / 1000000
+    } else if s.saver.timeout == 0 || s.saver.inhibitors != 0 { state = 3 }
+    else {
+        let remaining = saver_remaining(s, now)
+        if remaining > 0 { duration = (remaining + 999999) / 1000000 }
+    }
+    reply_header(c, reply[..], state, 0)
+    write32(reply[..], 8, SAVER_ID, c.big)
+    write32(reply[..], 12, duration as u32, c.big)
+    write32(reply[..], 16, ((now - s.saver.last_input) / 1000000) as u32, c.big)
+    write32(reply[..], 20, s.saver.masks[c.slot] as u32, c.big)
+    reply[24] = saver_kind(s)
+    send_bytes(c, reply[..])
+}
+
+fn saver_suspend(s: *Server, c: *Client, value: u32) {
+    let holds = &s.saver.holds[c.slot]
+    if value > 1 { send_error(c, SAVER_OPCODE, 2, value); return }
+    if value == 1 {
+        if holds[0] == 0xffffffff { send_error(c, SAVER_OPCODE, 11, 0); return }
+        if holds[0] == 0 { s.saver.inhibitors += 1 }
+        holds[0] += 1
+    } else if holds[0] != 0 {
+        holds[0] -= 1
+        if holds[0] == 0 {
+            s.saver.inhibitors -= 1
+            if s.saver.inhibitors == 0 { s.saver.armed = os_clock_ns() }
+        }
+    }
+}
+
+fn saver_attributes(s: *Server, c: *Client, q: []const u8) {
+    let attr = &s.saver.attributes
+    if q[1] == 4 {
+        if attr.id != 0 && attr.owner == c.slot { saver_clear(s) }
+        return
+    }
+    if attr.id != 0 && attr.owner != c.slot { send_error(c, SAVER_OPCODE, 10, 0); return }
+    var create: [92]u8
+    create[0] = SAVER_OPCODE
+    create[1] = q[19]
+    mem_copy_bytes(&create[12], q.ptr + 8, q.len - 8)
+    write16(create[..], 22, q[18] as u16, c.big)
+    var next: Window
+    if !win_prepare(s, c, create[..q.len + 4], SAVER_ID, &s.windows[0], &next) { return }
+    next.override_redirect = true
+    win_commit(s, attr, &next)
+}
+
+fn saver_extension(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    if minor > 5 { send_error(c, SAVER_OPCODE, 1, 0); return }
+    if (minor == 3 && (q.len < 28 || q.len > 88)) || (minor == 2 && q.len != 12) ||
+        (minor != 3 && minor != 2 && q.len != 8) { send_error(c, SAVER_OPCODE, 16, 0); return }
+    if minor == 0 {
+        var reply: [32]u8
+        reply_header(c, reply[..], 0, 0)
+        write16(reply[..], 8, 1, c.big)
+        write16(reply[..], 10, 1, c.big)
+        send_bytes(c, reply[..])
+        return
+    }
+    let id = read32(q, 4, c.big)
+    if minor == 5 { saver_suspend(s, c, id); return }
+    if find_window(s, id) == null && pixmap_lookup(s, id) == null {
+        send_error(c, SAVER_OPCODE, 9, id)
+        return
+    }
+    if minor == 1 { saver_info(s, c); return }
+    if minor == 2 {
+        let mask = read32(q, 8, c.big)
+        if mask > 3 { send_error(c, SAVER_OPCODE, 2, mask); return }
+        s.saver.masks[c.slot] = mask as u8
+        return
+    }
+    saver_attributes(s, c, q)
+}
+
+fn saver_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if (op == 107 && q.len != 12) || (op != 107 && q.len != 4) { send_error(c, op, 16, 0); return }
+    if op == 107 {
+        var timeout = read16(q, 4, c.big)
+        var interval = read16(q, 6, c.big)
+        if timeout == 65535 { timeout = 0 }
+        if interval == 65535 { interval = 0 }
+        if timeout > 32767 { send_error(c, op, 2, timeout as u32); return }
+        if interval > 32767 { send_error(c, op, 2, interval as u32); return }
+        if q[8] > 2 { send_error(c, op, 2, q[8] as u32); return }
+        if q[9] > 2 { send_error(c, op, 2, q[9] as u32); return }
+        s.saver.timeout = timeout
+        s.saver.interval = interval
+        s.saver.blank = q[8]
+        s.saver.exposures = q[9]
+        if q[8] == 2 { s.saver.blank = 1 }
+        if q[9] == 2 { s.saver.exposures = 1 }
+        return
+    }
+    if op == 115 {
+        if q[1] > 1 { send_error(c, op, 2, q[1] as u32); return }
+        if q[1] == 0 { saver_deactivate(s, true); s.saver.last_input = os_clock_ns() }
+        else { saver_activate(s, true) }
+        return
+    }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    write16(b[..], 8, s.saver.timeout, c.big)
+    write16(b[..], 10, s.saver.interval, c.big)
+    b[12] = s.saver.blank
+    b[13] = s.saver.exposures
+    send_bytes(c, b[..])
+}

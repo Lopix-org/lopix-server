@@ -1,0 +1,143 @@
+import std.mem
+import core.model
+import protocol.wire
+import graphics.shm
+import input.xkb
+import graphics.render
+import input.xi
+import graphics.regions
+import display.monitors
+import core.syncproto
+import display.present
+import gpu.glx
+import display.vidmode
+import gpu.dri3
+import display.composite
+import display.saver
+import core.xres
+
+struct Extension { name: *const u8, opcode: u8, event: u8, error: u8 }
+
+fn extension_query(s: *Server, c: *Client, q: []const u8) {
+    let registry: [21]Extension = [
+        Extension { name: "BIG-REQUESTS", opcode: 128 },
+        Extension { name: "XTEST", opcode: 129 },
+        Extension { name: "RANDR", opcode: 130, event: 64, error: 128 },
+        Extension { name: "XINERAMA", opcode: 131 },
+        Extension { name: "RENDER", opcode: 132, error: 132 },
+        Extension { name: "MIT-SHM", opcode: 133, event: 66, error: 137 },
+        Extension { name: "XInputExtension", opcode: 134, event: 70, error: 140 },
+        Extension { name: "Generic Event Extension", opcode: 135 },
+        Extension { name: "XC-MISC", opcode: 136 },
+        Extension { name: "XKEYBOARD", opcode: 137, event: 67, error: 138 },
+        Extension { name: "SHAPE", opcode: 138, event: 92 },
+        Extension { name: "XFIXES", opcode: 139, event: 93, error: 148 },
+        Extension { name: "DAMAGE", opcode: 140, event: 95, error: 180 },
+        Extension { name: "Composite", opcode: 141 },
+        Extension { name: "SYNC", opcode: 142, event: 96, error: 150 },
+        Extension { name: "Present", opcode: 144 },
+        Extension { name: "DRI3", opcode: 143 },
+        Extension { name: "GLX", opcode: 145, event: 98, error: 153 },
+        Extension { name: "XFree86-VidModeExtension", opcode: 146, error: 171 },
+        Extension { name: "X-Resource", opcode: XRES_OPCODE },
+        Extension { name: "MIT-SCREEN-SAVER", opcode: SAVER_OPCODE, event: SAVER_NOTIFY },
+    ]
+    var b: [32]u8
+    if q[0] == 98 {
+        if q.len < 8 { send_error(c, 98, 16, 0); return }
+        let n = read16(q, 4, c.big) as i64
+        if q.len != pad4(n) + 8 { send_error(c, 98, 16, 0); return }
+        reply_header(c, b[..], 0, 0)
+        for ext in registry {
+            if ext.opcode == DRI3_OPCODE && s.dri3 == null { continue }
+            if n == str_len(ext.name) && mem_cmp_bytes(ext.name, q.ptr + 8, n) == 0 {
+                b[8] = 1
+                b[9] = ext.opcode
+                b[10] = ext.event
+                b[11] = ext.error
+                break
+            }
+        }
+        send_bytes(c, b[..])
+    } else {
+        if q.len != 4 { send_error(c, 99, 16, 0); return }
+        var names: [1024]u8
+        var pos: i64
+        var count: u8
+        for ext in registry {
+            if ext.opcode == DRI3_OPCODE && s.dri3 == null { continue }
+            let len = str_len(ext.name)
+            names[pos] = len as u8
+            mem_copy_bytes(&names[pos + 1], ext.name, len)
+            pos += 1 + len
+            count += 1
+        }
+        reply_header(c, b[..], count, pos)
+        send_bytes(c, b[..])
+        send_bytes(c, names[..pad4(pos)])
+    }
+}
+
+// Only hand out a bounded batch of IDs. The client can ask again when it
+// consumes the batch. Scan from a moving cursor and stop at the first gap.
+fn misc_ids(s: *Server, c: *Client, q: []const u8) {
+    var b: [1056]u8
+    let list = q[1] == 2
+    if (!list && q.len != 4) || (list && q.len != 8) {
+        send_error(c, 136, 16, 0)
+        return
+    }
+    var limit: i64 = 256
+    if list && read32(q, 4, c.big) < 256 { limit = read32(q, 4, c.big) as i64 }
+    var n: i64
+    var first: u32
+    if c.next_xid == 0 || c.next_xid > ID_MASK - 256 { c.next_xid = 1 }
+    while n < limit && c.next_xid <= ID_MASK {
+        let id = c.base | c.next_xid
+        c.next_xid += 1
+        if !valid_new_id(s, c, id) {
+            if n > 0 && !list { break }
+            continue
+        }
+        if n == 0 { first = id }
+        if list { write32(b[..], 32 + n*4, id, c.big) }
+        n += 1
+    }
+    if list {
+        reply_header(c, b[..], 0, n * 4)
+        write32(b[..], 8, n as u32, c.big)
+        send_bytes(c, b[..32 + n * 4])
+    } else {
+        reply_header(c, b[..], 0, 0)
+        write32(b[..], 8, first, c.big)
+        write32(b[..], 12, n as u32, c.big)
+        send_bytes(c, b[..32])
+    }
+}
+
+fn extension_request(s: *Server, c: *Client, q: []const u8) {
+    if handle_xres(s, c, q) { return }
+    if q[0] == SAVER_OPCODE { saver_extension(s, c, q); return }
+    if s.dri3 != null && handle_dri3(s, c, q) { return }
+    if handle_vidmode(s, c, q) { return }
+    if handle_glx(s, c, q) { return }
+    if handle_present(s, c, q) { return }
+    if handle_monitor(s, c, q) || handle_sync(s, c, q) || composite_request(s, c, q) { return }
+    if handle_shm(s, c, q) || handle_render(s, c, q) || handle_xi(s, c, q) || handle_regions(s, c, q) { return }
+    let op = q[0]
+    if op == 137 { xkb_request(s, c, q); return }
+    if op == 136 && (q[1] == 1 || q[1] == 2) { misc_ids(s, c, q); return }
+    if q[1] != 0 || (op != 128 && op != 135 && op != 136) { send_error(c, op, 1, 0); return }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    if op == 128 {
+        if q.len != 4 { send_error(c, op, 16, 0); return }
+        c.large = true
+        write32(b[..], 8, (MAX_REQUEST / 4) as u32, c.big)
+    } else {
+        if q.len != 8 { send_error(c, op, 16, 0); return }
+        write16(b[..], 8, 1, c.big)
+        if op == 136 { write16(b[..], 10, 1, c.big) }
+    }
+    send_bytes(c, b[..])
+}
