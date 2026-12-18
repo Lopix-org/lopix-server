@@ -3,6 +3,7 @@ FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
 COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
+MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 SOURCES := $(wildcard src/*.fsc)
 BINARY := build/lopix-server
 
@@ -16,7 +17,8 @@ $(BINARY): $(SOURCES) VERSION Makefile | build
 	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 check:
-	$(COMPILE) --check --mem-warnings-as-errors src/main.fsc
+	$(COMPILE) --check $(MEMORY_AUDIT) src/main.fsc
+	$(COMPILE) --check $(MEMORY_AUDIT) tests/display_check.fsc
 
 clean:
 	rm -rf build
