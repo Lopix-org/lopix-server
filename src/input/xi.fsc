@@ -255,25 +255,32 @@ fn xi_name(device: u16) -> *const u8 {
     }
 }
 
-fn xi_buttons(s: *Server) -> u32 {
+fn xi_buttons(s: *Server, held: bool) -> u32 {
     let state = s.input as *InputState
     var result: u32
     for i in 0..INPUT_BUTTONS {
         let button = state.buttons[i]
-        if state.down[i] && button != 0 && button < 32 { result |= (1u32 << button) }
+        var down = state.down[i]
+        if held && state.held_buttons_live { down = state.held_buttons[i] }
+        if down && button != 0 && button < 32 { result |= (1u32 << button) }
     }
     return result
 }
 
-fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool) {
-    let effective = (s.input_state & 255) as u32
-    write32(b, off, s.base_mods as u32, big)
+fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool, held: bool) {
+    let keyboard = s.input as *InputState
+    var base = s.base_mods
+    var effective = (s.input_state & 255) as u32
+    if held {
+        base = input_held_depressed_modifiers(s, keyboard)
+        effective = (base | s.latched_mods | s.locked_mods) as u32
+    }
+    write32(b, off, base as u32, big)
     write32(b, off + 4, s.latched_mods as u32, big)
     write32(b, off + 8, s.locked_mods as u32, big)
     write32(b, off + 12, effective, big)
     // XIGroupState immediately follows XIModifierState in pointer
     // queries, key/button/motion events and crossing/focus events.
-    let keyboard = s.input as *InputState
     b[off + 17] = keyboard.latched_group as u8
     b[off + 18] = keyboard.locked_group
     b[off + 19] = keyboard.group
@@ -334,7 +341,7 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> 
     write16(b, off + 2, (3 + INPUT_BUTTONS) as u16, big)
     write16(b, off + 4, source, big)
     write16(b, off + 6, INPUT_BUTTONS as u16, big)
-    write32(b, off + 8, xi_buttons(s), false)
+    write32(b, off + 8, xi_buttons(s, false), big)
     for i in 0..INPUT_BUTTONS { write32(b, off + 12 + i * 4, state.labels[i], big) }
     off += 12 + 4 * INPUT_BUTTONS
     for i in 0..axes {
@@ -491,8 +498,8 @@ fn xi_query_pointer(s: *Server, c: *Client, q: []const u8) {
     write32(b[..], 28, y as u32 << 16, c.big)
     b[32] = 1
     write16(b[..], 34, 1, c.big)
-    xi_modifiers(s, b[..], 36, c.big)
-    write32(b[..], 56, xi_buttons(s), false)
+    xi_modifiers(s, b[..], 36, c.big, false)
+    write32(b[..], 56, xi_buttons(s, false), c.big)
     send_bytes(c, b[..])
 }
 
@@ -903,6 +910,11 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bo
 
 fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8,
              detail: u8, mode: u8, time: u32, event: *DeviceEvent) {
+    xi_packet_state(s, c, w, child, device, source, kind, detail, mode, time, event, false)
+}
+
+fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8,
+                   detail: u8, mode: u8, time: u32, event: *DeviceEvent, held: bool) {
     // XI2 identifies repeat presses via XIKeyRepeat, without a fake release.
     if kind == 3 && (s.input as *InputState).repeating { return }
     var b: [104]u8
@@ -925,8 +937,8 @@ fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source
         b[48] = 1
         if s.focus == 1 || input_contains(find_window(s, s.focus), w) { b[49] = 1 }
         write16(b[..], 50, 1, c.big)
-        xi_modifiers(s, b[..], 52, c.big)
-        write32(b[..], 72, xi_buttons(s), false)
+        xi_modifiers(s, b[..], 52, c.big, held)
+        write32(b[..], 72, xi_buttons(s, held), c.big)
     } else {
         write32(b[..], 16, detail as u32, c.big)
         write16(b[..], 48, 1, c.big)
@@ -934,8 +946,8 @@ fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source
         if kind == 2 && input_key_down(s, detail) { write32(b[..], 56, 65536, c.big) }
         let state = s.xi as *XiState
         if event != null && event.emulated && state.minor[c.slot] >= 1 { write32(b[..], 56, XI_EMULATED, c.big) }
-        xi_modifiers(s, b[..], 60, c.big)
-        write32(b[..], 80, xi_buttons(s), false)
+        xi_modifiers(s, b[..], 60, c.big, held)
+        write32(b[..], 80, xi_buttons(s, held), c.big)
         if kind == 6 {
             write16(b[..], 50, 1, c.big)
             if event != null && event.kind == 7 {
@@ -992,9 +1004,43 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
     }
 }
 
-// Send XI2 events before the core equivalents. Track master-event recipients
-// so selecting both on a window doesn't deliver duplicate button presses.
-fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32, event: *DeviceEvent) -> u64 {
+// Source-device selection belongs to the underlying slave device, not to the
+// master grab or core event stream. Deliver it even while the master/core is
+// frozen, and never let it suppress core events, master grab fallback or a
+// master step refreeze.
+fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32,
+                     event: *DeviceEvent, held: bool) {
+    if s.xi == null || src == null { return }
+    let devices = s.xi as *XiState
+    let scroll = event != null && event.scroll_axis != 0
+    let key = kind <= 3
+    let bit = 1u32 << kind
+    var master = XI_MASTER_POINTER
+    if key { master = XI_MASTER_KEYBOARD }
+    let source = master + 2
+    var at = src
+    while at != null {
+        var matched = false
+        if at.meta.xi != null {
+            for i in 0..MAX_CLIENTS {
+                if !s.clients[i].active { continue }
+                if scroll && devices.minor[i] == 0 { continue }
+                let mask = xi_mask(at, i, source)
+                if (mask & bit) == 0 { continue }
+                xi_packet_state(s, &s.clients[i], at, input_child(at, p), source, source,
+                    kind, detail, 0, time, event, held)
+                matched = true
+            }
+        }
+        if matched || (key && at.id == s.focus) { break }
+        at = at.meta.parent
+    }
+}
+
+// Return master XI recipients so selecting a master or AllDevices continues
+// to suppress the duplicate core event for that client.
+fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
+                     time: u32, event: *DeviceEvent) -> u64 {
     if s.xi == null { return 0 }
     let state = s.input as *InputState
     let devices = s.xi as *XiState
@@ -1007,37 +1053,46 @@ fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: 
     if key { master = XI_MASTER_KEYBOARD }
     let source = master + 2
     var delivered: u64
-    for d in 0..2 {
-        var device = source
-        if d == 1 { device = master }
-        var at = src
-        if owner >= 0 && !g.owner_events { at = null }
-        while at != null {
-            var matched = false
-            if at.meta.xi != null {
-                for i in 0..MAX_CLIENTS {
-                    if (owner >= 0 && owner != i) || !s.clients[i].active { continue }
-                    if scroll && devices.minor[i] == 0 { continue }
-                    let mask = xi_mask(at, i, device)
-                    if (mask & bit) == 0 { continue }
-                    if d == 1 && owner < 0 && kind == 4 && s.pointer_grab < 0 {
-                        var implicit = DeviceGrab { window: at, implicit: true, owner_events: true, xi: true, xi_mask: mask }
-                        input_start_grab(s, false, i, &implicit, time)
-                    }
-                    xi_packet(s, &s.clients[i], at, input_child(at, p), device, source, kind, detail, 0, time, event)
-                    if d == 1 { delivered |= 1u64 << i }
-                    matched = true
+    var at = src
+    if owner >= 0 && !g.owner_events { at = null }
+    while at != null {
+        var matched = false
+        if at.meta.xi != null {
+            for i in 0..MAX_CLIENTS {
+                if (owner >= 0 && owner != i) || !s.clients[i].active { continue }
+                if scroll && devices.minor[i] == 0 { continue }
+                let mask = xi_mask(at, i, master)
+                if (mask & bit) == 0 { continue }
+                if owner < 0 && kind == 4 && s.pointer_grab < 0 {
+                    var implicit = DeviceGrab { window: at, implicit: true, owner_events: true, xi: true, xi_mask: mask }
+                    input_start_grab(s, false, i, &implicit, time)
                 }
+                xi_packet(s, &s.clients[i], at, input_child(at, p), master, source,
+                    kind, detail, 0, time, event)
+                delivered |= 1u64 << i
+                matched = true
             }
-            if matched || (key && at.id == s.focus) { break }
-            at = at.meta.parent
         }
+        if matched || (key && at.id == s.focus) { break }
+        at = at.meta.parent
     }
     if owner >= 0 && g.xi && delivered == 0 && (g.xi_mask & bit) != 0 && (!scroll || devices.minor[owner] >= 1) {
-        xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source, kind, detail, 0, time, event)
+        xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source,
+            kind, detail, 0, time, event)
         delivered |= 1u64 << owner
     }
     return delivered
+}
+
+// Send source then master XI2 events before the core equivalents. Only master
+// recipients suppress core delivery; source recipients are independent.
+fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32, event: *DeviceEvent) -> u64 {
+    if s.xi == null { return 0 }
+    let state = s.input as *InputState
+    if state.replay == null && !state.suppress_source && (event == null || !event.source_sent) {
+        xi_deliver_source(s, src, p, kind, detail, time, event, false)
+    }
+    return xi_deliver_master(s, src, p, kind, detail, time, event)
 }
 
 fn xi_grab_options(s: *Server, c: *Client, g: *DeviceGrab, key: bool, q: []const u8, mode: i64, cursor: u32, masks: []const u8) -> bool {
