@@ -1,0 +1,930 @@
+// Independent WM-style click-to-focus replay check. Only public Xlib and
+// XTest calls on separate connections are used, after a private Lopix guard.
+// The opt-in test compares an AsyncPointer-consumed click with a fresh
+// ReplayPointer click on the same unfocused browser, grab and injector.
+import std.io
+import std.mem
+import std.os
+import std.env
+import std.fmt
+import std.testing
+import app_display as app
+
+const BUTTON_PRESS: i32 = 4
+const BUTTON_RELEASE: i32 = 5
+const BUTTON1_MASK: u32 = 256
+const BUTTON_PRESS_MASK: u32 = 4
+const GRAB_SYNC_POINTER: i32 = 0
+const GRAB_ASYNC_KEYBOARD: i32 = 1
+const ASYNC_POINTER: i32 = 0
+const REPLAY_POINTER: i32 = 2
+const LINK_X: i32 = 450
+const LINK_Y: i32 = 415
+const TEMP_X: i32 = 910
+const TEMP_Y: i32 = 600
+const TEMP_W: u32 = 40
+const TEMP_H: u32 = 20
+const KEYSYM_ALT_L: u64 = 0xffe9
+const KEYSYM_LEFT: u64 = 0xff51
+const WAIT_BROWSER_MS: i64 = 15000
+const WAIT_TRIGGER_MS: i64 = 2000
+const WAIT_NAV_MS: i64 = 8000
+const WAIT_BACK_MS: i64 = 5000
+const FROZEN_SETTLE_MS: i64 = 500
+const ASYNC_SETTLE_MS: i64 = 300
+const NAV_SETTLE_MS: i64 = 300
+const BACK_SETTLE_MS: i64 = 200
+
+struct FocusEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32,
+    state: u32, button: u32, same_screen: i32,
+}
+
+struct FocusWindowAttributes {
+    x: i32, y: i32, width: i32, height: i32, border_width: i32, depth: i32,
+    visual: *void, root: u64, window_class: i32, bit_gravity: i32, win_gravity: i32,
+    backing_store: i32, backing_planes: u64, backing_pixel: u64, save_under: i32,
+    colormap: u64, map_installed: i32, map_state: i32, all_event_masks: i64,
+    your_event_mask: i64, do_not_propagate_mask: i64, override_redirect: i32,
+    screen: *void,
+}
+
+struct FocusPointer {
+    x: i32, y: i32, mask: u32, child: u64, ok: bool,
+}
+
+struct FocusObserved {
+    have: bool, count: i64, presses: i64, releases: i64, others: i64,
+    overflow: bool, invalid: bool,
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32,
+    state: u32, button: u32, same_screen: i32,
+}
+
+struct FocusError {
+    kind: i32, display: *void, resourceid: u64, serial: u64,
+    error_code: u8, request_code: u8, minor_code: u8,
+}
+
+struct FocusPageState {
+    focus: u64, pointer: FocusPointer,
+    alpha_title: bool, beta_title: bool, beta_present: bool, alpha_pixels: bool,
+}
+
+struct FocusRun {
+    probe: *void, wm: *void, inject: *void, root: u64, browser: u64, temp: u64,
+    local_x: i32, local_y: i32, created: bool, grabbed: bool, button_down: bool,
+}
+
+var g_focus_errors: i64
+var g_focus_reported: i64
+var g_focus_error_role: i64
+var g_focus_error_code: i64
+var g_focus_error_request: i64
+var g_focus_error_minor: i64
+var g_focus_error_resource: u64
+var g_focus_error_serial: u64
+var g_focus_probe: *void = null
+var g_focus_wm: *void = null
+var g_focus_inject: *void = null
+
+@link_name("XOpenDisplay")
+extern "libX11.so.6" fn focus_XOpenDisplay(name: *const u8) -> *void
+@link_name("XCloseDisplay")
+extern "libX11.so.6" fn focus_XCloseDisplay(d: *void) -> i32
+@link_name("XServerVendor")
+extern "libX11.so.6" fn focus_XServerVendor(d: *void) -> *const u8
+@link_name("XDefaultRootWindow")
+extern "libX11.so.6" fn focus_XDefaultRootWindow(d: *void) -> u64
+@link_name("XCreateSimpleWindow")
+extern "libX11.so.6" fn focus_XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
+    width: u32, height: u32, border: u32, color: u64, background: u64) -> u64
+@link_name("XDestroyWindow")
+extern "libX11.so.6" fn focus_XDestroyWindow(d: *void, window: u64) -> i32
+@link_name("XMapWindow")
+extern "libX11.so.6" fn focus_XMapWindow(d: *void, window: u64) -> i32
+@link_name("XMoveResizeWindow")
+extern "libX11.so.6" fn focus_XMoveResizeWindow(d: *void, window: u64, x: i32, y: i32,
+    width: u32, height: u32) -> i32
+@link_name("XSetInputFocus")
+extern "libX11.so.6" fn focus_XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+@link_name("XGetInputFocus")
+extern "libX11.so.6" fn focus_XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+@link_name("XQueryPointer")
+extern "libX11.so.6" fn focus_XQueryPointer(d: *void, win: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+@link_name("XQueryTree")
+extern "libX11.so.6" fn focus_XQueryTree(d: *void, w: u64, root: *u64, parent: *u64,
+    children: **u64, count: *u32) -> i32
+@link_name("XFetchName")
+extern "libX11.so.6" fn focus_XFetchName(d: *void, w: u64, name: **u8) -> i32
+@link_name("XFree")
+extern "libX11.so.6" fn focus_XFree(ptr: *void) -> i32
+@link_name("XInternAtom")
+extern "libX11.so.6" fn focus_XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+@link_name("XGetWindowProperty")
+extern "libX11.so.6" fn focus_XGetWindowProperty(d: *void, w: u64, property: u64, offset: i64,
+    len: i64, remove: i32, requested: u64, actual: *u64, format: *i32, count: *u64,
+    remaining: *u64, data: **u8) -> i32
+@link_name("XGetWindowAttributes")
+extern "libX11.so.6" fn focus_XGetWindowAttributes(d: *void, w: u64,
+    attrs: *FocusWindowAttributes) -> i32
+@link_name("XGrabButton")
+extern "libX11.so.6" fn focus_XGrabButton(d: *void, button: u32, modifiers: u32, win: u64,
+    owner_events: i32, mask: u32, pointer_mode: i32, keyboard_mode: i32,
+    confine: u64, cursor: u64) -> i32
+@link_name("XUngrabButton")
+extern "libX11.so.6" fn focus_XUngrabButton(d: *void, button: u32, modifiers: u32, win: u64) -> i32
+@link_name("XUngrabPointer")
+extern "libX11.so.6" fn focus_XUngrabPointer(d: *void, time: u64) -> i32
+@link_name("XAllowEvents")
+extern "libX11.so.6" fn focus_XAllowEvents(d: *void, mode: i32, time: u64) -> i32
+@link_name("XSync")
+extern "libX11.so.6" fn focus_XSync(d: *void, discard: i32) -> i32
+@link_name("XPending")
+extern "libX11.so.6" fn focus_XPending(d: *void) -> i32
+@link_name("XNextEvent")
+extern "libX11.so.6" fn focus_XNextEvent(d: *void, event: *u64) -> i32
+@link_name("XKeysymToKeycode")
+extern "libX11.so.6" fn focus_XKeysymToKeycode(d: *void, symbol: u64) -> u8
+@link_name("XSetErrorHandler")
+extern "libX11.so.6" fn focus_XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+@link_name("XSetErrorHandler")
+extern "libX11.so.6" fn focus_XSetErrorHandlerRaw(handler: *void) -> *void
+@link_name("XTestFakeMotionEvent")
+extern "libXtst.so.6" fn focus_XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32,
+    delay: u64) -> i32
+@link_name("XTestFakeButtonEvent")
+extern "libXtst.so.6" fn focus_XTestFakeButtonEvent(d: *void, button: u32, down: i32,
+    delay: u64) -> i32
+@link_name("XTestFakeKeyEvent")
+extern "libXtst.so.6" fn focus_XTestFakeKeyEvent(d: *void, key: u32, down: i32,
+    delay: u64) -> i32
+
+fn focus_error_scope_reset(probe: *void) {
+    g_focus_probe = probe
+    g_focus_wm = null
+    g_focus_inject = null
+    g_focus_errors = 0
+    g_focus_reported = 0
+    g_focus_error_role = 0
+    g_focus_error_code = 0
+    g_focus_error_request = 0
+    g_focus_error_minor = 0
+    g_focus_error_resource = 0
+    g_focus_error_serial = 0
+}
+
+fn focus_x_error(display: *void, event: *void) -> i32 {
+    g_focus_errors += 1
+    if display == g_focus_probe { g_focus_error_role = 1 }
+    else if display == g_focus_wm { g_focus_error_role = 2 }
+    else if display == g_focus_inject { g_focus_error_role = 3 }
+    else { g_focus_error_role = 0 }
+    if event != null {
+        let e = event as *FocusError
+        g_focus_error_code = e.error_code as i64
+        g_focus_error_request = e.request_code as i64
+        g_focus_error_minor = e.minor_code as i64
+        g_focus_error_resource = e.resourceid
+        g_focus_error_serial = e.serial
+    }
+    return 0
+}
+
+fn focus_error_role_name(role: i64) -> *const u8 {
+    if role == 1 { return "probe" }
+    if role == 2 { return "wm" }
+    if role == 3 { return "inject" }
+    return "other"
+}
+
+fn focus_error_name(code: i64) -> *const u8 {
+    if code == 1 { return "BadRequest" }
+    if code == 2 { return "BadValue" }
+    if code == 3 { return "BadWindow" }
+    if code == 4 { return "BadPixmap" }
+    if code == 5 { return "BadAtom" }
+    if code == 6 { return "BadCursor" }
+    if code == 7 { return "BadFont" }
+    if code == 8 { return "BadMatch" }
+    if code == 9 { return "BadDrawable" }
+    if code == 10 { return "BadAccess" }
+    if code == 11 { return "BadAlloc" }
+    if code == 12 { return "BadColormap" }
+    if code == 13 { return "BadGContext" }
+    if code == 14 { return "BadIDChoice" }
+    if code == 15 { return "BadName" }
+    if code == 16 { return "BadLength" }
+    if code == 17 { return "BadImplementation" }
+    return "XError"
+}
+
+fn focus_report_errors(stage: *const u8) {
+    var sb: StrBuf
+    strbuf_init(&sb, 192)
+    strbuf_push_cstr(&sb, "focus-replay X error during ")
+    strbuf_push_cstr(&sb, stage)
+    strbuf_push_cstr(&sb, ": count=")
+    strbuf_push_i64(&sb, g_focus_errors)
+    strbuf_push_cstr(&sb, " display=")
+    strbuf_push_cstr(&sb, focus_error_role_name(g_focus_error_role))
+    strbuf_push_cstr(&sb, " error=")
+    strbuf_push_cstr(&sb, focus_error_name(g_focus_error_code))
+    strbuf_push_cstr(&sb, "(")
+    strbuf_push_i64(&sb, g_focus_error_code)
+    strbuf_push_cstr(&sb, ") request=")
+    strbuf_push_i64(&sb, g_focus_error_request)
+    strbuf_push_cstr(&sb, " minor=")
+    strbuf_push_i64(&sb, g_focus_error_minor)
+    strbuf_push_cstr(&sb, " resource=")
+    strbuf_push_i64(&sb, g_focus_error_resource as i64)
+    strbuf_push_cstr(&sb, " serial=")
+    strbuf_push_i64(&sb, g_focus_error_serial as i64)
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_test(cond: bool, phase: *const u8, what: *const u8) -> bool {
+    if cond {
+        test_expect(true, what)
+    } else {
+        var sb: StrBuf
+        strbuf_init(&sb, 128)
+        strbuf_push_cstr(&sb, "focus-replay ")
+        strbuf_push_cstr(&sb, phase)
+        strbuf_push_cstr(&sb, ": ")
+        strbuf_push_cstr(&sb, what)
+        test_expect(false, strbuf_cstr(&sb))
+        strbuf_free(&sb)
+    }
+    return cond
+}
+
+fn focus_open(display: *const u8) -> *void {
+    let d = focus_XOpenDisplay(display)
+    if d == null { return null }
+    if !str_equal(focus_XServerVendor(d), "Lopix") {
+        focus_XCloseDisplay(d)
+        return null
+    }
+    return d
+}
+
+// A direct focus/grab helper must only ever touch a disposable private Lopix
+// display created by app_display, never a desktop or reference server.
+fn focus_private_context(d: *void) -> bool {
+    if d == null || !str_equal(focus_XServerVendor(d), "Lopix") { return false }
+    var authority: [128]u8
+    let prefix = "/tmp/lopix-app-"
+    let plen = str_len(prefix)
+    let alen = env_get("XAUTHORITY", authority[..])
+    if alen <= plen || alen >= 128 || mem_cmp_bytes(&authority[0], prefix, plen) != 0 {
+        return false
+    }
+    var display: [32]u8
+    let dlen = env_get("DISPLAY", display[..])
+    if dlen <= 1 || dlen >= 32 || display[0] != 58 { return false }
+    var number: i64
+    for i in 1..dlen {
+        if display[i] < 48 || display[i] > 57 { return false }
+        number = number * 10 + display[i] as i64 - 48
+        if number > 54999 { return false }
+    }
+    return number >= 15000 && number <= 44999
+}
+
+fn bytes_contain(haystack: *const u8, hlen: i64, needle: *const u8) -> bool {
+    let nlen = str_len(needle)
+    if nlen == 0 { return true }
+    if hlen < nlen { return false }
+    for i in 0..(hlen - nlen + 1) {
+        if mem_cmp_bytes(haystack + i, needle, nlen) == 0 { return true }
+    }
+    return false
+}
+
+fn focus_title_has(d: *void, window: u64, needle: *const u8) -> bool {
+    var name: *u8
+    if focus_XFetchName(d, window, &name) != 0 && name != null {
+        let matched = bytes_contain(name, str_len(name), needle)
+        focus_XFree(name as *void)
+        if matched { return true }
+    }
+    let atom = focus_XInternAtom(d, "_NET_WM_NAME", 0)
+    if atom == 0 { return false }
+    var actual: u64
+    var format: i32
+    var count: u64
+    var remaining: u64
+    var data: *u8
+    let rc = focus_XGetWindowProperty(d, window, atom, 0, 64, 0, 0, &actual, &format, &count,
+        &remaining, &data)
+    if rc != 0 || data == null { return false }
+    var matched = false
+    if format == 8 { matched = bytes_contain(data, count as i64, needle) }
+    focus_XFree(data as *void)
+    return matched
+}
+
+fn focus_find_named(d: *void, parent: u64, needle: *const u8, depth: i64) -> u64 {
+    if parent == 0 || depth > 4 { return 0 }
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64
+    var count: u32
+    if focus_XQueryTree(d, parent, &root_ret, &parent_ret, &children, &count) == 0 ||
+       children == null { return 0 }
+    var found: u64
+    for i in 0..(count as i64) {
+        let w = children[i]
+        if focus_title_has(d, w, needle) {
+            var attrs = FocusWindowAttributes {}
+            if focus_XGetWindowAttributes(d, w, &attrs) != 0 && attrs.map_state == 2 {
+                found = w
+                break
+            }
+        }
+    }
+    if found == 0 {
+        for i in 0..(count as i64) {
+            let w = focus_find_named(d, children[i], needle, depth + 1)
+            if w != 0 { found = w; break }
+        }
+    }
+    focus_XFree(children as *void)
+    return found
+}
+
+fn focus_wait_named(d: *void, needle: *const u8, timeout_ms: i64) -> u64 {
+    let until = os_clock_ns() + timeout_ms * 1000000
+    loop {
+        let w = focus_find_named(d, focus_XDefaultRootWindow(d), needle, 0)
+        if w != 0 { return w }
+        if os_clock_ns() >= until { return 0 }
+        os_sleep_ms(25)
+    }
+}
+
+fn focus_wait_title(d: *void, window: u64, needle: *const u8, timeout_ms: i64) -> bool {
+    let until = os_clock_ns() + timeout_ms * 1000000
+    loop {
+        if focus_title_has(d, window, needle) { return true }
+        if os_clock_ns() >= until { return false }
+        os_sleep_ms(25)
+    }
+}
+
+fn focus_input(d: *void) -> u64 {
+    var window: u64
+    var revert: i32
+    if focus_XGetInputFocus(d, &window, &revert) == 0 { return 0 }
+    return window
+}
+
+fn focus_pointer(d: *void, win: u64) -> FocusPointer {
+    var root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    let ok = focus_XQueryPointer(d, win, &root, &child, &rx, &ry, &wx, &wy, &mask) != 0
+    return FocusPointer { x: rx, y: ry, mask: mask, child: child, ok: ok }
+}
+
+fn focus_move_focus(r: *FocusRun, target: u64) -> bool {
+    focus_XSetInputFocus(r.wm, target, 2, 0)
+    focus_XSync(r.wm, 0)
+    return focus_input(r.probe) == target && focus_input(r.wm) == target
+}
+
+fn focus_note(o: *FocusObserved, raw: *u64) {
+    let ev = raw as *FocusEvent
+    if !o.have {
+        o.have = true
+        o.kind = ev.kind
+        o.serial = ev.serial
+        o.synthetic = ev.synthetic
+        o.display = ev.display
+        o.window = ev.window
+        o.root = ev.root
+        o.child = ev.child
+        o.time = ev.time
+        o.x = ev.x
+        o.y = ev.y
+        o.root_x = ev.root_x
+        o.root_y = ev.root_y
+        o.state = ev.state
+        o.button = ev.button
+        o.same_screen = ev.same_screen
+    }
+    o.count += 1
+    if ev.synthetic != 0 { o.invalid = true }
+    if ev.kind == BUTTON_PRESS { o.presses += 1 }
+    else if ev.kind == BUTTON_RELEASE { o.releases += 1 }
+    else { o.others += 1 }
+}
+
+fn focus_collect(d: *void, o: *FocusObserved, wait_ms: i64) {
+    o[0] = FocusObserved {}
+    let until = os_clock_ns() + wait_ms * 1000000
+    loop {
+        focus_XSync(d, 0)
+        var scanned: i64
+        var raw: [24]u64
+        while scanned < 64 && focus_XPending(d) > 0 {
+            focus_XNextEvent(d, &raw[0])
+            focus_note(o, &raw[0])
+            scanned += 1
+        }
+        if focus_XPending(d) > 0 { o.overflow = true }
+        if o.count > 0 || os_clock_ns() >= until { break }
+        os_sleep_ms(10)
+    }
+}
+
+fn focus_observed_empty(o: *const FocusObserved) -> bool {
+    return o.count == 0 && !o.overflow && !o.invalid
+}
+
+fn focus_log_event(label: *const u8, o: *const FocusObserved) {
+    var sb: StrBuf
+    strbuf_init(&sb, 320)
+    strbuf_push_cstr(&sb, "focus-replay event diagnostic ")
+    strbuf_push_cstr(&sb, label)
+    strbuf_push_cstr(&sb, ": count=")
+    strbuf_push_i64(&sb, o.count)
+    strbuf_push_cstr(&sb, " press=")
+    strbuf_push_i64(&sb, o.presses)
+    strbuf_push_cstr(&sb, " release=")
+    strbuf_push_i64(&sb, o.releases)
+    strbuf_push_cstr(&sb, " other=")
+    strbuf_push_i64(&sb, o.others)
+    strbuf_push_cstr(&sb, " kind=")
+    strbuf_push_i64(&sb, o.kind as i64)
+    strbuf_push_cstr(&sb, " serial=")
+    strbuf_push_i64(&sb, o.serial as i64)
+    strbuf_push_cstr(&sb, " send=")
+    strbuf_push_i64(&sb, o.synthetic as i64)
+    strbuf_push_cstr(&sb, " window=")
+    strbuf_push_i64(&sb, o.window as i64)
+    strbuf_push_cstr(&sb, " root=")
+    strbuf_push_i64(&sb, o.root as i64)
+    strbuf_push_cstr(&sb, " child=")
+    strbuf_push_i64(&sb, o.child as i64)
+    strbuf_push_cstr(&sb, " time=")
+    strbuf_push_i64(&sb, o.time as i64)
+    strbuf_push_cstr(&sb, " xy=")
+    strbuf_push_i64(&sb, o.x as i64)
+    strbuf_push_cstr(&sb, ",")
+    strbuf_push_i64(&sb, o.y as i64)
+    strbuf_push_cstr(&sb, " rootxy=")
+    strbuf_push_i64(&sb, o.root_x as i64)
+    strbuf_push_cstr(&sb, ",")
+    strbuf_push_i64(&sb, o.root_y as i64)
+    strbuf_push_cstr(&sb, " state=")
+    strbuf_push_i64(&sb, o.state as i64)
+    strbuf_push_cstr(&sb, " button=")
+    strbuf_push_i64(&sb, o.button as i64)
+    strbuf_push_cstr(&sb, " same=")
+    strbuf_push_i64(&sb, o.same_screen as i64)
+    if o.invalid { strbuf_push_cstr(&sb, " INVALID") }
+    if o.overflow { strbuf_push_cstr(&sb, " OVERFLOW") }
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_log_pointer(label: *const u8, p: *const FocusPointer) {
+    var sb: StrBuf
+    strbuf_init(&sb, 128)
+    strbuf_push_cstr(&sb, "focus-replay pointer diagnostic ")
+    strbuf_push_cstr(&sb, label)
+    strbuf_push_cstr(&sb, ": xy=")
+    strbuf_push_i64(&sb, p.x as i64)
+    strbuf_push_cstr(&sb, ",")
+    strbuf_push_i64(&sb, p.y as i64)
+    strbuf_push_cstr(&sb, " mask=")
+    strbuf_push_i64(&sb, p.mask as i64)
+    strbuf_push_cstr(&sb, " child=")
+    strbuf_push_i64(&sb, p.child as i64)
+    if p.ok { strbuf_push_cstr(&sb, " query=ok") } else { strbuf_push_cstr(&sb, " query=FAIL") }
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_log_page(label: *const u8, s: *const FocusPageState) {
+    var sb: StrBuf
+    strbuf_init(&sb, 192)
+    strbuf_push_cstr(&sb, "focus-replay page diagnostic ")
+    strbuf_push_cstr(&sb, label)
+    strbuf_push_cstr(&sb, ": focus=")
+    strbuf_push_i64(&sb, s.focus as i64)
+    strbuf_push_cstr(&sb, " alpha_title=")
+    if s.alpha_title { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    strbuf_push_cstr(&sb, " beta_title=")
+    if s.beta_title { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    strbuf_push_cstr(&sb, " beta_window=")
+    if s.beta_present { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    strbuf_push_cstr(&sb, " alpha_pixels=")
+    if s.alpha_pixels { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    strbuf_push_cstr(&sb, " pointer=")
+    strbuf_push_i64(&sb, s.pointer.x as i64)
+    strbuf_push_cstr(&sb, ",")
+    strbuf_push_i64(&sb, s.pointer.y as i64)
+    strbuf_push_cstr(&sb, " mask=")
+    strbuf_push_i64(&sb, s.pointer.mask as i64)
+    if s.pointer.ok { strbuf_push_cstr(&sb, " query=ok") } else { strbuf_push_cstr(&sb, " query=FAIL") }
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_log_grab(grab_return: i32) {
+    var sb: StrBuf
+    strbuf_init(&sb, 128)
+    strbuf_push_cstr(&sb, "focus-replay grab diagnostic: return=")
+    strbuf_push_i64(&sb, grab_return as i64)
+    strbuf_push_cstr(&sb, " x_errors=")
+    strbuf_push_i64(&sb, g_focus_errors)
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_sync_all(r: *FocusRun) {
+    if r.probe != null { focus_XSync(r.probe, 0) }
+    if r.wm != null { focus_XSync(r.wm, 0) }
+    if r.inject != null { focus_XSync(r.inject, 0) }
+}
+
+// Errors are counted once for the whole test and never reset after the
+// handler is installed. Sync every connection before checking so asynchronous
+// X errors at any stage, including cleanup, fail the test.
+fn focus_clean(r: *FocusRun, phase: *const u8, what: *const u8) -> bool {
+    focus_sync_all(r)
+    if g_focus_errors > g_focus_reported {
+        g_focus_reported = g_focus_errors
+        focus_report_errors(what)
+    }
+    return focus_test(g_focus_errors == 0, phase, what)
+}
+
+fn focus_page_state(r: *FocusRun, rendered: fn(*void, u64) -> bool) -> FocusPageState {
+    let focus = focus_input(r.probe)
+    let pointer = focus_pointer(r.probe, r.root)
+    let alpha_title = focus_title_has(r.probe, r.browser, "LopixAlpha")
+    let beta_title = focus_title_has(r.probe, r.browser, "LopixBeta")
+    let beta_present = focus_find_named(r.probe, r.root, "LopixBeta", 0) != 0
+    let alpha_pixels = rendered(r.probe, 0x1768ad)
+    return FocusPageState {
+        focus: focus, pointer: pointer, alpha_title: alpha_title,
+        beta_title: beta_title, beta_present: beta_present, alpha_pixels: alpha_pixels,
+    }
+}
+
+fn focus_trigger_valid(r: *FocusRun, trigger: *const FocusObserved) -> bool {
+    return trigger.count == 1 && trigger.presses == 1 &&
+        trigger.releases == 0 && trigger.others == 0 && !trigger.overflow &&
+        !trigger.invalid && trigger.kind == BUTTON_PRESS && trigger.serial != 0 &&
+        trigger.synthetic == 0 && trigger.display == r.wm && trigger.window == r.browser &&
+        trigger.root == r.root && trigger.state == 0 && trigger.button == 1 &&
+        trigger.same_screen == 1 && trigger.x == r.local_x &&
+        trigger.y == r.local_y && trigger.root_x == LINK_X && trigger.root_y == LINK_Y
+}
+
+fn focus_frozen_valid(r: *FocusRun, rendered: fn(*void, u64) -> bool,
+                      after_release: *const FocusObserved, state: *FocusPageState) -> bool {
+    state[0] = focus_page_state(r, rendered)
+    let p = state.pointer
+    return focus_observed_empty(after_release) && state.focus == r.temp &&
+        p.ok && p.x == LINK_X && p.y == LINK_Y && p.mask == BUTTON1_MASK &&
+        state.alpha_title && !state.beta_title && !state.beta_present && state.alpha_pixels
+}
+
+fn focus_click_to_frozen(r: *FocusRun, rendered: fn(*void, u64) -> bool,
+                         phase: *const u8, trigger: *FocusObserved,
+                         after_release: *FocusObserved) -> bool {
+    let press = focus_XTestFakeButtonEvent(r.inject, 1, 1, 0) != 0
+    if press { r.button_down = true }
+    focus_XSync(r.inject, 0)
+    focus_collect(r.wm, trigger, WAIT_TRIGGER_MS)
+    if !focus_clean(r, phase, "no X errors after click press") { return false }
+    let trigger_ok = press && focus_trigger_valid(r, trigger)
+    if !trigger_ok { focus_log_event("trigger", trigger) }
+    if !focus_test(trigger_ok, phase, "ordered genuine ButtonPress trigger fields on grab connection") {
+        return false
+    }
+    let release = focus_XTestFakeButtonEvent(r.inject, 1, 0, 0) != 0
+    if release { r.button_down = false }
+    focus_XSync(r.inject, 0)
+    focus_collect(r.wm, after_release, 0)
+    os_sleep_ms(FROZEN_SETTLE_MS)
+    var state = FocusPageState {}
+    let frozen_ok = release && focus_frozen_valid(r, rendered, after_release, &state)
+    if !focus_clean(r, phase, "no X errors after click release") { return false }
+    if !release || !frozen_ok {
+        focus_log_event("after release", after_release)
+        focus_log_page("frozen", &state)
+    }
+    return focus_test(release && frozen_ok, phase,
+        "click stays frozen with held button and unchanged page")
+}
+
+fn focus_log_nav(beta_title: bool, beta_visible: bool) {
+    var sb: StrBuf
+    strbuf_init(&sb, 96)
+    strbuf_push_cstr(&sb, "focus-replay navigation diagnostic: beta_title=")
+    if beta_title { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    strbuf_push_cstr(&sb, " beta_pixels=")
+    if beta_visible { strbuf_push_cstr(&sb, "1") } else { strbuf_push_cstr(&sb, "0") }
+    io_eprintln(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn focus_cleanup(r: *FocusRun) {
+    var released = true
+    if r.inject != null && r.button_down {
+        released = focus_XTestFakeButtonEvent(r.inject, 1, 0, 0) != 0
+        r.button_down = false
+    }
+    if r.wm != null {
+        focus_XAllowEvents(r.wm, ASYNC_POINTER, 0)
+        focus_XUngrabPointer(r.wm, 0)
+        if r.grabbed && r.browser != 0 {
+            focus_XUngrabButton(r.wm, 1, 0, r.browser)
+        }
+        if r.created {
+            focus_XDestroyWindow(r.wm, r.temp)
+        }
+        if r.browser != 0 {
+            focus_XSetInputFocus(r.wm, r.browser, 2, 0)
+        }
+    }
+    focus_sync_all(r)
+    if r.inject != null {
+        focus_XCloseDisplay(r.inject)
+        r.inject = null
+    }
+    if r.wm != null {
+        focus_XCloseDisplay(r.wm)
+        r.wm = null
+    }
+    g_focus_inject = null
+    g_focus_wm = null
+    if r.probe != null { focus_XSync(r.probe, 0) }
+    if g_focus_errors > g_focus_reported {
+        g_focus_reported = g_focus_errors
+        focus_report_errors("cleanup")
+    }
+    if !released { io_eprintln("focus-replay cleanup diagnostic: failed to release injected Button1") }
+    test_expect(g_focus_errors == 0 && released,
+        "focus-replay: cleanup leaves no X errors and releases injected input")
+}
+
+fn focus_session(r: *FocusRun, rendered: fn(*void, u64) -> bool) {
+    let browser = focus_wait_named(r.probe, "LopixAlpha", WAIT_BROWSER_MS)
+    r.browser = browser
+    if !focus_test(browser != 0, "setup", "browser toplevel exposes LopixAlpha title") { return }
+    focus_XMoveResizeWindow(r.wm, browser, 0, 0, 900, 590)
+    focus_XSync(r.wm, 0)
+    os_sleep_ms(250)
+    var geom = app.AppGeometry {}
+    let geometry_ok = app.app_geometry(r.probe, browser, &geom) && geom.root == r.root &&
+        geom.x == 0 && geom.y == 0 && geom.width == 900 && geom.height == 590
+    r.local_x = LINK_X - geom.x
+    r.local_y = LINK_Y - geom.y
+    focus_test(geometry_ok, "setup", "browser moved and resized at 0,0 900x590")
+    let first_visible = rendered(r.probe, 0x1768ad)
+    focus_test(first_visible, "setup", "first page visible before unfocused click")
+    let temp = focus_XCreateSimpleWindow(r.wm, r.root, TEMP_X, TEMP_Y, TEMP_W, TEMP_H,
+        0, 0, 0x181818)
+    r.temp = temp
+    r.created = temp != 0
+    if r.created {
+        focus_XMapWindow(r.wm, temp)
+        focus_XSync(r.wm, 0)
+    }
+    var attrs = FocusWindowAttributes {}
+    let temp_viewable = r.created && focus_XGetWindowAttributes(r.wm, temp, &attrs) != 0 &&
+        attrs.map_state == 2
+    focus_test(temp_viewable, "setup", "temporary focus-target window is mapped")
+    var focus_elsewhere = false
+    if r.created {
+        focus_XSetInputFocus(r.wm, temp, 2, 0)
+        focus_XSync(r.wm, 0)
+        focus_elsewhere = focus_input(r.probe) == temp && focus_input(r.wm) == temp
+    }
+    focus_test(focus_elsewhere, "setup", "input focus moves from browser to temporary window")
+    if !focus_clean(r, "setup", "no X errors during setup operations") { return }
+    if !geometry_ok || !first_visible || !temp_viewable || !focus_elsewhere { return }
+
+    let grab_return = focus_XGrabButton(r.wm, 1, 0, browser, 0, BUTTON_PRESS_MASK,
+        GRAB_SYNC_POINTER, GRAB_ASYNC_KEYBOARD, 0, 0)
+    if !focus_clean(r, "grab", "passive Button1 grab installed without X error") { return }
+    let grab_ok = grab_return != 0
+    if !grab_ok { focus_log_grab(grab_return) }
+    if !focus_test(grab_ok, "grab", "passive Button1 grab request succeeded before injection") {
+        return
+    }
+    r.grabbed = true
+
+    let motion = focus_XTestFakeMotionEvent(r.inject, 0, LINK_X, LINK_Y, 0) != 0
+    focus_XSync(r.inject, 0)
+    let start_ptr = focus_pointer(r.probe, r.root)
+    let start_focus = focus_input(r.probe)
+    if !focus_clean(r, "control", "no X errors after pointer placement") { return }
+    let start_ok = motion && start_ptr.ok && start_ptr.x == LINK_X && start_ptr.y == LINK_Y &&
+        start_ptr.mask == 0 && start_focus == r.temp
+    if !start_ok {
+        focus_log_pointer("start", &start_ptr)
+    }
+    if !focus_test(start_ok, "control",
+        "pointer over link, neutral buttons and browser unfocused") { return }
+
+    // Controlled comparison: the same unfocused browser, passive grab, focus
+    // transfer and XTest click, but AsyncPointer consumes the click instead
+    // of replaying it.
+    var trigger1 = FocusObserved {}
+    var after_release1 = FocusObserved {}
+    if !focus_click_to_frozen(r, rendered, "control", &trigger1, &after_release1) { return }
+
+    let control_focus = focus_move_focus(r, r.browser)
+    if !focus_clean(r, "control", "no X errors after control focus transfer") { return }
+    if !focus_test(control_focus, "control", "focus transfers to browser before AsyncPointer") {
+        return
+    }
+    focus_XAllowEvents(r.wm, ASYNC_POINTER, trigger1.time)
+    focus_XSync(r.wm, 0)
+    var after_async = FocusObserved {}
+    focus_collect(r.wm, &after_async, 0)
+    os_sleep_ms(ASYNC_SETTLE_MS)
+    focus_XSync(r.wm, 0)
+    var control_settled = FocusObserved {}
+    focus_collect(r.wm, &control_settled, 0)
+    let control_state = focus_page_state(r, rendered)
+    if !focus_clean(r, "control", "no X errors after AsyncPointer") { return }
+    let async_quiet = focus_observed_empty(&after_async) &&
+        focus_observed_empty(&control_settled)
+    if !async_quiet {
+        focus_log_event("after AsyncPointer", &after_async)
+        focus_log_event("control settled", &control_settled)
+    }
+    if !focus_test(async_quiet, "control",
+        "grab connection observes no extra selected event after AsyncPointer") { return }
+    let control_released = control_state.focus == r.browser && control_state.pointer.ok &&
+        control_state.pointer.x == LINK_X && control_state.pointer.y == LINK_Y &&
+        control_state.pointer.mask == 0
+    if !control_released { focus_log_page("after AsyncPointer", &control_state) }
+    if !focus_test(control_released, "control",
+        "AsyncPointer leaves logical Button1 released with browser focused") { return }
+    let control_unchanged = control_state.alpha_title && !control_state.beta_title &&
+        !control_state.beta_present && control_state.alpha_pixels
+    if !control_unchanged { focus_log_page("after AsyncPointer", &control_state) }
+    if !focus_test(control_unchanged, "control",
+        "AsyncPointer click keeps first page pixels, Alpha title and no Beta window") { return }
+
+    // A fresh click on the refocused temporary target will exercise
+    // ReplayPointer. The passive grab stayed installed across both clicks.
+    let refocused = focus_move_focus(r, r.temp)
+    let neutral_ptr = focus_pointer(r.probe, r.root)
+    if !focus_clean(r, "replay", "no X errors after refocusing temporary target") { return }
+    let refocus_ok = refocused && neutral_ptr.ok && neutral_ptr.x == LINK_X &&
+        neutral_ptr.y == LINK_Y && neutral_ptr.mask == 0
+    if !refocus_ok { focus_log_pointer("refocus", &neutral_ptr) }
+    if !focus_test(refocus_ok, "replay",
+        "temporary target refocused with neutral pointer before fresh click") { return }
+
+    var trigger2 = FocusObserved {}
+    var after_release2 = FocusObserved {}
+    if !focus_click_to_frozen(r, rendered, "replay", &trigger2, &after_release2) { return }
+
+    let replay_focus = focus_move_focus(r, r.browser)
+    if !focus_clean(r, "replay", "no X errors after replay focus transfer") { return }
+    if !focus_test(replay_focus, "replay", "focus transfers to browser before ReplayPointer") {
+        return
+    }
+    focus_XAllowEvents(r.wm, REPLAY_POINTER, trigger2.time)
+    focus_XSync(r.wm, 0)
+    var after_replay = FocusObserved {}
+    focus_collect(r.wm, &after_replay, 0)
+    let beta_title = focus_wait_title(r.probe, r.browser, "LopixBeta", WAIT_NAV_MS)
+    let beta_visible = rendered(r.probe, 0x03562f)
+    let after_nav_ptr = focus_pointer(r.probe, r.root)
+    let after_nav_focus = focus_input(r.probe)
+    if !focus_clean(r, "replay", "no X errors after ReplayPointer navigation") { return }
+    let replay_quiet = focus_observed_empty(&after_replay)
+    if !replay_quiet { focus_log_event("after ReplayPointer", &after_replay) }
+    if !focus_test(replay_quiet, "replay",
+        "grab connection observes no extra selected event after ReplayPointer") { return }
+    let nav_ok = beta_title && beta_visible
+    if !nav_ok { focus_log_nav(beta_title, beta_visible) }
+    if !focus_test(nav_ok, "replay",
+        "replayed click navigates with updated title and visible pixels") { return }
+    let replay_released = after_nav_ptr.ok && after_nav_ptr.x == LINK_X &&
+        after_nav_ptr.y == LINK_Y && (after_nav_ptr.mask & BUTTON1_MASK) == 0
+    if !replay_released { focus_log_pointer("after replay", &after_nav_ptr) }
+    if !focus_test(replay_released, "replay",
+        "logical Button1 state is released after replayed click") { return }
+    if !focus_test(after_nav_focus == r.browser, "replay",
+        "browser focus stays unchanged after replay") { return }
+
+    os_sleep_ms(NAV_SETTLE_MS)
+    focus_XSync(r.wm, 0)
+    var settled = FocusObserved {}
+    focus_collect(r.wm, &settled, 0)
+    if !focus_clean(r, "replay", "no X errors after navigation settles") { return }
+    // The grab connection selected only ButtonPressMask on the browser, so
+    // this observation proves one reported trigger per click on that
+    // connection, not a lack of every possible event elsewhere.
+    let one_each = trigger1.count == 1 && trigger1.presses == 1 &&
+        trigger1.releases == 0 && trigger1.others == 0 && !trigger1.overflow &&
+        !trigger1.invalid && trigger2.count == 1 && trigger2.presses == 1 &&
+        trigger2.releases == 0 && trigger2.others == 0 && !trigger2.overflow &&
+        !trigger2.invalid && focus_observed_empty(&after_release1) &&
+        focus_observed_empty(&after_async) && focus_observed_empty(&control_settled) &&
+        focus_observed_empty(&after_release2) && focus_observed_empty(&after_replay) &&
+        focus_observed_empty(&settled)
+    if !one_each {
+        focus_log_event("control trigger", &trigger1)
+        focus_log_event("replay trigger", &trigger2)
+    }
+    if !focus_test(one_each, "replay",
+        "bounded grab observation saw one ButtonPress trigger per click and no extras") { return }
+
+    let alt = focus_XKeysymToKeycode(r.inject, KEYSYM_ALT_L) as u32
+    let left = focus_XKeysymToKeycode(r.inject, KEYSYM_LEFT) as u32
+    var keys = alt != 0 && left != 0
+    if keys {
+        keys = focus_XTestFakeKeyEvent(r.inject, alt, 1, 0) != 0 &&
+            focus_XTestFakeKeyEvent(r.inject, left, 1, 0) != 0
+        focus_XSync(r.inject, 0)
+        os_sleep_ms(40)
+        keys = keys && focus_XTestFakeKeyEvent(r.inject, left, 0, 0) != 0 &&
+            focus_XTestFakeKeyEvent(r.inject, alt, 0, 0) != 0
+        focus_XSync(r.inject, 0)
+    }
+    let back_title = focus_wait_title(r.probe, browser, "LopixAlpha", WAIT_BACK_MS)
+    let back_visible = rendered(r.probe, 0x1768ad)
+    let back_focus = focus_input(r.probe)
+    let back_ptr = focus_pointer(r.probe, r.root)
+    if !focus_clean(r, "replay", "no X errors during keyboard history") { return }
+    let history_ok = keys && back_title && back_visible
+    if !history_ok { focus_log_pointer("after keyboard back", &back_ptr) }
+    if !focus_test(history_ok, "replay",
+        "keyboard Alt+Left restores first page without another click") { return }
+    let back_neutral = back_focus == r.browser && back_ptr.ok &&
+        (back_ptr.mask & BUTTON1_MASK) == 0
+    if !back_neutral { focus_log_pointer("after keyboard back", &back_ptr) }
+    if !focus_test(back_neutral, "replay",
+        "keyboard history keeps browser focus and neutral pointer") { return }
+    os_sleep_ms(BACK_SETTLE_MS)
+    focus_XSync(r.wm, 0)
+    var final_obs = FocusObserved {}
+    focus_collect(r.wm, &final_obs, 0)
+    if !focus_clean(r, "replay", "no X errors before cleanup") { return }
+    let final_quiet = focus_observed_empty(&final_obs) &&
+        trigger1.count == 1 && trigger1.presses == 1 && trigger1.releases == 0 &&
+        trigger1.others == 0 && trigger2.count == 1 && trigger2.presses == 1 &&
+        trigger2.releases == 0 && trigger2.others == 0
+    if !final_quiet { focus_log_event("final", &final_obs) }
+    focus_test(final_quiet, "replay",
+        "grab connection still observed only the two ButtonPress triggers")
+}
+
+fn focus_replay(probe: *void, rendered: fn(*void, u64) -> bool) {
+    var display_buf: [32]u8
+    let dlen = env_get("DISPLAY", display_buf[..])
+    focus_error_scope_reset(probe)
+    let previous_handler = focus_XSetErrorHandler(focus_x_error)
+    defer focus_XSetErrorHandlerRaw(previous_handler)
+    if probe == null || dlen <= 0 {
+        test_expect(false, "focus-replay: private probe display available")
+        return
+    }
+    let wm_d = focus_open(&display_buf[0])
+    g_focus_wm = wm_d
+    let inject_d = focus_open(&display_buf[0])
+    g_focus_inject = inject_d
+    var run = FocusRun {
+        probe: probe, wm: wm_d, inject: inject_d, root: 0, browser: 0, temp: 0,
+        local_x: LINK_X, local_y: LINK_Y, created: false, grabbed: false, button_down: false,
+    }
+    let guard = wm_d != null && inject_d != null &&
+        focus_private_context(probe) && focus_private_context(wm_d) &&
+        focus_private_context(inject_d)
+    if !focus_test(guard, "guard", "private Lopix guard permits WM focus and grabs") {
+        focus_cleanup(&run)
+        return
+    }
+    let root = focus_XDefaultRootWindow(probe)
+    let same_root = root != 0 && focus_XDefaultRootWindow(wm_d) == root &&
+        focus_XDefaultRootWindow(inject_d) == root
+    if !focus_test(same_root, "guard", "separate connections share the private root") {
+        focus_cleanup(&run)
+        return
+    }
+    run.root = root
+    focus_session(&run, rendered)
+    focus_cleanup(&run)
+}
