@@ -1,0 +1,322 @@
+// First-frame storage for Background=None windows under manual Composite
+// redirection. Requests go through the same window and drawing dispatchers
+// as client traffic; no browser special case or fixed color is involved.
+import std.mem
+import std.testing
+import wire
+import model
+import windows
+import draw
+import scanout
+import composite
+import colors
+import render
+
+const BASE: u32 = 0x226644
+const LOWER: u32 = 0x4455bb
+const PAINT: u32 = 0xff9933
+const OVERLAY: u32 = 0xdd44ee
+const CURSOR: u32 = 0xff0000
+
+fn request(s: *Server, c: *Client, q: []u8) {
+    c.seq += 1
+    c.out_len = 0
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    let handled = handle_window(s, c, q) || handle_draw(s, c, q) || handle_color(s, c, q)
+    if !handled || c.failed || (c.out_len != 0 && c.output[0] == 0) {
+        test_expect(false, "first-frame fixture request accepted")
+    }
+}
+
+fn create(s: *Server, c: *Client, id: u32, parent: u32, x: i16, y: i16,
+          width: u16, height: u16, border: u16, attr: u32, value: u32) {
+    var q: [44]u8
+    q[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, parent, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    write16(q[..], 20, border, c.big)
+    write32(q[..], 28, attr | 2048, c.big)
+    var offset = 32
+    if attr != 0 { write32(q[..], offset, value, c.big); offset += 4 }
+    write32(q[..], offset, 0x8000, c.big)
+    request(s, c, q[..offset + 4])
+}
+
+fn create_argb(s: *Server, c: *Client, id: u32, parent: u32, x: i16, y: i16,
+               width: u16, height: u16, cmap: u32, attr: u32, value: u32) {
+    var q: [48]u8
+    q[0] = 1
+    q[1] = 32
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, parent, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    write16(q[..], 22, 1, c.big)
+    write32(q[..], 24, ARGB_VISUAL, c.big)
+    write32(q[..], 28, attr | 8 | 2048 | 8192, c.big)
+    var offset = 32
+    if attr != 0 { write32(q[..], offset, value, c.big); offset += 4 }
+    write32(q[..], offset, 0, c.big)
+    offset += 4
+    write32(q[..], offset, 0x8000, c.big)
+    offset += 4
+    write32(q[..], offset, cmap, c.big)
+    request(s, c, q[..offset + 4])
+}
+
+fn visibility(s: *Server, c: *Client, id: u32, map: bool) -> bool {
+    var q: [8]u8
+    q[0] = 10
+    if map { q[0] = 8 }
+    write32(q[..], 4, id, c.big)
+    request(s, c, q[..])
+    return c.out_len >= 32 && c.output[0] == 12 && read32(c.output[0..32], 4, c.big) == id
+}
+
+fn paint_rect(s: *Server, c: *Client, id: u32, color: u32, x: i16, y: i16,
+              width: u16, height: u16) {
+    let gc = c.base + 40
+    var q: [20]u8
+    q[0] = 55
+    write32(q[..], 4, gc, c.big)
+    write32(q[..], 8, id, c.big)
+    write32(q[..], 12, 4, c.big)
+    write32(q[..], 16, color, c.big)
+    request(s, c, q[..])
+    q[0] = 70
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, gc, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    request(s, c, q[..])
+    q[0] = 60
+    write32(q[..], 4, gc, c.big)
+    request(s, c, q[..8])
+}
+
+fn clear_rect(s: *Server, c: *Client, id: u32, x: i16, y: i16, width: u16, height: u16) {
+    var q: [16]u8
+    q[0] = 61
+    write32(q[..], 4, id, c.big)
+    write16(q[..], 8, x as u16, c.big)
+    write16(q[..], 10, y as u16, c.big)
+    write16(q[..], 12, width, c.big)
+    write16(q[..], 14, height, c.big)
+    request(s, c, q[..])
+}
+
+fn configure(s: *Server, c: *Client, id: u32, x: i32, y: i32, width: u32, height: u32) {
+    var q: [28]u8
+    q[0] = 12
+    write32(q[..], 4, id, c.big)
+    write16(q[..], 8, 15, c.big)
+    write32(q[..], 12, x as u32, c.big)
+    write32(q[..], 16, y as u32, c.big)
+    write32(q[..], 20, width, c.big)
+    write32(q[..], 24, height, c.big)
+    request(s, c, q[..])
+}
+
+fn window_pixel(w: *Window, x: i64, y: i64) -> u32 {
+    return draw_window_pixel(w, x, y)
+}
+
+fn manual_none_parent() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "manual parent fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 24, 18)
+    redirect_get(root).children_manual = 1u64 << c.slot
+    let id = c.base + 1
+    create(s, c, id, ROOT, 3, 2, 12, 9, 1, 0, 0)
+    test_expect(visibility(s, c, id, true), "manually redirected Background=None window maps")
+    let w = find_window(s, id)
+    if w == null { test_expect(false, "manual window found"); return }
+    test_expect(composite_manual(w), "fixture window is manually redirected")
+    test_expect(w.pixels != null && window_pixel(w, 0, 0) == BASE && window_pixel(w, 11, 8) == BASE,
+        "manually redirected Background=None captures the same-depth parent")
+    test_expect(window_pixel(w, -1, -1) == 0, "first frame keeps the requested border separate")
+    paint_rect(s, c, id, PAINT, 0, 0, 1, 1)
+    test_expect(window_pixel(w, 0, 0) == PAINT && window_pixel(w, 1, 0) == BASE,
+        "partial draw changes only its pixels on the manual first frame")
+    clear_rect(s, c, id, 0, 0, 2, 2)
+    test_expect(window_pixel(w, 0, 0) == PAINT && window_pixel(w, 1, 1) == BASE,
+        "ClearArea with Background=None preserves the manual first frame")
+}
+
+fn manual_none_lower_sibling() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "manual sibling fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 24, 18)
+    let lower_id = c.base + 1
+    create(s, c, lower_id, ROOT, 8, 5, 8, 7, 0, 2, LOWER)
+    test_expect(visibility(s, c, lower_id, true), "lower sibling mapped")
+    let lower = find_window(s, lower_id)
+    if lower == null { test_expect(false, "lower sibling found"); return }
+    let id = c.base + 2
+    create(s, c, id, ROOT, 3, 2, 12, 9, 1, 0, 0)
+    let w = find_window(s, id)
+    if w == null { test_expect(false, "manual target found"); return }
+    redirect_get(w).manual = 1u64 << c.slot
+    test_expect(visibility(s, c, id, true), "singly redirected Background=None window maps")
+    test_expect(window_pixel(w, 0, 0) == BASE && window_pixel(w, 4, 2) == LOWER &&
+        window_pixel(w, 11, 7) == LOWER, "manual first frame captures parent and lower same-depth sibling pixels")
+    paint_rect(s, c, lower_id, PAINT, 0, 0, 8, 7)
+    test_expect(window_pixel(w, 4, 2) == LOWER, "later sibling repaint does not alter the captured first frame")
+}
+
+fn manual_explicit_black() {
+    let s = server_new(16, 12)
+    if s == null { test_expect(false, "black background fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 16, 12)
+    redirect_get(root).children_manual = 1u64 << c.slot
+    let id = c.base + 1
+    create(s, c, id, ROOT, 2, 2, 8, 6, 0, 2, 0)
+    test_expect(visibility(s, c, id, true), "manually redirected explicit black window maps")
+    let w = find_window(s, id)
+    if w == null { test_expect(false, "black window found"); return }
+    test_expect(w.pixels == null && window_pixel(w, 0, 0) == 0 && window_pixel(w, 7, 5) == 0,
+        "an explicit black background stays black under manual redirection")
+}
+
+fn manual_incompatible_visual() {
+    let s = server_new(16, 12)
+    if s == null { test_expect(false, "ARGB fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 16, 12)
+    redirect_get(root).children_manual = 1u64 << c.slot
+    let cmap = c.base + 20
+    var cq: [16]u8
+    cq[0] = 78
+    write32(cq[..], 4, cmap, c.big)
+    write32(cq[..], 8, ROOT, c.big)
+    write32(cq[..], 12, ARGB_VISUAL, c.big)
+    request(s, c, cq[..16])
+    let id = c.base + 1
+    create_argb(s, c, id, ROOT, 2, 2, 8, 6, cmap, 0, 0)
+    test_expect(visibility(s, c, id, true), "manually redirected ARGB Background=None window maps")
+    let argb = find_window(s, id)
+    if argb == null { test_expect(false, "ARGB window found"); return }
+    test_expect(window_pixel(argb, 0, 0) == 0 && window_pixel(argb, 7, 5) == 0,
+        "a different-depth ARGB surface does not capture 24-bit parent pixels")
+    let same_depth = c.base + 2
+    create(s, c, same_depth, ROOT, 2, 2, 8, 6, 0, 0, 0)
+    let odd = find_window(s, same_depth)
+    if odd == null { test_expect(false, "same-depth fixture found"); return }
+    odd.visual = ARGB_VISUAL
+    test_expect(visibility(s, c, same_depth, true), "same-depth incompatible-visual fixture maps")
+    test_expect(window_pixel(odd, 0, 0) == 0 && window_pixel(odd, 7, 5) == 0,
+        "same-depth pixels from an incompatible visual never leak into the first frame")
+    let argb_black = c.base + 3
+    create_argb(s, c, argb_black, ROOT, 2, 2, 8, 6, cmap, 2, 0)
+    test_expect(visibility(s, c, argb_black, true), "ARGB explicit black window maps")
+    let black = find_window(s, argb_black)
+    if black == null { test_expect(false, "ARGB black fixture found"); return }
+    test_expect(black.pixels == null && window_pixel(black, 0, 0) == 0 &&
+        window_pixel(black, 7, 5) == 0, "an explicit ARGB black background stays black")
+}
+
+fn manual_no_cursor_overlay_capture() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "overlay cursor fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 24, 18)
+    redirect_get(root).children_manual = 1u64 << c.slot
+    let cursor_id = c.base + 30
+    if !new_item(s, c, cursor_id, 93, CURSOR_ARGB) {
+        test_expect(false, "ARGB cursor allocated")
+        return
+    }
+    let cursor = find_item(s, cursor_id, 93)
+    cursor.cursor_width = 2
+    cursor.cursor_height = 2
+    cursor.cursor_bits = heap_alloc_zeroed(16)
+    if cursor.cursor_bits == null { test_expect(false, "cursor storage"); return }
+    let bits = cursor.cursor_bits as *u32
+    bits[0] = 0xffff0000
+    bits[1] = 0xffff0000
+    bits[2] = 0xffff0000
+    bits[3] = 0xffff0000
+    root.meta.cursor = cursor_id
+    s.pointer_x = 4
+    s.pointer_y = 3
+    overlay_request(s, c, true)
+    let overlay = composite_overlay(root)
+    if overlay == null { test_expect(false, "composite overlay mapped"); return }
+    overlay.background = OVERLAY
+    overlay.meta.solid_background = true
+    test_expect(draw_window_pixel(root, 4, 3) == OVERLAY, "overlay covers the normal root image")
+    var screen: [24 * 18]u32
+    scanout_paint(s, &screen[0], 24, true)
+    test_expect(screen[3 * 24 + 4] == CURSOR, "display cursor is active at the sample point")
+    let id = c.base + 1
+    create(s, c, id, ROOT, 3, 2, 12, 9, 1, 0, 0)
+    test_expect(visibility(s, c, id, true), "manual window mapped over overlay and cursor")
+    let w = find_window(s, id)
+    if w == null { test_expect(false, "manual overlay target found"); return }
+    test_expect(window_pixel(w, 1, 1) == BASE && window_pixel(w, 0, 0) == BASE,
+        "manual first frame captures neither the cursor nor the composite overlay")
+}
+
+fn manual_resize() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "manual resize fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    paint_rect(s, c, ROOT, BASE, 0, 0, 24, 18)
+    let lower_id = c.base + 1
+    create(s, c, lower_id, ROOT, 9, 2, 8, 8, 0, 2, LOWER)
+    test_expect(visibility(s, c, lower_id, true), "resize lower sibling mapped")
+    let id = c.base + 2
+    create(s, c, id, ROOT, 2, 2, 6, 5, 0, 0, 0)
+    let w = find_window(s, id)
+    if w == null { test_expect(false, "manual resize target found"); return }
+    redirect_get(w).manual = 1u64 << c.slot
+    test_expect(visibility(s, c, id, true), "manual resize target maps")
+    test_expect(window_pixel(w, 0, 0) == BASE, "manual resize target starts from parent pixels")
+    paint_rect(s, c, id, PAINT, 1, 1, 2, 2)
+    test_expect(window_pixel(w, 1, 1) == PAINT && window_pixel(w, 4, 0) == BASE,
+        "partial draw before resize")
+    configure(s, c, id, 2, 2, 12, 9)
+    test_expect(window_pixel(w, 0, 0) == BASE && window_pixel(w, 1, 1) == PAINT &&
+        window_pixel(w, 2, 2) == PAINT, "manual resize keeps existing pixels and partial draws")
+    test_expect(window_pixel(w, 8, 0) == LOWER && window_pixel(w, 11, 7) == LOWER,
+        "manual resize captures newly exposed same-depth sibling pixels")
+}
+
+fn main() -> i64 {
+    manual_none_parent()
+    manual_none_lower_sibling()
+    manual_explicit_black()
+    manual_incompatible_visual()
+    manual_no_cursor_overlay_capture()
+    manual_resize()
+    return test_finish()
+}
