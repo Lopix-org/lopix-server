@@ -5,6 +5,7 @@ import wire
 import properties
 import frameclock
 import windows
+import draw
 import modes
 
 const RANDR_MAJOR: u32 = 1
@@ -122,8 +123,10 @@ fn state_init(s: *Server) -> *MonState {
     }
     mon_state.list.mmw = mon_state.panel.mmw
     mon_state.list.mmh = mon_state.panel.mmh
-    modes_init(&mon_state.list, s.virtual_width != 0 && s.native_path == null,
-        root.width, root.height, frame_rate(&s.frame_clock))
+    if !mon_state.list.native {
+        modes_init(&mon_state.list, s.virtual_width != 0 && s.native_path == null,
+            root.width, root.height, frame_rate(&s.frame_clock))
+    }
     fill_mode_info(s, mon_state.timing[..], 0, false)
     for i in 0..GAMMA_SIZE {
         let v = (i * 257) as u16
@@ -178,7 +181,7 @@ fn mode_name_len() -> i64 {
 // The modeline is shared by both RandR resource requests and VidMode.
 // A server with no active seat keeps its latest timings across VT changes.
 fn fill_mode_info(s: *Server, b: []u8, off: i64, big: bool) {
-    if s.monitor.list.virtual {
+    if s.monitor.list.virtual || s.monitor.list.native {
         var active = mode_active(&s.monitor.list)
         if active == null { active = &s.monitor.list.entries[0] }
         mode_write(active, b, off, big)
@@ -268,12 +271,50 @@ fn randr_select_input(s: *Server, c: *Client, q: []const u8) {
 
 fn refresh_timing(s: *Server) -> bool {
     let st = &s.monitor
-    if !st.ready { return false }
+    if !st.ready || st.list.native { return false }
     var timing: [32]u8
     fill_mode_info(s, timing[..], 0, false)
     if mem_cmp_bytes(&timing[0], &st.timing[0], 32) == 0 { return false }
     mem_copy_bytes(&st.timing[0], &timing[0], 32)
     st.list.entries[0].rate = frame_rate(&s.frame_clock)
+    return true
+}
+
+// Publish a freshly acquired connector after a successful modeset. A
+// plain VT round trip must leave the configuration token unchanged.
+fn monitor_modes(s: *Server, options: *DisplayModes) {
+    let st = state_init(s)
+    let old = &st.list
+    let first = !old.native
+    var changed: bool
+    if !first {
+        changed = old.current != options.current
+        for i in 0..MAX_MODES {
+            if old.entries[i].id != options.entries[i].id { changed = true; break }
+        }
+    }
+    options.mmw = old.mmw
+    options.mmh = old.mmh
+    old[0] = options[0]
+    if changed { monitor_change(s, st, true, true, true, true) }
+}
+
+fn monitor_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
+    let list = &s.monitor.list
+    if !list.native { return true }
+    if s.native_ctx == null || s.native_select == null || s.monitor.panel.connection != CONNECTED { return false }
+    if list.current == slot && list.x == x && list.y == y { return true }
+    return s.native_select(s, slot, x, y)
+}
+
+// Reset the startup mode after the last client. With the seat released
+// the next acquire will apply the restored selection before scanout.
+fn monitor_restore(s: *Server) -> bool {
+    let list = &s.monitor.list
+    if s.native_ctx != null && !monitor_select(s, 0, 0, 0) { return false }
+    list.current = 0
+    list.x = 0
+    list.y = 0
     return true
 }
 
@@ -291,8 +332,8 @@ fn monitor_connector(s: *Server, connected: bool, mmw: u32, mmh: u32, subpixel: 
             next.mmw = mmw as u16
             next.mmh = mmh as u16
         } else {
-            next.mmw = mm_of(s.windows[0].width)
-            next.mmh = mm_of(s.windows[0].height)
+            next.mmw = mm_of(st.list.entries[0].width)
+            next.mmh = mm_of(st.list.entries[0].height)
         }
     } else {
         next.connection = DISCONNECTED
@@ -498,6 +539,10 @@ fn apply_crtc(s: *Server, st: *MonState, slot: i64, x: u16, y: u16, resized: boo
     list.current = slot
     list.x = x
     list.y = y
+    if changed && slot >= 0 && list.native {
+        win_screen_pointer(s, pointer_window(s))
+        s.repaint = true
+    }
     if slot >= 0 && list.virtual {
         frame_virtual_rate(&s.frame_clock, list.entries[slot].rate, (os_clock_ns() / 1000) as u64)
     }
@@ -511,6 +556,29 @@ fn apply_crtc(s: *Server, st: *MonState, slot: i64, x: u16, y: u16, resized: boo
     }
     if changed || resized { monitor_change(s, st, true, changed, changed, false) }
     else if time_before(st.timestamp, mon_now()) { st.timestamp = mon_now() }
+}
+
+fn discard_resize(s: *Server, width: u16, height: u16, @consume pixels: *u32) {
+    var candidate = Window { width: width, height: height, pixels: pixels }
+    draw_free_window(s, &candidate)
+}
+
+fn select_and_resize(s: *Server, slot: i64) -> bool {
+    let list = &s.monitor.list
+    let m = &list.entries[slot]
+    if s.windows[0].width == m.width && s.windows[0].height == m.height {
+        return monitor_select(s, slot, 0, 0)
+    }
+    var next: *u32
+    if !draw_prepare_resize(s, &s.windows[0], m.width, m.height, 0, 0, &next) { return false }
+    if !monitor_select(s, slot, 0, 0) {
+        discard_resize(s, m.width, m.height, next)
+        return false
+    }
+    win_screen_commit(s, m.width, m.height, next)
+    list.mmw = mm_of(m.width)
+    list.mmh = mm_of(m.height)
+    return true
 }
 
 fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
@@ -543,12 +611,8 @@ fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
     } else {
         let m = &list.entries[slot]
         let resized = s.windows[0].width != m.width || s.windows[0].height != m.height
-        if resized && !win_screen_resize(s, m.width, m.height) {
-            status = 3
-        } else {
-            if resized { list.mmw = mm_of(m.width); list.mmh = mm_of(m.height) }
-            apply_crtc(s, st, slot, 0, 0, resized)
-        }
+        if select_and_resize(s, slot) { apply_crtc(s, st, slot, 0, 0, resized) }
+        else { status = 3 }
     }
     var b: [32]u8
     reply_header(c, b[..], status, 0)
@@ -566,7 +630,7 @@ fn randr_get_screen_size_range(s: *Server, c: *Client, q: []const u8) {
     let max = &st.list.entries[0]
     var b: [32]u8
     reply_header(c, b[..], 0, 0)
-    if st.list.virtual {
+    if st.list.virtual || st.list.native {
         write16(b[..], 8, 1, c.big)
         write16(b[..], 10, 1, c.big)
     } else {
@@ -588,10 +652,10 @@ fn randr_set_screen_size(s: *Server, c: *Client, q: []const u8) {
     let mmw = read32(q, 12, c.big)
     let mmh = read32(q, 16, c.big)
     let max = &list.entries[0]
-    if width == 0 || width > max.width || (!list.virtual && width != max.width) {
+    if width == 0 || width > max.width || (!list.virtual && !list.native && width != max.width) {
         do_randr_error(c, ERR_VALUE, width as u32); return
     }
-    if height == 0 || height > max.height || (!list.virtual && height != max.height) {
+    if height == 0 || height > max.height || (!list.virtual && !list.native && height != max.height) {
         do_randr_error(c, ERR_VALUE, height as u32); return
     }
     if mmw == 0 || mmw > 65535 { do_randr_error(c, ERR_VALUE, mmw); return }
@@ -619,7 +683,7 @@ fn randr_screen_resources(s: *Server, c: *Client, q: []const u8) {
     for i in 0..MAX_MODES {
         let m = &st.list.entries[i]
         if m.id == 0 { continue }
-        if st.list.virtual { mode_write(m, b[..], 40 + n * 32, c.big) }
+        if st.list.virtual || st.list.native { mode_write(m, b[..], 40 + n * 32, c.big) }
         else { fill_mode_info(s, b[..], 40, c.big) }
         n += 1
         bytes += m.length as i64
@@ -1073,7 +1137,9 @@ fn randr_set_crtc_config(s: *Server, c: *Client, q: []const u8) {
     }
     if mode == 0 {
         if have_output { do_randr_error(c, ERR_MATCH, 0); return }
-        if !st.list.virtual { set_config_reply(c, 3, st.timestamp); return }
+        if (!st.list.virtual && !st.list.native) || !monitor_select(s, -1, 0, 0) {
+            set_config_reply(c, 3, st.timestamp); return
+        }
         apply_crtc(s, st, -1, 0, 0, false)
     } else {
         let m = &st.list.entries[slot]
@@ -1083,6 +1149,7 @@ fn randr_set_crtc_config(s: *Server, c: *Client, q: []const u8) {
         if x < 0 || x >= rw { do_randr_error(c, ERR_VALUE, x as u32); return }
         if y < 0 || y >= rh { do_randr_error(c, ERR_VALUE, y as u32); return }
         if x + m.width as i64 > rw || y + m.height as i64 > rh { do_randr_error(c, ERR_MATCH, 0); return }
+        if !monitor_select(s, slot, x as u16, y as u16) { set_config_reply(c, 3, st.timestamp); return }
         apply_crtc(s, st, slot, x as u16, y as u16, false)
     }
     set_config_reply(c, 0, st.timestamp)

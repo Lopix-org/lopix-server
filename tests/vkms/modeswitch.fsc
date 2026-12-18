@@ -1,0 +1,331 @@
+// Independent RandR client in the diskless VKMS guest. Read the real CRTC
+// through a separate, read-only DRM descriptor after each configuration.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import timing as t
+import link as rr
+
+struct ScreenSize { width: i32, height: i32, mm_width: i32, mm_height: i32 }
+struct Output {
+    time: u64, crtc: u64, name: *const u8, length: i32, mm_width: u64, mm_height: u64,
+    connection: u16, subpixel: u16, ncrtc: i32, crtcs: *u64, nclone: i32, clones: *u64,
+    nmode: i32, preferred: i32, modes: *u64,
+}
+struct CrtcEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, subtype: i32,
+    crtc: u64, mode: u64, rotation: u16, x: i32, y: i32, width: u32, height: u32,
+}
+struct Probe { d: *void, root: u64, fd: i32, pipe: u32, output: u64, crtc: u64, base: i32 }
+
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dst: u64, x: i32, y: i32,
+    width: u32, height: u32, dest_x: i32, dest_y: i32) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, w: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
+extern "libXrandr.so.2" fn XRRGetOutputInfo(d: *void, r: *t.RRResources, output: u64) -> *Output
+extern "libXrandr.so.2" fn XRRFreeOutputInfo(o: *Output)
+extern "libXrandr.so.2" fn XRRGetScreenSizeRange(d: *void, root: u64, minw: *i32, minh: *i32, maxw: *i32, maxh: *i32) -> i32
+extern "libXrandr.so.2" fn XRRSetCrtcConfig(d: *void, r: *t.RRResources, crtc: u64, time: u64,
+    x: i32, y: i32, mode: u64, rotation: u16, outputs: *u64, count: i32) -> i32
+extern "libXrandr.so.2" fn XRRSetScreenSize(d: *void, root: u64, width: i32, height: i32, mmw: i32, mmh: i32)
+extern "libXrandr.so.2" fn XRRGetScreenInfo(d: *void, root: u64) -> *void
+extern "libXrandr.so.2" fn XRRFreeScreenConfigInfo(config: *void)
+extern "libXrandr.so.2" fn XRRConfigSizes(config: *void, n: *i32) -> *ScreenSize
+extern "libXrandr.so.2" fn XRRConfigCurrentConfiguration(config: *void, rotation: *u16) -> u16
+extern "libXrandr.so.2" fn XRRSetScreenConfig(d: *void, config: *void, root: u64, size: i32,
+    rotation: u16, time: u64) -> i32
+
+fn open_card(p: *Probe) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") || !fs_exists("/vkms.ko") ||
+       !fs_exists("/sys/class/drm/card0-Virtual-1/status") || p.d == null ||
+       !str_equal(XServerVendor(p.d), "Lopix") { return false }
+    let fd = os_open("/dev/dri/card0", 0xa0000, 0)
+    if fd < 0 { return false }
+    p.fd = fd as i32
+    let version = t.drmGetVersion(p.fd)
+    if version == null { return false }
+    defer t.drmFreeVersion(version)
+    if version.name_len != 4 || version.name == null || mem_cmp_bytes(version.name, "vkms", 4) != 0 { return false }
+    let resources = t.drmModeGetResources(p.fd)
+    if resources == null { return false }
+    defer t.drmModeFreeResources(resources)
+    if resources.crtc_count != 1 || resources.crtcs == null { return false }
+    p.pipe = resources.crtcs[0]
+    var error: i32
+    var major: i32
+    var minor: i32
+    if rr.XRRQueryExtension(p.d, &p.base, &error) == 0 ||
+       rr.XRRQueryVersion(p.d, &major, &minor) == 0 || major != 1 || minor < 3 { return false }
+    let r = t.XRRGetScreenResourcesCurrent(p.d, p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    if r.ncrtc != 1 || r.crtcs == null || r.noutput != 1 || r.outputs == null { return false }
+    p.crtc = r.crtcs[0]
+    p.output = r.outputs[0]
+    return p.crtc != 0 && p.output != 0
+}
+
+fn close_card(p: *Probe) {
+    if p.fd >= 0 { os_close(p.fd as i64) }
+}
+
+fn sdl_modes(d: *void, root: u64) -> bool {
+    var p = Probe { d: d, root: root, fd: -1 }
+    defer close_card(&p)
+    if !open_card(&p) { return false }
+    let reduced = offered(&p, 800, 600)
+    let initial = offered(&p, 1024, 768)
+    let shrink: [9]*const u8 = ["/bin/xrandr", "-d", ":72", "--output", "Lopix-0", "--mode", "800x600", "--rate", "60"]
+    let restore: [6]*const u8 = ["/bin/xrandr", "-d", ":72", "--output", "Lopix-0", "--preferred"]
+    var status: ProcStatus
+    if reduced == 0 || initial == 0 ||
+       proc_run(shrink[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+       !root_size(&p, 800, 600) || !scanout(&p, reduced, 0, 0) ||
+       proc_run(restore[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+       !root_size(&p, 1024, 768) || !scanout(&p, initial, 0, 0) {
+        io_eprintln("Guest xrandr mode or preferred restore failed")
+        return false
+    }
+    io_println("Guest xrandr changed and restored VKMS")
+    let args: [2]*const u8 = ["/bin/test-fullscreen", "--guest"]
+    let child = proc_spawn(args[..], null)
+    if child == null { return false }
+    let widths: [5]u32 = [1024, 800, 1024, 640, 1024]
+    let heights: [5]u32 = [768, 600, 768, 480, 768]
+    var stage: i64
+    while proc_try_wait(child, &status) == 0 {
+        let k = t.drmModeGetCrtc(p.fd, p.pipe)
+        if k != null {
+            if stage < 5 && k.active != 0 && k.fb != 0 && k.x == 0 && k.y == 0 &&
+               k.width == widths[stage] && k.height == heights[stage] { stage += 1 }
+            t.drmModeFreeCrtc(k)
+        }
+        os_sleep_ms(10)
+    }
+    if proc_wait(child, &status) != 0 || !status.exited || status.exit_code != 0 || stage != 5 ||
+       !root_size(&p, 1024, 768) || !scanout(&p, initial, 0, 0) {
+        io_eprint("Guest SDL3 failed after VKMS stages ")
+        io_print_i64(stage); io_println("")
+        return false
+    }
+    io_println("Guest SDL3 exclusive 800x600 and 640x480 restored 1024x768 on VKMS")
+    return true
+}
+
+// Choose only modes actually offered on this output. VKMS may report
+// several rates at a single resolution. Prefer the closest to 60 Hz.
+fn offered(p: *Probe, width: u32, height: u32) -> u64 {
+    let r = t.XRRGetScreenResourcesCurrent(p.d, p.root)
+    if r == null { return 0 }
+    defer t.XRRFreeScreenResources(r)
+    let output = XRRGetOutputInfo(p.d, r, p.output)
+    if output == null { return 0 }
+    defer XRRFreeOutputInfo(output)
+    if output.connection != 0 || output.nmode < 3 || output.modes == null || r.modes == null { return 0 }
+    var selected: u64
+    var best: i64 = 0x7fffffffffffffff
+    for i in 0..(r.nmode as i64) {
+        let m = &r.modes[i]
+        if m.width != width || m.height != height || m.h_total < width || m.v_total < height ||
+           m.hz == 0 || (m.flags & 48) != 0 { continue }
+        let span = m.h_total as i64 * m.v_total as i64
+        var delta = (m.hz as i64 * 1000 + span / 2) / span - 60000
+        if delta < 0 { delta = -delta }
+        if delta >= best { continue }
+        for j in 0..(output.nmode as i64) {
+            if output.modes[j] == m.id { selected = m.id; best = delta; break }
+        }
+    }
+    return selected
+}
+
+fn root_size(p: *Probe, width: u32, height: u32) -> bool {
+    var root: u64
+    var x: i32
+    var y: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return rr.XGetGeometry(p.d, p.root, &root, &x, &y, &w, &h, &border, &depth) != 0 &&
+           root == p.root && w == width && h == height
+}
+
+fn scanout(p: *Probe, mode: u64, x: i32, y: i32) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(p.d, p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    let c = t.XRRGetCrtcInfo(p.d, r, p.crtc)
+    if c == null { return false }
+    defer t.XRRFreeCrtcInfo(c)
+    let o = XRRGetOutputInfo(p.d, r, p.output)
+    if o == null { return false }
+    defer XRRFreeOutputInfo(o)
+    let k = t.drmModeGetCrtc(p.fd, p.pipe)
+    if k == null { return false }
+    defer t.drmModeFreeCrtc(k)
+    if c.mode != mode || o.connection != 0 { return false }
+    if mode == 0 { return c.noutput == 0 && o.crtc == 0 && k.active == 0 && k.fb == 0 }
+    if c.noutput != 1 || c.outputs == null || c.outputs[0] != p.output || o.crtc != p.crtc ||
+       c.x != x || c.y != y || c.rotation != 1 || k.active == 0 || k.fb == 0 ||
+       k.x != x as u32 || k.y != y as u32 || k.width != c.width || k.height != c.height ||
+       k.mode.width as u32 != c.width || k.mode.height as u32 != c.height ||
+       k.mode.khz == 0 || k.mode.scan > 1 || r.modes == null { return false }
+    for i in 0..(r.nmode as i64) {
+        let m = &r.modes[i]
+        if m.id != mode { continue }
+        return m.width == c.width && m.height == c.height && m.hz == k.mode.khz as u64 * 1000 &&
+               m.h_start == k.mode.h_start as u32 && m.h_end == k.mode.h_end as u32 &&
+               m.h_total == k.mode.h_total as u32 && m.skew == k.mode.skew as u32 &&
+               m.v_start == k.mode.v_start as u32 && m.v_end == k.mode.v_end as u32 &&
+               m.v_total == k.mode.v_total as u32 && m.flags == (k.mode.flags & 0x3fff) as u64
+    }
+    return false
+}
+
+// Each modeset below changes the CRTC. Check the event after the readbacks
+// have completed, so the client cannot accidentally depend on a stale event.
+fn notified(p: *Probe, mode: u64, x: i32, y: i32, width: u32, height: u32) -> bool {
+    var raw: [24]u64
+    var changed: bool
+    while rr.XCheckTypedEvent(p.d, p.base + 1, &raw[0]) != 0 {
+        let e = &raw[0] as *CrtcEvent
+        if e.subtype == 0 && e.synthetic == 0 && e.window == p.root && e.crtc == p.crtc &&
+           e.mode == mode && e.x == x && e.y == y && e.width == width && e.height == height {
+            changed = true
+        }
+    }
+    if !changed { io_eprintln("Guest RandR CRTC change event missing or incorrect") }
+    return changed
+}
+
+fn configure(p: *Probe, mode: u64, x: i32, y: i32) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(p.d, p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    var outputs: *u64
+    var count: i32
+    if mode != 0 { outputs = &p.output; count = 1 }
+    let status = XRRSetCrtcConfig(p.d, r, p.crtc, 0, x, y, mode, 1, outputs, count)
+    if status != 0 { io_eprintln("Guest XRRSetCrtcConfig failed"); return false }
+    if !scanout(p, mode, x, y) { return false }
+    if mode == 0 { return notified(p, mode, x, y, 0, 0) }
+    for i in 0..(r.nmode as i64) {
+        let m = &r.modes[i]
+        if m.id == mode { return notified(p, mode, x, y, m.width, m.height) }
+    }
+    return false
+}
+
+fn cursor_at(p: *Probe, x: i32, y: i32) -> bool {
+    var root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    return XQueryPointer(p.d, p.root, &root, &child, &rx, &ry, &wx, &wy, &mask) != 0 &&
+        root == p.root && rx == x && ry == y
+}
+
+fn paused(d: *void, root: u64) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(d, root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    if r.ncrtc != 1 || r.crtcs == null { return false }
+    // A client can still connect while another session owns the seat.
+    return XRRSetCrtcConfig(d, r, r.crtcs[0], 0, 0, 0, 0, 1, null, 0) == 3
+}
+
+fn reset_test(d: *void, root: u64, stage: i64) -> bool {
+    var p = Probe { d: d, root: root, fd: -1 }
+    defer close_card(&p)
+    if !open_card(&p) || !root_size(&p, 1024, 768) || !scanout(&p, offered(&p, 1024, 768), 0, 0) { return false }
+    if stage == 2 { io_println("Guest VKMS restored mode and disabled output on last disconnect"); return true }
+    rr.XRRSelectInput(d, root, 2)
+    rr.XSync(d, 1)
+    if stage == 1 { return configure(&p, 0, 0, 0) }
+    let reduced = offered(&p, 800, 600)
+    if reduced == 0 || !configure(&p, reduced, 0, 0) { return false }
+    XRRSetScreenSize(d, root, 800, 600, 212, 159)
+    return root_size(&p, 800, 600)
+}
+
+fn start_modes(d: *void, root: u64) -> bool {
+    var p = Probe { d: d, root: root, fd: -1 }
+    defer close_card(&p)
+    if !open_card(&p) { io_eprintln("Guest modes require a VKMS reader"); return false }
+    var minw: i32
+    var minh: i32
+    var maxw: i32
+    var maxh: i32
+    if XRRGetScreenSizeRange(d, root, &minw, &minh, &maxw, &maxh) == 0 ||
+       minw > 640 || minh > 480 || maxw < 1024 || maxh < 768 {
+        io_eprintln("Guest RandR size range excludes a requested resolution")
+        return false
+    }
+    let initial = offered(&p, 1024, 768)
+    let medium = offered(&p, 800, 600)
+    let small = offered(&p, 640, 480)
+    if initial == 0 || medium == 0 || small == 0 || !root_size(&p, 1024, 768) || !scanout(&p, initial, 0, 0) {
+        io_eprintln("Guest RandR missing a connector mode or wrong initial VKMS state")
+        return false
+    }
+    rr.XRRSelectInput(d, root, 2) // RRCrtcChangeNotifyMask
+    defer rr.XRRSelectInput(d, root, 0)
+    rr.XSync(d, 1)
+    if !configure(&p, 0, 0, 0) { io_eprintln("Guest VKMS CRTC did not turn off"); return false }
+    XRRSetScreenSize(d, root, 800, 600, 212, 159)
+    if !root_size(&p, 800, 600) || !configure(&p, medium, 0, 0) {
+        io_eprintln("Guest VKMS failed to enable 800x600 after root shrink")
+        return false
+    }
+    XRRSetScreenSize(d, root, 1024, 768, 271, 203)
+    if !root_size(&p, 1024, 768) || !configure(&p, medium, 80, 32) {
+        io_eprintln("Guest VKMS missed 800x600+80+32 in expanded root")
+        return false
+    }
+    XWarpPointer(d, 0, root, 0, 0, 0, 0, 0, 0)
+    if !cursor_at(&p, 80, 32) { return false }
+    XWarpPointer(d, 0, root, 0, 0, 0, 0, 1023, 767)
+    if !cursor_at(&p, 879, 631) || !configure(&p, small, 0, 0) || !cursor_at(&p, 639, 479) {
+        io_eprintln("Guest VKMS pointer or direct switch to 640x480 failed")
+        return false
+    }
+    XWarpPointer(d, 0, root, 0, 0, 0, 0, 320, 240)
+    XRRSetScreenSize(d, root, 640, 480, 169, 127)
+    if !root_size(&p, 640, 480) || !scanout(&p, small, 0, 0) { return false }
+    io_println("Guest RandR native modes 1024x768 -> 800x600 -> 640x480")
+    return true
+}
+
+fn end_modes(d: *void, root: u64) -> bool {
+    var p = Probe { d: d, root: root, fd: -1 }
+    defer close_card(&p)
+    if !open_card(&p) || !root_size(&p, 640, 480) { return false }
+    let initial = offered(&p, 1024, 768)
+    let config = XRRGetScreenInfo(d, root)
+    if config == null { return false }
+    defer XRRFreeScreenConfigInfo(config)
+    var n: i32
+    var rotation: u16
+    let sizes = XRRConfigSizes(config, &n)
+    let current = XRRConfigCurrentConfiguration(config, &rotation) as i64
+    if initial == 0 || sizes == null || current >= n as i64 || rotation != 1 ||
+       sizes[current].width != 640 || sizes[current].height != 480 { return false }
+    for i in 0..(n as i64) {
+        if sizes[i].width != 1024 || sizes[i].height != 768 { continue }
+        if XRRSetScreenConfig(d, config, root, i as i32, 1, 0) != 0 ||
+           !root_size(&p, 1024, 768) || !scanout(&p, initial, 0, 0) {
+            io_eprintln("Guest legacy RandR restore failed to reach VKMS")
+            return false
+        }
+        io_println("Guest RandR legacy restore 1024x768")
+        return true
+    }
+    return false
+}

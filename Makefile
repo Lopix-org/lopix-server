@@ -124,6 +124,8 @@ VKMS_MODULES = /usr/lib/modules/$(VKMS_KERNEL)
 VKMS_VGEM ?= 0
 VKMS_SUSPEND ?= 0
 VKMS_GROUPS ?= 0
+VKMS_SDL ?= 0
+SDL_X11_LIBS = $(addprefix /usr/lib/,libSDL3.so.0 libXcursor.so.1 libXfixes.so.3 libXi.so.6 libXrandr.so.2 libXss.so.1 libXinerama.so.1)
 VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
 VM_SERVER ?= $(BINARY)
 VKMS_ROOT = $(VM_DIR)/root
@@ -147,7 +149,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/guest_devices.fsc
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
@@ -175,8 +177,17 @@ define VM_BASE
 endef
 
 .PHONY: vkms virgl
+ifeq ($(VKMS_SDL),1)
+vkms: private VM_EXTRA_LIBS = build/test-fullscreen_live $(SDL_X11_LIBS) /usr/bin/xrandr
+vkms: build/test-fullscreen_live
+endif
 vkms: $(VM_SERVER) build/vm/init
 	$(VM_BASE)
+ifeq ($(VKMS_SDL),1)
+	cp build/test-fullscreen_live $(VKMS_ROOT)/bin/test-fullscreen
+	cp /usr/bin/xrandr $(VKMS_ROOT)/bin/
+	cp -L $(SDL_X11_LIBS) $(VKMS_ROOT)/usr/lib/
+endif
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
 ifeq ($(VKMS_VGEM),1)
@@ -196,6 +207,12 @@ endif
 	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+	grep -q '^Guest RandR native modes 1024x768 -> 800x600 -> 640x480' build/vm/console.log
+	grep -q '^Guest RandR legacy restore 1024x768' build/vm/console.log
+ifeq ($(VKMS_SDL),1)
+	grep -q '^Guest xrandr changed and restored VKMS' build/vm/console.log
+	grep -q '^Guest SDL3 exclusive' build/vm/console.log
+endif
 	grep -q '^Guest RandR observed disconnect and reconnect' build/vm/console.log
 	grep -q '^Guest RandR tracked unplug while away from VT' build/vm/console.log
 ifeq ($(VKMS_GROUPS),1)
@@ -243,8 +260,7 @@ VENUS_LIBS = $(VENUS_ROOT)/usr/lib/libvulkan_virtio.so /usr/lib/libvulkan.so.1
 VIRGL_LIBS += $(VENUS_LIBS) /usr/bin/vkcube /usr/bin/timeout
 endif
 ifeq ($(VIRGL_GAME),1)
-VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 /usr/lib/libSDL3.so.0 /usr/lib/libXcursor.so.1 /usr/lib/libXfixes.so.3 /usr/lib/libXi.so.6 \
-	/usr/lib/libXrandr.so.2 /usr/lib/libXss.so.1 /usr/lib/libXinerama.so.1 $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
+VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 $(SDL_X11_LIBS) $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
 VIRGL_LIBS += $(VIRGL_GAME_LIBS) build/test-native_game_live
 virgl: build/test-native_game_live
 endif
@@ -402,7 +418,7 @@ endif
 
 .PHONY: qualify-virtual qualify-virtual-apps
 qualify-virtual:
-	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1
+	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VKMS_SDL=1
 	$(MAKE) virgl VIRGL_GAME=1 VIRGL_VULKAN=1
 
 # Serialize the guests. Each gets its own clean profile, VM and server.
@@ -563,7 +579,7 @@ verify-virtual-package: verify-package
 	   image="$$stage/$$name/build/$$dir"; result=0; \
 	   $(MAKE) -C "$$stage/$$name" "$$target" VM_SERVER="$$server" \
 	     VKMS_TOOLS="$(abspath $(VKMS_TOOLS))" VENUS_ROOT="$(abspath $(VENUS_ROOT))" BLOBBY_ROOT="$(abspath $(BLOBBY_ROOT))" \
-	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP="$$app" VIRGL_APP_DMA=1 || result=$$?; \
+	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VKMS_SDL=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP="$$app" VIRGL_APP_DMA=1 || result=$$?; \
 	   if test -f "$$image/console.log"; then mv "$$image/console.log" "build/$$name-$$probe.log"; fi; \
 	   test "$$result" = 0; cmp "$$server" "$$image/root/bin/lopix-server"; \
 	 done
