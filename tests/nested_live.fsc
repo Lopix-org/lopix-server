@@ -26,6 +26,8 @@ extern "libX11.so.6" fn XClearArea(d: *void, win: u64, x: i32, y: i32, w: u32, h
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libX11.so.6" fn XGetGeometry(d: *void, id: u64, root: *u64, x: *i32, y: *i32,
     width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64, children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
 extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
 extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
@@ -430,6 +432,132 @@ fn nested_read_stats(server: *Process, paints: *i64, pixels: *i64, sent: *i64) -
         nested_stat(&data[0], n, " uploaded pixels ", sent)
 }
 
+fn nested_host_of_size(parent: *void, width: u32, height: u32) -> u64 {
+    let outer = XDefaultRootWindow(parent)
+    var root: u64
+    var parent_ret: u64
+    var children: *u64
+    var count: u32
+    if XQueryTree(parent, outer, &root, &parent_ret, &children, &count) == 0 { return 0 }
+    var found: u64
+    for i in 0..(count as i64) {
+        if found != 0 { break }
+        let win = children[i]
+        var geo_root: u64
+        var gx: i32
+        var gy: i32
+        var gw: u32
+        var gh: u32
+        var gb: u32
+        var gd: u32
+        if XGetGeometry(parent, win, &geo_root, &gx, &gy, &gw, &gh, &gb, &gd) != 0 &&
+           gw == width && gh == height { found = win }
+    }
+    if children != null { XFree(children as *void) }
+    return found
+}
+
+fn nested_startup_launch(parent: *void, auth: *const u8, offset: i64,
+                         expose: bool, viewport: bool,
+                         paints: *i64, pixels: *i64, sent: *i64) -> bool {
+    // Keep the parent pointer outside the 320x240 host window so no input
+    // event changes the idle startup counters.
+    XTestFakeMotionEvent(parent, 0, 600, 400, 0)
+    XSync(parent, 0)
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + (@syscall(39) + 389 + offset) % 10000)
+    let child_display = strbuf_cstr(&name)
+    var path: StrBuf
+    strbuf_init(&path, 128)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, auth)
+    strbuf_push_cstr(&path, ".nested-startup")
+    let child_auth = strbuf_cstr(&path)
+    let args: [11]*const u8 = ["build/lopix-server", child_display, "--nested", "--software",
+        "--stats", "--width", "320", "--height", "240", "--auth-out", child_auth]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..], &opts)
+    if server == null { return false }
+    var byte: u8
+    var ready: bool
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    if !ready {
+        @syscall(62, proc_pid(server), 15)
+        var status: ProcStatus
+        proc_wait(server, &status)
+        return false
+    }
+    os_sleep_ms(83)
+    var changed: bool = true
+    if expose {
+        let host = nested_host_of_size(parent, 320, 240)
+        if host == 0 { changed = false }
+        else {
+            XClearArea(parent, host, 0, 0, 0, 0, 1)
+            XSync(parent, 0)
+            os_sleep_ms(83)
+        }
+    }
+    if viewport {
+        let settings: [2]ProcEnvPair = [ProcEnvPair { key: "DISPLAY", val: child_display },
+            ProcEnvPair { key: "XAUTHORITY", val: child_auth }]
+        let randr_opts = ProcOpts { env_overrides: settings[..] }
+        let off: [8]*const u8 = ["timeout", "3", "xrandr", "--fb", "320x240", "--output", "Lopix-0", "--off"]
+        let restore: [8]*const u8 = ["timeout", "3", "xrandr", "--output", "Lopix-0", "--preferred", "--pos", "0x0"]
+        if !nested_randr(&randr_opts, off[..]) || !nested_randr(&randr_opts, restore[..]) {
+            changed = false
+        }
+        os_sleep_ms(83)
+    }
+    let stats = nested_read_stats(server, paints, pixels, sent)
+    return stats && changed && !fs_exists(child_auth)
+}
+
+fn nested_expect_counts(ok: bool, paints: i64, pixels: i64, sent: i64,
+                        launch: i64, want_paints: i64, full: i64, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 192)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " launch=")
+    strbuf_push_i64(&msg, launch)
+    strbuf_push_cstr(&msg, " paints=")
+    strbuf_push_i64(&msg, paints)
+    strbuf_push_cstr(&msg, " visible=")
+    strbuf_push_i64(&msg, pixels)
+    strbuf_push_cstr(&msg, " uploaded=")
+    strbuf_push_i64(&msg, sent)
+    if !ok { strbuf_push_cstr(&msg, " process=incomplete") }
+    let want = want_paints * full
+    test_expect(ok && paints == want_paints && pixels == want && sent == want, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+fn nested_startup_work(parent: *void, auth: *const u8) {
+    let full: i64 = 320 * 240
+    for launch in 0..8 {
+        var paints: i64
+        var pixels: i64
+        var sent: i64
+        let ok = nested_startup_launch(parent, auth, launch * 2, false, false,
+            &paints, &pixels, &sent)
+        nested_expect_counts(ok, paints, pixels, sent, launch, 1, full,
+            "nested idle startup uploads one full frame")
+    }
+    var paints: i64
+    var pixels: i64
+    var sent: i64
+    let ok = nested_startup_launch(parent, auth, 17, true, true,
+        &paints, &pixels, &sent)
+    nested_expect_counts(ok, paints, pixels, sent, 0, 4, full,
+        "nested later Expose and viewport changes redraw full frames")
+}
+
 fn nested_cursor_work(parent: *void, display: *const u8, auth: *const u8) {
     let outer = XDefaultRootWindow(parent)
     var name: StrBuf
@@ -720,6 +848,7 @@ fn nested_live(display: *const u8, auth: *const u8) {
     var status: ProcStatus
     test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0, "nested server shuts down cleanly")
     test_expect(!fs_exists(child_auth), "nested auth removed")
+    nested_startup_work(parent, auth)
     nested_cursor_work(parent, display, auth)
     nested_wheel_work(parent, auth)
 }
