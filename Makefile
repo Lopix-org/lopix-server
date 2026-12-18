@@ -560,6 +560,17 @@ electron: $(BINARY) build/test-electron_live
 
 build/test-layout_live build/test-groups_live: tests/xkb_live.fsc
 build/test-layout_catalogue: tests/xkb_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
+build/test-layout_actions: tests/xkb_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
+LAYOUT_ACTIONS_TIMEOUT ?= 45
+.PHONY: layout-actions
+layout-actions: $(BINARY) build/test-layout_actions
+	@set +e; status=0; \
+	for mode in --startup-jp --startup-neo --live; do \
+	  echo "layout-actions $$mode"; \
+	  $(SOFTWARE_SESSION) timeout $(LAYOUT_ACTIONS_TIMEOUT) build/test-layout_actions "$$mode"; \
+	  rc=$$?; echo "layout-actions $$mode exit $$rc"; \
+	  if test "$$rc" -ne 0; then status=$$rc; fi; \
+	done; exit $$status
 LAYOUT_CATALOGUE_MODE ?=
 LAYOUT_CATALOGUE_FILTERS ?=
 LAYOUT_CATALOGUE_ARGS ?=
