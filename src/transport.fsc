@@ -28,6 +28,9 @@ const TOKEN_ABSTRACT: u64 = 65
 const TOKEN_STOP: u64 = 66
 const TOKEN_HOST: u64 = 67
 const REQUEST_SLICE_NS: i64 = 2000000
+// High-refresh frames and input should not wait behind a full 2ms request slice.
+const REFRESH_SLICE_DIVISOR: i64 = 32
+const MIN_REQUEST_SLICE_NS: i64 = 100000
 const TIME_MAX: i64 = 0x7fffffffffffffff
 const EPOLL_MS_MAX: i64 = 2147483647
 
@@ -212,14 +215,29 @@ fn wake_deadlines(s: *Server, current: i64) -> i64 {
     return best
 }
 
-fn slice_expired(budget: *BatchBudget) -> bool {
+fn request_slice_ns(s: *Server) -> i64 {
+    let rate = frame_rate(&s.frame_clock)
+    let period = frame_scale(1000000000u64, rate.denominator, rate.numerator, false)
+    if period > 0x7fffffffffffffffu64 { return REQUEST_SLICE_NS }
+    var limit = (period / REFRESH_SLICE_DIVISOR as u64) as i64
+    if limit > REQUEST_SLICE_NS { limit = REQUEST_SLICE_NS }
+    if limit < MIN_REQUEST_SLICE_NS { limit = MIN_REQUEST_SLICE_NS }
+    return limit
+}
+
+fn slice_expired_with(budget: *BatchBudget, limit_ns: i64) -> bool {
     if !budget.started {
+        if limit_ns < 0 { limit_ns = REQUEST_SLICE_NS }
         budget.start_ns = os_clock_ns()
-        budget.deadline_ns = budget.start_ns + REQUEST_SLICE_NS
+        budget.deadline_ns = budget.start_ns + limit_ns
         budget.started = true
         return false
     }
     return os_clock_ns() >= budget.deadline_ns
+}
+
+fn slice_expired(budget: *BatchBudget) -> bool {
+    return slice_expired_with(budget, REQUEST_SLICE_NS)
 }
 
 fn flush_one(s: *Server, c: *Client) -> bool {
@@ -245,6 +263,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     var quota: i64 = 128
     if priority < 0 { quota = 64 }
     if priority > 0 { quota = 192 }
+    let slice_ns = request_slice_ns(s)
     var ran: bool
     for i in 0..quota {
         if c.sync_wait || c.wake_ns != 0 { return BATCH_IDLE }
@@ -263,7 +282,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         var skip: i64
         if len == 0 {
             if !c.large {
-                if slice_expired(budget) {
+                if slice_expired_with(budget, slice_ns) {
                     if ran { return BATCH_YIELD }
                     return BATCH_EXPIRED
                 }
@@ -277,7 +296,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
             if b.len < 8 { return BATCH_IDLE }
             len = read32(b, 4, c.big) as i64 * 4
             if len < 8 || len > MAX_REQUEST {
-                if slice_expired(budget) {
+                if slice_expired_with(budget, slice_ns) {
                     if ran { return BATCH_YIELD }
                     return BATCH_EXPIRED
                 }
@@ -290,7 +309,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
             skip = 4
         }
         if b.len < len { return BATCH_IDLE }
-        if slice_expired(budget) {
+        if slice_expired_with(budget, slice_ns) {
             if ran { return BATCH_YIELD }
             return BATCH_EXPIRED
         }
