@@ -2,11 +2,14 @@ import std.testing
 import model
 import wire
 import draw
+import windows
+import composite
 import regions
 import pixman
 import syncproto
 import present
 import frameclock
+import dispatch
 
 fn request(s: *Server, c: *Client, q: []u8, op: u8) {
     q[0] = 144
@@ -17,6 +20,112 @@ fn request(s: *Server, c: *Client, q: []u8, op: u8) {
     c.out_len = 0
     c.request_error = false
     test_expect(handle_present(s, c, q), "Present handled")
+}
+
+fn graphics_ext(s: *Server, c: *Client, op: u8, minor: u8, len: i64,
+    first: u32, second: u32, third: u32) {
+    var q: [16]u8
+    q[0] = op
+    q[1] = minor
+    write16(q[..], 2, (len / 4) as u16, c.big)
+    write32(q[..], 4, first, c.big)
+    if op == COMPOSITE_OPCODE && minor >= 1 && minor <= 4 { q[8] = second as u8 }
+    else { write32(q[..], 8, second, c.big) }
+    if op == DAMAGE_OPCODE && minor == 1 { q[12] = third as u8 }
+    else { write32(q[..], 12, third, c.big) }
+    c.out_len = 0
+    c.request_error = false
+    c.seq += 1
+    test_expect(composite_request(s, c, q[..len]), "Present fixture graphics request")
+}
+
+fn present_notice(c: *Client, drawable: u32, px: i32, py: i32) -> bool {
+    var off: i64
+    while off + 32 <= c.out_len {
+        if c.output[off] == DAMAGE_NOTIFY &&
+           read32(c.output[0..c.out_len], off + 4, c.big) == drawable {
+            let x = read16(c.output[0..c.out_len], off + 16, c.big) as i16 as i32
+            let y = read16(c.output[0..c.out_len], off + 18, c.big) as i16 as i32
+            let w = read16(c.output[0..c.out_len], off + 20, c.big) as i32
+            let h = read16(c.output[0..c.out_len], off + 22, c.big) as i32
+            if px >= x && py >= y && px < x + w && py < y + h { return true }
+        }
+        off += 32
+    }
+    return false
+}
+
+fn make_window(s: *Server, owner: i64, id: u32, x: i16, y: i16,
+    width: u16, height: u16, background: u32) -> *Window {
+    let root = &s.windows[0]
+    var win: *Window = null
+    for i in 1..MAX_WINDOWS {
+        if s.windows[i].id == 0 { win = &s.windows[i]; break }
+    }
+    if win == null { return null }
+    win[0] = Window { id: id, owner: owner, parent: ROOT, x: x, y: y,
+        width: width, height: height, depth: 24, visual: VISUAL, colormap: COLORMAP,
+        background: background }
+    win.meta.parent = root
+    win.meta.win_gravity = 1
+    win.meta.planes = 0xffffffff
+    win.meta.solid_background = true
+    win_insert(root, win, null)
+    win_map(s, win, owner)
+    return win
+}
+
+fn set_window_background_pixmap(s: *Server, w: *Window, pm: *Pixmap) {
+    var copy = w[0]
+    copy.meta.background_pixmap = pm
+    copy.meta.solid_background = false
+    win_commit(s, w, &copy)
+}
+
+fn set_window_border_pixmap(s: *Server, w: *Window, pm: *Pixmap) {
+    var copy = w[0]
+    copy.meta.border_pixmap = pm
+    win_commit(s, w, &copy)
+}
+
+fn make_child_window(s: *Server, owner: i64, id: u32, parent: *Window,
+    x: i16, y: i16, width: u16, height: u16, border: u16,
+    background: u32) -> *Window {
+    var win: *Window = null
+    for i in 1..MAX_WINDOWS {
+        if s.windows[i].id == 0 { win = &s.windows[i]; break }
+    }
+    if win == null { return null }
+    win[0] = Window { id: id, owner: owner, parent: parent.id, x: x, y: y,
+        width: width, height: height, border: border, depth: 24, visual: VISUAL,
+        colormap: COLORMAP, background: background }
+    win.meta.parent = parent
+    win.meta.win_gravity = 1
+    win.meta.planes = 0xffffffff
+    win.meta.solid_background = true
+    win_insert(parent, win, null)
+    win_map(s, win, owner)
+    return win
+}
+
+fn free_pixmap_xid(s: *Server, c: *Client, id: u32) {
+    var q: [8]u8
+    q[0] = 54
+    write16(q[..], 2, 2, c.big)
+    write32(q[..], 4, id, c.big)
+    c.out_len = 0
+    c.request_error = false
+    c.seq += 1
+    dispatch_request(s, c, q[..])
+}
+
+fn queue_present_pixmap(s: *Server, c: *Client, window: u32, pixmap: u32, serial: u32) {
+    var q: [72]u8
+    write32(q[..], 4, window, c.big)
+    write32(q[..], 8, pixmap, c.big)
+    write32(q[..], 12, serial, c.big)
+    write32(q[..], 40, 1, c.big)
+    request(s, c, q[..], 1)
 }
 
 fn present_error(c: *Client, code: u8) -> bool {
@@ -210,6 +319,267 @@ fn precise_timing() {
     state.count = 0
 }
 
+fn manual_present(big: bool) {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "manual Present display allocated"); return }
+    defer server_free(s)
+    let app = &s.clients[0]
+    let obs = &s.clients[1]
+    app.active = true
+    app.big = big
+    obs.active = true
+    obs.big = !big
+    let state = s.present as *PresentState
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 12, obs.big) == 4,
+        "Present fixture Composite 0.4")
+    graphics_ext(s, obs, DAMAGE_OPCODE, 0, 12, 1, 1, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 8, obs.big) == 1,
+        "Present fixture DAMAGE 1.1")
+
+    let w = make_window(s, app.slot, app.base + 20, 0, 0, 8, 8, 0x112233)
+    let vw = make_window(s, app.slot, app.base + 21, 10, 0, 8, 8, 0x223344)
+    let tv = make_window(s, app.slot, app.base + 22, 20, 0, 8, 8, 0x334455)
+    if w == null || vw == null || tv == null {
+        test_expect(false, "Present fixture windows allocated")
+        return
+    }
+    let alias = obs.base + 200
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 1, 12, w.id, 1, 0)
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 6, 12, w.id, alias, 0)
+    test_expect(!obs.request_error && pixmap_lookup(s, alias) != null,
+        "Present hidden window named backing created")
+    graphics_ext(s, obs, DAMAGE_OPCODE, 1, 16, obs.base + 10, w.id, 0)
+    graphics_ext(s, obs, DAMAGE_OPCODE, 1, 16, obs.base + 11, alias, 0)
+    obs.out_len = 0
+    var sel: [16]u8
+    write32(sel[..], 4, app.base + 2, app.big)
+    write32(sel[..], 8, w.id, app.big)
+    write32(sel[..], 12, 7, app.big)
+    request(s, app, sel[..], 3)
+    test_expect(!app.request_error && present_has_id(s, app.base + 2),
+        "Present hidden window selection created")
+    let src = draw_allocate_pixmap(s, app, app.base + 5, 2, 2, 24, null)
+    if src == null { test_expect(false, "Present source pixmap allocated"); return }
+    for i in 0..4 { src.surface.pixels[i] = 0x00aa55 }
+
+    let frames0 = s.frames
+    s.repaint = false
+    obs.out_len = 0
+    queue_present_pixmap(s, app, w.id, src.id, 101)
+    test_expect(!app.request_error && state.count == 1, "hidden Present queued")
+    present_tick(s)
+    test_expect(state.count == 0, "hidden Present completed")
+    test_expect(!s.repaint, "Present to manually redirected window skips repaint")
+    test_expect(s.frames == frames0 + 1, "hidden Present still increments frame counter")
+    var wp: Surface
+    test_expect(draw_surface(s, w.id, &wp) == 0 && wp.pixels[0] == 0x00aa55,
+        "hidden Present still updates window pixels")
+    let named = pixmap_lookup(s, alias)
+    test_expect(named != null && named.backing != null &&
+        named.backing.surface.pixels[0] == 0x00aa55,
+        "hidden Present still refreshes named backing")
+    test_expect(app.out_len == 72 && app.output[0] == 35 && app.output[1] == 144 &&
+        read16(app.output[0..72], 8, app.big) == 2 &&
+        read32(app.output[0..72], 12, app.big) == app.base + 2 &&
+        read32(app.output[0..72], 16, app.big) == w.id &&
+        read32(app.output[0..72], 20, app.big) == 101 &&
+        app.output[32] == 35 && app.output[33] == 144 &&
+        read16(app.output[0..72], 40, app.big) == 1 &&
+        read32(app.output[0..72], 44, app.big) == app.base + 2 &&
+        read32(app.output[0..72], 48, app.big) == w.id &&
+        read32(app.output[0..72], 52, app.big) == 101 &&
+        app.output[42] == 0 && app.output[43] == 0,
+        "hidden Present preserves idle and completion notifications")
+    test_expect(present_notice(obs, w.id, 0, 0),
+        "hidden Present preserves window damage")
+    test_expect(present_notice(obs, alias, 0, 0),
+        "hidden Present preserves alias damage")
+
+    var sel_v: [16]u8
+    write32(sel_v[..], 4, app.base + 3, app.big)
+    write32(sel_v[..], 8, vw.id, app.big)
+    write32(sel_v[..], 12, 7, app.big)
+    request(s, app, sel_v[..], 3)
+    test_expect(!app.request_error && present_has_id(s, app.base + 3),
+        "Present visible control selection created")
+    let frames1 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, vw.id, src.id, 102)
+    present_tick(s)
+    var vp: Surface
+    test_expect(!app.request_error && state.count == 0 && s.repaint &&
+        s.frames == frames1 + 1, "Present visible window control repaints and counts")
+    test_expect(draw_surface(s, vw.id, &vp) == 0 && vp.pixels[0] == 0x00aa55,
+        "visible Present control updates pixels")
+    test_expect(app.out_len == 72 && app.output[32] == 35 &&
+        read16(app.output[0..72], 40, app.big) == 1 &&
+        read32(app.output[0..72], 52, app.big) == 102,
+        "visible Present control preserves completion serial")
+
+    for i in 0..4 { src.surface.pixels[i] = 0x00cc77 }
+    let alias_pixmap = pixmap_lookup(s, alias)
+    if alias_pixmap != null { set_window_background_pixmap(s, tv, alias_pixmap) }
+    let frames2 = s.frames
+    s.repaint = false
+    obs.out_len = 0
+    queue_present_pixmap(s, app, w.id, src.id, 104)
+    present_tick(s)
+    test_expect(!app.request_error && state.count == 0 && s.repaint &&
+        s.frames == frames2 + 1,
+        "Present to hidden window with visible alias tile keeps repaint")
+    test_expect(draw_window_pixel(&s.windows[0], 20, 0) == 0x00cc77,
+        "Present updates visible alias background tile")
+    win_destroy(s, tv)
+
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 3, 12, w.id, 1, 0)
+    test_expect(!obs.request_error, "Present hidden window unredirected")
+    let frames3 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, w.id, src.id, 103)
+    present_tick(s)
+    test_expect(!app.request_error && state.count == 0 && s.repaint &&
+        s.frames == frames3 + 1, "Present revealed window repaints and counts")
+
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 1, 12, w.id, 1, 0)
+    let frames4 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, w.id, src.id, 105)
+    present_tick(s)
+    test_expect(!app.request_error && state.count == 0 && !s.repaint &&
+        s.frames == frames4 + 1, "re-hidden Present skips repaint and keeps counters")
+}
+
+fn present_child_tile(big: bool) {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "Present child tile display allocated"); return }
+    defer server_free(s)
+    let app = &s.clients[0]
+    let obs = &s.clients[1]
+    app.active = true
+    app.big = big
+    obs.active = true
+    obs.big = !big
+    let state = s.present as *PresentState
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 12, obs.big) == 4,
+        "Present child tile Composite 0.4")
+
+    let frame = make_child_window(s, app.slot, app.base + 30, &s.windows[0],
+        0, 0, 1, 1, 0, 0x101010)
+    if frame == null { test_expect(false, "Present child tile frame allocated"); return }
+    let child = make_child_window(s, app.slot, app.base + 31, frame,
+        0, 0, 1, 1, 0, 0x202020)
+    if child == null { test_expect(false, "Present child tile child allocated"); return }
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 1, 12, frame.id, 1, 0)
+    test_expect(!obs.request_error && composite_manual_hidden(child),
+        "Present child frame manually redirected")
+    let alias = obs.base + 230
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 6, 12, frame.id, alias, 0)
+    let alias_pixmap = pixmap_lookup(s, alias)
+    test_expect(!obs.request_error && alias_pixmap != null,
+        "Present child frame backing named")
+
+    let bg = make_child_window(s, app.slot, app.base + 32, &s.windows[0],
+        8, 0, 4, 4, 0, 0x303030)
+    let bd = make_child_window(s, app.slot, app.base + 33, &s.windows[0],
+        16, 0, 4, 4, 1, 0x404040)
+    if bg == null || bd == null || alias_pixmap == null {
+        test_expect(false, "Present child visible tile windows allocated")
+        return
+    }
+    set_window_background_pixmap(s, bg, alias_pixmap)
+    set_window_border_pixmap(s, bd, alias_pixmap)
+    test_expect(bg.meta.background_pixmap == alias_pixmap &&
+        bd.meta.border_pixmap == alias_pixmap,
+        "Present child visible previews use frame alias")
+    test_expect(draw_window_pixel(&s.windows[0], 8, 0) == 0x202020 &&
+        draw_window_pixel(&s.windows[0], 16, 0) == 0x202020,
+        "Present child visible aliases show frame backing")
+
+    let src = draw_allocate_pixmap(s, app, app.base + 34, 2, 2, 24, null)
+    if src == null { test_expect(false, "Present child source allocated"); return }
+    for i in 0..4 { src.surface.pixels[i] = 0x13579b }
+    let frames0 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, child.id, src.id, 201)
+    test_expect(!app.request_error && state.count == 1, "Present child tile queued")
+    present_tick(s)
+    var cp: Surface
+    let named = pixmap_lookup(s, alias)
+    test_expect(state.count == 0 && s.frames == frames0 + 1,
+        "Present child tile completed and counted")
+    test_expect(draw_surface(s, child.id, &cp) == 0 && cp.pixels[0] == 0x13579b,
+        "Present child tile updates child pixels")
+    test_expect(named != null && named.backing != null &&
+        named.backing.surface.pixels[0] == 0x13579b,
+        "Present child tile refreshes frame backing")
+    test_expect(draw_window_pixel(&s.windows[0], 8, 0) == 0x13579b,
+        "Present child tile updates visible background alias")
+    test_expect(draw_window_pixel(&s.windows[0], 16, 0) == 0x13579b,
+        "Present child tile updates visible border alias")
+    test_expect(s.repaint,
+        "Present child tile with visible frame alias schedules repaint")
+
+    free_pixmap_xid(s, obs, alias)
+    test_expect(!obs.request_error && pixmap_lookup(s, alias) == null,
+        "Present child frame alias freed while retained")
+    for i in 0..4 { src.surface.pixels[i] = 0x2468ac }
+    let frames1 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, child.id, src.id, 202)
+    test_expect(!app.request_error && state.count == 1,
+        "Present child tile after FreePixmap queued")
+    present_tick(s)
+    test_expect(state.count == 0 && s.frames == frames1 + 1,
+        "Present child tile after FreePixmap completed and counted")
+    test_expect(draw_window_pixel(&s.windows[0], 8, 0) == 0x2468ac &&
+        draw_window_pixel(&s.windows[0], 16, 0) == 0x2468ac,
+        "Present child tile after FreePixmap updates visible aliases")
+    test_expect(s.repaint,
+        "Present child tile after FreePixmap with visible alias schedules repaint")
+
+    let auto_frame = make_child_window(s, app.slot, app.base + 40, &s.windows[0],
+        0, 8, 1, 1, 0, 0x101010)
+    if auto_frame == null { test_expect(false, "Present automatic frame allocated"); return }
+    let auto = make_child_window(s, app.slot, app.base + 41, auto_frame,
+        0, 0, 1, 1, 0, 0x202020)
+    if auto == null { test_expect(false, "Present automatic window allocated"); return }
+    let leaf = make_child_window(s, app.slot, app.base + 42, auto,
+        0, 0, 1, 1, 0, 0x303030)
+    if leaf == null { test_expect(false, "Present automatic leaf allocated"); return }
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 1, 12, auto_frame.id, 1, 0)
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 1, 12, auto.id, 0, 0)
+    test_expect(!obs.request_error && redirected(auto) &&
+        composite_manual_hidden(leaf),
+        "Present automatic descendant under manual frame configured")
+    let auto_alias = obs.base + 240
+    graphics_ext(s, obs, COMPOSITE_OPCODE, 6, 12, auto.id, auto_alias, 0)
+    let auto_pixmap = pixmap_lookup(s, auto_alias)
+    test_expect(!obs.request_error && auto_pixmap != null,
+        "Present automatic descendant backing named")
+    let auto_view = make_child_window(s, app.slot, app.base + 43, &s.windows[0],
+        24, 8, 4, 4, 0, 0x404040)
+    if auto_view == null || auto_pixmap == null {
+        test_expect(false, "Present automatic visible window allocated")
+        return
+    }
+    set_window_background_pixmap(s, auto_view, auto_pixmap)
+    for i in 0..4 { src.surface.pixels[i] = 0x3579bd }
+    let frames2 = s.frames
+    s.repaint = false
+    queue_present_pixmap(s, app, leaf.id, src.id, 203)
+    test_expect(!app.request_error && state.count == 1,
+        "Present automatic descendant tile queued")
+    present_tick(s)
+    test_expect(state.count == 0 && s.frames == frames2 + 1,
+        "Present automatic descendant tile completed and counted")
+    test_expect(draw_window_pixel(&s.windows[0], 24, 8) == 0x3579bd,
+        "Present automatic descendant updates intermediate visible alias")
+    test_expect(s.repaint,
+        "Present automatic descendant with visible alias schedules repaint")
+}
+
 fn main() -> i64 {
     test_expect(present_due(14, 15, 7, 2, false) == 15, "future absolute target first")
     test_expect(present_due(16, 0, 7, 2, false) == 23, "advance to next matching field")
@@ -226,5 +596,9 @@ fn main() -> i64 {
     clock_events(false)
     clock_events(true)
     precise_timing()
+    manual_present(false)
+    manual_present(true)
+    present_child_tile(false)
+    present_child_tile(true)
     return test_finish()
 }

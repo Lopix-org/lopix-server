@@ -32,6 +32,22 @@ fn expect_damage(c: *Client, damage: u32, level: u8, x: u16, width: u16) {
         read16(c.output[0..32], 20, c.big) == width, "DamageNotify level, resource and interval")
 }
 
+fn notice_at(c: *Client, drawable: u32, px: i32, py: i32) -> bool {
+    var off: i64
+    while off + 32 <= c.out_len {
+        if c.output[off] == DAMAGE_NOTIFY &&
+           read32(c.output[0..c.out_len], off + 4, c.big) == drawable {
+            let x = read16(c.output[0..c.out_len], off + 16, c.big) as i16 as i32
+            let y = read16(c.output[0..c.out_len], off + 18, c.big) as i16 as i32
+            let w = read16(c.output[0..c.out_len], off + 20, c.big) as i32
+            let h = read16(c.output[0..c.out_len], off + 22, c.big) as i32
+            if px >= x && py >= y && px < x + w && py < y + h { return true }
+        }
+        off += 32
+    }
+    return false
+}
+
 fn damage_cases(s: *Server, c: *Client) {
     let id = c.base + 1
     let clip = c.base + 2
@@ -266,9 +282,46 @@ fn dispatch_window(s: *Server, c: *Client, id: u32) -> bool {
     return !c.request_error && find_window(s, id) != null
 }
 
+fn dispatch_window_fields(s: *Server, c: *Client, id: u32, parent: u32,
+    x: i16, y: i16, width: u16, height: u16, border: u16,
+    mask: u32, background_pixmap: u32, border_pixmap: u32) -> bool {
+    var q: [40]u8
+    q[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, parent, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    write16(q[..], 20, border, c.big)
+    var len: i64 = 32
+    if mask != 0 {
+        write32(q[..], 28, mask, c.big)
+        var off: i64 = 32
+        if (mask & 1) != 0 {
+            write32(q[..], off, background_pixmap, c.big)
+            off += 4
+        }
+        if (mask & 4) != 0 {
+            write32(q[..], off, border_pixmap, c.big)
+            off += 4
+        }
+        len = off
+    }
+    dispatch_q(s, c, q[..len])
+    return !c.request_error && find_window(s, id) != null
+}
+
 fn dispatch_map(s: *Server, c: *Client, id: u32) {
     var q: [8]u8
     q[0] = 8
+    write32(q[..], 4, id, c.big)
+    dispatch_q(s, c, q[..])
+}
+
+fn dispatch_destroy_window(s: *Server, c: *Client, id: u32) {
+    var q: [8]u8
+    q[0] = 4
     write32(q[..], 4, id, c.big)
     dispatch_q(s, c, q[..])
 }
@@ -329,6 +382,25 @@ fn dispatch_composite_redirect(s: *Server, c: *Client, w: u32) {
     write32(q[..], 4, w, c.big)
     q[8] = 1
     dispatch_q(s, c, q[..])
+}
+
+fn dispatch_composite_redirect_mode(s: *Server, c: *Client, w: u32,
+    children: bool, enable: bool, manual: bool) {
+    var minor: u8 = 1
+    if children {
+        minor = 2
+        if !enable { minor = 4 }
+    } else if !enable { minor = 3 }
+    var q: [12]u8
+    q[0] = COMPOSITE_OPCODE
+    q[1] = minor
+    write32(q[..], 4, w, c.big)
+    if manual { q[8] = 1 }
+    dispatch_q(s, c, q[..])
+}
+
+fn watch_damage(s: *Server, obs: *Client, id: u32, drawable: u32) {
+    send_graphics_ext(s, obs, DAMAGE_OPCODE, 1, 16, id, drawable, 0)
 }
 
 fn dispatch_composite_name(s: *Server, c: *Client, w: u32, id: u32) {
@@ -522,12 +594,60 @@ fn repaint_cases(s: *Server, c: *Client) {
         let marked = @syscall(31, sysv, 0, 0) == 0
         test_expect(attached && marked, "SHM SysV segment attached via dispatch")
         if attached {
+            let hidden_alias = c.base + 50
+            let vis_id = c.base + 51
+            let obs = &s.clients[1]
+            dispatch_composite_name(s, c, win_id, hidden_alias)
+            let initial_alias = pixmap_lookup(s, hidden_alias)
+            test_expect(!c.request_error && initial_alias != null &&
+                initial_alias.surface.pixels[0] == 0xabcdef,
+                "hidden named backing starts with window contents")
+            test_expect(dispatch_window(s, c, vis_id), "visible SHM control window created")
+            dispatch_map(s, c, vis_id)
+            test_expect(!c.request_error, "visible SHM control window mapped")
+            send_graphics_ext(s, obs, DAMAGE_OPCODE, 0, 12, 1, 1, 0)
+            watch_damage(s, obs, obs.base + 10, win_id)
+            watch_damage(s, obs, obs.base + 11, hidden_alias)
+            obs.out_len = 0
+
             s.repaint = false
             dispatch_shm_put(s, c, alias_id, gc_id, shm_id)
             test_expect(!c.request_error && !s.repaint, "SHM PutImage offscreen pixmap does not repaint")
+
+            dispatch_change_gc(s, c, gc_id, 4, 0xabcdef)
             s.repaint = false
+            dispatch_fill(s, c, vis_id, gc_id)
+            test_expect(!c.request_error && s.repaint, "visible SHM control fill repaints")
+            s.repaint = false
+            dispatch_shm_put(s, c, vis_id, gc_id, shm_id)
+            var visible_pixels: Surface
+            test_expect(!c.request_error && s.repaint && draw_surface(s, vis_id, &visible_pixels) == 0 &&
+                visible_pixels.pixels[0] == 0,
+                "SHM PutImage visible control repaints and updates pixels")
+
+            s.repaint = false
+            obs.out_len = 0
             dispatch_shm_put(s, c, win_id, gc_id, shm_id)
-            test_expect(!c.request_error && s.repaint, "SHM PutImage window repaints")
+            var hidden_pixels: Surface
+            let refreshed = pixmap_lookup(s, hidden_alias)
+            test_expect(!c.request_error && !s.repaint,
+                "SHM PutImage manually redirected window skips redundant repaint")
+            test_expect(draw_surface(s, win_id, &hidden_pixels) == 0 &&
+                hidden_pixels.pixels[0] == 0,
+                "SHM PutImage hidden window still updates window pixels")
+            test_expect(refreshed != null && refreshed.backing != null &&
+                refreshed.backing.surface.pixels[0] == 0,
+                "SHM PutImage hidden window still refreshes named backing")
+            test_expect(notice_at(obs, win_id, 0, 0),
+                "SHM PutImage hidden window still emits window damage")
+            test_expect(notice_at(obs, hidden_alias, 0, 0),
+                "SHM PutImage hidden window still emits alias damage")
+            s.repaint = true
+            obs.out_len = 0
+            dispatch_shm_put(s, c, win_id, gc_id, shm_id)
+            test_expect(!c.request_error && s.repaint,
+                "hidden SHM PutImage never clears prior repaint work")
+
             s.repaint = false
             dispatch_shm_put(s, c, alias_id, c.base + 44, shm_id)
             test_expect(c.request_error && !s.repaint, "failed SHM PutImage does not repaint")
@@ -540,13 +660,524 @@ fn repaint_cases(s: *Server, c: *Client) {
     } else { test_expect(false, "SHM SysV segment allocated") }
 }
 
+fn hidden_cases(s: *Server, app: *Client, obs: *Client) {
+    let gc_id = app.base + 1
+    test_expect(dispatch_gc(s, app, gc_id, ROOT, 0), "hidden case GC created")
+    send_graphics_ext(s, app, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    test_expect(app.out_len == 32 && read32(app.output[0..32], 12, app.big) == 4,
+        "hidden app Composite 0.4")
+    send_graphics_ext(s, obs, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 12, obs.big) == 4,
+        "hidden observer Composite 0.4")
+    send_graphics_ext(s, obs, DAMAGE_OPCODE, 0, 12, 1, 1, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 8, obs.big) == 1,
+        "hidden case DAMAGE 1.1")
+
+    let w = app.base + 10
+    let alias = app.base + 11
+    let d_win = obs.base + 10
+    let d_alias = obs.base + 11
+    test_expect(dispatch_window_fields(s, app, w, ROOT, 0, 0, 8, 8, 0, 0, 0, 0),
+        "manual window created")
+    dispatch_map(s, app, w)
+    test_expect(!app.request_error, "manual window mapped")
+    dispatch_composite_redirect_mode(s, obs, w, false, true, true)
+    test_expect(!obs.request_error && composite_manual(find_window(s, w)),
+        "manual window redirected")
+    dispatch_composite_name(s, app, w, alias)
+    test_expect(!app.request_error && pixmap_lookup(s, alias) != null, "manual window named")
+    watch_damage(s, obs, d_win, w)
+    watch_damage(s, obs, d_alias, alias)
+    obs.out_len = 0
+    dispatch_change_gc(s, app, gc_id, 4, 0x112233)
+    s.repaint = false
+    dispatch_fill(s, app, w, gc_id)
+    var manual_pixels: Surface
+    let manual_back = pixmap_lookup(s, alias)
+    test_expect(!app.request_error && !s.repaint, "manual window core fill skips repaint")
+    test_expect(draw_surface(s, w, &manual_pixels) == 0 && manual_pixels.pixels[0] == 0x112233,
+        "manual window core fill still updates window pixels")
+    test_expect(manual_back != null && manual_back.backing != null &&
+        manual_back.backing.surface.pixels[0] == 0x112233,
+        "manual window core fill still refreshes named backing")
+    test_expect(notice_at(obs, w, 0, 0), "manual window core fill preserves window damage")
+    test_expect(notice_at(obs, alias, 0, 0), "manual window core fill preserves alias damage")
+    s.repaint = true
+    dispatch_fill(s, app, w, gc_id)
+    test_expect(!app.request_error && s.repaint, "manual window draw never clears pending repaint")
+    dispatch_composite_redirect_mode(s, obs, w, false, false, true)
+    test_expect(!obs.request_error, "manual window unredirected")
+    dispatch_change_gc(s, app, gc_id, 4, 0x224466)
+    s.repaint = false
+    dispatch_fill(s, app, w, gc_id)
+    test_expect(!app.request_error && s.repaint, "revealed manual window core fill repaints")
+    test_expect(draw_window_pixel(&s.windows[0], 0, 0) == 0x224466,
+        "revealed manual window appears in root image")
+    dispatch_composite_redirect_mode(s, obs, w, false, true, true)
+    dispatch_change_gc(s, app, gc_id, 4, 0x335577)
+    s.repaint = false
+    dispatch_fill(s, app, w, gc_id)
+    test_expect(!app.request_error && !s.repaint, "re-hidden manual window suppresses repaint again")
+
+    let aw = app.base + 40
+    test_expect(dispatch_window_fields(s, app, aw, ROOT, 10, 0, 4, 4, 0, 0, 0, 0),
+        "automatic window created")
+    dispatch_map(s, app, aw)
+    dispatch_composite_redirect_mode(s, obs, aw, false, true, false)
+    test_expect(!obs.request_error && redirected(find_window(s, aw)) &&
+        !composite_manual(find_window(s, aw)), "automatic redirection active")
+    s.repaint = false
+    dispatch_fill(s, app, aw, gc_id)
+    test_expect(!app.request_error && s.repaint &&
+        draw_window_pixel(&s.windows[0], 10, 0) == 0x335577,
+        "automatic redirection keeps recent window repaint")
+
+    let frame = app.base + 20
+    let child = app.base + 21
+    let child_alias = app.base + 22
+    let d_child = obs.base + 20
+    let d_child_alias = obs.base + 21
+    test_expect(dispatch_window_fields(s, app, frame, ROOT, 16, 0, 12, 12, 0, 0, 0, 0),
+        "redirected frame created")
+    dispatch_map(s, app, frame)
+    test_expect(dispatch_window_fields(s, app, child, frame, 2, 2, 6, 6, 0, 0, 0, 0),
+        "child under frame created")
+    dispatch_map(s, app, child)
+    dispatch_composite_redirect_mode(s, obs, frame, false, true, true)
+    dispatch_composite_redirect_mode(s, obs, child, false, true, false)
+    test_expect(!obs.request_error && composite_manual_hidden(find_window(s, child)),
+        "child under manual frame is known hidden")
+    dispatch_composite_name(s, app, child, child_alias)
+    test_expect(!app.request_error && pixmap_lookup(s, child_alias) != null,
+        "hidden child named backing created")
+    watch_damage(s, obs, d_child, child)
+    watch_damage(s, obs, d_child_alias, child_alias)
+    obs.out_len = 0
+    dispatch_change_gc(s, app, gc_id, 4, 0x445566)
+    s.repaint = false
+    dispatch_fill(s, app, child, gc_id)
+    var child_pixels: Surface
+    let child_back = pixmap_lookup(s, child_alias)
+    test_expect(!app.request_error && !s.repaint, "child under manual frame skips repaint")
+    test_expect(draw_surface(s, child, &child_pixels) == 0 && child_pixels.pixels[0] == 0x445566,
+        "child under manual frame still updates pixels")
+    test_expect(child_back != null && child_back.backing != null &&
+        child_back.backing.surface.pixels[0] == 0x445566,
+        "child under manual frame still refreshes named backing")
+    test_expect(notice_at(obs, child, 0, 0), "child under manual frame preserves damage")
+    test_expect(notice_at(obs, child_alias, 0, 0),
+        "child under manual frame preserves alias damage")
+    dispatch_composite_redirect_mode(s, obs, frame, false, false, true)
+    dispatch_change_gc(s, app, gc_id, 4, 0x556677)
+    s.repaint = false
+    dispatch_fill(s, app, child, gc_id)
+    test_expect(!app.request_error && s.repaint, "child of revealed frame repaints")
+    test_expect(draw_window_pixel(&s.windows[0], 18, 2) == 0x556677,
+        "child of revealed frame appears in root image")
+
+    let sf = app.base + 30
+    let sc = app.base + 31
+    let sca = app.base + 32
+    let sg = app.base + 33
+    let d_sc = obs.base + 30
+    let d_sca = obs.base + 31
+    let d_sg = obs.base + 32
+    test_expect(dispatch_window_fields(s, app, sf, ROOT, 32, 0, 16, 16, 0, 0, 0, 0),
+        "manual subwindow frame created")
+    dispatch_map(s, app, sf)
+    test_expect(dispatch_window_fields(s, app, sc, sf, 2, 2, 8, 8, 0, 0, 0, 0),
+        "manual subwindow child created")
+    dispatch_map(s, app, sc)
+    test_expect(dispatch_window_fields(s, app, sg, sc, 1, 1, 4, 4, 0, 0, 0, 0),
+        "manual subwindow grandchild created")
+    dispatch_map(s, app, sg)
+    dispatch_composite_redirect_mode(s, obs, sf, true, true, true)
+    test_expect(!obs.request_error, "manual RedirectSubwindows active")
+    dispatch_composite_name(s, app, sc, sca)
+    test_expect(!app.request_error && pixmap_lookup(s, sca) != null,
+        "manually redirected subwindow named")
+    watch_damage(s, obs, d_sc, sc)
+    watch_damage(s, obs, d_sca, sca)
+    watch_damage(s, obs, d_sg, sg)
+    obs.out_len = 0
+    dispatch_change_gc(s, app, gc_id, 4, 0x667788)
+    s.repaint = false
+    dispatch_fill(s, app, sc, gc_id)
+    var sc_pixels: Surface
+    let sc_back = pixmap_lookup(s, sca)
+    test_expect(!app.request_error && !s.repaint, "manual RedirectSubwindows child skips repaint")
+    test_expect(draw_surface(s, sc, &sc_pixels) == 0 && sc_pixels.pixels[0] == 0x667788,
+        "manual RedirectSubwindows child updates pixels")
+    test_expect(sc_back != null && sc_back.backing != null &&
+        sc_back.backing.surface.pixels[0] == 0x667788,
+        "manual RedirectSubwindows child refreshes named backing")
+    test_expect(notice_at(obs, sc, 0, 0), "manual RedirectSubwindows child preserves damage")
+    test_expect(notice_at(obs, sca, 0, 0), "manual RedirectSubwindows child preserves alias damage")
+    dispatch_change_gc(s, app, gc_id, 4, 0x778899)
+    s.repaint = false
+    obs.out_len = 0
+    dispatch_fill(s, app, sg, gc_id)
+    var sg_pixels: Surface
+    test_expect(!app.request_error && !s.repaint,
+        "descendant under manual RedirectSubwindows skips repaint")
+    test_expect(draw_surface(s, sg, &sg_pixels) == 0 && sg_pixels.pixels[0] == 0x778899,
+        "descendant under manual RedirectSubwindows updates pixels")
+    test_expect(notice_at(obs, sg, 0, 0),
+        "descendant under manual RedirectSubwindows preserves damage")
+    dispatch_composite_redirect_mode(s, obs, sf, true, false, true)
+    dispatch_change_gc(s, app, gc_id, 4, 0x8899aa)
+    s.repaint = false
+    dispatch_fill(s, app, sc, gc_id)
+    test_expect(!app.request_error && s.repaint, "revealed manual subwindow repaints")
+    test_expect(draw_window_pixel(&s.windows[0], 34, 2) == 0x8899aa,
+        "revealed manual subwindow appears in root image")
+    dispatch_composite_redirect_mode(s, obs, sf, true, true, false)
+    test_expect(!obs.request_error, "automatic RedirectSubwindows active")
+    dispatch_change_gc(s, app, gc_id, 4, 0x99aabb)
+    s.repaint = false
+    dispatch_fill(s, app, sc, gc_id)
+    test_expect(!app.request_error && s.repaint, "automatic RedirectSubwindows keeps child repaint")
+    s.repaint = false
+    dispatch_fill(s, app, sg, gc_id)
+    test_expect(!app.request_error && s.repaint,
+        "automatic RedirectSubwindows keeps descendant repaint")
+
+    dispatch_composite_redirect_mode(s, obs, w, false, false, true)
+    let rc = app.base + 50
+    test_expect(dispatch_window_fields(s, app, rc, ROOT, 48, 0, 8, 8, 0, 0, 0, 0),
+        "root child created")
+    dispatch_map(s, app, rc)
+    dispatch_composite_redirect_mode(s, obs, ROOT, true, true, true)
+    test_expect(!obs.request_error, "root manual RedirectSubwindows active")
+    dispatch_change_gc(s, app, gc_id, 4, 0xaabbcc)
+    s.repaint = false
+    dispatch_fill(s, app, rc, gc_id)
+    test_expect(!app.request_error && !s.repaint,
+        "root child under manual subwindows skips repaint")
+    s.repaint = false
+    dispatch_fill(s, app, ROOT, gc_id)
+    test_expect(!app.request_error && s.repaint, "actual root always repaints")
+    s.repaint = false
+    var overlay_req: [8]u8
+    overlay_req[0] = COMPOSITE_OPCODE
+    overlay_req[1] = 7
+    write32(overlay_req[..], 4, ROOT, app.big)
+    dispatch_q(s, app, overlay_req[..])
+    test_expect(!app.request_error && app.out_len == 32 &&
+        read32(app.output[0..32], 8, app.big) == OVERLAY_ID,
+        "compositor overlay acquired under manual subwindows")
+    s.repaint = false
+    dispatch_fill(s, app, OVERLAY_ID, gc_id)
+    test_expect(!app.request_error && s.repaint, "Composite overlay output always repaints")
+    s.repaint = false
+    var overlay_rel: [8]u8
+    overlay_rel[0] = COMPOSITE_OPCODE
+    overlay_rel[1] = 8
+    write32(overlay_rel[..], 4, ROOT, app.big)
+    dispatch_q(s, app, overlay_rel[..])
+    test_expect(!app.request_error, "compositor overlay released")
+    dispatch_composite_redirect_mode(s, obs, ROOT, true, false, true)
+    s.repaint = false
+    dispatch_fill(s, app, rc, gc_id)
+    test_expect(!app.request_error && s.repaint, "unredirected root children repaint again")
+
+    let bg_src = app.base + 200
+    let bg_alias = app.base + 201
+    let bg_view = app.base + 202
+    test_expect(dispatch_window_fields(s, app, bg_src, ROOT, 0, 32, 8, 8, 0, 0, 0, 0),
+        "background source window created")
+    dispatch_map(s, app, bg_src)
+    dispatch_composite_redirect_mode(s, obs, bg_src, false, true, true)
+    dispatch_composite_name(s, app, bg_src, bg_alias)
+    test_expect(!app.request_error && pixmap_lookup(s, bg_alias) != null,
+        "background alias created")
+    test_expect(dispatch_window_fields(s, app, bg_view, ROOT, 12, 32, 8, 8, 0,
+        1, bg_alias, 0), "visible window uses alias as background")
+    dispatch_map(s, app, bg_view)
+    dispatch_change_gc(s, app, gc_id, 4, 0xc1d2e3)
+    s.repaint = false
+    dispatch_fill(s, app, bg_src, gc_id)
+    test_expect(!app.request_error && s.repaint,
+        "alias used as visible background keeps repaint")
+    test_expect(draw_window_pixel(&s.windows[0], 12, 32) == 0xc1d2e3,
+        "alias background tile reflects hidden source update")
+    dispatch_free_pixmap(s, app, bg_alias)
+    test_expect(!app.request_error && pixmap_lookup(s, bg_alias) == null,
+        "background alias XID freed while retained")
+    dispatch_change_gc(s, app, gc_id, 4, 0xd2e3f4)
+    s.repaint = false
+    dispatch_fill(s, app, bg_src, gc_id)
+    test_expect(!app.request_error && s.repaint, "freed background alias still keeps repaint")
+    test_expect(draw_window_pixel(&s.windows[0], 12, 32) == 0xd2e3f4,
+        "retained freed background alias still updates visible tile")
+    dispatch_destroy_window(s, app, bg_view)
+    dispatch_change_gc(s, app, gc_id, 4, 0xe3f4a5)
+    s.repaint = false
+    dispatch_fill(s, app, bg_src, gc_id)
+    test_expect(!app.request_error && !s.repaint,
+        "releasing background alias restores repaint suppression")
+
+    let bd_src = app.base + 210
+    let bd_alias = app.base + 211
+    let bd_view = app.base + 212
+    test_expect(dispatch_window_fields(s, app, bd_src, ROOT, 0, 48, 8, 8, 0, 0, 0, 0),
+        "border source window created")
+    dispatch_map(s, app, bd_src)
+    dispatch_composite_redirect_mode(s, obs, bd_src, false, true, true)
+    dispatch_composite_name(s, app, bd_src, bd_alias)
+    test_expect(!app.request_error && pixmap_lookup(s, bd_alias) != null,
+        "border alias created")
+    test_expect(dispatch_window_fields(s, app, bd_view, ROOT, 20, 32, 8, 8, 1,
+        4, 0, bd_alias), "visible window uses alias as border")
+    dispatch_map(s, app, bd_view)
+    dispatch_change_gc(s, app, gc_id, 4, 0xf4a5b6)
+    s.repaint = false
+    dispatch_fill(s, app, bd_src, gc_id)
+    test_expect(!app.request_error && s.repaint,
+        "alias used as visible border keeps repaint")
+    dispatch_free_pixmap(s, app, bd_alias)
+    dispatch_change_gc(s, app, gc_id, 4, 0xa5b6c7)
+    s.repaint = false
+    dispatch_fill(s, app, bd_src, gc_id)
+    test_expect(!app.request_error && s.repaint, "freed border alias still keeps repaint")
+    dispatch_destroy_window(s, app, bd_view)
+    s.repaint = false
+    dispatch_fill(s, app, bd_src, gc_id)
+    test_expect(!app.request_error && !s.repaint,
+        "releasing border alias restores repaint suppression")
+
+    let rw = app.base + 70
+    let ra = app.base + 71
+    let rp = app.base + 72
+    let apm = app.base + 73
+    let apic = app.base + 74
+    let rpa = app.base + 75
+    let ra_pic = app.base + 76
+    let av = app.base + 77
+    let av_pic = app.base + 78
+    let d_rw = obs.base + 70
+    let d_ra = obs.base + 71
+    test_expect(dispatch_window_fields(s, app, rw, ROOT, 32, 32, 8, 8, 0, 0, 0, 0),
+        "hidden RENDER window created")
+    dispatch_map(s, app, rw)
+    dispatch_composite_redirect_mode(s, obs, rw, false, true, true)
+    dispatch_composite_name(s, app, rw, ra)
+    test_expect(!app.request_error && pixmap_lookup(s, ra) != null,
+        "hidden RENDER alias created")
+    watch_damage(s, obs, d_rw, rw)
+    watch_damage(s, obs, d_ra, ra)
+    obs.out_len = 0
+    dispatch_change_gc(s, app, gc_id, 4, 0x123abc)
+    s.repaint = false
+    dispatch_fill(s, app, rw, gc_id)
+    test_expect(!app.request_error && !s.repaint, "hidden RENDER setup fill skips repaint")
+    test_expect(dispatch_picture(s, app, rp, rw, RF_RGB, 0), "hidden RENDER picture created")
+    s.repaint = false
+    obs.out_len = 0
+    dispatch_render_fill(s, app, rp)
+    var render_pixels: Surface
+    let render_back = pixmap_lookup(s, ra)
+    test_expect(!app.request_error && !s.repaint, "RENDER fill to manual window skips repaint")
+    test_expect(draw_surface(s, rw, &render_pixels) == 0 &&
+        render_pixels.pixels[0] != 0x123abc, "RENDER hidden window updates pixels")
+    test_expect(render_back != null && render_back.backing != null &&
+        render_back.backing.surface.pixels[0] == render_pixels.pixels[0],
+        "RENDER hidden window refreshes named backing")
+    test_expect(notice_at(obs, rw, 0, 0), "RENDER hidden window preserves window damage")
+    test_expect(notice_at(obs, ra, 0, 0), "RENDER hidden window preserves alias damage")
+    test_expect(dispatch_pixmap(s, app, apm, 4, 4, 8), "RENDER alpha pixmap created")
+    test_expect(dispatch_picture(s, app, apic, apm, RF_A8, 0), "RENDER alpha picture created")
+    test_expect(dispatch_picture(s, app, rpa, rw, RF_RGB, apic),
+        "hidden window picture with alpha map created")
+    s.repaint = false
+    dispatch_render_fill(s, app, rpa)
+    test_expect(!app.request_error && s.repaint,
+        "RENDER alpha-map hidden target stays conservative")
+    test_expect(dispatch_window_fields(s, app, av, ROOT, 40, 32, 8, 8, 0, 0, 0, 0),
+        "visible RENDER window created")
+    dispatch_map(s, app, av)
+    test_expect(dispatch_picture(s, app, av_pic, av, RF_RGB, 0),
+        "visible RENDER picture created")
+    s.repaint = false
+    dispatch_render_fill(s, app, av_pic)
+    test_expect(!app.request_error && s.repaint, "RENDER visible picture keeps repaint")
+    test_expect(dispatch_picture(s, app, ra_pic, ra, RF_RGB, 0),
+        "alias RENDER picture created")
+    s.repaint = false
+    dispatch_render_fill(s, app, ra_pic)
+    test_expect(!app.request_error && s.repaint,
+        "RENDER alias pixmap target stays conservative")
+}
+
+fn tile_ancestry_cases(s: *Server, app: *Client, obs: *Client) {
+    let gc_id = app.base + 1
+    test_expect(dispatch_gc(s, app, gc_id, ROOT, 0), "tile ancestry GC created")
+    send_graphics_ext(s, obs, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    test_expect(obs.out_len == 32 && read32(obs.output[0..32], 12, obs.big) == 4,
+        "tile ancestry Composite 0.4")
+
+    let frame = app.base + 10
+    let child = app.base + 11
+    let bg_view = app.base + 12
+    let bd_view = app.base + 13
+    let frame_alias = obs.base + 10
+    test_expect(dispatch_window_fields(s, app, frame, ROOT, 0, 0, 1, 1, 0, 0, 0, 0),
+        "tile frame created")
+    dispatch_map(s, app, frame)
+    test_expect(!app.request_error, "tile frame mapped")
+    test_expect(dispatch_window_fields(s, app, child, frame, 0, 0, 1, 1, 0, 0, 0, 0),
+        "tile frame child created")
+    dispatch_map(s, app, child)
+    test_expect(!app.request_error, "tile frame child mapped")
+    dispatch_composite_redirect_mode(s, obs, frame, false, true, true)
+    test_expect(!obs.request_error && composite_manual_hidden(find_window(s, child)),
+        "tile frame manually redirected")
+    dispatch_composite_name(s, obs, frame, frame_alias)
+    test_expect(!obs.request_error && pixmap_lookup(s, frame_alias) != null,
+        "tile frame backing named")
+    test_expect(dispatch_window_fields(s, app, bg_view, ROOT, 16, 0, 4, 4, 0, 1, frame_alias, 0),
+        "visible background tile window created")
+    dispatch_map(s, app, bg_view)
+    test_expect(!app.request_error, "visible background tile window mapped")
+    test_expect(dispatch_window_fields(s, app, bd_view, ROOT, 32, 0, 4, 4, 1, 4, 0, frame_alias),
+        "visible border tile window created")
+    dispatch_map(s, app, bd_view)
+    test_expect(!app.request_error, "visible border tile window mapped")
+
+    dispatch_change_gc(s, app, gc_id, 4, 0x12ab34)
+    s.repaint = false
+    dispatch_fill(s, app, child, gc_id)
+    test_expect(!app.request_error, "tile frame child draw succeeded")
+    test_expect(draw_window_pixel(&s.windows[0], 16, 0) == 0x12ab34,
+        "child draw refreshes visible background alias")
+    test_expect(draw_window_pixel(&s.windows[0], 32, 0) == 0x12ab34,
+        "child draw refreshes visible border alias")
+    test_expect(s.repaint, "child draw with visible frame alias schedules repaint")
+
+    dispatch_free_pixmap(s, obs, frame_alias)
+    test_expect(!obs.request_error && pixmap_lookup(s, frame_alias) == null,
+        "tile frame alias freed while retained")
+    dispatch_change_gc(s, app, gc_id, 4, 0x23bc45)
+    s.repaint = false
+    dispatch_fill(s, app, child, gc_id)
+    test_expect(!app.request_error, "tile frame child draw after FreePixmap succeeded")
+    test_expect(draw_window_pixel(&s.windows[0], 16, 0) == 0x23bc45,
+        "child draw after FreePixmap refreshes background alias")
+    test_expect(draw_window_pixel(&s.windows[0], 32, 0) == 0x23bc45,
+        "child draw after FreePixmap refreshes border alias")
+    test_expect(s.repaint, "child draw after FreePixmap with visible alias schedules repaint")
+
+    let auto_frame = app.base + 20
+    let auto = app.base + 21
+    let auto_leaf = app.base + 22
+    let auto_view = app.base + 23
+    let auto_alias = obs.base + 20
+    test_expect(dispatch_window_fields(s, app, auto_frame, ROOT, 0, 8, 1, 1, 0, 0, 0, 0),
+        "automatic tile frame created")
+    dispatch_map(s, app, auto_frame)
+    test_expect(dispatch_window_fields(s, app, auto, auto_frame, 0, 0, 1, 1, 0, 0, 0, 0),
+        "automatic tile child created")
+    dispatch_map(s, app, auto)
+    test_expect(dispatch_window_fields(s, app, auto_leaf, auto, 0, 0, 1, 1, 0, 0, 0, 0),
+        "automatic tile descendant created")
+    dispatch_map(s, app, auto_leaf)
+    test_expect(!app.request_error, "automatic tile windows mapped")
+    dispatch_composite_redirect_mode(s, obs, auto_frame, false, true, true)
+    dispatch_composite_redirect_mode(s, obs, auto, false, true, false)
+    test_expect(!obs.request_error && redirected(find_window(s, auto)) &&
+        composite_manual_hidden(find_window(s, auto_leaf)),
+        "automatic descendant under manual frame configured")
+    dispatch_composite_name(s, obs, auto, auto_alias)
+    test_expect(!obs.request_error && pixmap_lookup(s, auto_alias) != null,
+        "automatic tile backing named")
+    test_expect(dispatch_window_fields(s, app, auto_view, ROOT, 16, 8, 4, 4, 0, 1, auto_alias, 0),
+        "visible automatic alias window created")
+    dispatch_map(s, app, auto_view)
+    test_expect(!app.request_error, "visible automatic alias window mapped")
+    dispatch_change_gc(s, app, gc_id, 4, 0x34cd56)
+    s.repaint = false
+    dispatch_fill(s, app, auto_leaf, gc_id)
+    test_expect(!app.request_error, "automatic descendant draw succeeded")
+    test_expect(draw_window_pixel(&s.windows[0], 16, 8) == 0x34cd56,
+        "automatic descendant refreshes intermediate visible alias")
+    test_expect(s.repaint,
+        "automatic descendant with visible intermediate alias schedules repaint")
+
+    let upper = app.base + 30
+    let lower = app.base + 31
+    let bottom = app.base + 32
+    let upper_view = app.base + 33
+    let upper_alias = obs.base + 30
+    test_expect(dispatch_window_fields(s, app, upper, ROOT, 24, 8, 1, 1, 0, 0, 0, 0),
+        "upper manual frame created")
+    dispatch_map(s, app, upper)
+    test_expect(dispatch_window_fields(s, app, lower, upper, 0, 0, 1, 1, 0, 0, 0, 0),
+        "lower manual frame created")
+    dispatch_map(s, app, lower)
+    test_expect(dispatch_window_fields(s, app, bottom, lower, 0, 0, 1, 1, 0, 0, 0, 0),
+        "descendant below both manual frames created")
+    dispatch_map(s, app, bottom)
+    test_expect(!app.request_error, "nested manual frames mapped")
+    dispatch_composite_redirect_mode(s, obs, upper, false, true, true)
+    test_expect(!obs.request_error, "upper manual frame redirected")
+    dispatch_composite_redirect_mode(s, obs, lower, false, true, true)
+    test_expect(!obs.request_error && composite_manual(find_window(s, lower)),
+        "independent lower manual frame redirected")
+    dispatch_composite_name(s, obs, upper, upper_alias)
+    test_expect(!obs.request_error && pixmap_lookup(s, upper_alias) != null,
+        "upper manual backing named")
+    test_expect(dispatch_window_fields(s, app, upper_view, ROOT, 40, 8, 4, 4, 0, 1, upper_alias, 0),
+        "visible upper alias window created")
+    dispatch_map(s, app, upper_view)
+    test_expect(!app.request_error, "visible upper alias window mapped")
+    let upper_before = draw_window_pixel(&s.windows[0], 40, 8)
+    dispatch_change_gc(s, app, gc_id, 4, 0x45de67)
+    s.repaint = false
+    dispatch_fill(s, app, bottom, gc_id)
+    test_expect(!app.request_error, "descendant below two manual boundaries draw succeeded")
+    test_expect(draw_window_pixel(&s.windows[0], 40, 8) == upper_before &&
+        upper_before != 0x45de67,
+        "lower manual boundary blocks refresh of higher backing tile")
+    test_expect(!s.repaint,
+        "lower manual boundary ignores higher backing tile dependency")
+}
+
+fn hidden_roundtrip(big: bool) {
+    let s = server_new(64, 64)
+    if s == null { test_expect(false, "hidden repaint server allocated"); return }
+    defer server_free(s)
+    let app = &s.clients[0]
+    let obs = &s.clients[1]
+    app.active = true
+    app.big = big
+    obs.active = true
+    obs.big = big
+    hidden_cases(s, app, obs)
+}
+
+fn tile_roundtrip(big: bool) {
+    let s = server_new(64, 64)
+    if s == null { test_expect(false, "tile ancestry server allocated"); return }
+    defer server_free(s)
+    let app = &s.clients[0]
+    let obs = &s.clients[1]
+    app.active = true
+    app.big = big
+    obs.active = true
+    obs.big = big
+    tile_ancestry_cases(s, app, obs)
+}
+
 fn repaint_roundtrip(big: bool) {
     let s = server_new(64, 64)
     if s == null { test_expect(false, "repaint server allocated"); return }
     defer server_free(s)
     let c = &s.clients[0]
+    let obs = &s.clients[1]
     c.active = true
     c.big = big
+    obs.active = true
+    obs.big = big
     repaint_cases(s, c)
 }
 
@@ -566,5 +1197,9 @@ fn main() -> i64 {
     graphics_roundtrip(true)
     repaint_roundtrip(false)
     repaint_roundtrip(true)
+    hidden_roundtrip(false)
+    hidden_roundtrip(true)
+    tile_roundtrip(false)
+    tile_roundtrip(true)
     return test_finish()
 }
