@@ -50,7 +50,9 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 	$(SOFTWARE_FIXTURES) --chdir /work --
 
 .PHONY: test-software applications-software
-test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-refresh_live
+	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
+	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
 	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live; do \
 	    echo "$$binary"; $(SOFTWARE_SESSION) timeout 45 "$$binary"; done
 
@@ -185,6 +187,7 @@ electron: $(BINARY) build/test-electron_live
 	timeout 65 build/test-electron_live
 
 build/test-layout_live: tests/xkb_live.fsc
+build/test-refresh_live: tests/vkms/timing.fsc tests/present_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
 
 .PHONY: applications
 applications: toolkits browsers electron wine
@@ -255,7 +258,9 @@ verify-package: package
 	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
-check-installed: build/test-live build/test-wire_client build/test-layout_live
+check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-refresh_live
 	@test -x "$(INSTALLED_SERVER)"
 	$(SOFTWARE_SESSION) timeout 45 build/test-live
 	$(SOFTWARE_SESSION) timeout 45 build/test-layout_live
+	$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
+	$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
