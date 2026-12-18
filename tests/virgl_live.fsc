@@ -1,0 +1,120 @@
+// Authenticated client for the diskless virtio-gpu guest. Exercise the
+// standard GLX and EGL tests as well as a sustained direct GLX swap chain.
+import std.io
+import std.mem
+import std.os
+import std.testing
+import glx_live as gl
+import egl_live as egl
+
+extern "libGL.so.1" fn glGetString(name: u32) -> *const u8
+extern "libc.so.6" fn strcasestr(text: *const u8, pattern: *const u8) -> *const u8
+
+// Read the visible row through X11, independently of the GL framebuffer.
+// Each frame has a unique line position, including across buffer reuse.
+fn presented(d: *void, root: u64, frame: i64) -> bool {
+    let start = 4 + 3 * frame
+    var background: u64 = 0x0000ff
+    if (frame & 1) != 0 { background = 0xff0000 }
+    for i in 0..150 {
+        let image = gl.XGetImage(d, root, 16, 60, 160, 1, 0xffffff, 2)
+        if image != null {
+            var correct = true
+            for col in 0..160 {
+                var expected = background
+                if col >= start && col < start + 12 { expected = 0x00ff00 }
+                if gl.XGetPixel(image, col as i32, 0) != expected { correct = false; break }
+            }
+            gl.XDestroyImage(image)
+            if correct { return true }
+        }
+        os_sleep_ms(5)
+    }
+    return false
+}
+
+fn swaps(d: *void, count_frames: i64) {
+    // Double-buffered RGBA, 24-bit depth, 8-bit stencil.
+    let attrs: [17]i32 = [0x8012, 1, 0x8010, 5, 0x8011, 1, 5, 1, 8, 8, 9, 8, 12, 24, 13, 8, 0]
+    var count: i32
+    let configs = gl.glXChooseFBConfig(d, 0, &attrs[0], &count)
+    if configs == null { test_expect(false, "guest GLX FBConfigs"); return }
+    defer gl.XFree(configs as *void)
+    if count < 1 { test_expect(false, "guest double-buffered FBConfig"); return }
+    let ctx = gl.glXCreateNewContext(d, configs[0], 0x8014, null, 1)
+    if ctx == null { test_expect(false, "guest GLX context"); return }
+    defer gl.glXDestroyContext(d, ctx)
+    test_expect(gl.glXIsDirect(d, ctx) != 0, "guest direct GLX context")
+    let root = gl.XDefaultRootWindow(d)
+    let w = gl.XCreateSimpleWindow(d, root, 16, 16, 160, 88, 0, 0, 0)
+    if w == 0 { test_expect(false, "guest X11 window"); return }
+    defer gl.XDestroyWindow(d, w)
+    gl.XMapWindow(d, w)
+    let drawable = gl.glXCreateWindow(d, configs[0], w, null)
+    if drawable == 0 { test_expect(false, "guest GLX window"); return }
+    defer gl.glXDestroyWindow(d, drawable)
+    if gl.glXMakeContextCurrent(d, drawable, drawable, ctx) == 0 {
+        test_expect(false, "bind guest GLX window")
+        return
+    }
+    defer test_expect(gl.glXMakeContextCurrent(d, 0, 0, null) != 0, "release guest GLX context")
+    let renderer = glGetString(0x1f01)
+    io_print("Guest GL_RENDERER ")
+    if renderer == null { io_println("(unavailable)") } else { io_println(renderer) }
+    test_expect(renderer != null && strcasestr(renderer, "virgl") != null, "Mesa reports a VirGL renderer")
+
+    // Let Mesa queue swaps between checkpoints. glFinish only synchronizes
+    // GL work, so allow Present to complete before comparing the root pixels.
+    let before = os_clock_ns()
+    for i in 0..count_frames {
+        // Reserve the last stripe position for the final swap, so the
+        // outer observer cannot match a frame from an earlier cycle.
+        var frame = i % 39
+        if i + 1 == count_frames { frame = 39 }
+        if (frame & 1) == 0 { gl.glClearColor(0.0, 0.0, 1.0, 1.0) }
+        else { gl.glClearColor(1.0, 0.0, 0.0, 1.0) }
+        gl.glClear(0x4000)
+        gl.glEnable(0x0c11)
+        gl.glScissor((4 + 3 * frame) as i32, 0, 12, 88)
+        gl.glClearColor(0.0, 1.0, 0.0, 1.0)
+        gl.glClear(0x4000)
+        gl.glDisable(0x0c11)
+        gl.glXSwapBuffers(d, drawable)
+        if i == 0 || i == 9 || i == 20 || i == 31 || frame == 39 || (i + 1) % 240 == 0 {
+            gl.glFinish()
+            let ok = gl.glGetError() == 0 && presented(d, root, frame)
+            io_print("Guest GLX swap ")
+            io_print_i64(i + 1)
+            if ok { io_println(" visible") } else { io_println(" readback failed") }
+            test_expect(ok, "moving GLX marker and background match the X11 root")
+            if !ok { return }
+            if frame == 39 {
+                io_print("Guest GLX elapsed ms ")
+                io_print_i64((os_clock_ns() - before) / 1000000)
+                io_println("")
+                os_sleep_ms(450) // external scanout check
+            }
+        }
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 3 || !str_equal(argv[1], ":72") || str_len(argv[2]) > 6 {
+        io_eprintln("Usage: /bin/test-virgl :72 SWAPS")
+        return 2
+    }
+    var count: i64
+    for i in 0..str_len(argv[2]) {
+        if argv[2][i] < 48 || argv[2][i] > 57 { return 2 }
+        count = count * 10 + argv[2][i] as i64 - 48
+    }
+    if count < 40 || count > 216000 { return 2 }
+    let d = gl.XOpenDisplay(argv[1])
+    if d == null { io_eprintln("Guest Lopix display unavailable"); return 1 }
+    defer gl.XCloseDisplay(d)
+    if !str_equal(gl.XServerVendor(d), "Lopix") { io_eprintln("Expected guest Lopix display"); return 1 }
+    gl.glx_live(argv[1])
+    egl.egl_live(argv[1])
+    swaps(d, count)
+    return test_finish()
+}

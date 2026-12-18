@@ -1,0 +1,117 @@
+// Observe the final virtual monitor from the QEMU side of the display.
+// This is a separate private Xvfb. There is no X protocol connection to
+// the guest, and the host desktop and graphics devices are not mounted.
+import std.io
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+import volley
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+
+const SCREEN_W = 1600
+const SCREEN_H = 1200
+
+// Locate the two adjacent 32x32 patches without assuming where SDL placed
+// the window. Validate a complete scanline and retain the screen offset.
+struct Monitor { left: i32, row: i32, patches: bool, swap: bool, play: bool, court: bool, jump: bool }
+
+fn find_patches(m: *Monitor, image: *void) {
+    for y in 0..SCREEN_H by 8 {
+        for x in 0..SCREEN_W by 8 {
+            if XGetPixel(image, x as i32, y as i32) != 0x126cab { continue }
+            var left = x
+            while left > 0 && XGetPixel(image, (left - 1) as i32, y as i32) == 0x126cab { left -= 1 }
+            if left < 24 || left - 24 + 1024 > SCREEN_W { continue }
+            var ok = true
+            for i in 0..64 {
+                var color: u64 = 0x126cab
+                if i >= 32 { color = 0xaf315c }
+                if XGetPixel(image, (left + i) as i32, y as i32) != color { ok = false; break }
+            }
+            if !ok { continue }
+            var top = y
+            while top > 0 && XGetPixel(image, left as i32, (top - 1) as i32) == 0x126cab { top -= 1 }
+            // SDL can retain the firmware window position after a mode
+            // change. Require the entire 1024x768 output to fit.
+            if top < 40 || top - 40 + 768 > SCREEN_H { continue }
+            m.left = (left - 24) as i32
+            m.row = (top - 40) as i32
+            m.patches = true
+            io_print("Virtual display origin ")
+            io_print_i64(m.left as i64)
+            io_print(" ")
+            io_print_i64(m.row as i64)
+            io_println("")
+            io_println("Virtual monitor received the two DMA-BUF colors")
+            return
+        }
+    }
+}
+
+fn observe(m: *Monitor, d: *void) {
+    let root = XDefaultRootWindow(d)
+    if !m.patches {
+        let image = XGetImage(d, root, 0, 0, SCREEN_W, SCREEN_H, 0xffffff, 2)
+        if image != null { find_patches(m, image); XDestroyImage(image) }
+        return
+    }
+    if m.swap {
+        if !m.play || m.jump { return }
+        // Sample the actual SDL output using the same player identification
+        // rules as the guest. The guest desktop is 1024x768, centered game.
+        if !m.court {
+            m.court = players_at(d, root, m.left + 32, m.row + 64, MATCH)
+        } else {
+            m.jump = players_at(d, root, m.left + 32, m.row + 64, JUMP)
+            if m.jump { io_println("Virtual monitor saw both players and the jump") }
+        }
+        return
+    }
+    let image = XGetImage(d, root, m.left + 16, m.row + 60, 160, 1, 0xffffff, 2)
+    if image == null { return }
+    defer XDestroyImage(image)
+    // The final frame has a green 12-pixel band at x=121 on red.
+    for i in 0..160 {
+        var expected: u64 = 0xff0000
+        if i >= 121 && i < 133 { expected = 0x00ff00 }
+        if XGetPixel(image, i as i32, 0) != expected { return }
+    }
+    io_println("Virtual monitor received the last GLX swap")
+    m.swap = true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 3 || argc > 64 || !fs_exists("/initramfs") || !fs_exists("/kernel") ||
+       !fs_exists("/dev/kvm") || fs_exists("/dev/dri") || !str_equal(argv[2], "/usr/bin/timeout") { return 2 }
+    var m: Monitor
+    m.play = str_equal(argv[1], "1")
+    if !m.play && !str_equal(argv[1], "0") { return 2 }
+    let d = XOpenDisplay(null)
+    if d == null { return 1 }
+    defer XCloseDisplay(d)
+    if XDisplayWidth(d, 0) != SCREEN_W || XDisplayHeight(d, 0) != SCREEN_H { return 1 }
+    var args: [64]*const u8
+    for i in 2..argc { args[i-2] = argv[i] }
+    let vm = proc_spawn(args[..argc-2], null)
+    if vm == null { return 1 }
+    var status: ProcStatus
+    while proc_try_wait(vm, &status) == 0 {
+        observe(&m, d)
+        os_sleep_ms(35)
+    }
+    test_expect(proc_wait(vm, &status) == 0 && status.exited && status.exit_code == 0, "QEMU shutdown")
+    test_expect(m.patches, "native KMS scanout reaches the virtual monitor")
+    test_expect(m.swap, "GLX color bands survive KMS page flip and scanout")
+    if m.play {
+        test_expect(m.court, "match visible outside virtual GPU")
+        test_expect(m.jump, "jump visible outside virtual GPU")
+    }
+    return test_finish()
+}

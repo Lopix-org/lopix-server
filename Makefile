@@ -87,38 +87,47 @@ gpu: $(BINARY) build/test-live
 
 # Optional diskless KVM regression. VKMS_TOOLS may point at an extracted
 # directory containing usr/bin, usr/lib and usr/share/qemu.
-VKMS_TOOLS ?=
+VKMS_TOOLS ?= $(if $(wildcard build/virtual-tools/usr/bin/qemu-system-x86_64),$(CURDIR)/build/virtual-tools)
 VKMS_KERNEL ?= $(shell uname -r)
 VKMS_MODULES = /usr/lib/modules/$(VKMS_KERNEL)
 VKMS_VGEM ?= 0
-VKMS_ROOT = build/vm/root
+VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
+VKMS_ROOT = $(VM_DIR)/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
 VKMS_LIB = $(VKMS_TOOLS)/usr/lib
 VKMS_QEMU = $(VKMS_BIN)/qemu-system-x86_64
 VKMS_FIRMWARE = $(VKMS_TOOLS)/usr/share/qemu
 VKMS_LIBS = /usr/lib/libkmod.so.2 /usr/lib/libinput.so.10 /usr/lib/libudev.so.1 $(VKMS_LIB)/libseat.so.1
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
-	mkdir -p build/vm
-	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
+build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc
+build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc
+build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc
+build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
+build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
-.PHONY: vkms
-vkms: $(BINARY) build/vm/init
+define VM_BASE
 	@test -e $(VKMS_MODULES)/vmlinuz && test -x $(VKMS_QEMU)
-	rm -rf build/vm/root
+	rm -rf $(VKMS_ROOT)
 	mkdir -p $(addprefix $(VKMS_ROOT)/,bin dev proc sys run tmp usr/lib usr/share)
 	ln -s usr/lib $(VKMS_ROOT)/lib64
 	ln -s usr/lib $(VKMS_ROOT)/lib
-	cp build/vm/init $(VKMS_ROOT)/init
+	cp $(VM_DIR)/init $(VKMS_ROOT)/init
 	touch $(VKMS_ROOT)/lopix-vkms-initramfs
 	cp $(BINARY) $(VKMS_BIN)/busybox $(VKMS_BIN)/seatd $(VKMS_ROOT)/bin/
 	cp -r /usr/share/libinput $(VKMS_ROOT)/usr/share/
 	mkdir -p $(VKMS_ROOT)/usr/lib/udev/rules.d
 	cp /usr/lib/udev/rules.d/60-input-id.rules $(VKMS_ROOT)/usr/lib/udev/rules.d/
 	cp /usr/bin/udevadm $(VKMS_ROOT)/bin/systemd-udevd
-	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 	cp -L $(VKMS_LIBS) $(VKMS_ROOT)/usr/lib/
-	ldd /usr/bin/udevadm $(BINARY) build/vm/init $(VKMS_BIN)/seatd $(VKMS_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
+	ldd /usr/bin/udevadm $(BINARY) $(VM_DIR)/init $(VKMS_BIN)/seatd $(VKMS_LIBS) $(VM_EXTRA_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
+endef
+
+.PHONY: vkms virgl
+vkms: $(BINARY) build/vm/init
+	$(VM_BASE)
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
 ifeq ($(VKMS_VGEM),1)
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vgem/vgem.ko.zst > $(VKMS_ROOT)/vgem.ko
@@ -127,6 +136,63 @@ endif
 	LD_LIBRARY_PATH=$(VKMS_LIB) timeout 35 $(VKMS_QEMU) -L $(VKMS_FIRMWARE) -no-user-config -nodefaults -cpu host -accel kvm -m 640M -no-reboot -display none -serial stdio -nic none -monitor none -kernel $(VKMS_MODULES)/vmlinuz -initrd build/vm/initramfs -append "console=ttyS0 panic=-1 loglevel=4" > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+
+# Keep both host render nodes and desktop sockets out of the virtual GPU
+# test. The only host device exposed is KVM. The SDL window lives on Xvfb.
+VIRGL_RUN = bwrap --unshare-all --die-with-parent --new-session --clearenv \
+	--ro-bind /usr /usr --ro-bind /etc /etc --ro-bind "$(VKMS_TOOLS)/usr" /tools/usr \
+	--symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+	--dev /dev --dev-bind /dev/kvm /dev/kvm --proc /proc --tmpfs /tmp \
+	--perms 1777 --dir /tmp/.X11-unix --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
+	--setenv LANG C.UTF-8 --setenv SDL_VIDEODRIVER x11 --setenv SDL_AUDIODRIVER dummy \
+	--setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe \
+	--setenv QEMU_MODULE_DIR /tools/usr/lib/qemu --setenv LD_LIBRARY_PATH /tools/usr/lib \
+	--ro-bind "$(VKMS_MODULES)/vmlinuz" /kernel --ro-bind "$(CURDIR)/build/virgl/initramfs" /initramfs \
+	--ro-bind "$(CURDIR)/build/test-virtual_monitor" /monitor \
+	--chdir /tmp -- xvfb-run -a -s '-screen 0 1600x1200x24 -nolisten tcp'
+VIRGL_CLIENT = build/test-virgl_live
+VIRGL_SWAPS ?= 40
+VIRGL_TIMEOUT ?= 120
+VIRGL_GAME ?= 0
+VIRGL_LIBS = /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/lib/dri/virtio_gpu_dri.so
+ifeq ($(VIRGL_GAME),1)
+VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 /usr/lib/libSDL3.so.0 /usr/lib/libXcursor.so.1 /usr/lib/libXfixes.so.3 /usr/lib/libXi.so.6 \
+	/usr/lib/libXrandr.so.2 /usr/lib/libXss.so.1 /usr/lib/libXinerama.so.1 $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
+VIRGL_LIBS += $(VIRGL_GAME_LIBS) build/test-native_game_live
+virgl: build/test-native_game_live
+endif
+virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT)
+virgl: $(BINARY) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
+	$(VM_BASE)
+	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d
+	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
+	cp -L /usr/lib/dri/virtio_gpu_dri.so $(VKMS_ROOT)/usr/lib/dri/
+	cp -L /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 $(VKMS_ROOT)/usr/lib/
+	cp /usr/share/glvnd/egl_vendor.d/50_mesa.json $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d/
+	cp $(VIRGL_CLIENT) $(VKMS_ROOT)/bin/test-virgl
+ifeq ($(VIRGL_GAME),1)
+	mkdir -p $(VKMS_ROOT)/usr/bin
+	cp build/test-native_game_live $(VKMS_ROOT)/bin/test-game
+	cp $(BLOBBY_ROOT)/usr/bin/blobby $(VKMS_ROOT)/usr/bin/
+	cp -r $(BLOBBY_ROOT)/usr/share/blobby $(VKMS_ROOT)/usr/share/
+	cp -L $(VIRGL_GAME_LIBS) $(VKMS_ROOT)/usr/lib/
+endif
+	printf '%s' "$(VIRGL_SWAPS)" > $(VKMS_ROOT)/swap-count
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/virtio/virtio_dma_buf.ko.zst > $(VKMS_ROOT)/virtio_dma_buf.ko
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.zst > $(VKMS_ROOT)/virtio-gpu.ko
+	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
+	$(VIRGL_RUN) glxinfo -B > build/virgl/renderer.log
+	grep 'OpenGL renderer string: llvmpipe' build/virgl/renderer.log
+	$(VIRGL_RUN) /monitor $(VIRGL_GAME) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
+	  -no-user-config -nodefaults -cpu host -accel kvm -smp 2 -m 1792M -no-reboot \
+	  -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768 \
+	  -serial stdio -nic none -monitor none -kernel /kernel -initrd /initramfs \
+	  -append "console=ttyS0 panic=-1 loglevel=4" > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
+	tail -n 24 build/virgl/console.log
+	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
+ifeq ($(VIRGL_GAME),1)
+	grep -q '^LOPIX_VIRGL_GAME_PASS' build/virgl/console.log
+endif
 
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
 
@@ -162,7 +228,7 @@ proton: $(BINARY) build/test-wine_live
 	timeout 75 build/test-wine_live --proton $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 
 BROGUE_ZIP ?=
-BLOBBY_ROOT ?=
+BLOBBY_ROOT ?= $(if $(wildcard build/blobby/usr/bin/blobby),$(CURDIR)/build/blobby)
 .PHONY: native-game proton-game proton-game-radv
 build/test-native_game_live: tests/app_display.fsc tests/clipboard_live.fsc
 native-game: $(BINARY) build/test-native_game_live

@@ -1,0 +1,290 @@
+// Diskless virtio-gpu guest. Only entered from the guarded initramfs PID 1.
+// libdrm identifies the devices. Independent Xlib and XCB clients check which
+// node Lopix selected and whether a client DMA-BUF reaches the visible root.
+import std.os
+import std.io
+import std.fs
+import std.env
+import std.mem
+import std.process
+import timing as t
+import dri3_live as x
+import gbm as g
+
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+
+fn virtio_guest() -> bool {
+    return @syscall(39) == 1 && fs_exists("/lopix-vkms-initramfs") && fs_exists("/virtio-gpu.ko")
+}
+
+fn virtio_wait(path: *const u8) -> bool {
+    for i in 0..150 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    io_print("Guest timed out waiting for ")
+    io_println(path)
+    return false
+}
+
+fn virtio_driver(fd: i64, kind: i32) -> bool {
+    if fd < 0 || g.drmGetNodeTypeFromFd(fd as i32) != kind { return false }
+    let v = t.drmGetVersion(fd as i32)
+    if v == null { return false }
+    defer t.drmFreeVersion(v)
+    return v.name != null && v.name_len == 10 && (mem_cmp_bytes(v.name, "virtio_gpu", 10) == 0 ||
+        mem_cmp_bytes(v.name, "virtio-gpu", 10) == 0)
+}
+
+fn virtio_nodes(render: i64) -> bool {
+    if !virtio_guest() || !virtio_driver(render, 2) { return false }
+    let primary = os_open("/dev/dri/card0", 0xa0000, 0) // read-only, no symlinks
+    if primary < 0 { return false }
+    defer os_close(primary)
+    if !virtio_driver(primary, 0) { return false }
+    let path = g.drmGetRenderDeviceNameFromFd(primary as i32)
+    if path == null { return false }
+    defer g.drmFree(path as *void)
+    return str_equal(path, "/dev/dri/renderD128")
+}
+
+// Distinguish a missing Mesa backend from a buffer allocation or export
+// failure when the server falls back to its software-only configuration.
+fn virtio_diagnose(render: i64) {
+    if !virtio_guest() || !virtio_driver(render, 2) { return }
+    let fd = g.gbm_open_device("/dev/dri/renderD128", render)
+    if fd < 0 { io_eprintln("Guest cannot reopen matching renderD128"); return }
+    defer os_close(fd)
+    let dev = g.gbm_create_device(fd as i32)
+    if dev == null { io_eprintln("Guest GBM device failed, check dri_gbm.so and Gallium"); return }
+    defer g.gbm_device_destroy(dev)
+    let formats: [2]u32 = [g.DRM_XRGB8888, g.DRM_ARGB8888]
+    for format in formats {
+        var modifier = g.DRM_MOD_LINEAR
+        let bo = g.gbm_bo_create_with_modifiers2(dev, 9, 5, format, &modifier, 1, g.GBM_RENDERING)
+        if bo == null {
+            io_eprintln("Guest GBM explicit linear allocation failed")
+            let plain = g.gbm_bo_create(dev, 9, 5, format, g.GBM_LINEAR | g.GBM_RENDERING)
+            if plain == null { io_eprintln("Guest GBM implicit linear allocation also failed") }
+            else { g.gbm_bo_destroy(plain); io_println("Guest GBM implicit linear allocation works") }
+            return
+        }
+        let dma = g.gbm_bo_get_fd(bo)
+        g.gbm_bo_destroy(bo)
+        if dma < 0 { io_eprintln("Guest GBM DMA-BUF export failed"); return }
+        os_close(dma as i64)
+    }
+    io_println("Guest GBM linear allocation and export work for XRGB and ARGB")
+}
+
+fn virtio_present(d: *void, c: *void, w: u64, root: u64, fd: i32) -> bool {
+    let device = g.gbm_create_device(fd)
+    if device == null { io_eprintln("Guest GBM rejected DRI3.Open descriptor"); return false }
+    defer g.gbm_device_destroy(device)
+    var linear = g.DRM_MOD_LINEAR
+    let bo = g.gbm_bo_create_with_modifiers2(device, 64, 32, g.DRM_XRGB8888, &linear, 1, g.GBM_RENDERING)
+    if bo == null { io_eprintln("Guest GBM cannot create linear XRGB pixmap"); return false }
+    defer g.gbm_bo_destroy(bo)
+    var stride: u32
+    var data: *void
+    let ptr = g.gbm_bo_map(bo, 0, 0, 64, 32, 2, &stride, &data)
+    if ptr == null { io_eprintln("Guest GBM map failed"); return false }
+    if stride < 256 || (stride & 3) != 0 { g.gbm_bo_unmap(bo, data); return false }
+    for row in 0..32 {
+        let pixels = (ptr + row * stride as i64) as *u32
+        for col in 0..64 {
+            if col < 32 { pixels[col] = 0xff126cab }
+            else { pixels[col] = 0xffaf315c }
+        }
+    }
+    g.gbm_bo_unmap(bo, data)
+    let pm = x.xcb_generate_id(c)
+    var dma = g.gbm_bo_get_fd(bo)
+    if dma < 0 { io_eprintln("Guest GBM export failed"); return false }
+    // XCB consumes the exported DMA-BUF descriptor.
+    let request = x.xcb_dri3_pixmap_from_buffers_checked(c, pm, root as u32, 1, 64, 32,
+        g.gbm_bo_get_stride(bo), 0, 0, 0, 0, 0, 0, 0, 24, 32, linear, &dma)
+    if !x.live_dri_checked(c, request) { io_eprintln("Guest DRI3 pixmap import failed"); return false }
+    x.XPresentPixmap(d, w, pm as u64, 71, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, null, 0)
+    x.XSync(d, 0)
+    for i in 0..100 {
+        os_sleep_ms(10)
+        let image = x.XGetImage(d, root, 24, 40, 64, 32, 0xffffff, 2)
+        if image == null { return false }
+        let ok = x.XGetPixel(image, 5, 3) == 0x126cab && x.XGetPixel(image, 56, 24) == 0xaf315c
+        x.XDestroyImage(image)
+        if ok {
+            io_println("Guest virtio DMA-BUF Present verified both colors on X11 root")
+            os_sleep_ms(450) // expose a stable scanout for the external observer
+            return true
+        }
+    }
+    io_eprintln("Guest presented pixels did not reach the X11 root")
+    return false
+}
+
+fn virtio_client(render: i64) -> bool {
+    let d = x.XOpenDisplay(":72")
+    if d == null { io_eprintln("Guest cannot open Xlib display"); return false }
+    defer x.XCloseDisplay(d)
+    if !str_equal(x.XServerVendor(d), "Lopix") || XDisplayWidth(d, 0) != 1024 || XDisplayHeight(d, 0) != 768 {
+        io_eprintln("Expected Lopix 1024x768 display")
+        return false
+    }
+    let root = x.XDefaultRootWindow(d)
+    let w = x.XCreateSimpleWindow(d, root, 24, 40, 64, 32, 0, 0, 0x72bc34)
+    defer x.XDestroyWindow(d, w)
+    x.XMapWindow(d, w)
+    x.XSync(d, 0)
+    os_sleep_ms(80)
+    let img = x.XGetImage(d, root, 32, 45, 1, 1, 0xffffff, 2)
+    if img == null { return false }
+    let mapped = x.XGetPixel(img, 0, 0) == 0x72bc34
+    x.XDestroyImage(img)
+    if !mapped { io_eprintln("Guest mapped window not visible on root"); return false }
+    io_println("Guest Lopix 1024x768 mapped window visible")
+    var op: i32
+    var event: i32
+    var error: i32
+    if x.XQueryExtension(d, "DRI3", &op, &event, &error) == 0 {
+        io_eprintln("Guest native DRI3 unavailable")
+        virtio_diagnose(render)
+        return false
+    }
+    let c = x.xcb_connect(":72", null)
+    if c == null { return false }
+    defer x.xcb_disconnect(c)
+    if x.xcb_connection_has_error(c) != 0 { io_eprintln("Guest cannot open XCB display"); return false }
+    let reply = x.xcb_dri3_open_reply(c, x.xcb_dri3_open(c, root as u32, 0), null)
+    if reply == null { io_eprintln("Guest DRI3.Open failed"); return false }
+    defer x.xcb_release_reply(reply as *void)
+    if reply[1] != 1 { io_eprintln("Guest expected one DRI3.Open descriptor"); return false }
+    let fds = x.xcb_dri3_open_reply_fds(c, reply)
+    if fds == null || fds[0] < 0 { return false }
+    let fd = fds[0]
+    defer os_close(fd as i64)
+    if !virtio_driver(fd as i64, 2) || !g.dma_same_storage(render, fd as i64) {
+        io_eprintln("Guest DRI3.Open did not return virtio renderD128")
+        return false
+    }
+    io_println("Guest DRI3.Open returned matching virtio renderD128")
+    return virtio_present(d, c, w, root, fd)
+}
+
+fn counter(log: []const u8, label: *const u8) -> i64 {
+    let n = str_len(label)
+    for pos in 0..log.len {
+        if pos + n >= log.len || mem_cmp_bytes(log.ptr + pos, label, n) != 0 { continue }
+        var value: i64
+        for i in (pos+n)..log.len {
+            if log[i] < 48 || log[i] > 57 { break }
+            value = value * 10 + log[i] as i64 - 48
+        }
+        return value
+    }
+    return -1
+}
+
+fn virtio_server(render: i64, game: bool) -> bool {
+    let config = os_open("/swap-count", 0, 0)
+    if config < 0 { return false }
+    var text: [12]u8
+    let size = os_read(config, &text[0], 11)
+    os_close(config)
+    if size <= 0 || size > 6 { return false }
+    var swaps: i64
+    for i in 0..size {
+        if text[i] < 48 || text[i] > 57 { return false }
+        swaps = swaps * 10 + text[i] as i64 - 48
+    }
+    if swaps < 40 || swaps > 216000 { io_eprintln("Expected 40 to 216000 swaps"); return false }
+    let args: [11]*const u8 = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0",
+        "--width", "1024", "--height", "768", "--stats", "--auth-out", "/run/auth"]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { return false }
+    var line: [256]u8
+    var n: i64
+    while n < 255 {
+        if proc_read_stdout(child, &line[n], 1) != 1 || line[n] == 10 { break }
+        n += 1
+    }
+    io_println(&line[0])
+    let ready = n >= 18 && mem_cmp_bytes(&line[0], "Lopix ready on :72", 18) == 0
+    var ok = ready
+    var status: ProcStatus
+    if ok && game {
+        let play: [1]*const u8 = ["/bin/test-game"]
+        ok = proc_run(play[..], null, &status) == 0 && status.exited && status.exit_code == 0
+        if !ok { io_eprintln("Guest game failed") }
+    } else if ok && virtio_client(render) {
+        let gl: [3]*const u8 = ["/bin/test-virgl", ":72", &text[0]]
+        ok = proc_run(gl[..], null, &status) == 0 && status.exited && status.exit_code == 0
+        if !ok { io_eprintln("Guest virgl client failed") }
+    } else { ok = false }
+    if ready { @syscall(62, proc_pid(child), 15) }
+    var output: [512]u8
+    var length: i64
+    while length < 511 {
+        let got = proc_read_stdout(child, &output[length], 511 - length)
+        if got <= 0 { break }
+        length += got
+    }
+    let exited = proc_wait(child, &status) == 0 && status.exited && status.exit_code == 0
+    io_println(&output[0])
+    let flips = counter(output[..length], "KMS flips ")
+    let dma = counter(output[..length], "Present DMA frames ")
+    // A fresh server gives the game its own DMA counter. The first
+    // session also presents a GBM image and one GLX and EGL test frame.
+    var minimum = swaps + 3
+    if game { minimum = 10 }
+    return ok && exited && flips >= 2 && dma >= minimum && !fs_exists("/run/auth") && !fs_exists("/tmp/.X11-unix/X72")
+}
+
+fn run_virtio() -> bool {
+    if !virtio_guest() { return false }
+    env_set("PATH", "/bin")
+    env_set("HOME", "/tmp")
+    env_set("SEATD_VTBOUND", "1")
+    env_set("LIBSEAT_BACKEND", "seatd")
+    env_set("XAUTHORITY", "/run/auth")
+    env_set("DISPLAY", ":72")
+    let modules: [2]*const u8 = ["/virtio_dma_buf.ko", "/virtio-gpu.ko"]
+    var status: ProcStatus
+    for name in modules {
+        let argv: [3]*const u8 = ["/bin/busybox", "insmod", name]
+        if proc_run(argv[..], null, &status) != 0 || !status.exited || status.exit_code != 0 {
+            io_print("Guest cannot load ")
+            io_println(name)
+            return false
+        }
+    }
+    if !virtio_wait("/dev/dri/card0") || !virtio_wait("/dev/dri/renderD128") { return false }
+    let render = os_open("/dev/dri/renderD128", 0xa0000, 0)
+    if render < 0 { return false }
+    defer os_close(render)
+    if !virtio_nodes(render) { io_eprintln("Guest expected paired virtio_gpu DRM nodes"); return false }
+    io_println("Guest virtio_gpu card0 paired with renderD128")
+    let udev: [2]*const u8 = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    var ok: bool
+    if virtio_wait("/run/udev/control") {
+        let broker: [1]*const u8 = ["/bin/seatd"]
+        let seat = proc_spawn(broker[..], null)
+        if seat != null {
+            ok = virtio_wait("/run/seatd.sock") && virtio_server(render, false)
+            if ok && fs_exists("/bin/test-game") {
+                io_println("Guest starting Blobby Volley 2 on a fresh virtual display")
+                ok = virtio_server(render, true)
+                if ok { io_println("LOPIX_VIRGL_GAME_PASS") }
+            }
+            @syscall(62, proc_pid(seat), 15)
+            proc_wait(seat, &status)
+        }
+    }
+    @syscall(62, proc_pid(daemon), 15)
+    proc_wait(daemon, &status)
+    return ok
+}
