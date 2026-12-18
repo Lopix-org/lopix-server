@@ -1,0 +1,226 @@
+// Core requests on a tiny in-memory display. Check both the scanout used by
+// nested displays and the independent pixel path used for X11 readback.
+import std.testing
+import model
+import windows
+import wire
+import draw
+import scanout
+
+const BASE: u32 = 0x226644
+const LOWER: u32 = 0x4455bb
+const PAINT: u32 = 0xff9933
+
+fn request(s: *Server, c: *Client, q: []u8) {
+    c.seq += 1
+    c.out_len = 0
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    let handled = handle_window(s, c, q) || handle_draw(s, c, q)
+    if !handled || c.failed || (c.out_len != 0 && c.output[0] == 0) {
+        test_expect(false, "paint fixture request accepted")
+    }
+}
+
+fn create(s: *Server, c: *Client, id: u32, parent: u32, x: i16, y: i16,
+          width: u16, height: u16, border: u16, attr: u32, value: u32) {
+    var q: [40]u8
+    q[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, parent, c.big)
+    write16(q[..], 12, x as u16, c.big)
+    write16(q[..], 14, y as u16, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    write16(q[..], 20, border, c.big)
+    write32(q[..], 28, attr | 2048, c.big)
+    var offset = 32
+    if attr != 0 { write32(q[..], offset, value, c.big); offset += 4 }
+    write32(q[..], offset, 0x8000, c.big)
+    request(s, c, q[..offset + 4])
+}
+
+fn visibility(s: *Server, c: *Client, id: u32, map: bool) -> bool {
+    var q: [8]u8
+    q[0] = 10
+    if map { q[0] = 8 }
+    write32(q[..], 4, id, c.big)
+    request(s, c, q[..])
+    return c.out_len >= 32 && c.output[0] == 12 && read32(c.output[0..32], 4, c.big) == id
+}
+
+fn paint(s: *Server, c: *Client, id: u32, color: u32, width: u16, height: u16) {
+    let gc = c.base + 40
+    var q: [20]u8
+    q[0] = 55
+    write32(q[..], 4, gc, c.big)
+    write32(q[..], 8, id, c.big)
+    write32(q[..], 12, 4, c.big)
+    write32(q[..], 16, color, c.big)
+    request(s, c, q[..])
+    q[0] = 70
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, gc, c.big)
+    write32(q[..], 12, 0, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
+    request(s, c, q[..])
+    q[0] = 60
+    write32(q[..], 4, gc, c.big)
+    request(s, c, q[..8])
+}
+
+fn clear(s: *Server, c: *Client, id: u32) {
+    var q: [16]u8
+    q[0] = 61
+    write32(q[..], 4, id, c.big)
+    write16(q[..], 12, 2, c.big)
+    write16(q[..], 14, 2, c.big)
+    request(s, c, q[..])
+}
+
+fn pixel(s: *Server, x: i64, y: i64, color: u32) -> bool {
+    var screen: [24 * 18]u32
+    scanout_paint(s, &screen[0], 24, false)
+    return screen[y * 24 + x] == color && draw_window_pixel(&s.windows[0], x, y) == color
+}
+
+fn map_none() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "map fixture"); return }
+    defer server_free(s)
+    let owner = &s.clients[0]
+    let c = &s.clients[1]
+    owner.active = true
+    c.active = true
+    let lower = owner.base + 1
+    let id = c.base + 1
+    paint(s, owner, ROOT, BASE, 24, 18)
+    create(s, owner, lower, ROOT, 8, 5, 8, 7, 0, 2, LOWER)
+    visibility(s, owner, lower, true)
+    create(s, c, id, ROOT, 3, 2, 12, 9, 1, 0, 0)
+    test_expect(pixel(s, 4, 3, BASE) && pixel(s, 9, 6, LOWER), "distinct parent and sibling contents")
+    test_expect(visibility(s, c, id, true), "a new window receives Expose even with background None")
+    test_expect(pixel(s, 4, 3, BASE) && pixel(s, 9, 6, LOWER) && pixel(s, 3, 2, 0),
+        "mapping preserves same-depth parent and sibling pixels but paints the border")
+    paint(s, c, id, PAINT, 1, 1)
+    clear(s, c, id)
+    test_expect(pixel(s, 4, 3, PAINT) && pixel(s, 5, 4, BASE) && pixel(s, 9, 6, LOWER),
+        "first partial draw and ClearArea with None preserve untouched pixels")
+    paint(s, owner, lower, PAINT, 8, 7)
+    test_expect(pixel(s, 9, 6, LOWER), "a None background stays fixed when an obscured sibling repaints")
+    visibility(s, c, id, false)
+    test_expect(pixel(s, 4, 3, BASE) && pixel(s, 9, 6, PAINT), "unmap reveals the updated underlay")
+    if visibility(s, c, id, true) {
+        test_expect(pixel(s, 4, 3, BASE) && pixel(s, 9, 6, PAINT), "discarded remap keeps the current screen")
+    } else {
+        test_expect(pixel(s, 4, 3, PAINT) && pixel(s, 9, 6, LOWER), "retained remap keeps prior contents")
+    }
+}
+
+fn bit_gravity(s: *Server, c: *Client, id: u32, gravity: u32) {
+    var attr: [16]u8
+    attr[0] = 2
+    write32(attr[..], 4, id, c.big)
+    write32(attr[..], 8, 16, c.big)
+    write32(attr[..], 12, gravity, c.big)
+    request(s, c, attr[..])
+}
+
+fn move_resize(s: *Server, c: *Client, id: u32, x: i16, y: i16, width: u16, height: u16) {
+    var q: [28]u8
+    q[0] = 12
+    write32(q[..], 4, id, c.big)
+    write16(q[..], 8, 15, c.big)
+    write32(q[..], 12, x as i32 as u32, c.big)
+    write32(q[..], 16, y as i32 as u32, c.big)
+    write32(q[..], 20, width as u32, c.big)
+    write32(q[..], 24, height as u32, c.big)
+    request(s, c, q[..])
+}
+
+fn resize_none(gravity: u32) {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "resize fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let id = c.base + 1
+    paint(s, c, ROOT, BASE, 24, 18)
+    create(s, c, id, ROOT, 2, 2, 8, 5, 0, 1, 0)
+    bit_gravity(s, c, id, gravity)
+    visibility(s, c, id, true)
+    paint(s, c, id, PAINT, 8, 5)
+    // Static and Forget both preserve prior screen coordinates here.
+    // Test NorthWest by growing in place, with only new margins exposed.
+    if gravity == 1 { move_resize(s, c, id, 2, 2, 12, 9) }
+    else { move_resize(s, c, id, 5, 3, 12, 9) }
+    test_expect(pixel(s, 5, 3, PAINT) && pixel(s, 9, 6, PAINT), "overlap keeps the original screen pixels")
+    let margin = pixel(s, 10, 6, BASE) && pixel(s, 12, 10, BASE)
+    if gravity == 0 { test_expect(margin, "ForgetGravity and None preserve newly exposed margins") }
+    if gravity == 1 { test_expect(margin, "NorthWestGravity and None preserve newly exposed margins") }
+    if gravity != 10 { return }
+    test_expect(margin, "StaticGravity preserves root coordinates across move and resize")
+    // Both horizontal shifts exceed the window width. There are overlapping
+    // scanlines, but no pixel columns in common.
+    move_resize(s, c, id, 18, 4, 5, 7)
+    test_expect(pixel(s, 18, 4, BASE) && pixel(s, 22, 10, BASE), "StaticGravity with no overlap after a right shift")
+    paint(s, c, id, PAINT, 5, 7)
+    move_resize(s, c, id, -3, 3, 9, 5)
+    test_expect(pixel(s, 0, 3, BASE) && pixel(s, 5, 7, BASE), "StaticGravity with no overlap after a left shift")
+}
+
+fn clipped_map() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "clipped map fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let id = c.base + 1
+    paint(s, c, ROOT, BASE, 24, 18)
+    paint(s, c, ROOT, LOWER, 5, 4)
+    create(s, c, id, ROOT, -4, -3, 12, 9, 1, 1, 0)
+    visibility(s, c, id, true)
+    test_expect(pixel(s, 0, 0, LOWER) && pixel(s, 4, 3, LOWER) && pixel(s, 5, 3, BASE) &&
+        pixel(s, 9, 1, 0) && pixel(s, 10, 1, BASE), "negative origin clips the snapshot at the parent edges")
+    paint(s, c, id, PAINT, 4, 3)
+    test_expect(pixel(s, 0, 0, PAINT) && pixel(s, 1, 0, LOWER) && pixel(s, 0, 1, LOWER),
+        "partial paint uses the clipped window's interior origin")
+}
+
+fn change_background() {
+    let s = server_new(24, 18)
+    if s == null { test_expect(false, "attribute fixture"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let id = c.base + 1
+    let child = c.base + 2
+    paint(s, c, ROOT, BASE, 24, 18)
+    create(s, c, id, ROOT, 2, 2, 16, 12, 0, 2, 0)
+    visibility(s, c, id, true)
+    test_expect(pixel(s, 2, 2, 0), "explicit black background paints immediately")
+    create(s, c, child, id, 4, 4, 6, 6, 0, 1, 1)
+    visibility(s, c, child, true)
+    var q: [16]u8
+    q[0] = 2
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, 2, c.big)
+    write32(q[..], 12, PAINT, c.big)
+    request(s, c, q[..])
+    test_expect(pixel(s, 2, 2, 0) && pixel(s, 6, 6, 0),
+        "background change alone repaints neither the parent nor its ParentRelative child")
+    clear(s, c, id)
+    clear(s, c, child)
+    test_expect(pixel(s, 2, 2, PAINT) && pixel(s, 6, 6, PAINT) &&
+        pixel(s, 4, 4, 0) && pixel(s, 8, 8, 0), "ClearArea applies the new background only inside its rectangle")
+}
+
+fn main() -> i64 {
+    map_none()
+    clipped_map()
+    resize_none(0)
+    resize_none(1)
+    resize_none(10)
+    change_background()
+    return test_finish()
+}

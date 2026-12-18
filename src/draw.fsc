@@ -10,6 +10,7 @@ import composite
 import dri3
 import transfer
 import stroke
+import scanout
 
 fn depth_mask(depth: u8) -> u32 {
     if depth == 32 { return 0xffffffff }
@@ -142,21 +143,38 @@ fn draw_window_buffer(s: *Server, w: *Window, width: i64, height: i64) -> *u32 {
     return pixels
 }
 
-fn draw_resize(s: *Server, w: *Window, width: u16, height: u16) -> bool {
+fn draw_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64) -> bool {
     if w.pixels == null || (w.width == width && w.height == height) { return true }
-    if w.meta.bit_gravity == 0 { draw_free_window(s, w); return true }
+    let previous = w.meta.parent != null && !window_has_background(w) && window_viewable(w) && !composite_manual(w)
+    if !previous && w.meta.bit_gravity == 0 { draw_free_window(s, w); return true }
     let old_stride = w.width as i64
     let new_stride = width as i64
-    let next = draw_window_buffer(s, w, new_stride, height as i64)
-    if next == null { return false }
-    let dx = gravity_delta(w.meta.bit_gravity as i64, new_stride - old_stride, 0, false)
-    let dy = gravity_delta(w.meta.bit_gravity as i64, height as i64 - w.height as i64, 0, true)
+    var next: *u32
+    if previous {
+        next = draw_allocate(s, width as i64 * height as i64, 0)
+        if next == null { return false }
+        let x = w.x as i32 + w.border as i32 + move_x as i32
+        let y = w.y as i32 + w.border as i32 + move_y as i32
+        if !scanout_previous(w, w, x, y, width, height, next) {
+            let state = s.draw as *DrawState
+            state.pixels_used -= width as i64 * height as i64
+            heap_free(next as *u8)
+            return false
+        }
+    } else {
+        next = draw_window_buffer(s, w, new_stride, height as i64)
+        if next == null { return false }
+    }
+    let dx = gravity_delta(w.meta.bit_gravity as i64, new_stride - old_stride, move_x, false)
+    let dy = gravity_delta(w.meta.bit_gravity as i64, height as i64 - w.height as i64, move_y, true)
     let rows = min_i64(w.height as i64, height as i64 - dy)
     let start = max_i64(0, -dx)
     let len = (min_i64(old_stride, new_stride - dx) - start) * 4
-    for y in max_i64(0, -dy)..rows {
-        mem_copy_bytes((next + (y + dy) * new_stride + start + dx) as *u8,
-            (w.pixels + y * old_stride + start) as *u8, len)
+    if w.meta.bit_gravity != 0 && len > 0 && rows > max_i64(0, -dy) {
+        for y in max_i64(0, -dy)..rows {
+            mem_copy_bytes((next + (y + dy) * new_stride + start + dx) as *u8,
+                (w.pixels + y * old_stride + start) as *u8, len)
+        }
     }
     draw_free_window(s, w)
     w.pixels = next
@@ -620,14 +638,30 @@ fn image_stride(width: i64, depth: u8) -> i64 {
 // The advertised ZPixmap layout uses little-endian 32-bit words for both
 // TrueColor depths. Row and offset validation stays with each transport.
 fn draw_linear(d: *Surface) -> bool {
+    // A ShapeInput region affects hit testing only. Toolkit windows often
+    // install one even when every drawable pixel is directly accessible.
     return d.pixels != null && (d.window == null ||
-        (!has_inferiors(d.window) && d.window.shape == null))
+        (!has_inferiors(d.window) && shape_part(d.window, 0) == null && shape_part(d.window, 1) == null))
 }
 
-fn draw_replace(d: *Surface, gc: *GraphicsContext) -> bool {
+// Intersect a rectangular GC clip once per operation in drawable coordinates.
+// Keep the general pixel path for nonrectangular clips or raster operations.
+fn draw_replace(d: *Surface, gc: *GraphicsContext, box: *DrawBox) -> bool {
     let mask = depth_mask(d.depth)
-    return gc.values[0] == 3 && (gc.values[1] & mask) == mask &&
-        gc.clip == null && gc.clip_mask == null && draw_linear(d)
+    if gc.values[0] != 3 || (gc.values[1] & mask) != mask || gc.clip_mask != null || !draw_linear(d) {
+        return false
+    }
+    if gc.clip == null { return true }
+    if gc.clip.count > 1 { return false }
+    if gc.clip.count == 0 { box.right = box.left; return true }
+    let clip = &gc.clip.rects[0]
+    let left = draw_signed(gc.values[17]) + clip.x as i64
+    let top = draw_signed(gc.values[18]) + clip.y as i64
+    box.left = max_i64(box.left, left)
+    box.top = max_i64(box.top, top)
+    box.right = min_i64(box.right, left + clip.width as i64)
+    box.bottom = min_i64(box.bottom, top + clip.height as i64)
+    return true
 }
 
 fn draw_word_row(dest: *u32, bytes: *const u8, count: i64, mask: u32) {
@@ -670,12 +704,14 @@ fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) 
     let end_x = min_i64(width, d.width - x)
     let start_x = max_i64(0, -x)
     if start_x >= end_x { return }
-    if (packed_depth == 24 || packed_depth == 32) && draw_replace(d, gc) {
+    var area = DrawBox { left: x + start_x, top: max_i64(0, y), right: x + end_x, bottom: y + end_y }
+    if (packed_depth == 24 || packed_depth == 32) && draw_replace(d, gc, &area) {
+        if area.right <= area.left || area.bottom <= area.top { return }
         let pitch = surface_pitch(d)
         let mask = depth_mask(d.depth)
-        for j in max_i64(0, -y)..end_y {
-            draw_word_row(d.pixels + (y + j) * pitch + (x + start_x),
-                q.ptr + 24 + j * stride + start_x * 4, end_x - start_x, mask)
+        for j in area.top..area.bottom {
+            draw_word_row(d.pixels + j * pitch + area.left,
+                q.ptr + 24 + (j - y) * stride + (area.left - x) * 4, area.right - area.left, mask)
         }
         return
     }
@@ -788,11 +824,13 @@ fn draw_fill_rect(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: 
     if right <= left || bottom <= top { return }
     // Most toolkit fills are unmasked GXcopy. Keep the inner loop a plain store.
     let mask = depth_mask(d.depth)
-    if draw_replace(d, gc) && gc.values[8] == 0 {
+    var area = DrawBox { left: left, top: top, right: right, bottom: bottom }
+    if gc.values[8] == 0 && draw_replace(d, gc, &area) {
+        if area.right <= area.left || area.bottom <= area.top { return }
         let pixel = gc.values[2] & mask
-        for row in top..bottom {
+        for row in area.top..area.bottom {
             let off = row * surface_pitch(d)
-            for i in left..right { d.pixels[off + i] = pixel }
+            for i in area.left..area.right { d.pixels[off + i] = pixel }
         }
         return
     }
@@ -927,13 +965,14 @@ fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *Graphic
         right: min_i64(dest.width, x + width), bottom: min_i64(dest.height, y + height) }
     let valid = DrawBox { left: max_i64(target.left, -dx), top: max_i64(target.top, -dy),
         right: min_i64(target.right, src.width - dx), bottom: min_i64(target.bottom, src.height - dy) }
-    if plane == 0 && draw_replace(dest, gc) && draw_linear(&src) {
+    var area = valid
+    if plane == 0 && draw_replace(dest, gc, &area) && draw_linear(&src) {
         var engine: *Transfer
         if src.window == null && s.dri3 != null {
             let pm = pixmap_lookup(s, id)
             if pm != null && pm.dma != null { engine = &(s.dri3 as *DriState).transfer }
         }
-        draw_copy_rows(engine, &src, dest, valid, dx, dy)
+        draw_copy_rows(engine, &src, dest, area, dx, dy)
         if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
         return
     }

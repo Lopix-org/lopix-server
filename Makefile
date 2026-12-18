@@ -22,6 +22,7 @@ clean:
 	rm -rf build
 
 UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases
+UNIT_NAMES += paint_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -68,6 +69,14 @@ test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_clie
 applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
 	    echo "$$client"; $(SOFTWARE_SESSION) timeout 75 build/test-$$client; done
+
+# Arch's zen-browser launcher uses /opt, outside the normal /usr test image.
+.PHONY: zen-software
+ZEN_ROOT ?= /opt/zen-browser-bin
+zen-software: private SOFTWARE_FIXTURES = --ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin
+zen-software: $(BINARY) build/test-browser_live
+	@test -x /usr/bin/zen-browser && test -x "$(ZEN_ROOT)/zen-bin"
+	@$(SOFTWARE_SESSION) timeout 50 build/test-browser_live zen
 
 .PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
 build/test-raster_live: tests/arc_compare.fsc

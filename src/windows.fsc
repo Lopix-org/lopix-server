@@ -13,6 +13,7 @@ import glx
 import present
 import saver
 import colors
+import scanout
 
 const MASK_EXPOSURE = 0x00008000u32
 const MASK_STRUCTURE = 0x00020000u32
@@ -49,6 +50,7 @@ fn gravity_delta(gravity: i64, span_delta: i64, origin_delta: i64, vertical: boo
 struct WindowMeta {
     xi: *XiSelections,
     saver: *Window,
+    retained_image: bool,
     parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
     saved: u64, saved_root: u64, saved_unmap: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
     planes: u32, backing_pixel: u32, save_under: bool,
@@ -190,13 +192,31 @@ fn win_expose(s: *Server, w: *Window) {
     }
 }
 
+// The parent and lower siblings supply the previous image on first map.
+// Snapshot only the portion inside the parent, without the display cursor.
+fn win_initial_pixels(s: *Server, w: *Window) {
+    if w.input_only || w.pixels != null || window_has_background(w) ||
+       w.meta.parent == null || composite_manual(w) || w.id == SAVER_ID || w.id == OVERLAY_ID { return }
+    let x = w.x as i32 + w.border as i32
+    let y = w.y as i32 + w.border as i32
+    let p = w.meta.parent
+    if x >= p.width as i32 || y >= p.height as i32 || x + w.width as i32 <= 0 || y + w.height as i32 <= 0 { return }
+    w.pixels = draw_allocate(s, w.width as i64 * w.height as i64, 0)
+    if w.pixels != null && !scanout_previous(w, w.meta.below, x, y, w.width, w.height, w.pixels) {
+        draw_free_window(s, w)
+    }
+}
+
 // A newly mapped ancestor can make an arbitrarily deep subtree viewable.
 // Walk parent links instead of recursing on a client-controlled depth.
 fn win_expose_tree(s: *Server, root: *Window) {
     var at = root
     loop {
         if at.mapped {
-            win_expose(s, at)
+            let kept = at.meta.retained_image && at.pixels != null
+            at.meta.retained_image = false
+            win_initial_pixels(s, at)
+            if !kept { win_expose(s, at) }
             if at.meta.bottom != null { at = at.meta.bottom; continue }
         }
         while at != root && at.meta.above == null { at = at.meta.parent }
@@ -223,14 +243,15 @@ fn win_map(s: *Server, w: *Window, slot: i64) {
     let old_pointer = pointer_window(s)
     w.mapped = true
     win_notify(s, w, 19, 0)
+    if window_viewable(w) { win_expose_tree(s, w) }
     composite_window_changed(s, w, false)
     input_cross(s, old_pointer, pointer_window(s), 0)
-    if window_viewable(w) { win_expose_tree(s, w) }
 }
 
 fn win_unmap(s: *Server, w: *Window, from_configure: u8) {
     if !w.mapped || w.id == ROOT { return }
     let old_pointer = pointer_window(s)
+    w.meta.retained_image = w.pixels != null
     w.mapped = false
     win_notify(s, w, 18, from_configure)
     composite_window_changed(s, w, true)
@@ -450,9 +471,33 @@ fn win_prepare(s: *Server, c: *Client, q: []const u8, id: u32, parent: *Window, 
     return win_attributes(s, c, next, q, 32)
 }
 
+// A ParentRelative descendant can still be drawing its background lazily.
+// Materialize it before the referenced tile or color changes. Stop at
+// children with their own background and avoid recursion on deep trees.
+fn win_preserve_background(s: *Server, root: *Window) -> bool {
+    var at = root
+    loop {
+        if at == root || (at.mapped && at.meta.parent_relative) {
+            if at.pixels == null {
+                at.pixels = draw_window_buffer(s, at, at.width as i64, at.height as i64)
+                if at.pixels == null { return false }
+            }
+            if at.meta.bottom != null { at = at.meta.bottom; continue }
+        }
+        while at != root && at.meta.above == null { at = at.meta.parent }
+        if at == root { return true }
+        at = at.meta.above
+    }
+}
+
 fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
     var copy = w[0]
     if !win_attributes(s, c, &copy, q, 12) { return }
+    // Changing the background affects future clears, never the current image.
+    if (read32(q, 8, c.big) & 3) != 0 && window_viewable(w) {
+        if !win_preserve_background(s, w) { send_error(c, 2, 11, 0); return }
+        copy.pixels = w.pixels
+    }
     let changed = w.colormap != copy.colormap
     win_commit(s, w, &copy)
     if (read32(q, 8, c.big) & 12) != 0 && w.border != 0 { composite_window_changed(s, w, false) }
@@ -697,7 +742,7 @@ fn win_screen_resize(s: *Server, width: u16, height: u16) -> bool {
     let dw = width as i64 - root.width as i64
     let dh = height as i64 - root.height as i64
     if dw == 0 && dh == 0 { return true }
-    if !draw_resize(s, root, width, height) { return false }
+    if !draw_resize(s, root, width, height, 0, 0) { return false }
     let before = pointer_window(s)
     let old = window_outer(root)
     backing_detach(s, root)
@@ -811,13 +856,14 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
     let dx = cfg.x as i64 - w.x as i64 + db
     let dy = cfg.y as i64 - w.y as i64 + db
     let resized = dw != 0 || dh != 0
-    if resized && !draw_resize(s, w, cfg.width, cfg.height) {
+    if resized && !draw_resize(s, w, cfg.width, cfg.height, dx, dy) {
         send_error(c, 12, 11, 0)
         return
     }
     let old_pointer = pointer_window(s)
     let outer = window_outer(w)
     if resized || db != 0 { backing_detach(s, w) }
+    if resized { w.meta.retained_image = false }
     w.x = cfg.x
     w.y = cfg.y
     w.width = cfg.width
