@@ -19,12 +19,22 @@ const INPUT_HELD_LIMIT = 4096
 const INPUT_HELD_RESERVE = 256 + INPUT_BUTTONS
 const INPUT_HELD_CAPACITY = INPUT_HELD_LIMIT + INPUT_HELD_RESERVE
 
+struct GrabReplay {
+    valid: bool, time: u32, kind: u8, detail: u8,
+    core_state: u16, xi_buttons: u32, any_down: bool,
+    base_mods: u8, latched_mods: u8, locked_mods: u8, effective_mods: u8,
+    latched_group: i16, locked_group: u8, group: u8,
+    root_x: i32, root_y: i32,
+    emulated: bool, source_sent: bool, raw_posted: bool,
+}
+
 struct DeviceGrab {
     xi: bool, xi_mask: u32,
     window: *Window, confine: *Window, cursor: u32, mask: u16,
     owner_events: bool, sync_pointer: bool, sync_keyboard: bool,
     passive: bool, trigger: u8, implicit: bool,
     thaw_pointer: bool, thaw_keyboard: bool,
+    replay: GrabReplay,
 }
 
 struct PassiveGrab {
@@ -63,6 +73,9 @@ struct InputState {
     control: KeyboardControl, numerator: u16, denominator: u16, threshold: u16,
     pointer_step_owner: i64, keyboard_step_owner: i64, step_both: bool,
     pointer_step_released: bool, keyboard_step_released: bool,
+    current_replay: GrabReplay, current_replay_valid: bool,
+    replay_delivery: GrabReplay, replay_delivery_valid: bool,
+    activation_delivery: bool,
 }
 
 struct StepSnapshot {
@@ -453,22 +466,40 @@ fn input_common(a: *Window, b: *Window) -> *Window {
 }
 
 fn input_xy(s: *Server, w: *Window, x: *i64, y: *i64) {
-    window_origin(w, x, y)
-    x[0] = s.pointer_x as i64 - x[0]
-    y[0] = s.pointer_y as i64 - y[0]
+    let state = s.input as *InputState
+    var ox: i64
+    var oy: i64
+    window_origin(w, &ox, &oy)
+    if state.replay_delivery_valid {
+        x[0] = state.replay_delivery.root_x as i64 - ox
+        y[0] = state.replay_delivery.root_y as i64 - oy
+    } else {
+        x[0] = s.pointer_x as i64 - ox
+        y[0] = s.pointer_y as i64 - oy
+    }
 }
 
 fn input_xy_packet(s: *Server, c: *Client, w: *Window, event: []u8, offset: i64, child: u32) {
+    let state = s.input as *InputState
     var x: i64
     var y: i64
     input_xy(s, w, &x, &y)
+    var rx = s.pointer_x as i64
+    var ry = s.pointer_y as i64
+    var mask = s.input_state
+    var group = state.group
+    if state.replay_delivery_valid {
+        rx = state.replay_delivery.root_x as i64
+        ry = state.replay_delivery.root_y as i64
+        mask = state.replay_delivery.core_state
+        group = state.replay_delivery.group
+    }
     write32(event, offset, child, c.big)
-    write16(event, offset + 4, s.pointer_x as u16, c.big)
-    write16(event, offset + 6, s.pointer_y as u16, c.big)
+    write16(event, offset + 4, rx as u16, c.big)
+    write16(event, offset + 6, ry as u16, c.big)
     write16(event, offset + 8, x as u16, c.big)
     write16(event, offset + 10, y as u16, c.big)
-    var mask = s.input_state
-    if c.xkb { mask |= (s.input as *InputState).group as u16 << 13 }
+    if c.xkb { mask |= group as u16 << 13 }
     write16(event, offset + 12, mask, c.big)
 }
 
@@ -760,6 +791,43 @@ fn input_event_mask(s: *Server, kind: u8) -> u32 {
     return mask
 }
 
+fn input_capture_replay(s: *Server, state: *InputState, kind: u8, detail: u8, time: u32,
+                        event: *DeviceEvent) -> GrabReplay {
+    var any_down = false
+    for j in 0..INPUT_BUTTONS { if state.down[j] { any_down = true } }
+    return GrabReplay {
+        valid: true, time: time, kind: kind, detail: detail,
+        core_state: s.input_state, xi_buttons: xi_buttons(s, false), any_down: any_down,
+        base_mods: s.base_mods, latched_mods: s.latched_mods, locked_mods: s.locked_mods,
+        effective_mods: (s.input_state & 255) as u8,
+        latched_group: state.latched_group, locked_group: state.locked_group, group: state.group,
+        root_x: s.pointer_x as i32, root_y: s.pointer_y as i32,
+        emulated: event != null && event.emulated,
+        source_sent: event != null && event.source_sent,
+        raw_posted: event != null && event.raw_posted,
+    }
+}
+
+fn input_replay_refresh(s: *Server, saved: GrabReplay) -> GrabReplay {
+    var next = saved
+    next.core_state = s.input_state
+    if saved.kind == 4 {
+        if saved.detail >= 1 && saved.detail <= 5 {
+            next.core_state &= ~(1u16 << (saved.detail + 7))
+        }
+    }
+    return next
+}
+
+fn input_step_capture(s: *Server, state: *InputState, key: bool, owner: i64) {
+    if !state.current_replay_valid { return }
+    if key {
+        if s.keyboard_grab == owner { state.keyboard.replay = state.current_replay }
+    } else {
+        if s.pointer_grab == owner { state.pointer.replay = state.current_replay }
+    }
+}
+
 fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) -> u64 {
     return input_deliver_event(s, kind, detail, t, null)
 }
@@ -769,9 +837,33 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
     let p = pointer_window(s)
     let src = input_source(s, key, p)
     let state = s.input as *InputState
+    var activated = false
     if !state.repeating && (kind == 2 || kind == 4) && input_owner(s, key) < 0 && src != null {
-        input_activate_passive(s, src, key, detail, t)
+        var blocked = false
+        if kind == 4 {
+            if state.replay_delivery_valid {
+                blocked = state.replay_delivery.any_down
+            } else {
+                for j in 0..INPUT_BUTTONS { if state.down[j] { blocked = true } }
+            }
+        }
+        if !blocked {
+            let before = input_owner(s, key)
+            input_activate_passive(s, src, key, detail, t)
+            let after = input_owner(s, key)
+            if after >= 0 && after != before {
+                activated = true
+                if state.replay_delivery_valid {
+                    state.replay_delivery = input_replay_refresh(s, state.replay_delivery)
+                    if state.current_replay_valid { state.current_replay = state.replay_delivery }
+                }
+                if state.current_replay_valid {
+                    input_grab(state, key).replay = state.current_replay
+                }
+            }
+        }
     }
+    state.activation_delivery = activated
     let xi_sent = xi_deliver(s, src, p, kind, detail, t, event)
     var sent = xi_sent
     let owner = input_owner(s, key)
@@ -796,15 +888,19 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
             sent |= 1u64 << i
             matched = true
         }
-        if matched { return sent }
+        if matched {
+            state.activation_delivery = false
+            return sent
+        }
         if key && at.id == s.focus { break }
         mask &= ~(at.do_not_propagate as u32)
         at = at.meta.parent
     }
-    if owner >= 0 && !g.xi && (key || (g.mask as u32 & input_event_mask(s, kind)) != 0) {
+    if owner >= 0 && !g.xi && (activated || key || (g.mask as u32 & input_event_mask(s, kind)) != 0) {
         input_packet(s, &s.clients[owner], g.window, input_child(g.window, p), kind, detail, 0, t)
         sent |= 1u64 << owner
     }
+    state.activation_delivery = false
     return sent
 }
 
@@ -1092,6 +1188,7 @@ fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64
         }
         input_refreeze_device(s, state, false, owner)
         input_refreeze_device(s, state, true, owner)
+        input_step_capture(s, state, key, owner)
         state.step_pointer = false
         state.step_keyboard = false
         state.step_both = false
@@ -1108,6 +1205,7 @@ fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64
             return
         }
         input_refreeze_device(s, state, true, owner)
+        input_step_capture(s, state, true, owner)
         input_clear_step_device(state, true, owner)
     } else {
         if before_pointer == owner && s.pointer_grab != owner {
@@ -1116,6 +1214,7 @@ fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64
             return
         }
         input_refreeze_device(s, state, false, owner)
+        input_step_capture(s, state, false, owner)
         input_clear_step_device(state, false, owner)
     }
 }
@@ -1389,6 +1488,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     var time: u32
     if event.timed { time = event.time } else { time = now_ms() }
     if input_frozen(state, key) { return input_frozen_inject(s, state, event, time) }
+    state.current_replay_valid = false
     if kind == 6 {
         if event.scroll_axis != 0 {
             xi_scroll(s, event, time, false)
@@ -1414,18 +1514,24 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         if kind == 3 && !input_key_down(s, code) { return true }
         if kind == 2 && input_key_down(s, code) {
             if state.held_mods[code] == 0 {
+                state.current_replay = input_capture_replay(s, state, kind, code, time, event)
+                state.current_replay_valid = true
                 if event.source_sent { state.suppress_source = true }
                 input_repeat_key(s, code)
                 state.suppress_source = false
+                state.current_replay_valid = false
             }
             return true
         }
+        state.current_replay = input_capture_replay(s, state, kind, code, time, event)
+        state.current_replay_valid = true
         xi_raw(s, event, 0, 0, time, false)
         let sent = input_deliver_event(s, kind, code, time, event)
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
         xkb_key_transition(s, code, kind)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true, time) }
         input_step_trigger(s, state, true, sent, before_pointer, before_keyboard, snap)
+        state.current_replay_valid = false
         if state.held_count > 0 { input_drain(s) }
     } else {
         if event.detail < 1 || event.detail > INPUT_BUTTONS as u8 { return false }
@@ -1435,7 +1541,11 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         xi_raw(s, event, 0, 0, time, false)
         xi_legacy_scroll(s, event, time, false)
         var sent: u64
-        if logical != 0 { sent = input_deliver_event(s, kind, logical, time, event) }
+        if logical != 0 {
+            state.current_replay = input_capture_replay(s, state, kind, logical, time, event)
+            state.current_replay_valid = true
+            sent = input_deliver_event(s, kind, logical, time, event)
+        }
         state.down[i] = kind == 4
         if logical >= 1 && logical <= 5 {
             let bit = 1u16 << (logical + 7)
@@ -1448,6 +1558,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             if !any { input_stop_grab(s, false, time) }
         }
         input_step_trigger(s, state, false, sent, before_pointer, before_keyboard, snap)
+        state.current_replay_valid = false
         if state.held_count > 0 { input_drain(s) }
     }
     return true
@@ -1672,6 +1783,7 @@ fn input_async_device(s: *Server, state: *InputState, key: bool, slot: i64) {
             state.pointer.thaw_keyboard = false
         }
         if s.keyboard_grab == slot {
+            if state.keyboard.sync_keyboard { state.keyboard.replay = GrabReplay {} }
             state.keyboard.sync_keyboard = false
             state.keyboard.thaw_keyboard = false
         }
@@ -1683,6 +1795,7 @@ fn input_async_device(s: *Server, state: *InputState, key: bool, slot: i64) {
         }
     } else {
         if s.pointer_grab == slot {
+            if state.pointer.sync_pointer { state.pointer.replay = GrabReplay {} }
             state.pointer.sync_pointer = false
             state.pointer.thaw_pointer = false
         }
@@ -1708,12 +1821,18 @@ fn input_async_device(s: *Server, state: *InputState, key: bool, slot: i64) {
 fn input_sync_device(s: *Server, state: *InputState, key: bool, slot: i64) {
     if key {
         if s.pointer_grab == slot && state.pointer.sync_keyboard { state.pointer.thaw_keyboard = true }
-        if s.keyboard_grab == slot && state.keyboard.sync_keyboard { state.keyboard.thaw_keyboard = true }
+        if s.keyboard_grab == slot && state.keyboard.sync_keyboard {
+            state.keyboard.thaw_keyboard = true
+            state.keyboard.replay = GrabReplay {}
+        }
         state.step_keyboard = true
         state.keyboard_step_owner = slot
         state.keyboard_step_released = false
     } else {
-        if s.pointer_grab == slot && state.pointer.sync_pointer { state.pointer.thaw_pointer = true }
+        if s.pointer_grab == slot && state.pointer.sync_pointer {
+            state.pointer.thaw_pointer = true
+            state.pointer.replay = GrabReplay {}
+        }
         if s.keyboard_grab == slot && state.keyboard.sync_pointer { state.keyboard.thaw_pointer = true }
         state.step_pointer = true
         state.pointer_step_owner = slot
@@ -1733,11 +1852,22 @@ fn input_allow(s: *Server, c: *Client, q: []const u8) {
     if mode == 2 || mode == 5 {
         let key = mode == 5
         let grab = input_grab(state, key)
-        if input_owner(s, key) != c.slot || !input_frozen(state, key) || !grab.passive { return }
-        let trigger = grab.trigger
-        state.replay = grab.window
+        if input_owner(s, key) != c.slot || !input_frozen(state, key) || !grab.replay.valid { return }
+        let saved = grab.replay
+        let old_window = grab.window
+        state.replay = old_window
         input_stop_grab(s, key, now)
-        if key { input_deliver(s, 2, trigger, now) } else { input_deliver(s, 4, trigger, now) }
+        var replay_event = DeviceEvent {
+            kind: saved.kind, detail: saved.detail, time: saved.time, timed: true,
+            emulated: saved.emulated, raw_posted: saved.raw_posted, source_sent: true,
+        }
+        state.replay_delivery = saved
+        state.replay_delivery_valid = true
+        state.current_replay = saved
+        state.current_replay_valid = true
+        input_deliver_event(s, saved.kind, saved.detail, saved.time, &replay_event)
+        state.current_replay_valid = false
+        state.replay_delivery_valid = false
         state.replay = null
     } else if mode == 0 || mode == 3 || mode == 6 {
         if mode == 0 {
