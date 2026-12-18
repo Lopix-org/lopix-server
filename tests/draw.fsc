@@ -1,6 +1,10 @@
 import draw
 import model
 import wire
+import windows
+import regions
+import composite
+import pixman
 import std.mem
 import std.testing
 
@@ -200,6 +204,10 @@ fn main() -> i64 {
     draw_z_upload(true, 24)
     draw_z_upload(false, 32)
     draw_z_upload(true, 32)
+    draw_bulk_scene(false)
+    draw_bulk_scene(true)
+    draw_bulk_fallback(false)
+    draw_bulk_fallback(true)
     return test_finish()
 }
 
@@ -508,4 +516,209 @@ fn draw_z_upload(big: bool, depth: u8) {
     draw_word_row(&storage[0], &unaligned[1], 2, mask)
     test_expect(storage[0] == (0x12546288 & mask) && storage[1] == (0x83548811 & mask),
                 "unaligned source contains exact wire words")
+}
+
+fn bulk_image_matches(s: *Server, c: *Client, id: u32, x: i64, y: i64,
+    w: i64, h: i64, mask_in: u32, big: bool) -> bool {
+    var surface: Surface
+    if draw_surface(s, id, &surface) != 0 { return false }
+    c.big = big
+    var q: [20]u8
+    q[0] = 73
+    q[1] = 2
+    write32(q[..], 4, id, big)
+    write16(q[..], 8, x as u16, big)
+    write16(q[..], 10, y as u16, big)
+    write16(q[..], 12, w as u16, big)
+    write16(q[..], 14, h as u16, big)
+    write32(q[..], 16, mask_in, big)
+    request(s, c, q[..])
+    if c.out_len != 32 + w * h * 4 { return false }
+    if c.output[0] != 1 || c.output[1] != surface.depth { return false }
+    if read32(c.output[0..c.out_len], 8, big) != surface.visual { return false }
+    if read32(c.output[0..c.out_len], 4, big) as i64 != w * h { return false }
+    let mask = mask_in & depth_mask(surface.depth)
+    for j in 0..h {
+        for i in 0..w {
+            let expected = draw_read(&surface, x + i, y + j) & mask
+            let got = read32(c.output[0..c.out_len], 32 + (j * w + i) * 4, false)
+            if got != expected { return false }
+        }
+    }
+    return true
+}
+
+fn bulk_window_init(s: *Server, slot: i64, id: u32, parent: *Window, x: i16, y: i16,
+    width: u16, height: u16, border: u16, depth: u8, background: u32) -> *Window {
+    var visual = VISUAL
+    if depth == 32 { visual = ARGB_VISUAL }
+    let w = &s.windows[slot]
+    w[0] = Window { id: id, owner: -1, parent: parent.id, x: x, y: y, width: width,
+        height: height, border: border, depth: depth, visual: visual, colormap: COLORMAP,
+        background: background & depth_mask(depth), mapped: true }
+    w.meta.parent = parent
+    w.meta.win_gravity = 1
+    w.meta.planes = 0xffffffff
+    w.meta.solid_background = true
+    return w
+}
+
+fn bulk_child(s: *Server, slot: i64, id: u32, parent: *Window, x: i16, y: i16,
+    width: u16, height: u16, border: u16, depth: u8, background: u32) -> *Window {
+    let w = bulk_window_init(s, slot, id, parent, x, y, width, height, border, depth, background)
+    win_insert(parent, w, parent.meta.top)
+    return w
+}
+
+fn bulk_fill_window(s: *Server, w: *Window, base: u32) -> bool {
+    var surface: Surface
+    if draw_surface(s, w.id, &surface) != 0 { return false }
+    let mask = depth_mask(surface.depth)
+    let pitch = surface_pitch(&surface)
+    for y in 0..surface.height {
+        for x in 0..surface.width {
+            surface.pixels[y * pitch + x] =
+                (base + (y as u32) * 0x101 + (x as u32) * 0x7) & mask
+        }
+    }
+    return true
+}
+
+fn bulk_shape(w: *Window, kind: u8, boxes: *PxBox, count: i64) -> bool {
+    let shape = shape_ensure(w)
+    if shape == null { return false }
+    shape.parts[kind] = region_from_boxes(boxes, count)
+    return shape.parts[kind] != null
+}
+
+fn draw_bulk_scene(big: bool) {
+    let s = server_new(40, 32)
+    if s == null { test_expect(false, "bulk scene server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    c.big = big
+    let root = &s.windows[0]
+    root.background = 0x102030
+    root.meta.solid_background = true
+    var root_surface: Surface
+    if draw_surface(s, ROOT, &root_surface) != 0 { test_expect(false, "bulk root surface"); return }
+    for y in 0..32 {
+        for x in 0..40 {
+            root_surface.pixels[y * 40 + x] = 0x400000 + (y as u32) * 0x100 + x as u32
+        }
+    }
+    let tile = draw_allocate_pixmap(s, c, c.base + 0x80, 4, 3, 24, null)
+    if tile == null { test_expect(false, "bulk scene tile"); return }
+    for i in 0..12 { tile.surface.pixels[i] = 0xa00000 + i as u32 }
+    let a = bulk_child(s, 1, c.base + 0x201, root, 2, 2, 18, 14, 2, 24, 0x123456)
+    a.meta.border_pixel = 0xabcdef
+    if !bulk_fill_window(s, a, 0x510000) { test_expect(false, "bulk child A pixels"); return }
+    let b = bulk_child(s, 2, c.base + 0x202, a, 3, 4, 10, 8, 1, 32, 0x804020)
+    b.meta.border_pixel = 0x00cafe
+    if !bulk_fill_window(s, b, 0x5a000000) { test_expect(false, "bulk child B pixels"); return }
+    let f = bulk_child(s, 10, c.base + 0x20a, b, 2, 1, 4, 3, 1, 24, 0x224466)
+    f.meta.border_pixel = 0x778899
+    if !bulk_fill_window(s, f, 0x460000) { test_expect(false, "bulk child F pixels"); return }
+    let cw = bulk_child(s, 3, c.base + 0x203, root, 26, 3, 12, 10, 2, 24, 0)
+    cw.meta.solid_background = false
+    cw.meta.background_pixmap = tile
+    tile.refs += 1
+    let e = bulk_child(s, 4, c.base + 0x204, cw, 1, 2, 6, 5, 1, 24, 0)
+    e.meta.solid_background = false
+    e.meta.parent_relative = true
+    e.meta.border_pixel = 0x112233
+    let dw = bulk_child(s, 5, c.base + 0x205, root, 4, 20, 16, 9, 2, 24, 0x336699)
+    dw.meta.border_pixmap = tile
+    tile.refs += 1
+    if !bulk_fill_window(s, dw, 0x620000) { test_expect(false, "bulk shaped child pixels"); return }
+    var bounds: [2]PxBox = [PxBox { x1: -2, y1: -2, x2: 10, y2: 11 },
+        PxBox { x1: -2, y1: -2, x2: 18, y2: 5 }]
+    var clip: [1]PxBox = [PxBox { x1: 2, y1: 1, x2: 8, y2: 6 }]
+    if !bulk_shape(dw, 0, &bounds[0], 2) || !bulk_shape(dw, 1, &clip[0], 1) {
+        test_expect(false, "bulk shaped child regions"); return
+    }
+    let g = bulk_child(s, 6, c.base + 0x206, root, 28, 17, 10, 8, 0, 24, 0x7700ff)
+    g.mapped = false
+    if !bulk_fill_window(s, g, 0x700000) { test_expect(false, "bulk unmapped pixels"); return }
+    let h = bulk_window_init(s, 7, c.base + 0x207, root, 16, 10, 10, 8, 0, 0, 0)
+    h.input_only = true
+    win_insert(root, h, root.meta.top)
+    let manual = bulk_child(s, 8, c.base + 0x208, root, 14, 14, 12, 10, 0, 24, 0x00ffee)
+    if !bulk_fill_window(s, manual, 0x330000) { test_expect(false, "bulk manual pixels"); return }
+    redirect_get(manual).manual = 1
+    overlay_request(s, c, true)
+    let overlay = composite_overlay(root)
+    if overlay == null { test_expect(false, "bulk overlay mapped"); return }
+    overlay.background = 0x00aa55
+    overlay.meta.solid_background = true
+    if !bulk_fill_window(s, overlay, 0x2a0000) { test_expect(false, "bulk overlay pixels"); return }
+    var ov_box: [1]PxBox = [PxBox { x1: 30, y1: 0, x2: 40, y2: 9 }]
+    if !bulk_shape(overlay, 0, &ov_box[0], 1) { test_expect(false, "bulk overlay shape"); return }
+    let sv = bulk_window_init(s, 9, 0x301, root, 0, 0, 40, 32, 0, 24, 0xaa00cc)
+    root.meta.saver = sv
+    s.saver.active = true
+    if !bulk_fill_window(s, sv, 0x3c0000) { test_expect(false, "bulk saver pixels"); return }
+    var sv_box: [1]PxBox = [PxBox { x1: 25, y1: 20, x2: 35, y2: 28 }]
+    if !bulk_shape(sv, 0, &sv_box[0], 1) { test_expect(false, "bulk saver shape"); return }
+    test_expect(bulk_image_matches(s, c, ROOT, 0, 0, 40, 32, 0xffffff, big),
+        "bulk GetImage matches draw_read for layered window tree")
+    test_expect(bulk_image_matches(s, c, ROOT, 1, 2, 37, 27, 0xff00, big),
+        "bulk crop with partial plane mask matches draw_read")
+    test_expect(bulk_image_matches(s, c, ROOT, 14, 8, 25, 23, 0x0f0f0f, big),
+        "bulk crop across overlay, saver and mixed-depth children matches draw_read")
+    test_expect(bulk_image_matches(s, c, ROOT, 0, 0, 40, 32, 0, big),
+        "bulk empty plane mask clears output")
+    test_expect(bulk_image_matches(s, c, a.id, 0, 0, 18, 14, 0xffffff, big),
+        "bulk window-with-children readback matches draw_read")
+    test_expect(bulk_image_matches(s, c, a.id, 2, 1, 14, 12, 0x00ff00, big),
+        "bulk cropped child window readback matches draw_read")
+    test_expect(bulk_image_matches(s, c, b.id, 0, 0, 10, 8, 0xffffffff, big),
+        "bulk 32-bit window with 24-bit child matches draw_read")
+    test_expect(bulk_image_matches(s, c, b.id, 1, 1, 8, 6, 0x00ff00, big),
+        "bulk mixed-depth crop with partial mask matches draw_read")
+}
+
+fn draw_bulk_fallback(big: bool) {
+    let s = server_new(24, 16)
+    if s == null { test_expect(false, "bulk fallback server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    c.big = big
+    let root = &s.windows[0]
+    root.background = 0x203040
+    root.meta.solid_background = true
+    var root_surface: Surface
+    if draw_surface(s, ROOT, &root_surface) != 0 { test_expect(false, "fallback root surface"); return }
+    for y in 0..16 {
+        for x in 0..24 {
+            root_surface.pixels[y * 24 + x] = 0x300000 + (y as u32) * 0x40 + x as u32
+        }
+    }
+    var whole: [1]PxBox = [PxBox { x1: 0, y1: 0, x2: 24, y2: 16 }]
+    var hole: [1]PxBox = [PxBox { x1: 4, y1: 4, x2: 10, y2: 10 }]
+    if !bulk_shape(root, 0, &whole[0], 1) || !bulk_shape(root, 1, &hole[0], 1) {
+        test_expect(false, "fallback root shape"); return
+    }
+    root.meta.border_pixel = 0x00ff44
+    test_expect(bulk_image_matches(s, c, ROOT, 0, 0, 24, 16, 0xffffff, big),
+        "shaped root readback matches draw_read fallback")
+    test_expect(bulk_image_matches(s, c, ROOT, 2, 3, 18, 11, 0x00ff00, big),
+        "shaped root cropped partial mask matches draw_read fallback")
+    let tile = draw_allocate_pixmap(s, c, c.base + 0x80, 3, 2, 24, null)
+    if tile == null { test_expect(false, "fallback tile"); return }
+    for i in 0..6 { tile.surface.pixels[i] = 0xb00000 + i as u32 }
+    let w = bulk_child(s, 1, c.base + 0x201, root, 4, 4, 10, 8, 2, 24, 0x445566)
+    w.meta.border_pixmap = tile
+    tile.refs += 1
+    if !bulk_fill_window(s, w, 0x550000) { test_expect(false, "fallback border pixels"); return }
+    test_expect(bulk_image_matches(s, c, w.id, -2, -2, 14, 12, 0xffffff, big),
+        "window border crop matches draw_read fallback with tile")
+    test_expect(bulk_image_matches(s, c, w.id, 8, 6, 4, 4, 0x0f0f0f, big),
+        "window right-bottom border crop matches draw_read fallback")
+    test_expect(bulk_image_matches(s, c, w.id, 0, 0, 10, 8, 0xffffff, big),
+        "window interior readback with border uses bulk scanout")
+    test_expect(bulk_image_matches(s, c, w.id, 1, 1, 8, 6, 0x00ff00, big),
+        "window interior crop with border uses bulk scanout")
 }
