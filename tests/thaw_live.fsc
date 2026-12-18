@@ -3,6 +3,8 @@
 import std.testing
 import std.mem
 
+const THAW_DELAY_MS: u64 = 45
+
 struct ThawEvent {
     kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
     child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32,
@@ -18,6 +20,7 @@ struct ThawLog {
     root_y: [16]i32,
     overflow: bool,
     bad: bool,
+    seen: i64,
 }
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
@@ -69,26 +72,33 @@ fn thaw_setup(d: *void, root: u64) {
     XSync(d, 0)
 }
 
-fn thaw_collect(d: *void, log: *ThawLog) {
-    log[0] = ThawLog {}
-    while log.count < 16 && XPending(d) > 0 {
+fn thaw_read(d: *void, log: *ThawLog, wait_valid: bool) {
+    let wanted = log.count + 1
+    while log.seen < 16 {
+        if XPending(d) <= 0 && !(wait_valid && log.count < wanted) { break }
         var raw: [24]u64
         XNextEvent(d, &raw[0])
+        log.seen += 1
         let event = (&raw[0]) as *ThawEvent
-        let kind = event.kind & 127
-        if kind < 2 || kind > 5 {
+        if event.kind < 2 || event.kind > 5 || event.synthetic != 0 {
             log.bad = true
             continue
         }
         let at = log.count
-        log.kinds[at] = kind
+        log.kinds[at] = event.kind
         log.details[at] = event.detail as i32
         log.times[at] = event.time as u32
         log.root_x[at] = event.root_x
         log.root_y[at] = event.root_y
         log.count += 1
+        if wait_valid && log.count >= wanted { XSync(d, 0) }
     }
     if XPending(d) > 0 { log.overflow = true }
+}
+
+fn thaw_collect(d: *void, log: *ThawLog, wait_valid: bool) {
+    log[0] = ThawLog {}
+    thaw_read(d, log, wait_valid)
 }
 
 fn thaw_sequence(log: *ThawLog, kinds: []const i32, details: []const i32) -> bool {
@@ -97,7 +107,64 @@ fn thaw_sequence(log: *ThawLog, kinds: []const i32, details: []const i32) -> boo
     }
     for i in 0..log.count {
         if log.kinds[i] != kinds[i] || log.details[i] != details[i] { return false }
-        if i > 0 && ((log.times[i] - log.times[i - 1]) as i32) < 0 { return false }
+    }
+    return true
+}
+
+fn thaw_key_device(kind: i32) -> bool {
+    return kind == 2 || kind == 3
+}
+
+fn thaw_not_before(earlier: u32, later: u32) -> bool {
+    return ((later - earlier) as i32) >= 0
+}
+
+fn thaw_strictly_after(later: u32, earlier: u32) -> bool {
+    return ((later - earlier) as i32) > 0
+}
+
+fn thaw_monotonic(log: *ThawLog) -> bool {
+    if log.bad || log.overflow { return false }
+    var key_time: u32
+    var pointer_time: u32
+    var have_key: bool
+    var have_pointer: bool
+    for i in 0..log.count {
+        if thaw_key_device(log.kinds[i]) {
+            if have_key && !thaw_not_before(key_time, log.times[i]) { return false }
+            key_time = log.times[i]
+            have_key = true
+        } else {
+            if have_pointer && !thaw_not_before(pointer_time, log.times[i]) { return false }
+            pointer_time = log.times[i]
+            have_pointer = true
+        }
+    }
+    return true
+}
+
+fn thaw_chronology(log: *ThawLog, delayed: bool, tail: bool) -> bool {
+    if !thaw_monotonic(log) || log.count == 0 { return false }
+    if !delayed { return true }
+    let release_key = thaw_key_device(log.kinds[0])
+    let release_time = log.times[0]
+    var opposing: i64
+    var at: i64 = 1
+    while at < log.count {
+        if thaw_key_device(log.kinds[at]) == release_key { break }
+        if !thaw_strictly_after(release_time, log.times[at]) { return false }
+        opposing += 1
+        at += 1
+    }
+    if opposing == 0 { return false }
+    if tail {
+        if at >= log.count { return false }
+        for i in at..log.count {
+            if thaw_key_device(log.kinds[i]) != release_key { return false }
+            if !thaw_not_before(release_time, log.times[i]) { return false }
+        }
+    } else if at != log.count {
+        return false
     }
     return true
 }
@@ -130,7 +197,8 @@ fn thaw_keys_clear(d: *void) -> bool {
     return true
 }
 
-fn thaw_keyboard_case(display: *const u8, mode: i32, tail: bool, label: *const u8) {
+fn thaw_keyboard_case(display: *const u8, mode: i32, tail: bool,
+                      release_delay: u64, label: *const u8) {
     let g = thaw_open(display)
     let x = thaw_open(display)
     if g == null || x == null {
@@ -150,20 +218,29 @@ fn thaw_keyboard_case(display: *const u8, mode: i32, tail: bool, label: *const u
     if XTestFakeMotionEvent(x, 0, 173, 175, 0) == 0 { sent = false }
     if XTestFakeButtonEvent(x, 1, 1, 0) == 0 { sent = false }
     if XTestFakeButtonEvent(x, 1, 0, 0) == 0 { sent = false }
-    if XTestFakeKeyEvent(x, 38, 0, 0) == 0 { sent = false }
-    if tail {
+    if XTestFakeKeyEvent(x, 38, 0, release_delay) == 0 { sent = false }
+    let early_tail = tail && release_delay == 0
+    if early_tail {
         if XTestFakeKeyEvent(x, 39, 1, 0) == 0 { sent = false }
         if XTestFakeKeyEvent(x, 39, 0, 0) == 0 { sent = false }
     }
     XSync(x, 0)
     XSync(g, 0)
     var initial: ThawLog
-    thaw_collect(g, &initial)
+    thaw_collect(g, &initial, false)
     let initial_ok = sent && thaw_initial(&initial, 2, 38)
     XAllowEvents(g, mode, 0)
     XSync(g, 0)
     var log: ThawLog
-    thaw_collect(g, &log)
+    thaw_collect(g, &log, release_delay != 0)
+    var tail_sent = true
+    if tail && release_delay != 0 {
+        if XTestFakeKeyEvent(x, 39, 1, 0) == 0 { tail_sent = false }
+        if XTestFakeKeyEvent(x, 39, 0, 0) == 0 { tail_sent = false }
+        XSync(x, 0)
+        XSync(g, 0)
+        thaw_read(g, &log, false)
+    }
     var expected_ok = false
     if tail {
         let kinds: [5]i32 = [3, 4, 5, 2, 3]
@@ -178,14 +255,16 @@ fn thaw_keyboard_case(display: *const u8, mode: i32, tail: bool, label: *const u
         log.root_x[0] == 55 && log.root_y[0] == 56 &&
         log.root_x[1] == 173 && log.root_y[1] == 175 &&
         log.root_x[2] == 173 && log.root_y[2] == 175
-    let ok = initial_ok && expected_ok && coords_ok &&
+    let chronology_ok = thaw_chronology(&log, release_delay != 0, tail)
+    let ok = initial_ok && expected_ok && coords_ok && chronology_ok && tail_sent &&
         thaw_pointer(g, root, 173, 175) && thaw_keys_clear(g)
     test_expect(ok, label)
     XUngrabKey(g, 38, 0, root)
     XSync(g, 0)
 }
 
-fn thaw_pointer_case(display: *const u8, mode: i32, tail: bool, label: *const u8) {
+fn thaw_pointer_case(display: *const u8, mode: i32, tail: bool,
+                     release_delay: u64, label: *const u8) {
     let g = thaw_open(display)
     let x = thaw_open(display)
     if g == null || x == null {
@@ -204,20 +283,29 @@ fn thaw_pointer_case(display: *const u8, mode: i32, tail: bool, label: *const u8
     if XTestFakeButtonEvent(x, 1, 1, 0) == 0 { sent = false }
     if XTestFakeKeyEvent(x, 38, 1, 0) == 0 { sent = false }
     if XTestFakeKeyEvent(x, 38, 0, 0) == 0 { sent = false }
-    if XTestFakeButtonEvent(x, 1, 0, 0) == 0 { sent = false }
-    if tail {
+    if XTestFakeButtonEvent(x, 1, 0, release_delay) == 0 { sent = false }
+    let early_tail = tail && release_delay == 0
+    if early_tail {
         if XTestFakeButtonEvent(x, 3, 1, 0) == 0 { sent = false }
         if XTestFakeButtonEvent(x, 3, 0, 0) == 0 { sent = false }
     }
     XSync(x, 0)
     XSync(g, 0)
     var initial: ThawLog
-    thaw_collect(g, &initial)
+    thaw_collect(g, &initial, false)
     let initial_ok = sent && thaw_initial(&initial, 4, 1)
     XAllowEvents(g, mode, 0)
     XSync(g, 0)
     var log: ThawLog
-    thaw_collect(g, &log)
+    thaw_collect(g, &log, release_delay != 0)
+    var tail_sent = true
+    if tail && release_delay != 0 {
+        if XTestFakeButtonEvent(x, 3, 1, 0) == 0 { tail_sent = false }
+        if XTestFakeButtonEvent(x, 3, 0, 0) == 0 { tail_sent = false }
+        XSync(x, 0)
+        XSync(g, 0)
+        thaw_read(g, &log, false)
+    }
     var expected_ok = false
     if tail {
         let kinds: [5]i32 = [5, 2, 3, 4, 5]
@@ -228,14 +316,15 @@ fn thaw_pointer_case(display: *const u8, mode: i32, tail: bool, label: *const u8
         let details: [3]i32 = [1, 38, 38]
         expected_ok = thaw_sequence(&log, kinds[..], details[..])
     }
-    let ok = initial_ok && expected_ok &&
+    let chronology_ok = thaw_chronology(&log, release_delay != 0, tail)
+    let ok = initial_ok && expected_ok && chronology_ok && tail_sent &&
         thaw_pointer(g, root, 55, 56) && thaw_keys_clear(g)
     test_expect(ok, label)
     XUngrabButton(g, 1, 0, root)
     XSync(g, 0)
 }
 
-fn thaw_control_keyboard_case(display: *const u8, label: *const u8) {
+fn thaw_control_keyboard_case(display: *const u8, release_delay: u64, label: *const u8) {
     let g = thaw_open(display)
     let x = thaw_open(display)
     if g == null || x == null {
@@ -256,36 +345,57 @@ fn thaw_control_keyboard_case(display: *const u8, label: *const u8) {
     if XTestFakeMotionEvent(x, 0, 173, 175, 0) == 0 { sent = false }
     if XTestFakeButtonEvent(x, 1, 1, 0) == 0 { sent = false }
     if XTestFakeButtonEvent(x, 1, 0, 0) == 0 { sent = false }
-    if XTestFakeKeyEvent(x, 38, 0, 0) == 0 { sent = false }
-    if XTestFakeKeyEvent(x, 39, 1, 0) == 0 { sent = false }
-    if XTestFakeKeyEvent(x, 39, 0, 0) == 0 { sent = false }
+    if XTestFakeKeyEvent(x, 38, 0, release_delay) == 0 { sent = false }
+    let early_tail = release_delay == 0
+    if early_tail {
+        if XTestFakeKeyEvent(x, 39, 1, 0) == 0 { sent = false }
+        if XTestFakeKeyEvent(x, 39, 0, 0) == 0 { sent = false }
+    }
     XSync(x, 0)
     XSync(g, 0)
     var initial: ThawLog
-    thaw_collect(g, &initial)
+    thaw_collect(g, &initial, false)
     let initial_ok = sent && thaw_initial(&initial, 2, 38)
     XAllowEvents(g, 3, 0)
     XSync(g, 0)
     var log: ThawLog
-    thaw_collect(g, &log)
+    thaw_collect(g, &log, release_delay != 0)
+    var tail_sent = true
+    if !early_tail {
+        if XTestFakeKeyEvent(x, 39, 1, 0) == 0 { tail_sent = false }
+        if XTestFakeKeyEvent(x, 39, 0, 0) == 0 { tail_sent = false }
+        XSync(x, 0)
+        XSync(g, 0)
+        thaw_read(g, &log, false)
+    }
     let kinds: [3]i32 = [3, 2, 3]
     let details: [3]i32 = [38, 39, 39]
     let frozen_ok = thaw_sequence(&log, kinds[..], details[..]) &&
+        thaw_monotonic(&log) && tail_sent &&
         thaw_pointer(g, root, 55, 56) && thaw_keys_clear(g)
     XUngrabPointer(g, 0)
     XSync(g, 0)
     var drained: ThawLog
-    thaw_collect(g, &drained)
+    thaw_collect(g, &drained, false)
     let cleanup_kinds: [2]i32 = [4, 5]
     let cleanup_details: [2]i32 = [1, 1]
-    let cleanup_ok = thaw_sequence(&drained, cleanup_kinds[..], cleanup_details[..]) &&
+    var cleanup_ok = thaw_sequence(&drained, cleanup_kinds[..], cleanup_details[..]) &&
+        thaw_monotonic(&drained) &&
         thaw_pointer(g, root, 173, 175) && thaw_keys_clear(g)
+    if release_delay != 0 {
+        if log.count == 0 { cleanup_ok = false }
+        else {
+            for i in 0..drained.count {
+                if !thaw_strictly_after(log.times[0], drained.times[i]) { cleanup_ok = false }
+            }
+        }
+    }
     test_expect(initial_ok && frozen_ok && cleanup_ok, label)
     XUngrabKey(g, 38, 0, root)
     XSync(g, 0)
 }
 
-fn thaw_control_pointer_case(display: *const u8, label: *const u8) {
+fn thaw_control_pointer_case(display: *const u8, release_delay: u64, label: *const u8) {
     let g = thaw_open(display)
     let x = thaw_open(display)
     if g == null || x == null {
@@ -305,44 +415,85 @@ fn thaw_control_pointer_case(display: *const u8, label: *const u8) {
     if XTestFakeButtonEvent(x, 1, 1, 0) == 0 { sent = false }
     if XTestFakeKeyEvent(x, 38, 1, 0) == 0 { sent = false }
     if XTestFakeKeyEvent(x, 38, 0, 0) == 0 { sent = false }
-    if XTestFakeButtonEvent(x, 1, 0, 0) == 0 { sent = false }
-    if XTestFakeButtonEvent(x, 3, 1, 0) == 0 { sent = false }
-    if XTestFakeButtonEvent(x, 3, 0, 0) == 0 { sent = false }
+    if XTestFakeButtonEvent(x, 1, 0, release_delay) == 0 { sent = false }
+    let early_tail = release_delay == 0
+    if early_tail {
+        if XTestFakeButtonEvent(x, 3, 1, 0) == 0 { sent = false }
+        if XTestFakeButtonEvent(x, 3, 0, 0) == 0 { sent = false }
+    }
     XSync(x, 0)
     XSync(g, 0)
     var initial: ThawLog
-    thaw_collect(g, &initial)
+    thaw_collect(g, &initial, false)
     let initial_ok = sent && thaw_initial(&initial, 4, 1)
     XAllowEvents(g, 0, 0)
     XSync(g, 0)
     var log: ThawLog
-    thaw_collect(g, &log)
+    thaw_collect(g, &log, release_delay != 0)
+    var tail_sent = true
+    if !early_tail {
+        if XTestFakeButtonEvent(x, 3, 1, 0) == 0 { tail_sent = false }
+        if XTestFakeButtonEvent(x, 3, 0, 0) == 0 { tail_sent = false }
+        XSync(x, 0)
+        XSync(g, 0)
+        thaw_read(g, &log, false)
+    }
     let kinds: [3]i32 = [5, 4, 5]
     let details: [3]i32 = [1, 3, 3]
     let frozen_ok = thaw_sequence(&log, kinds[..], details[..]) &&
+        thaw_monotonic(&log) && tail_sent &&
         thaw_pointer(g, root, 55, 56) && thaw_keys_clear(g)
     XUngrabKeyboard(g, 0)
     XSync(g, 0)
     var drained: ThawLog
-    thaw_collect(g, &drained)
+    thaw_collect(g, &drained, false)
     let cleanup_kinds: [2]i32 = [2, 3]
     let cleanup_details: [2]i32 = [38, 38]
-    let cleanup_ok = thaw_sequence(&drained, cleanup_kinds[..], cleanup_details[..]) &&
+    var cleanup_ok = thaw_sequence(&drained, cleanup_kinds[..], cleanup_details[..]) &&
+        thaw_monotonic(&drained) &&
         thaw_pointer(g, root, 55, 56) && thaw_keys_clear(g)
+    if release_delay != 0 {
+        if log.count == 0 { cleanup_ok = false }
+        else {
+            for i in 0..drained.count {
+                if !thaw_strictly_after(log.times[0], drained.times[i]) { cleanup_ok = false }
+            }
+        }
+    }
     test_expect(initial_ok && frozen_ok && cleanup_ok, label)
     XUngrabButton(g, 1, 0, root)
     XSync(g, 0)
 }
 
 fn thaw_live(display: *const u8) {
-    thaw_keyboard_case(display, 4, true, "SyncKeyboard thaws release, earlier click and key tail in order")
-    thaw_keyboard_case(display, 3, true, "AsyncKeyboard thaws release, earlier click and key tail in order")
-    thaw_keyboard_case(display, 4, false, "SyncKeyboard thaws release and stranded earlier click without tail")
-    thaw_keyboard_case(display, 3, false, "AsyncKeyboard thaws release and stranded earlier click without tail")
-    thaw_pointer_case(display, 1, true, "SyncPointer thaws release, earlier keys and button tail in order")
-    thaw_pointer_case(display, 0, true, "AsyncPointer thaws release, earlier keys and button tail in order")
-    thaw_pointer_case(display, 1, false, "SyncPointer thaws release and stranded earlier keys without tail")
-    thaw_pointer_case(display, 0, false, "AsyncPointer thaws release and stranded earlier keys without tail")
-    thaw_control_keyboard_case(display, "keyboard grab end leaves an independent pointer freeze queued")
-    thaw_control_pointer_case(display, "pointer grab end leaves an independent keyboard freeze queued")
+    thaw_keyboard_case(display, 4, true, 0, "SyncKeyboard thaws release, earlier click and key tail in order")
+    thaw_keyboard_case(display, 3, true, 0, "AsyncKeyboard thaws release, earlier click and key tail in order")
+    thaw_keyboard_case(display, 4, false, 0, "SyncKeyboard thaws release and stranded earlier click without tail")
+    thaw_keyboard_case(display, 3, false, 0, "AsyncKeyboard thaws release and stranded earlier click without tail")
+    thaw_pointer_case(display, 1, true, 0, "SyncPointer thaws release, earlier keys and button tail in order")
+    thaw_pointer_case(display, 0, true, 0, "AsyncPointer thaws release, earlier keys and button tail in order")
+    thaw_pointer_case(display, 1, false, 0, "SyncPointer thaws release and stranded earlier keys without tail")
+    thaw_pointer_case(display, 0, false, 0, "AsyncPointer thaws release and stranded earlier keys without tail")
+    thaw_control_keyboard_case(display, 0, "keyboard grab end leaves an independent pointer freeze queued")
+    thaw_control_pointer_case(display, 0, "pointer grab end leaves an independent keyboard freeze queued")
+    thaw_keyboard_case(display, 4, true, THAW_DELAY_MS,
+        "Delayed SyncKeyboard thaw keeps earlier click chronology and later key tail")
+    thaw_keyboard_case(display, 3, true, THAW_DELAY_MS,
+        "Delayed AsyncKeyboard thaw keeps earlier click chronology and later key tail")
+    thaw_keyboard_case(display, 4, false, THAW_DELAY_MS,
+        "Delayed SyncKeyboard thaw keeps earlier click chronology without tail")
+    thaw_keyboard_case(display, 3, false, THAW_DELAY_MS,
+        "Delayed AsyncKeyboard thaw keeps earlier click chronology without tail")
+    thaw_pointer_case(display, 1, true, THAW_DELAY_MS,
+        "Delayed SyncPointer thaw keeps earlier keys chronology and later button tail")
+    thaw_pointer_case(display, 0, true, THAW_DELAY_MS,
+        "Delayed AsyncPointer thaw keeps earlier keys chronology and later button tail")
+    thaw_pointer_case(display, 1, false, THAW_DELAY_MS,
+        "Delayed SyncPointer thaw keeps earlier keys chronology without tail")
+    thaw_pointer_case(display, 0, false, THAW_DELAY_MS,
+        "Delayed AsyncPointer thaw keeps earlier keys chronology without tail")
+    thaw_control_keyboard_case(display, THAW_DELAY_MS,
+        "delayed keyboard grab end leaves an independent pointer freeze queued")
+    thaw_control_pointer_case(display, THAW_DELAY_MS,
+        "delayed pointer grab end leaves an independent keyboard freeze queued")
 }
