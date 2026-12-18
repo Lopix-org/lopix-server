@@ -1,0 +1,480 @@
+// Independent nested SDL3 relative mouse regression. A private 1152x768
+// headless Lopix host runs a private 640x480 --software --no-reset nested
+// server. SDL3 uses only the nested display; outer XTest and inner Xlib
+// clients check signed relative motion across recentering and host moves.
+import std.env
+import std.mem
+import std.os
+import std.fs
+import std.fmt
+import std.process
+import std.testing
+import app_display as app
+
+const HOST_WIDTH: u32 = 640
+const HOST_HEIGHT: u32 = 480
+const GATE_KEY: u32 = 38
+const GATE_TIMEOUT_MS: i64 = 2500
+
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
+extern "libSDL3.so.0" fn SDL_Init(flags: u32) -> bool
+extern "libSDL3.so.0" fn SDL_Quit()
+extern "libSDL3.so.0" fn SDL_CreateWindow(title: *const u8, w: i32, h: i32, flags: u64) -> *void
+extern "libSDL3.so.0" fn SDL_DestroyWindow(win: *void)
+extern "libSDL3.so.0" fn SDL_GetWindowProperties(window: *void) -> u32
+extern "libSDL3.so.0" fn SDL_GetNumberProperty(props: u32, name: *const u8, fallback: i64) -> i64
+extern "libSDL3.so.0" fn SDL_GetPointerProperty(props: u32, name: *const u8, fallback: *void) -> *void
+extern "libSDL3.so.0" fn SDL_SetWindowRelativeMouseMode(window: *void, on: bool) -> bool
+extern "libSDL3.so.0" fn SDL_GetWindowRelativeMouseMode(window: *void) -> bool
+extern "libSDL3.so.0" fn SDL_GetKeyboardFocus() -> *void
+extern "libSDL3.so.0" fn SDL_GetMouseFocus() -> *void
+extern "libSDL3.so.0" fn SDL_GetRelativeMouseState(x: *f32, y: *f32) -> u32
+extern "libSDL3.so.0" fn SDL_PumpEvents()
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(dpy: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(dpy: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(dpy: *void) -> u64
+extern "libX11.so.6" fn XSync(dpy: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(dpy: *void, window: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(dpy: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XWarpPointer(dpy: *void, src: u64, dst: u64, x: i32, y: i32,
+    w: u32, h: u32, dx: i32, dy: i32) -> i32
+extern "libX11.so.6" fn XGrabPointer(dpy: *void, win: u64, owner: i32, mask: u32, pointer_mode: i32,
+    keyboard_mode: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(dpy: *void, time: u64) -> i32
+extern "libX11.so.6" fn XQueryPointer(dpy: *void, win: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XGetGeometry(dpy: *void, id: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XMoveWindow(dpy: *void, win: u64, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XQueryTree(dpy: *void, w: u64, root: *u64, parent: *u64,
+    children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+extern "libX11.so.6" fn XQueryKeymap(dpy: *void, keys: *u8) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(dpy: *void, keycode: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(dpy: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeRelativeMotionEvent(dpy: *void, x: i32, y: i32, delay: u64) -> i32
+
+fn keymap_has(d: *void, code: u32) -> bool {
+    var keys: [32]u8
+    if XQueryKeymap(d, &keys[0]) == 0 { return false }
+    return (keys[code >> 3] & (1u8 << (code & 7))) != 0
+}
+
+fn wait_inner_key(d: *void, down: bool, timeout_ms: i64) -> bool {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < deadline {
+        if keymap_has(d, GATE_KEY) == down { return true }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+// Order outer input ahead of a sample using a key event observed only on the
+// independent inner connection. No relative motion is injected by this gate.
+fn order_gate(outer: *void, inner: *void) -> bool {
+    if keymap_has(inner, GATE_KEY) {
+        if XTestFakeKeyEvent(outer, GATE_KEY, 0, 0) == 0 { return false }
+        XSync(outer, 0)
+        if !wait_inner_key(inner, false, GATE_TIMEOUT_MS) { return false }
+    }
+    if XTestFakeKeyEvent(outer, GATE_KEY, 1, 0) == 0 { return false }
+    XSync(outer, 0)
+    let down = wait_inner_key(inner, true, GATE_TIMEOUT_MS)
+    let released = XTestFakeKeyEvent(outer, GATE_KEY, 0, 0) != 0
+    XSync(outer, 0)
+    let up = released && wait_inner_key(inner, false, GATE_TIMEOUT_MS)
+    return down && up
+}
+
+fn sdl_expect_delta(outer: *void, inner: *void, client: *void,
+                    expected_x: f32, expected_y: f32, name: *const u8) -> bool {
+    let gated = order_gate(outer, inner)
+    XSync(client, 0)
+    SDL_PumpEvents()
+    var x: f32
+    var y: f32
+    SDL_GetRelativeMouseState(&x, &y)
+    let ok = gated && x == expected_x && y == expected_y
+    test_expect(ok, name)
+    return ok
+}
+
+fn wait_ready(server: *Process, timeout_ms: i64) -> bool {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < deadline {
+        var remain = (deadline - os_clock_ns()) / 1000000
+        if remain < 1 { remain = 1 }
+        if remain > 50 { remain = 50 }
+        var fd = PollFd { fd: server.stdout_fd as i32, events: 1 }
+        if poll(&fd, 1, remain as i32) <= 0 { continue }
+        var byte: u8
+        if proc_read_stdout(server, &byte, 1) != 1 { return false }
+        if byte == 10 { return true }
+    }
+    return false
+}
+
+fn stop_process(process: *Process) -> bool {
+    @syscall(62, proc_pid(process), 15)
+    let deadline = os_clock_ns() + 2500000000
+    var status: ProcStatus
+    var ended = false
+    while os_clock_ns() < deadline {
+        if proc_try_wait(process, &status) == 1 {
+            ended = true
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !ended { proc_kill(process) }
+    return proc_wait(process, &status) == 0 && ended &&
+        ((status.exited && status.exit_code == 0) || status.signal == 15)
+}
+
+fn find_host(d: *void, root: u64, timeout_ms: i64) -> u64 {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < deadline {
+        var root_ret: u64
+        var parent: u64
+        var children: *u64
+        var count: u32
+        if XQueryTree(d, root, &root_ret, &parent, &children, &count) != 0 {
+            var found: u64
+            for i in 0..(count as i64) {
+                if found != 0 { break }
+                let win = children[i]
+                var geo_root: u64
+                var gx: i32
+                var gy: i32
+                var gw: u32
+                var gh: u32
+                var gb: u32
+                var gd: u32
+                if XGetGeometry(d, win, &geo_root, &gx, &gy, &gw, &gh, &gb, &gd) != 0 &&
+                   geo_root == root && gx == 0 && gy == 0 &&
+                   gw == HOST_WIDTH && gh == HOST_HEIGHT {
+                    found = win
+                }
+            }
+            if children != null { XFree(children as *void) }
+            if found != 0 { return found }
+        }
+        os_sleep_ms(5)
+    }
+    return 0
+}
+
+fn host_at(d: *void, root: u64, window: u64, expected_x: i32, expected_y: i32) -> bool {
+    var geo_root: u64
+    var x: i32
+    var y: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return XGetGeometry(d, window, &geo_root, &x, &y, &w, &h, &border, &depth) != 0 &&
+        geo_root == root && x == expected_x && y == expected_y &&
+        w == HOST_WIDTH && h == HOST_HEIGHT
+}
+
+fn focus_is(d: *void, window: u64) -> bool {
+    var focused: u64
+    var revert: i32
+    return XGetInputFocus(d, &focused, &revert) != 0 && focused == window
+}
+
+fn outer_pointer(d: *void, root: u64, host: u64, x: *i32, y: *i32) -> bool {
+    var ret_root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    if XQueryPointer(d, root, &ret_root, &child, &rx, &ry, &wx, &wy, &mask) == 0 {
+        return false
+    }
+    x[0] = rx
+    y[0] = ry
+    return ret_root == root && child == host
+}
+
+fn wait_outer_pointer(d: *void, root: u64, host: u64, x: i32, y: i32,
+                      timeout_ms: i64) -> bool {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < deadline {
+        var px: i32
+        var py: i32
+        if outer_pointer(d, root, host, &px, &py) && px == x && py == y {
+            return true
+        }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn wait_inner_root_pointer(d: *void, root: u64, x: i32, y: i32,
+                           timeout_ms: i64) -> bool {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < deadline {
+        var ret_root: u64
+        var child: u64
+        var rx: i32
+        var ry: i32
+        var wx: i32
+        var wy: i32
+        var mask: u32
+        if XQueryPointer(d, root, &ret_root, &child, &rx, &ry, &wx, &wy, &mask) != 0 &&
+           ret_root == root && rx == x && ry == y {
+            return true
+        }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn inner_pointer_in_window(d: *void, window: u64, x: i32, y: i32) -> bool {
+    var ret_root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    return XQueryPointer(d, window, &ret_root, &child, &rx, &ry, &wx, &wy, &mask) != 0 &&
+        wx == x && wy == y
+}
+
+fn nested_sdl(opts: *ProcOpts, outer: *void, outer_display: *const u8,
+              outer_auth: *const u8) {
+    let outer_root = XDefaultRootWindow(outer)
+    test_expect(str_equal(XServerVendor(outer), "Lopix"),
+        "outer private display names Lopix before input")
+    if outer_auth == null {
+        test_expect(false, "nested SDL test has private outer authority path")
+        return
+    }
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + (@syscall(39) + 41) % 10000)
+    let child_display = strbuf_cstr(&name)
+    var path: [128]u8
+    let child_auth = app.app_path(path[..], opts.cwd, "/nested-sdl.auth")
+    if child_auth == null {
+        test_expect(false, "nested SDL test has private inner authority path")
+        return
+    }
+    var launch = opts[0]
+    launch.cwd = null
+    launch.stdout_mode = PROC_STDIO_PIPE
+    let args: [13]*const u8 = ["build/lopix-server", child_display, "--nested",
+        "--software", "--no-reset", "--width", "640", "--height", "480",
+        "--auth-out", child_auth, "--refresh", "60"]
+    let server = proc_spawn(args[..13], &launch)
+    test_expect(server != null, "start private nested Lopix server for SDL")
+    if server == null { return }
+    let ready = wait_ready(server, 6000) && fs_exists(child_auth)
+    test_expect(ready, "nested SDL server ready with its own authority")
+    var ok = false
+    if ready {
+        env_set("XAUTHORITY", child_auth)
+        let inner = XOpenDisplay(child_display)
+        env_set("XAUTHORITY", outer_auth)
+        let vendors = inner != null && str_equal(XServerVendor(inner), "Lopix")
+        test_expect(vendors, "inner nested display names Lopix before input")
+        if inner != null {
+            defer XCloseDisplay(inner)
+            if vendors {
+                let host = find_host(outer, outer_root, 5000)
+                test_expect(host != 0, "nested output window visible on outer display")
+                if host != 0 {
+                    let positioned = XTestFakeMotionEvent(outer, 0, 320, 240, 0) != 0
+                    XSync(outer, 0)
+                    let at_center = positioned &&
+                        wait_outer_pointer(outer, outer_root, host, 320, 240, 2500)
+                    let focused = XSetInputFocus(outer, host, 1, 0) != 0 && focus_is(outer, host)
+                    XSync(outer, 0)
+                    test_expect(at_center && focused,
+                        "outer host is focused with the pointer at 320,240")
+                    let inner_root = XDefaultRootWindow(inner)
+                    let inner_center = wait_inner_root_pointer(inner, inner_root, 320, 240, 2500)
+                    test_expect(inner_center, "outer pointer reaches inner root at 320,240")
+                    env_set("DISPLAY", child_display)
+                    env_set("XAUTHORITY", child_auth)
+                    env_set("SDL_VIDEO_DRIVER", "x11")
+                    let sdl_ready = SDL_Init(32)
+                    test_expect(sdl_ready, "SDL3 X11 video initialization on nested display")
+                    if sdl_ready {
+                        defer SDL_Quit()
+                        let w = SDL_CreateWindow("Lopix nested relative input", 320, 240, 0)
+                        test_expect(w != null, "SDL creates a 320x240 X11 window on nested display")
+                        if w != null {
+                            defer {
+                                SDL_SetWindowRelativeMouseMode(w, false)
+                                SDL_DestroyWindow(w)
+                            }
+                            let props = SDL_GetWindowProperties(w)
+                            let id = SDL_GetNumberProperty(props, "SDL.window.x11.window", 0) as u64
+                            let client = SDL_GetPointerProperty(props, "SDL.window.x11.display", null)
+                            test_expect(id != 0 && client != null,
+                                "SDL reports native X11 handles on nested display")
+                            if id != 0 && client != null {
+                                XSync(client, 0)
+                                let focus_set = XSetInputFocus(inner, id, 1, 0) != 0 && focus_is(inner, id)
+                                XSync(inner, 0)
+                                let focus_ok = order_gate(outer, inner)
+                                XSync(client, 0)
+                                SDL_PumpEvents()
+                                test_expect(focus_set && focus_ok &&
+                                    SDL_GetKeyboardFocus() == w && SDL_GetMouseFocus() == w,
+                                    "SDL window receives nested pointer and keyboard focus")
+                                let enabled = SDL_SetWindowRelativeMouseMode(w, true)
+                                test_expect(enabled && SDL_GetWindowRelativeMouseMode(w),
+                                    "SDL enables relative mouse mode on nested display")
+                                if enabled {
+                                    XSync(client, 0)
+                                    let grab = XGrabPointer(inner, id, 0, 64, 1, 1, 0, 0, 0)
+                                    test_expect(grab == 1,
+                                        "SDL's nested pointer grab excludes another client")
+                                    if grab == 0 {
+                                        XUngrabPointer(inner, 0)
+                                        XSync(inner, 0)
+                                    }
+                                    var passed = sdl_expect_delta(outer, inner, client,
+                                        0.0, 0.0, "nested relative startup baseline is zero")
+
+                                    let sent_one = XTestFakeRelativeMotionEvent(outer, 4, -1, 0) != 0
+                                    XSync(outer, 0)
+                                    var px: i32
+                                    var py: i32
+                                    let outer_one = sent_one && wait_outer_pointer(outer, outer_root,
+                                        host, 324, 239, 2500)
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        4.0, -1.0, "outer XTEST +4,-1 reports exact signed nested delta")
+                                        && passed
+
+                                    let warped = XWarpPointer(inner, 0, id, 0, 0, 0, 0, 160, 120) != 0
+                                    XSync(inner, 0)
+                                    let recentered = warped && inner_pointer_in_window(inner, id, 160, 120)
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        0.0, 0.0, "inner XWarpPointer recenter reports zero raw movement")
+                                        && passed
+
+                                    let sent_two = XTestFakeRelativeMotionEvent(outer, 4, -1, 0) != 0
+                                    XSync(outer, 0)
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        4.0, -1.0, "outer XTEST +4,-1 after recenter reports exact signed delta")
+                                        && passed
+
+                                    var before_x: i32
+                                    var before_y: i32
+                                    let have_before = outer_pointer(outer, outer_root, host,
+                                        &before_x, &before_y)
+                                    let moved = XMoveWindow(outer, host, 80, 50) != 0
+                                    XSync(outer, 0)
+                                    let coords = host_at(outer, outer_root, host, 80, 50)
+                                    let outer_focus = focus_is(outer, host)
+                                    var after_x: i32
+                                    var after_y: i32
+                                    let stationary = outer_pointer(outer, outer_root, host,
+                                        &after_x, &after_y) && after_x == before_x &&
+                                        after_y == before_y
+                                    test_expect(moved && coords && outer_focus && have_before && stationary,
+                                        "host moves to root 80,50 with outer focus and stationary pointer")
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        0.0, 0.0, "moving host window under stationary pointer reports zero false movement")
+                                        && passed
+                                    let focus_move = SDL_GetKeyboardFocus() == w &&
+                                        SDL_GetMouseFocus() == w && focus_is(outer, host)
+                                    test_expect(focus_move, "SDL and host keep focus after host move")
+                                    let sent_three = XTestFakeRelativeMotionEvent(outer, 4, -1, 0) != 0
+                                    XSync(outer, 0)
+                                    let outer_three = sent_three && outer_pointer(outer, outer_root,
+                                        host, &px, &py) && px == before_x + 4 && py == before_y - 1
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        4.0, -1.0, "outer XTEST +4,-1 after host move reports exact signed delta")
+                                        && passed
+
+                                    var before2_x: i32
+                                    var before2_y: i32
+                                    let have_before2 = outer_pointer(outer, outer_root, host,
+                                        &before2_x, &before2_y)
+                                    let moved_back = XMoveWindow(outer, host, 0, 0) != 0
+                                    XSync(outer, 0)
+                                    let coords_back = host_at(outer, outer_root, host, 0, 0)
+                                    let focus_back = focus_is(outer, host)
+                                    var back_x: i32
+                                    var back_y: i32
+                                    let stationary_back = outer_pointer(outer, outer_root, host,
+                                        &back_x, &back_y) && back_x == before2_x &&
+                                        back_y == before2_y
+                                    test_expect(moved_back && coords_back && focus_back &&
+                                        have_before2 && stationary_back,
+                                        "host returns to root 0,0 with outer focus and stationary pointer")
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        0.0, 0.0, "moving host window back under stationary pointer reports zero false movement")
+                                        && passed
+                                    let focus_back_sdl = SDL_GetKeyboardFocus() == w &&
+                                        SDL_GetMouseFocus() == w && focus_is(outer, host)
+                                    test_expect(focus_back_sdl, "SDL and host keep focus after host return")
+                                    let sent_four = XTestFakeRelativeMotionEvent(outer, -3, 2, 0) != 0
+                                    XSync(outer, 0)
+                                    let outer_four = sent_four && outer_pointer(outer, outer_root,
+                                        host, &px, &py) && px == before2_x - 3 && py == before2_y + 2
+                                    passed = sdl_expect_delta(outer, inner, client,
+                                        -3.0, 2.0, "outer XTEST -3,+2 after host return reports exact signed delta")
+                                        && passed
+
+                                    test_expect(outer_one && recentered && outer_three && outer_four,
+                                        "outer XTEST and recenter requests reach expected coordinates")
+                                    let final_focus = focus_is(outer, host) && focus_is(inner, id) &&
+                                        SDL_GetKeyboardFocus() == w && SDL_GetMouseFocus() == w
+                                    test_expect(final_focus, "host and SDL focus remain stable through moves")
+
+                                    let disabled = SDL_SetWindowRelativeMouseMode(w, false)
+                                    XSync(client, 0)
+                                    let released = XGrabPointer(inner, id, 0, 64, 1, 1, 0, 0, 0)
+                                    test_expect((disabled || !SDL_GetWindowRelativeMouseMode(w)) &&
+                                        !SDL_GetWindowRelativeMouseMode(w) && released == 0,
+                                        "SDL releases the pointer grab on exit from relative mode")
+                                    if released == 0 {
+                                        XUngrabPointer(inner, 0)
+                                        XSync(inner, 0)
+                                    }
+                                    ok = passed && released == 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clean = stop_process(server)
+    test_expect(clean && !fs_exists(child_auth),
+        "nested SDL server shuts down cleanly and removes its authority")
+    env_set("DISPLAY", outer_display)
+    env_set("XAUTHORITY", outer_auth)
+    if !(ok && clean && ready) { test_expect(false, "nested SDL relative mouse regression completed") }
+}
+
+fn exercise(opts: *ProcOpts, outer: *void) {
+    var display_buf: [32]u8
+    let n = env_get("DISPLAY", display_buf[..])
+    var auth_buf: [128]u8
+    let a = env_get("XAUTHORITY", auth_buf[..])
+    if outer == null || n <= 0 || a <= 0 {
+        test_expect(false, "outer private display and authority are available")
+        return
+    }
+    nested_sdl(opts, outer, &display_buf[0] as *const u8, &auth_buf[0] as *const u8)
+}
+
+fn main() -> i64 {
+    return app.app_display_size(true, false, exercise, "--refresh", "60", "1152", "768")
+}
