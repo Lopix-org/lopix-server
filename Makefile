@@ -115,11 +115,18 @@ alpha-scroll: $(BINARY) build/test-scroll_live
 
 build/test-latency_live: tests/app_display.fsc tests/clipboard_live.fsc
 LATENCY_HZ ?= 60 144
-.PHONY: latency
+.PHONY: latency composited-latency
 latency: $(BINARY) build/test-latency_live
 	@set -e; for hz in $(LATENCY_HZ); do \
 	    echo "Latency refresh $$hz Hz"; \
 	    $(SOFTWARE_SESSION) timeout 120 build/test-latency_live --refresh "$$hz"; \
+	done
+composited-latency: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(XCOMPMGR))" /fixtures/xcompmgr
+composited-latency: $(BINARY) build/test-latency_live
+	@test -x "$(XCOMPMGR)" || { echo "Set XCOMPMGR to the path of an xcompmgr executable"; exit 1; }
+	@set -e; for hz in $(LATENCY_HZ); do \
+	    echo "Composited latency refresh $$hz Hz"; \
+	    $(SOFTWARE_SESSION) timeout 120 build/test-latency_live --refresh "$$hz" --composited; \
 	done
 
 .PHONY: raster raster-arcs perf editors gtk-editor qt-editor resize-sync multilingual
