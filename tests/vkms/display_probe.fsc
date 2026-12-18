@@ -1,0 +1,82 @@
+// Drive the unmodified standalone probe in the diskless guest. Synthetic
+// devices are restricted to PID 1 in VKMS and never linked into the probe.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import guest_devices as gd
+import timing as t
+
+extern "libX11.so.6" fn XGetInputFocus(d: *void, win: *u64, revert: *i32) -> i32
+
+fn drive(d: *void, root: u64, clock: *t.GuestTiming, handoff: fn(*void, *t.GuestTiming) -> bool) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") || !fs_exists("/vkms.ko") { return false }
+    let keys = os_open("/dev/uinput", 0x80801, 0)
+    if keys < 0 { return false }
+    defer os_close(keys)
+    let mouse = os_open("/dev/uinput", 0x80801, 0)
+    if mouse < 0 { return false }
+    defer os_close(mouse)
+    if !gd.configure(keys, true) || !gd.configure(mouse, false) { return false }
+    let args: [5]*const u8 = ["/bin/lopix-display-check", "--card", "/dev/dri/card0", "--software", "--input"]
+    let child = proc_spawn(args[..], null)
+    if child == null { return false }
+    var status: ProcStatus
+    var win: u64
+    var revert: i32
+    var deadline = os_clock_ns() + 6000000000
+    var sent: bool
+    var stopped: bool
+    while os_clock_ns() < deadline {
+        if proc_try_wait(child, &status) == 1 { stopped = true; break }
+        os_sleep_ms(40)
+        if sent { continue }
+        XGetInputFocus(d, &win, &revert)
+        if win <= 1 || win == root { continue }
+        os_sleep_ms(60)
+        let before = win
+        if !handoff(d, clock) { break }
+        XGetInputFocus(d, &win, &revert)
+        if before != win { io_eprintln("Focus changed during the seat handoff"); break }
+        deadline = os_clock_ns() + 5000000000
+        if !gd.packet(mouse, 2, 0, 12) || !gd.packet(mouse, 1, 272, 1) ||
+           !gd.packet(mouse, 1, 272, 0) || !gd.wheel_report(mouse, false, 120, 1) ||
+           !gd.wheel_report(mouse, false, -120, -1) ||
+           !gd.packet(keys, 1, 57, 1) || !gd.packet(keys, 1, 57, 0) { break }
+        sent = true
+    }
+    if !stopped { @syscall(62, proc_pid(child), 15) }
+    let ok = proc_wait(child, &status) == 0 && status.exited && status.exit_code == 0
+    XGetInputFocus(d, &win, &revert)
+    return sent && ok && win == root
+}
+
+fn check(virtio: bool, negative: bool) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    var args: [5]*const u8 = ["/bin/lopix-display-check", "--card", "/dev/dri/card0", "--render-node", "/dev/dri/renderD128"]
+    var n: i64 = 5
+    if virtio && negative { args[4] = "/dev/dri/renderD129" }
+    if !virtio && !negative { args[3] = "--software"; n = 4 }
+    var status: ProcStatus
+    if !negative { return proc_run(args[..n], null, &status) == 0 && status.exited && status.exit_code == 0 }
+    let opts = ProcOpts { stderr_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(args[..n], &opts)
+    if child == null { return false }
+    var message: [512]u8
+    var length: i64
+    while length < 511 {
+        let got = proc_read_stderr(child, &message[length], 511-length)
+        if got <= 0 { break }
+        length += got
+    }
+    var expected = "Expected DRI3 but the server offers software rendering"
+    if virtio { expected = "DRI3.Open returned a different render node" }
+    if proc_wait(child, &status) != 0 || !status.exited || status.exit_code != 1 ||
+       length < str_len(expected) || mem_cmp_bytes(&message[0], expected, str_len(expected)) != 0 {
+        io_eprintln(&message[0])
+        return false
+    }
+    io_println("Guest display check rejected incorrect render expectation")
+    return true
+}

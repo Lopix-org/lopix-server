@@ -128,6 +128,8 @@ VKMS_SDL ?= 0
 SDL_X11_LIBS = $(addprefix /usr/lib/,libSDL3.so.0 libXcursor.so.1 libXfixes.so.3 libXi.so.6 libXrandr.so.2 libXss.so.1 libXinerama.so.1)
 VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
 VM_SERVER ?= $(BINARY)
+VM_CHECK ?= build/lopix-display-check
+VM_MONO_FONT ?= $(shell fc-match -f '%{file}' monospace)
 VKMS_ROOT = $(VM_DIR)/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
 VKMS_LIB = $(VKMS_TOOLS)/usr/lib
@@ -154,7 +156,10 @@ build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
-build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
+build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc VERSION Makefile | build
+	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
+
+build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
@@ -167,13 +172,17 @@ define VM_BASE
 	cp $(VM_DIR)/init $(VKMS_ROOT)/init
 	touch $(VKMS_ROOT)/lopix-vkms-initramfs
 	cp "$(VM_SERVER)" $(VKMS_ROOT)/bin/lopix-server
+	cp "$(VM_CHECK)" $(VKMS_ROOT)/bin/lopix-display-check
+	mkdir -p $(VKMS_ROOT)/etc/fonts $(VKMS_ROOT)/usr/share/fonts
+	cp -rL /etc/fonts/fonts.conf /etc/fonts/conf.d $(VKMS_ROOT)/etc/fonts/
+	cp -L "$(VM_MONO_FONT)" $(VKMS_ROOT)/usr/share/fonts/
 	cp $(VKMS_BIN)/busybox $(VKMS_BIN)/seatd $(VKMS_ROOT)/bin/
 	cp -r /usr/share/libinput $(VKMS_ROOT)/usr/share/
 	mkdir -p $(VKMS_ROOT)/usr/lib/udev/rules.d
 	cp /usr/lib/udev/rules.d/60-input-id.rules $(VKMS_ROOT)/usr/lib/udev/rules.d/
 	cp /usr/bin/udevadm $(VKMS_ROOT)/bin/systemd-udevd
 	cp -L $(VKMS_LIBS) $(VKMS_ROOT)/usr/lib/
-	ldd /usr/bin/udevadm "$(VM_SERVER)" $(VM_DIR)/init $(VKMS_BIN)/seatd $(VKMS_LIBS) $(VM_EXTRA_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
+	ldd /usr/bin/udevadm "$(VM_SERVER)" "$(VM_CHECK)" $(VM_DIR)/init $(VKMS_BIN)/seatd $(VKMS_LIBS) $(VM_EXTRA_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
 endef
 
 .PHONY: vkms virgl
@@ -181,7 +190,7 @@ ifeq ($(VKMS_SDL),1)
 vkms: private VM_EXTRA_LIBS = build/test-fullscreen_live $(SDL_X11_LIBS) /usr/bin/xrandr
 vkms: build/test-fullscreen_live
 endif
-vkms: $(VM_SERVER) build/vm/init
+vkms: $(VM_SERVER) $(VM_CHECK) build/vm/init
 	$(VM_BASE)
 ifeq ($(VKMS_SDL),1)
 	cp build/test-fullscreen_live $(VKMS_ROOT)/bin/test-fullscreen
@@ -207,6 +216,10 @@ endif
 	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+	grep -q '^Input passed for motion' build/vm/console.log
+	grep -q '^Rechecked the original viewport and scanout after input' build/vm/console.log
+	grep -q '^Guest display check rejected incorrect render expectation' build/vm/console.log
+	test "$$(grep -c '^Lopix display check passed' build/vm/console.log)" -eq 2
 	grep -q '^Guest RandR native modes 1024x768 -> 800x600 -> 640x480' build/vm/console.log
 	grep -q '^Guest RandR legacy restore 1024x768' build/vm/console.log
 	grep -q '^Guest VKMS offset window and pointer reproduced the original checksum' build/vm/console.log
@@ -311,7 +324,7 @@ VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_AP
 virgl: $(VIRGL_APP_TEST)
 endif
 virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT)
-virgl: $(VM_SERVER) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
+virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
 	$(VM_BASE)
 	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d
 	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
@@ -342,7 +355,6 @@ ifneq ($(VIRGL_APP),none)
 	cp $(VIRGL_APP_TOOLS) $(VKMS_ROOT)/usr/bin/
 	cp -L $(VIRGL_APP_LIBS) /usr/lib/libpci.so.3 $(VKMS_ROOT)/usr/lib/
 	cp -rL /usr/lib/locale/C.utf8 $(VKMS_ROOT)/usr/lib/locale/
-	cp -rL /etc/fonts/fonts.conf /etc/fonts/conf.d $(VKMS_ROOT)/etc/fonts/
 	cp /usr/share/fonts/TTF/DejaVu*.ttf $(VKMS_ROOT)/usr/share/fonts/
 	mkdir -p $(VKMS_ROOT)/usr/share/hwdata
 	cp /usr/share/hwdata/pci.ids $(VKMS_ROOT)/usr/share/hwdata/
@@ -395,6 +407,9 @@ endif
 	  > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
+	grep -q '^Lopix display check passed' build/virgl/console.log
+	grep -q '^Guest display check rejected incorrect render expectation' build/virgl/console.log
+	grep -q '^Virtual monitor verified chart bars' build/virgl/console.log
 ifneq ($(VIRGL_APP),none)
 	grep -q '^LOPIX_VIRGL_APP_PASS $(VIRGL_APP)' build/virgl/console.log
 	grep -q '^Guest input via libinput passed' build/virgl/console.log
@@ -453,7 +468,7 @@ soak: $(BINARY) build/test-soak
 	$(SOFTWARE_SESSION) timeout $$(( $(SOAK_SECONDS) + 30 )) build/test-soak --seconds "$(SOAK_SECONDS)" --clients "$(SOAK_CLIENTS)"
 
 # Run timing-sensitive probes separately from the application launches.
-qualify-software: test-software applications-software editors native-game raster-arcs
+qualify-software: test-software applications-software editors native-game raster-arcs display-check-cases
 	$(MAKE) nested-scroll
 	$(MAKE) perf
 	$(MAKE) soak
@@ -518,7 +533,16 @@ BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 DOCDIR ?= $(PREFIX)/share/doc/lopix-server
 
-.PHONY: install
+.PHONY: install install-display-check
+.PHONY: display-check-cases
+display-check-cases: private SOFTWARE_FIXTURES = $(if $(INSTALLED_CHECK),--ro-bind "$(INSTALLED_CHECK)" /work/build/lopix-display-check)
+display-check-cases: build/test-display_cases $(if $(INSTALLED_CHECK),,build/lopix-display-check)
+	$(SOFTWARE_SESSION) timeout 15 xvfb-run -a -s '-screen 0 640x480x24 -nolisten tcp' build/test-display_cases
+
+install-display-check: build/lopix-display-check
+	install -Dm755 build/lopix-display-check "$(DESTDIR)$(BINDIR)/lopix-display-check"
+	install -Dm644 docs/lopix-display-check.1 "$(DESTDIR)$(MANDIR)/man1/lopix-display-check.1"
+
 install: $(BINARY)
 	install -Dm755 $(BINARY) "$(DESTDIR)$(BINDIR)/lopix-server"
 	install -Dm644 docs/lopix-server.1 "$(DESTDIR)$(MANDIR)/man1/lopix-server.1"
@@ -545,8 +569,9 @@ package: dist
 	 stage=$$(mktemp -d "$$PWD/build/package.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
 	 export SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C TZ=UTC; umask 022; \
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
-	 $(MAKE) -C "$$stage/$$name" install DESTDIR="$$stage/image" PREFIX=/usr; \
+	 $(MAKE) -C "$$stage/$$name" install install-display-check DESTDIR="$$stage/image" PREFIX=/usr; \
 	 test "$$("$$stage/image/usr/bin/lopix-server" --version)" = "lopix-server $$(cat "$$stage/$$name/VERSION")"; \
+	 test "$$("$$stage/image/usr/bin/lopix-display-check" --version)" = "lopix-display-check $$(cat "$$stage/$$name/VERSION")"; \
 	 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$SOURCE_DATE_EPOCH" \
 	     -cf "$$stage/image.tar" -C "$$stage/image" usr; \
 	 gzip -n -9 < "$$stage/image.tar" > "$$stage/image.tar.gz"; \
@@ -565,6 +590,8 @@ verify-package: package
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
 	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
 	 test -s "$$stage/usr/share/man/man1/lopix-server.1"; \
+	 test -s "$$stage/usr/share/man/man1/lopix-display-check.1"; \
+	 "$$stage/usr/bin/lopix-display-check" --help >/dev/null; \
 	 test -s "$$stage/usr/share/doc/lopix-server/status.md"; \
 	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
 
@@ -576,17 +603,19 @@ verify-virtual-package: verify-package
 	 stage=$$(mktemp -d "$$PWD/build/verify-vm.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
 	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
-	 server="$$stage/usr/bin/lopix-server"; \
+	 server="$$stage/usr/bin/lopix-server"; check="$$stage/usr/bin/lopix-display-check"; \
+	 $(MAKE) -C "$$stage/$$name" display-check-cases INSTALLED_CHECK="$$check"; \
 	 for probe in vkms virgl $(if $(filter 1,$(VERIFY_PROTON)),proton); do \
 	   target=virgl; dir=virgl; app=chromium; \
 	   if test "$$probe" = vkms; then target=vkms; dir=vm; fi; \
 	   if test "$$probe" = proton; then app=proton; fi; \
 	   image="$$stage/$$name/build/$$dir"; result=0; \
-	   $(MAKE) -C "$$stage/$$name" "$$target" VM_SERVER="$$server" \
+	   $(MAKE) -C "$$stage/$$name" "$$target" VM_SERVER="$$server" VM_CHECK="$$check" \
 	     VKMS_TOOLS="$(abspath $(VKMS_TOOLS))" VENUS_ROOT="$(abspath $(VENUS_ROOT))" BLOBBY_ROOT="$(abspath $(BLOBBY_ROOT))" \
 	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VKMS_SDL=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP="$$app" VIRGL_APP_DMA=1 || result=$$?; \
 	   if test -f "$$image/console.log"; then mv "$$image/console.log" "build/$$name-$$probe.log"; fi; \
 	   test "$$result" = 0; cmp "$$server" "$$image/root/bin/lopix-server"; \
+	   cmp "$$check" "$$image/root/bin/lopix-display-check"; \
 	 done
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)

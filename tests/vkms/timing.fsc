@@ -1,5 +1,5 @@
-// The libXrandr and libXpresent client is also used on virtual displays.
-// Only the diskless VKMS guest may read a CRTC for comparison.
+// The libXrandr and libXpresent checks are shared by the display inspector
+// and the guest tests. The fixed card0 fixture below is exclusive to VKMS.
 import std.fs
 import std.io
 import std.mem
@@ -11,6 +11,7 @@ struct GuestDrmVersion {
 }
 struct GuestDrmResources {
     fb_count: i32, fbs: *u32, crtc_count: i32, crtcs: *u32,
+    connector_count: i32, connectors: *u32,
 }
 struct GuestMode {
     khz: u32, width: u16, h_start: u16, h_end: u16, h_total: u16, skew: u16,
@@ -36,7 +37,7 @@ struct RRCrtc {
 }
 struct GuestTiming {
     display: *void, root: u64, eid: u64, opcode: i32, serial: u32, mode: GuestMode,
-    msc: u64, ust: u64,
+    msc: u64, ust: u64, other_completions: i64,
 }
 
 extern "libdrm.so.2" fn drmGetVersion(fd: i32) -> *GuestDrmVersion
@@ -79,7 +80,14 @@ fn vkms_mode(out: *GuestMode) -> bool {
     return true
 }
 
+struct Viewport { x: i32, y: i32, width: u32, height: u32, output: u64, mode: u64 }
+
 fn randr_matches(t: *GuestTiming) -> bool {
+    var view: Viewport
+    return randr_view(t, &view) && view.x == 0 && view.y == 0
+}
+
+fn randr_view(t: *GuestTiming, view: *Viewport) -> bool {
     let r = XRRGetScreenResourcesCurrent(t.display, t.root)
     if r == null { return false }
     defer XRRFreeScreenResources(r)
@@ -89,12 +97,16 @@ fn randr_matches(t: *GuestTiming) -> bool {
     if c == null { return false }
     defer XRRFreeCrtcInfo(c)
     let m = &t.mode
-    if c.mode == 0 || c.x != 0 || c.y != 0 || c.width != m.width as u32 || c.height != m.height as u32 ||
+    if c.mode == 0 || c.x < 0 || c.y < 0 || c.width != m.width as u32 || c.height != m.height as u32 ||
        c.noutput != 1 || c.outputs == null || c.outputs[0] != r.outputs[0] { return false }
     for i in 0..(r.nmode as i64) {
         let rr = &r.modes[i]
         if rr.id != c.mode { continue }
-        return rr.width == c.width && rr.height == c.height && rr.hz == m.khz as u64 * 1000 &&
+        view[0] = Viewport { x: c.x, y: c.y, width: c.width, height: c.height,
+            output: c.outputs[0], mode: c.mode }
+        var hz = m.khz as u64 * 1000
+        if m.scan > 1 { hz = (hz + m.scan as u64 / 2) / m.scan as u64 }
+        return rr.width == c.width && rr.height == c.height && rr.hz == hz &&
             rr.h_start == m.h_start as u32 && rr.h_end == m.h_end as u32 &&
             rr.h_total == m.h_total as u32 && rr.skew == m.skew as u32 &&
             rr.v_start == m.v_start as u32 && rr.v_end == m.v_end as u32 &&
@@ -118,6 +130,9 @@ fn observe_x11(t: *GuestTiming, d: *void, root: u64) -> bool {
     t.display = d
     t.root = root
     t.eid = p.XPresentSelectInput(d, root, 2)
+    // A second observer can select the same window. Give our requests
+    // their own serial range so its completions cannot satisfy this wait.
+    t.serial = t.eid as u32
     p.XSync(d, 1)
     return t.eid != 0
 }
@@ -135,7 +150,7 @@ fn notify_msc(t: *GuestTiming, target: u64) -> bool {
     p.XPresentNotifyMSC(d, t.root, t.serial, target, 0, 0)
     XFlush(d)
     var raw: [24]u64
-    for i in 0..600 {
+    while os_clock_ns() as u64 / 1000 < started + 1200000 {
         if p.XPending(d) == 0 { os_sleep_ms(2); continue }
         p.XNextEvent(d, &raw[0])
         let cookie = &raw[0] as *p.Cookie
@@ -143,9 +158,14 @@ fn notify_msc(t: *GuestTiming, target: u64) -> bool {
            cookie.event != 1 || p.XGetEventData(d, cookie) == 0 { continue }
         let notice = cookie.data as *p.Notice
         if notice == null { p.XFreeEventData(d, cookie); return false }
+        if notice.source != 1 || notice.serial != t.serial {
+            t.other_completions += 1
+            p.XFreeEventData(d, cookie)
+            continue
+        }
         let arrived = os_clock_ns() as u64 / 1000
         let ok = notice.synthetic == 0 && notice.id == t.eid as u32 && notice.window == t.root &&
-                 notice.source == 1 && notice.serial == t.serial && notice.msc >= target &&
+                 notice.msc >= target &&
                  notice.msc >= t.msc && notice.ust >= t.ust && notice.ust > 0 &&
                  notice.ust <= arrived && notice.ust + 100000 >= started
         t.ust = notice.ust

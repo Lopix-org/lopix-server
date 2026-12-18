@@ -1,0 +1,271 @@
+// Standalone X11 client for a running native Lopix test session. It never
+// starts a server, injects input, or changes the display configuration.
+import std.io
+import std.mem
+import std.os
+import std.env
+import vkms.timing as t
+import display_hardware as hw
+import dri3_live as x
+import present_live as p
+
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, window: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XStoreName(d: *void, window: u64, name: *const u8) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XDrawString(d: *void, window: u64, gc: *void, x: i32, y: i32, text: *const u8, length: i32) -> i32
+
+struct Chart { handle: *hw.Hardware, win: u64, gc: *void, width: i32, height: i32 }
+const VERSION = @embed_bytes("../VERSION")
+const NAVY = 0x101e31u64
+const PAPER = 0xf4f8fdu64
+const GREEN = 0x3ed69cu64
+
+fn box(c: *Chart, left: i32, top: i32, w: i32, h: i32, color: u64) {
+    let d = c.handle.clock.display
+    x.XSetForeground(d, c.gc, color)
+    x.XFillRectangle(d, c.win, c.gc, left, top, w as u32, h as u32)
+}
+
+fn label(c: *Chart, left: i32, row: i32, text: *const u8) {
+    let d = c.handle.clock.display
+    x.XSetForeground(d, c.gc, PAPER)
+    XDrawString(d, c.win, c.gc, left, row, text, str_len(text) as i32)
+}
+
+fn pattern(c: *Chart) {
+    let w = c.width
+    let h = c.height
+    box(c, 0, 0, w, h, PAPER)
+    box(c, 2, 2, w-4, h-4, NAVY)
+    label(c, 18, 31, "LOPIX   /   DISPLAY CHECK")
+    let bars: [6]u64 = [0xea4256, 0x36c985, 0x3764fa, 0x34dff2, 0xbc54fa, 0xffd857]
+    let top = 48i32
+    let height = h - 144
+    for i in 0..6 {
+        let a = 16 + (w - 32) * (i as i32) / 6
+        let b = 16 + (w - 32) * ((i+1) as i32) / 6
+        box(c, a, top, b-a, height, bars[i])
+    }
+    for i in 0..16 {
+        let v = i as u64 * 17
+        let a = 16 + (w - 32) * (i as i32) / 16
+        let b = 16 + (w - 32) * ((i+1) as i32) / 16
+        box(c, a, h-96, b-a, 20, v * 0x10101)
+    }
+}
+
+fn pulses(c: *Chart) -> bool {
+    let h = c.handle
+    let d = h.clock.display
+    let view = &h.view
+    label(c, 16, c.height-45, "Checking the display clock and scanout")
+    x.XSync(d, 0)
+    os_sleep_ms(80)
+    var prior = hw.current_fb(h)
+    if prior == 0 { return false }
+    for i in 0..6 {
+        var color = GREEN
+        if i % 2 == 1 { color = 0xe66b43 }
+        box(c, 16, c.height-29, c.width-32, 12, color)
+        x.XSync(d, 0)
+        let image = x.XGetImage(d, h.clock.root, view.x + 16, view.y + c.height-29,
+            (c.width-32) as u32, 12, 0xffffff, 2)
+        if image == null { return false }
+        var correct = true
+        for y in 0..12 {
+            for col in 0..(c.width as i64-32) {
+                if x.XGetPixel(image, col as i32, y as i32) != color { correct = false }
+            }
+        }
+        x.XDestroyImage(image)
+        if !correct { io_eprintln("Visible X11 pattern did not match"); return false }
+        let limit = os_clock_ns() + 750000000
+        var next = prior
+        while next == prior && os_clock_ns() < limit {
+            os_sleep_ms(2)
+            next = hw.current_fb(h)
+        }
+        if next == 0 || next == prior { io_eprintln("No new KMS buffer after repaint"); return false }
+        prior = next
+    }
+    io_println("Verified six X11 color changes and six kernel framebuffer transitions")
+    return true
+}
+
+fn controls(c: *Chart, mask: u32) {
+    box(c, 8, c.height-72, c.width-16, 64, NAVY)
+    label(c, 16, c.height-52, "Move, click, scroll both ways, press Space")
+    let labels: [5]*const u8 = ["MOVE", "CLICK", "UP", "DOWN", "SPACE"]
+    for i in 0..5 {
+        let a = 16 + (c.width-32) * (i as i32) / 5
+        let b = 16 + (c.width-32) * ((i+1) as i32) / 5
+        var color = 0x53657du64
+        if (mask & (1u32 << (i as u32))) != 0 { color = GREEN }
+        label(c, a, c.height-31, labels[i])
+        box(c, a, c.height-23, b-a-6, 7, color)
+    }
+    t.XFlush(c.handle.clock.display)
+}
+
+fn finish_input(c: *Chart, prior: u64, revert: i32) {
+    let d = c.handle.clock.display
+    var focus: u64
+    var unused: i32
+    XSelectInput(d, c.win, 0)
+    XGetInputFocus(d, &focus, &unused)
+    if focus == c.win { XSetInputFocus(d, prior, revert, 0) }
+    x.XSync(d, 1)
+}
+
+fn input_check(c: *Chart) -> bool {
+    let d = c.handle.clock.display
+    var prior: u64
+    var revert: i32
+    XGetInputFocus(d, &prior, &revert)
+    XSelectInput(d, c.win, 79)
+    XSetInputFocus(d, c.win, 1, 0)
+    x.XSync(d, 1)
+    defer finish_input(c, prior, revert)
+    let space = XKeysymToKeycode(d, 32)
+    let escape = XKeysymToKeycode(d, 0xff1b)
+    if space == 0 || escape == 0 { return false }
+    io_println("Move, left click, scroll up and down and press Space. Escape cancels.")
+    var mask: u32
+    var held: u32
+    var raw: [24]u64
+    controls(c, mask)
+    let until = os_clock_ns() + 60000000000
+    while os_clock_ns() < until {
+        if p.XPending(d) == 0 { os_sleep_ms(5); continue }
+        p.XNextEvent(d, &raw[0])
+        let kind = raw[0] as u32
+        if raw[2] as u32 != 0 || raw[4] != c.win || kind < 2 || kind > 6 { continue }
+        let code = (raw[10] >> 32) as u32
+        let before = mask
+        if kind == 6 { mask |= 1 }
+        else {
+            var bit: u32
+            if kind <= 3 {
+                if kind == 2 && code == escape as u32 { io_eprintln("Input check cancelled"); return false }
+                if code == space as u32 { bit = 16 }
+            } else if code == 1 { bit = 2 }
+            else if code == 4 { bit = 4 }
+            else if code == 5 { bit = 8 }
+            if kind == 2 || kind == 4 { held |= bit }
+            else { mask |= held & bit; held &= ~bit }
+        }
+        if mask != before { controls(c, mask) }
+        if mask == 31 {
+            io_println("Input passed for motion, left click, both wheel directions and Space")
+            os_sleep_ms(300)
+            return true
+        }
+    }
+    io_eprintln("Input check timed out")
+    return false
+}
+
+fn open_card(h: *hw.Hardware, card: *const u8, render: *const u8) -> bool {
+    let fd = os_open(card, 0xa0000, 0)
+    if fd < 0 { io_eprintln("Cannot open the selected primary node read-only"); return false }
+    h.fd = fd as i32
+    h.pipe = 0
+    if !hw.inspect(h, card) { io_eprintln("Expected one active connector matching RandR"); return false }
+    if !hw.renderer(h, render) { io_eprintln("Render device check failed"); return false }
+    return true
+}
+
+fn close_card(h: *hw.Hardware) {
+    if h.fd >= 0 { os_close(h.fd as i64); h.fd = -1 }
+}
+
+fn exercise(d: *void, card: *const u8, render: *const u8, interactive: bool) -> bool {
+    if !str_equal(x.XServerVendor(d), "Lopix") { io_eprintln("Expected a Lopix server"); return false }
+    var h = hw.Hardware { fd: -1 }
+    defer close_card(&h)
+    if !t.observe_x11(&h.clock, d, x.XDefaultRootWindow(d)) { io_eprintln("Present unavailable"); return false }
+    defer t.timing_close(&h.clock)
+    if !open_card(&h, card, render) { return false }
+    let view = h.view
+    if view.width < 384 || view.height < 200 { io_eprintln("Chart requires at least 384x200"); return false }
+    let w = x.XCreateSimpleWindow(d, h.clock.root, view.x, view.y, view.width, view.height, 0, 0, NAVY)
+    defer x.XDestroyWindow(d, w)
+    let gc = x.XDefaultGC(d, 0)
+    var c = Chart { handle: &h, win: w, gc: gc, width: view.width as i32, height: view.height as i32 }
+    XStoreName(d, w, "Lopix display check")
+    x.XMapWindow(d, w)
+    pattern(&c)
+    if !pulses(&c) || !hw.cadence(&h) { return false }
+    if interactive {
+        // Never retain a card descriptor across manual session switches.
+        close_card(&h)
+        if !input_check(&c) || !open_card(&h, card, render) { return false }
+        if h.view.width != view.width || h.view.height != view.height || h.view.x != view.x ||
+           h.view.y != view.y || h.view.mode != view.mode || h.view.output != view.output {
+            io_eprintln("The original viewport was not restored")
+            return false
+        }
+        pattern(&c)
+        if !pulses(&c) { return false }
+        io_println("Rechecked the original viewport and scanout after input")
+    }
+    if !hw.cadence(&h) || hw.current_fb(&h) == 0 { return false }
+    io_println("Lopix display check passed")
+    return true
+}
+
+fn usage() {
+    io_println("Usage  lopix-display-check --card /dev/dri/cardN (--software | --render-node /dev/dri/renderDN) [--input]")
+    io_println("Check an existing native Lopix test session. The optional input check waits up to 60 seconds.")
+}
+
+fn version() {
+    io_print("lopix-display-check ")
+    io_write_all(1, VERSION.ptr, VERSION.len)
+}
+
+fn local_display(name: *const u8, length: i64) -> bool {
+    if length < 2 || length > 8 || name[0] != 58 { return false }
+    var n = length
+    if name[n-2] == 46 && name[n-1] == 48 { n -= 2 }
+    if n < 2 || n > 6 || (n > 2 && name[1] == 48) { return false }
+    var number: i64
+    for i in 1..n {
+        if name[i] < 48 || name[i] > 57 { return false }
+        number = number * 10 + name[i] as i64 - 48
+    }
+    return number <= 65535
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "--help") { usage(); return 0 }
+    if argc == 2 && str_equal(argv[1], "--version") { version(); return 0 }
+    var n = argc
+    let interactive = n > 1 && str_equal(argv[n-1], "--input")
+    if interactive { n -= 1 }
+    if (n != 4 && n != 5) || !str_equal(argv[1], "--card") ||
+       !hw.numeric_suffix(argv[2], "/dev/dri/card", 3) { usage(); return 2 }
+    var render: *const u8
+    if n == 5 && str_equal(argv[3], "--render-node") && hw.numeric_suffix(argv[4], "/dev/dri/renderD", 3) {
+        render = argv[4]
+    } else if n != 4 || !str_equal(argv[3], "--software") { usage(); return 2 }
+    var display: [32]u8
+    let len = env_get("DISPLAY", display[..])
+    if !local_display(&display[0], len) {
+        io_eprintln("Set DISPLAY to a local Lopix display number, for example :72")
+        return 2
+    }
+    let d = x.XOpenDisplay(&display[0])
+    if d == null { io_eprintln("Could not connect to Lopix"); return 1 }
+    defer x.XCloseDisplay(d)
+    version()
+    // Linux x86-64 uname. Only report kernel release and architecture.
+    var system: [390]u8
+    if @syscall(63, &system[0]) == 0 {
+        io_print("Kernel "); io_print(&system[130]); io_print(" "); io_println(&system[260])
+    }
+    if !exercise(d, argv[2], render, interactive) { return 1 }
+    return 0
+}
