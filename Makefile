@@ -622,8 +622,15 @@ package: dist
 	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
 	 stage=$$(mktemp -d "$$PWD/build/package.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
 	 export SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C TZ=UTC; umask 022; \
+	 compiler="$(FICSHC)"; toolchain_root="$(FICSH_ROOT)"; \
+	 case "$$compiler" in */*) ;; *) compiler=$$(command -v -- "$$compiler") ;; esac; \
+	 compiler=$$(realpath -- "$$compiler"); toolchain_root=$$(realpath -- "$$toolchain_root"); \
+	 test -x "$$compiler"; test -d "$$toolchain_root"; \
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
-	 $(MAKE) -C "$$stage/$$name" install install-display-check DESTDIR="$$stage/image" PREFIX=/usr; \
+	 mkdir -p "$$stage/$$name/build"; \
+	 ln -s "$$toolchain_root" "$$stage/$$name/build/toolchain"; \
+	 $(MAKE) -C "$$stage/$$name" install install-display-check DESTDIR="$$stage/image" PREFIX=/usr \
+	   FICSH_ROOT=build/toolchain FICSHC="$$compiler"; \
 	 test "$$("$$stage/image/usr/bin/lopix-server" --version)" = "lopix-server $$(cat "$$stage/$$name/VERSION")"; \
 	 test "$$("$$stage/image/usr/bin/lopix-display-check" --version)" = "lopix-display-check $$(cat "$$stage/$$name/VERSION")"; \
 	 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$SOURCE_DATE_EPOCH" \
@@ -638,8 +645,13 @@ package: dist
 verify-package: package
 	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
 	 stage=$$(mktemp -d "$$PWD/build/verify.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	 compiler="$(FICSHC)"; toolchain_root="$(FICSH_ROOT)"; \
+	 case "$$compiler" in */*) ;; *) compiler=$$(command -v -- "$$compiler") ;; esac; \
+	 compiler=$$(realpath -- "$$compiler"); toolchain_root=$$(realpath -- "$$toolchain_root"); \
+	 test -x "$$compiler"; test -d "$$toolchain_root"; \
 	 sha256sum "build/$$name.tar.gz" "build/$$name-$$platform.tar.gz" > "$$stage/sums"; \
-	 $(MAKE) -s package REVISION="$(REVISION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)"; \
+	 alias="$$stage/toolchain-alias"; ln -s "$$toolchain_root" "$$alias"; \
+	 $(MAKE) -s package REVISION="$(REVISION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" FICSH_ROOT="$$alias" FICSHC="$$compiler"; \
 	 sha256sum -c "$$stage/sums"; \
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
 	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
@@ -647,7 +659,8 @@ verify-package: package
 	 test -s "$$stage/usr/share/man/man1/lopix-display-check.1"; \
 	 "$$stage/usr/bin/lopix-display-check" --help >/dev/null; \
 	 test -s "$$stage/usr/share/doc/lopix-server/status.md"; \
-	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
+	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server" \
+	   FICSH_ROOT="$$toolchain_root" FICSHC="$$compiler"
 
 # Exercise the packaged executable and its matching test sources, even
 # when the working copy has moved on. Retain the console logs only.
