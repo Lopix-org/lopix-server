@@ -1,5 +1,5 @@
 // Test-only PID 1 for a diskless QEMU guest. No host filesystem or device
-// passthrough. VKMS provides the sole DRM primary node in this guest.
+// passthrough. VKMS provides the display-only DRM primary node in this guest.
 import std.os
 import std.io
 import std.fs
@@ -9,6 +9,9 @@ import std.mem
 import devices
 import crc
 import timing
+
+extern "libdrm.so.2" fn drmGetRenderDeviceNameFromFd(fd: i32) -> *u8
+extern "libdrm.so.2" fn drmFree(ptr: *void)
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
@@ -124,6 +127,61 @@ fn verify_server() -> bool {
     return ok && handoff && painted && flips >= 4 && !fs_exists("/run/auth") && !fs_exists("/tmp/.X11-unix/X72")
 }
 
+// When VGEM is included, verify explicit node selection using an IN_OPEN
+// watch. The initramfs has no Mesa driver, so DRI3 must fail before startup.
+// Keep watching during normal VKMS operation to catch unrelated node probes.
+fn guest_vgem(watch: i64) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") || !fs_exists("/vgem.ko") { return false }
+    var status: ProcStatus
+    let vgem: [3]*const u8 = ["/bin/busybox", "insmod", "/vgem.ko"]
+    if proc_run(vgem[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+        !wait_path("/dev/dri/card1") || !wait_path("/dev/dri/renderD128") { return false }
+    let cards: [2]*const u8 = ["/dev/dri/card0", "/dev/dri/card1"]
+    for i in 0..2 {
+        let fd = os_open(cards[i], 0x80000, 0)
+        if fd < 0 { return false }
+        let path = drmGetRenderDeviceNameFromFd(fd as i32)
+        os_close(fd)
+        if path == null {
+            if i != 0 { return false }
+            io_println("Guest VKMS card0 has no render node")
+        } else {
+            let ok = i == 1 && str_equal(path, "/dev/dri/renderD128")
+            drmFree(path as *void)
+            if !ok { return false }
+            io_println("Guest VGEM card1 provides renderD128")
+        }
+    }
+    if @syscall(254, watch, "/dev/dri/renderD128", 0x20) < 0 { return false } // IN_OPEN
+    let args: [8]*const u8 = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0",
+        "--render-node", "/dev/dri/renderD128", "--auth-out", "/run/auth"]
+    let opts = ProcOpts { stderr_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { return false }
+    var log: [1024]u8
+    var n: i64
+    while n < 1024 {
+        let got = proc_read_stderr(child, &log[n], 1024 - n)
+        if got <= 0 { break }
+        n += got
+    }
+    let expected = "Requested DRM render node cannot provide DRI3"
+    let size = str_len(expected)
+    var rejected: bool
+    for i in 0..n {
+        if i + size <= n && mem_cmp_bytes(&log[i], expected, size) == 0 { rejected = true; break }
+    }
+    var data: [64]u32
+    if proc_wait(child, &status) != 0 || !status.exited || status.exit_code != 1 || !rejected ||
+        @syscall(0, watch, &data[0], 256) < 16 || data[1] != 0x20 ||
+        fs_exists("/run/auth") || fs_exists("/tmp/.X11-unix/X72") {
+        io_eprintln("Guest explicit VGEM rejection failed")
+        return false
+    }
+    io_println("Guest explicit VGEM opened and refused before X11 startup")
+    return true
+}
+
 fn run_guest() -> bool {
     env_set("PATH", "/bin")
     env_set("HOME", "/tmp")
@@ -134,6 +192,11 @@ fn run_guest() -> bool {
     var status: ProcStatus
     if proc_run(module[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
         !wait_path("/dev/dri/card0") { io_eprintln("No VKMS card in guest"); return false }
+    var watch: i64 = -1
+    if fs_exists("/vgem.ko") {
+        watch = @syscall(294, 0x80800) // inotify_init1(NONBLOCK | CLOEXEC)
+        if watch < 0 || !guest_vgem(watch) { return false }
+    }
     let input: [3]*const u8 = ["/bin/busybox", "insmod", "/uinput.ko"]
     if proc_run(input[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
         !wait_path("/dev/uinput") { io_eprintln("No guest uinput"); return false }
@@ -149,6 +212,13 @@ fn run_guest() -> bool {
     @syscall(62, proc_pid(daemon), 15)
     @syscall(62, proc_pid(child), 15)
     proc_wait(child, &status)
+    if watch >= 0 {
+        var data: [64]u32
+        let count = @syscall(0, watch, &data[0], 256)
+        os_close(watch)
+        if count != -11 { io_eprintln("Guest unexpected VGEM open"); return false } // EAGAIN
+        io_println("Guest automatic VKMS selection never opened unrelated VGEM")
+    }
     return ok
 }
 

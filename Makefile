@@ -88,6 +88,7 @@ gpu: $(BINARY) build/test-live
 VKMS_TOOLS ?=
 VKMS_KERNEL ?= $(shell uname -r)
 VKMS_MODULES = /usr/lib/modules/$(VKMS_KERNEL)
+VKMS_VGEM ?= 0
 VKMS_ROOT = build/vm/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
 VKMS_LIB = $(VKMS_TOOLS)/usr/lib
@@ -117,6 +118,9 @@ vkms: $(BINARY) build/vm/init
 	cp -L $(VKMS_LIBS) $(VKMS_ROOT)/usr/lib/
 	ldd /usr/bin/udevadm $(BINARY) build/vm/init $(VKMS_BIN)/seatd $(VKMS_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
+ifeq ($(VKMS_VGEM),1)
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vgem/vgem.ko.zst > $(VKMS_ROOT)/vgem.ko
+endif
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	LD_LIBRARY_PATH=$(VKMS_LIB) timeout 35 $(VKMS_QEMU) -L $(VKMS_FIRMWARE) -no-user-config -nodefaults -cpu host -accel kvm -m 640M -no-reboot -display none -serial stdio -nic none -monitor none -kernel $(VKMS_MODULES)/vmlinuz -initrd build/vm/initramfs -append "console=ttyS0 panic=-1 loglevel=4" > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
