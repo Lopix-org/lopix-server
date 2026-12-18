@@ -43,6 +43,14 @@ struct KeyboardControl {
     auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16, groups_wrap: u8,
 }
 
+struct HeldKeyboard {
+    live: bool,
+    base: u8, latched: u8, locked: u8, group: u8,
+    latched_group: i16, locked_group: u8,
+    held_mods: [256]u8, held_kind: [256]u8,
+    chorded: [256]u8, unlock_on_release: [256]u8,
+}
+
 struct InputState {
     profile: LayoutProfile,
     keyboard: DeviceGrab, pointer: DeviceGrab,
@@ -51,6 +59,7 @@ struct InputState {
     held: [INPUT_HELD_CAPACITY]DeviceEvent, held_count: i64, draining: bool,
     held_x: i64, held_y: i64, held_keys: [32]u8, held_buttons: [INPUT_BUTTONS]bool,
     held_pointer_live: bool, held_keys_live: bool, held_buttons_live: bool,
+    held_keyboard: HeldKeyboard,
     held_compact_blocked: bool,
     step_pointer: bool, step_keyboard: bool, repeating: bool, suppress_source: bool, replay: *Window,
     last_pointer: u32, last_keyboard: u32,
@@ -808,38 +817,21 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
     return sent
 }
 
-fn input_depressed_modifiers(s: *Server) -> u8 {
-    let state = s.input as *InputState
+fn input_depressed_modifiers_for(keys: *const u8, held_mods: *const u8) -> u8 {
     var mask: u8
     for index in 1..32 {
-        if s.keys[index] == 0 { continue }
-        for j in 0..8 { mask |= state.held_mods[index * 8 + j] }
+        let bits = keys[index]
+        if bits == 0 { continue }
+        for j in 0..8 {
+            if (bits & (1u8 << j)) != 0 { mask |= held_mods[index * 8 + j] }
+        }
     }
     return mask
 }
 
-// Source-device events can precede the master/core event that updates the
-// logical keyboard state. Derive their pre-event modifiers from the queued
-// held key set without touching the frozen logical state.
-fn input_held_depressed_modifiers(s: *Server, state: *InputState) -> u8 {
-    var mask: u8
-    for index in 1..32 {
-        var bits = s.keys[index]
-        if state.held_keys_live { bits = state.held_keys[index] }
-        if bits == 0 { continue }
-        for j in 0..8 {
-            if (bits & (1u8 << j)) == 0 { continue }
-            let code = (index * 8 + j) as u8
-            var mods = state.held_mods[code]
-            if mods == 0 {
-                let active = (mask | (s.input_state as u8)) as u8
-                let level = xkb_key_level(state, code as i64, state.group, active)
-                mods = layout_action_mask(xkb_key_action(state, code as i64, state.group, level))
-            }
-            mask |= mods
-        }
-    }
-    return mask
+fn input_depressed_modifiers(s: *Server) -> u8 {
+    let state = s.input as *InputState
+    return input_depressed_modifiers_for(&s.keys[0], &state.held_mods[0])
 }
 
 fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
@@ -1135,11 +1127,38 @@ fn input_held_pointer_ensure(s: *Server, state: *InputState) {
     }
 }
 
-fn input_held_key_ensure(s: *Server, state: *InputState) {
-    if !state.held_keys_live {
-        mem_copy_bytes(&state.held_keys[0], &s.keys[0], 32)
-        state.held_keys_live = true
-    }
+fn input_held_keyboard_clear(state: *InputState) {
+    state.held_keyboard.live = false
+    state.held_keyboard.base = 0
+    state.held_keyboard.latched = 0
+    state.held_keyboard.locked = 0
+    state.held_keyboard.group = 0
+    state.held_keyboard.latched_group = 0
+    state.held_keyboard.locked_group = 0
+    state.held_keys_live = false
+}
+
+fn input_held_keyboard_ensure(s: *Server, state: *InputState) {
+    if state.held_keyboard.live { return }
+    mem_copy_bytes(&state.held_keys[0], &s.keys[0], 32)
+    state.held_keys_live = true
+    let q = &state.held_keyboard
+    q.live = true
+    q.base = s.base_mods
+    q.latched = s.latched_mods
+    q.locked = s.locked_mods
+    q.group = state.group
+    q.latched_group = state.latched_group
+    q.locked_group = state.locked_group
+    mem_copy_bytes(&q.held_mods[0], &state.held_mods[0], 256)
+    mem_copy_bytes(&q.held_kind[0], &state.held_kind[0], 256)
+    mem_copy_bytes(&q.chorded[0], &state.chorded[0], 256)
+    mem_copy_bytes(&q.unlock_on_release[0], &state.unlock_on_release[0], 256)
+}
+
+fn input_held_key_held_mods(s: *Server, state: *InputState, code: u8) -> u8 {
+    if state.held_keyboard.live { return state.held_keyboard.held_mods[code] }
+    return state.held_mods[code]
 }
 
 fn input_held_key_down(s: *Server, state: *InputState, code: u8) -> bool {
@@ -1255,11 +1274,15 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
     let kind = event.kind
     let key = kind == 2 || kind == 3
     var release = false
+    var held_down = false
     if key {
         let down = input_held_key_down(s, state, event.detail)
+        held_down = down
         if kind == 3 {
             if !down { return true }
             release = true
+        } else if down && input_held_key_held_mods(s, state, event.detail) != 0 {
+            return true
         }
     } else if kind == 4 || kind == 5 {
         let down = input_held_button_down(s, state, event.detail)
@@ -1318,9 +1341,11 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
         state.held_y = move_y
     }
     var source_event: bool
+    var key_transition = false
     if key {
-        input_held_key_ensure(s, state)
+        input_held_keyboard_ensure(s, state)
         source_event = true
+        key_transition = kind == 3 || !held_down
     } else if kind == 4 || kind == 5 {
         if event.detail >= 1 && event.detail <= INPUT_BUTTONS as u8 {
             input_held_button_ensure(s, state)
@@ -1351,6 +1376,7 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
     }
     if key {
         input_held_key_set(state, event.detail, kind == 2)
+        if key_transition { xkb_queued_key_transition(s, state, event.detail, kind) }
     } else if kind == 4 || kind == 5 {
         if event.detail >= 1 && event.detail <= INPUT_BUTTONS as u8 {
             input_held_button_set(state, event.detail, kind == 4)
@@ -1504,7 +1530,7 @@ fn input_drain(s: *Server) {
         kept += 1
     }
     state.held_count = kept
-    if !kept_key { state.held_keys_live = false }
+    if !kept_key { input_held_keyboard_clear(state) }
     if !kept_button { state.held_buttons_live = false }
     if !kept_pointer { state.held_pointer_live = false }
     state.held_compact_blocked = false
