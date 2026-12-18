@@ -1,4 +1,4 @@
-// X Keyboard Extension, single-group keyboard profile. Reuse the core key
+// X Keyboard Extension, up to four groups per key. Reuse the core key
 // table so that remapped keys have the same symbols on both interfaces.
 import std.mem
 import model
@@ -21,6 +21,20 @@ fn key_modifier(state: *InputState, code: i64) -> u8 {
         }
     }
     return mask
+}
+
+fn xkb_action(state: *InputState, code: i64, group: u8) -> u8 {
+    let count = state.profile.groups[code]
+    if count == 0 { return key_modifier(state, code) }
+    return state.profile.actions[code * LAYOUT_GROUPS + (group % count) as i64]
+}
+
+fn xkb_has_action(state: *InputState, code: i64) -> bool {
+    if state.profile.groups[code] == 0 { return key_modifier(state, code) != 0 }
+    for g in 0..(state.profile.groups[code] as i64) {
+        if state.profile.actions[code * LAYOUT_GROUPS + g] != 0 { return true }
+    }
+    return false
 }
 
 fn key_type(b: []u8, pos: i64, index: i64) -> i64 {
@@ -79,9 +93,9 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
     let partial = read16(q, 8, c.big)
     let parts = full | partial
     if (full & partial) != 0 || parts > 255 { send_error(c, XKB_OP, 2, parts as u32); return }
-    // At most 32 types with 31 entries each, 248 rows of 8 symbols,
+    // At most 32 types with 31 entries each, 248 rows of 32 symbols,
     // and one action per symbol even if every key is a modifier.
-    var b: [40960]u8
+    var b: [122880]u8
     b[10] = 8
     b[11] = 255
     write16(b[..], 12, parts, c.big)
@@ -140,19 +154,23 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                         if symbol >= 97 && symbol <= 122 { b[pos] = 2 }
                         if symbol >= 0xff80 && symbol <= 0xffbd { b[pos] = 3 }
                     }
-                    if state.profile.width[code] != 0 {
-                        width = state.profile.width[code] as i64
-                        b[pos] = state.profile.key_type[code]
-                    }
                     if width > 0 { b[pos + 4] = 1 }
+                    if state.profile.groups[code] != 0 {
+                        width = state.profile.width[code] as i64
+                        b[pos + 4] = state.profile.groups[code]
+                        for g in 0..(state.profile.groups[code] as i64) {
+                            b[pos + g] = state.profile.key_type[code * LAYOUT_GROUPS + g]
+                        }
+                    }
+                    let nsyms = width * b[pos + 4] as i64
                     b[pos + 5] = width as u8
-                    write16(b[..], pos + 6, width as u16, c.big)
+                    write16(b[..], pos + 6, nsyms as u16, c.big)
                     pos += 8
-                    for j in 0..width {
+                    for j in 0..nsyms {
                         write32(b[..], pos, state.symbols[index + j], c.big)
                         pos += 4
                     }
-                    total += width as u16
+                    total += nsyms as u16
                 }
                 write16(b[..], 18, total, c.big)
             }
@@ -161,14 +179,18 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                 pos += pad4(count)
                 var total: u16
                 for code in first..(first + count) {
-                    let mods = key_modifier(state, code)
-                    if mods == 0 || state.symbols[code * INPUT_KEYSYMS] == 0 { continue }
+                    if !xkb_has_action(state, code) || state.symbols[code * INPUT_KEYSYMS] == 0 { continue }
                     var levels = 1
                     if state.symbols[code * INPUT_KEYSYMS + 1] != 0 { levels = 2 }
-                    if state.profile.width[code] != 0 { levels = state.profile.width[code] as i64 }
+                    if state.profile.groups[code] != 0 {
+                        levels = state.profile.width[code] as i64 * state.profile.groups[code] as i64
+                    }
                     b[counts + code - first] = levels as u8
                     for level in 0..levels {
-                        b[pos] = 1 // SetMods
+                        var group: u8
+                        if state.profile.width[code] != 0 { group = (level / state.profile.width[code] as i64) as u8 }
+                        let mods = xkb_action(state, code, group)
+                        if mods != 0 { b[pos] = 1 } // SetMods
                         if (mods & 18) != 0 { b[pos] = 3 } // LockMods
                         b[pos + 2] = mods
                         b[pos + 3] = mods
@@ -183,8 +205,10 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                 // defaults inferred from a keysym compatibility map.
                 for code in first..(first + count) {
                     var flags: u8
-                    if state.profile.key_type[code] >= 4 { flags |= 1 }
-                    if key_modifier(state, code) != 0 && state.symbols[code * INPUT_KEYSYMS] != 0 { flags |= 16 }
+                    for g in 0..(state.profile.groups[code] as i64) {
+                        if state.profile.key_type[code * LAYOUT_GROUPS + g] >= 4 { flags |= 1u8 << g }
+                    }
+                    if xkb_has_action(state, code) && state.symbols[code * INPUT_KEYSYMS] != 0 { flags |= 16 }
                     if flags == 0 { continue }
                     b[30] += 1
                     b[pos] = code as u8
@@ -339,11 +363,13 @@ fn xkb_names(s: *Server, c: *Client, q: []const u8) {
         }
     }
     if (which & 4096) != 0 {
-        b[15] = 1
-        var group = state.profile.group_name
-        if group == 0 { group = name_atom(s, "English (US)") }
-        write32(b[..], pos, group, c.big)
-        pos += 4
+        for g in 0..(layout_groups(&state.profile) as i64) {
+            b[15] |= 1u8 << g
+            var group = state.profile.group_names[g]
+            if group == 0 { group = name_atom(s, "English (US)") }
+            write32(b[..], pos, group, c.big)
+            pos += 4
+        }
     }
     if (which & 512) != 0 {
         b[18] = 8
@@ -410,8 +436,8 @@ fn xkb_set_controls(s: *Server, c: *Client, q: []const u8) {
     let interval = read16(q, 38, c.big)
     let state = s.input as *InputState
     var next = state.control
-    // Only RepeatKeys, PerKeyRepeat, and its enabled status are mutable.
-    if (change & ~0xc0000001u32) != 0 || (affect & ~1u32) != 0 {
+    // RepeatKeys, PerKeyRepeat, GroupsWrap, and repeat enabled status.
+    if (change & ~0xc8000001u32) != 0 || (affect & ~1u32) != 0 {
         send_error(c, XKB_OP, 2, change)
         return
     }
@@ -426,6 +452,14 @@ fn xkb_set_controls(s: *Server, c: *Client, q: []const u8) {
     } else if delay != 0 || interval != 0 { send_error(c, XKB_OP, 8, 0); return }
     if (affect & 1) != 0 { next.auto_repeat = enabled as u8 }
     if (change & 0x40000000) != 0 { mem_copy_bytes(&next.repeats[0], q.ptr + 68, 32) }
+    if (change & 0x08000000) != 0 {
+        let wrap = q[19]
+        if wrap != 0 && wrap != 0x40 && (wrap & 0xcf) != 0x80 {
+            send_error(c, XKB_OP, 2, wrap as u32)
+            return
+        }
+        next.groups_wrap = wrap
+    } else if q[19] != 0 { send_error(c, XKB_OP, 8, 0); return }
     xkb_apply_control(s, &next, XKB_OP, 7)
 }
 
@@ -465,6 +499,8 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
             b[9] = s.base_mods
             b[10] = s.latched_mods
             b[11] = s.locked_mods
+            b[12] = state.group
+            b[13] = state.locked_group
             write16(b[..], 16, state.latched_group as u16, c.big)
             for i in 18..23 { b[i] = mods }
             write16(b[..], 24, s.input_state & 0x1f00, c.big)
@@ -475,13 +511,16 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
             let locked = (s.locked_mods & ~q[6]) | (q[7] & q[6])
             let latched = (s.latched_mods & ~q[10]) | (q[11] & q[10])
             var group = state.latched_group
+            var lock = state.locked_group
+            if q[8] != 0 { lock = xkb_group(state, q[9] as i64) }
             if q[13] != 0 { group = read16(q, 14, c.big) as i16 }
-            xkb_change_mods(s, s.base_mods, latched, locked, group, 0, 0)
+            xkb_change_mods(s, s.base_mods, latched, locked, group, lock, 0, 0)
             return
         }
         6 => {
             b[8] = 1
-            b[9] = 1
+            b[9] = layout_groups(&state.profile)
+            b[10] = state.control.groups_wrap
             write16(b[..], 20, state.control.repeat_delay, c.big)
             write16(b[..], 22, state.control.repeat_interval, c.big)
             write32(b[..], 56, state.control.auto_repeat as u32, c.big)
@@ -544,13 +583,32 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
     send_bytes(c, b[..pos])
 }
 
-fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, code: u8, kind: u8) {
+fn xkb_group(state: *InputState, value: i64) -> u8 {
+    let n = layout_groups(&state.profile) as i64
+    if value >= 0 && value < n { return value as u8 }
+    let wrap = state.control.groups_wrap
+    if wrap == 0x40 {
+        if value < 0 { return 0 }
+        return (n - 1) as u8
+    }
+    if (wrap & 0xc0) == 0x80 {
+        let target = (wrap >> 4) & 3
+        if target as i64 >= n { return 0 }
+        return target
+    }
+    return ((value % n + n) % n) as u8
+}
+
+fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, lock: u8, code: u8, kind: u8) {
     let state = s.input as *InputState
+    let effective = xkb_group(state, lock as i64 + group as i64)
     var changed: u16
     if base != s.base_mods { changed |= 2 }
     if latched != s.latched_mods { changed |= 4 }
     if locked != s.locked_mods { changed |= 8 }
     if group != state.latched_group { changed |= 64 }
+    if lock != state.locked_group { changed |= 128 }
+    if effective != state.group { changed |= 16 }
     if changed == 0 { return }
     let mask = base | latched | locked
     if s.input_state as u8 != mask { changed |= 0x1f01 }
@@ -559,6 +617,8 @@ fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, co
     s.latched_mods = latched
     s.locked_mods = locked
     state.latched_group = group
+    state.locked_group = lock
+    state.group = effective
     s.input_state = (s.input_state & 0xff00) | mask as u16
     xkb_state_notify(s, changed, code, kind)
     if ((previous ^ locked) & 18) != 0 {
@@ -571,6 +631,10 @@ fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, co
 }
 
 fn xkb_state_notify(s: *Server, changed: u16, code: u8, kind: u8) {
+    xkb_state_event(s, changed, code, kind, 5)
+}
+
+fn xkb_state_event(s: *Server, changed: u16, code: u8, kind: u8, minor: u8) {
     let state = s.input as *InputState
     let mask = s.input_state as u8
     for i in 0..MAX_CLIENTS {
@@ -585,24 +649,28 @@ fn xkb_state_notify(s: *Server, changed: u16, code: u8, kind: u8) {
         e[10] = s.base_mods
         e[11] = s.latched_mods
         e[12] = s.locked_mods
+        e[13] = state.group
         write16(e[..], 16, state.latched_group as u16, c.big)
+        e[18] = state.locked_group
         for j in 19..24 { e[j] = mask }
         write16(e[..], 24, s.input_state & 0x1f00, c.big)
         write16(e[..], 26, changed, c.big)
         e[28] = code
         e[29] = kind
-        if code == 0 { e[30] = XKB_OP; e[31] = 5 }
+        if code == 0 { e[30] = XKB_OP; e[31] = minor }
         send_event(c, e[..])
     }
 }
 
 fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
     let state = s.input as *InputState
-    let mods = key_modifier(state, code as i64)
     var latched = s.latched_mods
     var locked = s.locked_mods
     var group = state.latched_group
     if kind == 2 {
+        // Hold the action selected on press even across group changes.
+        let mods = xkb_action(state, code as i64, state.group)
+        state.held_mods[code] = mods
         // SA_LockMods sets the lock on press. A key which was already
         // locked when pressed unlocks on release, even with keys in between.
         let locking = mods & 18
@@ -610,10 +678,11 @@ fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
         locked |= locking
         if mods == 0 { latched = 0; group = 0 }
     } else {
+        state.held_mods[code] = 0
         locked &= ~state.unlock_on_release[code]
         state.unlock_on_release[code] = 0
     }
-    xkb_change_mods(s, input_depressed_modifiers(s), latched, locked, group, code, kind)
+    xkb_change_mods(s, input_depressed_modifiers(s), latched, locked, group, state.locked_group, code, kind)
 }
 
 fn xkb_map_notify(s: *Server, request: u8, first: u8, count: u8) {
@@ -662,9 +731,17 @@ fn xkb_apply_control(s: *Server, next: *KeyboardControl, major: u8, minor: u8) {
     let led_changes = old.leds ^ next.leds
     let enabled_changes = (old.auto_repeat ^ next.auto_repeat) as u32
     if enabled_changes != 0 { changed |= 0x80000000 }
+    if old.groups_wrap != next.groups_wrap { changed |= 0x08000000 }
     if old.repeat_delay != next.repeat_delay || old.repeat_interval != next.repeat_interval { changed |= 1 }
     if mem_cmp_bytes(&old.repeats[0], &next.repeats[0], 32) != 0 { changed |= 0x40000000 }
     state.control = next[0]
+    if (changed & 0x08000000) != 0 {
+        let effective = xkb_group(state, state.locked_group as i64 + state.latched_group as i64)
+        if effective != state.group {
+            state.group = effective
+            xkb_state_event(s, 16, 0, 0, minor)
+        }
+    }
     xkb_indicator_notify(s, led_changes)
     if changed == 0 { return }
     for i in 0..MAX_CLIENTS {
@@ -675,7 +752,7 @@ fn xkb_apply_control(s: *Server, next: *KeyboardControl, major: u8, minor: u8) {
         b[1] = 3
         write32(b[..], 4, now_ms(), c.big)
         b[8] = KBD
-        b[9] = 1
+        b[9] = layout_groups(&state.profile)
         write32(b[..], 12, changed, c.big)
         write32(b[..], 16, next.auto_repeat as u32, c.big)
         write32(b[..], 20, enabled_changes, c.big)

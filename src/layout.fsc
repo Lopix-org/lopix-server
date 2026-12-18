@@ -1,4 +1,4 @@
-// Compile a named, single-group system XKB layout at startup. The event
+// Compile up to four named system XKB layouts at startup. The event
 // loop only reads the resulting bounded tables. No user config, paths from
 // the environment, shell commands or keyboard compiler processes are used.
 import std.mem
@@ -8,6 +8,8 @@ import input
 import properties
 
 const LAYOUT_LEVELS = 8
+const LAYOUT_GROUPS = 4
+const LAYOUT_ROW = LAYOUT_LEVELS * LAYOUT_GROUPS
 const LAYOUT_TYPES = 32
 const LAYOUT_ENTRIES = 31
 
@@ -17,11 +19,15 @@ struct LayoutType {
 }
 
 struct LayoutProfile {
-    count: i64, group_name: u32, symbols_name: u32, types: [LAYOUT_TYPES]LayoutType,
-    width: [256]u8, key_type: [256]u8,
+    count: i64, num_groups: u8, group_names: [LAYOUT_GROUPS]u32, symbols_name: u32,
+    types: [LAYOUT_TYPES]LayoutType,
+    // XKB pads all groups of a single key to that key's maximum width.
+    width: [256]u8, groups: [256]u8, key_type: [256 * LAYOUT_GROUPS]u8,
+    actions: [256 * LAYOUT_GROUPS]u8,
 }
 
 struct LayoutName { base: [32]u8, variant: [32]u8 }
+struct LayoutList { bases: [128]u8, variants: [128]u8, count: u8 }
 struct LayoutRules {
     rules: *const u8, model: *const u8, layout: *const u8, variant: *const u8, options: *const u8,
 }
@@ -32,6 +38,7 @@ struct LayoutAPI {
     log_level: extern fn(*void, i32),
     compile: extern fn(*void, *LayoutRules, u32) -> *void, free_map: extern fn(*void),
     layouts: extern fn(*void) -> u32, name: extern fn(*void, u32) -> *const u8,
+    key_groups: extern fn(*void, u32) -> u32,
     levels: extern fn(*void, u32, u32) -> u32,
     symbols: extern fn(*void, u32, u32, u32, **const u32) -> i32,
     repeats: extern fn(*void, u32) -> i32,
@@ -43,12 +50,13 @@ struct LayoutAPI {
 }
 
 fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
-    let names: [18]*const u8 = [
+    let names: [19]*const u8 = [
         "xkb_context_new", "xkb_context_unref", "xkb_context_include_path_append", "xkb_context_set_log_level",
         "xkb_keymap_new_from_names", "xkb_keymap_unref", "xkb_keymap_num_layouts", "xkb_keymap_layout_get_name",
         "xkb_keymap_num_levels_for_key", "xkb_keymap_key_get_syms_by_level", "xkb_keymap_key_repeats",
         "xkb_state_new", "xkb_state_unref", "xkb_state_update_key", "xkb_state_update_mask",
         "xkb_state_serialize_mods", "xkb_state_key_get_level", "xkb_state_key_get_consumed_mods",
+        "xkb_keymap_num_layouts_for_key",
     ]
     for name in names { if dynlib_sym(lib, name) == null { return false } }
     api.context = dynlib_sym(lib, names[0]) as extern fn(u32) -> *void
@@ -69,6 +77,7 @@ fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
     api.modifiers = dynlib_sym(lib, names[15]) as extern fn(*void, u32) -> u32
     api.level = dynlib_sym(lib, names[16]) as extern fn(*void, u32, u32) -> u32
     api.consumed = dynlib_sym(lib, names[17]) as extern fn(*void, u32) -> u32
+    api.key_groups = dynlib_sym(lib, names[18]) as extern fn(*void, u32) -> u32
     return true
 }
 
@@ -76,6 +85,7 @@ fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
 // expressions, group lists and filesystem paths cannot pass as names.
 fn layout_parse(spec: *const u8, result: *LayoutName) -> bool {
     if spec == null { return false }
+    if str_equal(spec, "us-intl") { spec = "us(intl)" }
     let n = str_len(spec)
     if n == 0 || n > 64 { return false }
     var split = n
@@ -99,17 +109,111 @@ fn layout_parse(spec: *const u8, result: *LayoutName) -> bool {
     return true
 }
 
+// Separate the XKB rules' two parallel lists. Empty variant columns
+// matter, e.g. "us,de(nodeadkeys),fr" has variants ",nodeadkeys,".
+fn layout_list(spec: *const u8, names: *LayoutList) -> bool {
+    if spec == null { return false }
+    let n = str_len(spec)
+    if n == 0 || n > 4 * 64 + 3 { return false }
+    names[0] = LayoutList {}
+    var has_variant: bool
+    var start: i64
+    var base: i64
+    var variant: i64
+    for i in 0..(n + 1) {
+        if i < n && spec[i] != 44 { continue }
+        if i == start || i - start > 64 || names.count >= LAYOUT_GROUPS as u8 { return false }
+        var item: [65]u8
+        mem_copy_bytes(&item[0], spec + start, i - start)
+        item[i - start] = 0
+        var name: LayoutName
+        if !layout_parse(&item[0], &name) { return false }
+        if start != 0 {
+            names.bases[base] = 44
+            names.variants[variant] = 44
+            base += 1
+            variant += 1
+        }
+        let nb = str_len(&name.base[0])
+        let nv = str_len(&name.variant[0])
+        if nv > 0 { has_variant = true }
+        mem_copy_bytes(&names.bases[base], &name.base[0], nb)
+        mem_copy_bytes(&names.variants[variant], &name.variant[0], nv)
+        base += nb
+        variant += nv
+        names.count += 1
+        start = i + 1
+    }
+    if !has_variant { names.variants[0] = 0 }
+    return true
+}
+
+// libxkbfile clients read five NUL-terminated STRING fields, including
+// one empty final field for the options list.
+fn layout_publish(s: *Server, layouts: *const u8, variants: *const u8) -> bool {
+    var names: [272]u8
+    let fields: [5]*const u8 = ["evdev", "pc105", layouts, variants, ""]
+    var pos: i64
+    for field in fields {
+        let n = str_len(field) + 1
+        if pos + n > 272 { return false }
+        mem_copy_bytes(&names[pos], field, n)
+        pos += n
+    }
+    let id = atom_intern(s, "_XKB_RULES_NAMES"[..], false)
+    return id != 0 && store_property(s, &s.windows[0], id, 31, 8, 0, names[..pos], false) == 0
+}
+
+fn layout_groups(p: *LayoutProfile) -> u8 {
+    if p.num_groups == 0 { return 1 }
+    return p.num_groups
+}
+
+fn layout_levels(p: *LayoutProfile, key: i64, group: i64) -> i64 {
+    let t = p.key_type[key * LAYOUT_GROUPS + group]
+    if t == 0 { return 1 }
+    if t < 4 { return 2 }
+    return p.types[t].width as i64
+}
+
+// Return the length of a core protocol row, optionally emitting it. The
+// first two levels of groups one and two precede all higher levels. A
+// key with just one group repeats its symbols in every configured group.
+fn layout_core_row(p: *LayoutProfile, key: i64, symbols: *u32, dst: *u32) -> i64 {
+    let width = p.width[key] as i64
+    var groups = p.groups[key] as i64
+    if groups == 0 || width == 0 { return 0 }
+    if groups == 1 { groups = layout_groups(p) as i64 }
+    var pos = 4
+    if groups == 1 { pos = 2; if width > 2 { pos = 4 } }
+    for g in 0..groups {
+        var source = g
+        if p.groups[key] == 1 { source = 0 }
+        let levels = layout_levels(p, key, source)
+        for j in 0..levels {
+            var target = pos
+            if g < 2 && j < 2 { target = g * 2 + j } else { pos += 1 }
+            if dst != null { dst[target] = symbols[source * width + j] }
+        }
+    }
+    if groups == 1 && width > 2 && dst != null {
+        dst[2] = symbols[0]
+        dst[3] = symbols[1]
+    }
+    return pos
+}
+
 // Derive shift levels from the library's public state API. Real X11 modifiers
 // form an eight-bit set. Exhausting it also covers unusual combinations such
 // as Shift+Caps+AltGr and Ctrl+Alt on function keys without hardcoded layouts.
-fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, width: u8, profile: *LayoutProfile) -> i64 {
+fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u8, profile: *LayoutProfile) -> i64 {
     if width <= 1 { return 0 }
     var entry = LayoutType { width: width }
     var levels: [256]u8
     var consumed: [256]u8
     for i in 0..256 {
-        api.update(keyboard, i as u32, 0, 0, 0, 0, 0)
-        let level = api.level(keyboard, code, 0)
+        api.update(keyboard, i as u32, 0, 0, 0, 0, group)
+        let level = api.level(keyboard, code, group)
         if level >= width as u32 { return -1 }
         levels[i] = level as u8
         consumed[i] = api.consumed(keyboard, code) as u8
@@ -148,7 +252,7 @@ fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, width: u8, profile: 
     return profile.count - 1
 }
 
-fn layout_compile(s: *Server, spec: *const u8, name: *LayoutName, api: *LayoutAPI) -> bool {
+fn layout_compile(s: *Server, spec: *const u8, name: *LayoutList, api: *LayoutAPI) -> bool {
     // NO_DEFAULT_INCLUDES and NO_ENVIRONMENT_NAMES. Only the system data
     // directory is available, irrespective of the invoking user's environment.
     let ctx = api.context(3)
@@ -157,43 +261,52 @@ fn layout_compile(s: *Server, spec: *const u8, name: *LayoutName, api: *LayoutAP
     api.log_level(ctx, 10)
     if api.include_path(ctx, "/usr/share/X11/xkb") != 1 { return false }
     var names = LayoutRules {
-        rules: "evdev", model: "pc105", layout: &name.base[0], variant: &name.variant[0], options: "",
+        rules: "evdev", model: "pc105", layout: &name.bases[0], variant: &name.variants[0], options: "",
     }
     let map = api.compile(ctx, &names, 0)
     if map == null { return false }
     defer api.free_map(map)
-    if api.layouts(map) != 1 { return false }
-    let group = api.name(map, 0)
-    if group == null || group[0] == 0 { return false }
+    if api.layouts(map) != name.count as u32 { return false }
     let keyboard = api.create(map)
     if keyboard == null { return false }
     defer api.destroy(keyboard)
-    var profile = LayoutProfile { count: 4 }
-    var rows: [256 * LAYOUT_LEVELS]u32
+    var profile = LayoutProfile { count: 4, num_groups: name.count }
+    var rows: [256 * LAYOUT_ROW]u32
     var masks: [256]u8
     var repeats: [32]u8
     var stride: u8 = 2
     for key in 8..256 {
         let code = key as u32
-        let width = api.levels(map, code, 0)
-        if width == 0 { continue }
-        if width > LAYOUT_LEVELS as u32 { return false }
-        for j in 0..(width as i64) {
-            var result: *const u32
-            let count = api.symbols(map, code, 0, j as u32, &result)
-            // The XKB wire format has one keysym for a given group/level.
-            if count < 0 || count > 1 { return false }
-            if count == 1 { rows[key * LAYOUT_LEVELS + j] = result[0] }
+        let groups = api.key_groups(map, code) as i64
+        if groups == 0 { continue }
+        if groups > name.count as i64 { return false }
+        profile.groups[key] = groups as u8
+        for g in 0..groups {
+            let width = api.levels(map, code, g as u32)
+            if width == 0 || width > LAYOUT_LEVELS as u32 { return false }
+            if width > profile.width[key] as u32 { profile.width[key] = width as u8 }
+            let index = layout_type(api, keyboard, code, g as u32, width as u8, &profile)
+            if index < 0 { return false }
+            profile.key_type[key * LAYOUT_GROUPS + g] = index as u8
         }
-        profile.width[key] = width as u8
-        let index = layout_type(api, keyboard, code, width as u8, &profile)
-        if index < 0 { return false }
-        profile.key_type[key] = index as u8
-        if width > 2 && width + 2 > stride as u32 { stride = (width + 2) as u8 }
-        api.update(keyboard, 0, 0, 0, 0, 0, 0)
-        api.key(keyboard, code, 1)
-        masks[key] = api.modifiers(keyboard, 8) as u8
-        api.key(keyboard, code, 0)
+        for g in 0..groups {
+            let off = key * LAYOUT_ROW + g * profile.width[key] as i64
+            for j in 0..layout_levels(&profile, key, g) {
+                var result: *const u32
+                let count = api.symbols(map, code, g as u32, j as u32, &result)
+                if count < 0 || count > 1 { return false }
+                if count == 1 { rows[off + j] = result[0] }
+            }
+            // A physical key can be Alt in one group and AltGr in
+            // another. Derive the action with that group active.
+            api.update(keyboard, 0, 0, 0, 0, 0, g as u32)
+            api.key(keyboard, code, 1)
+            profile.actions[key * LAYOUT_GROUPS + g] = api.modifiers(keyboard, 8) as u8
+            api.key(keyboard, code, 0)
+        }
+        let columns = layout_core_row(&profile, key, null, null)
+        if columns > stride as i64 { stride = columns as u8 }
+        masks[key] = profile.actions[key * LAYOUT_GROUPS]
         if api.repeats(map, code) != 0 { repeats[key >> 3] |= 1u8 << (key & 7) }
     }
     var counts: [8]u8
@@ -206,9 +319,15 @@ fn layout_compile(s: *Server, spec: *const u8, name: *LayoutName, api: *LayoutAP
         }
     }
     if per == 0 { return false }
-    profile.group_name = atom_intern(s, group[0..str_len(group)], false)
+    for g in 0..(name.count as i64) {
+        let group = api.name(map, g as u32)
+        if group == null || group[0] == 0 { return false }
+        profile.group_names[g] = atom_intern(s, group[0..str_len(group)], false)
+        if profile.group_names[g] == 0 { return false }
+    }
     profile.symbols_name = atom_intern(s, spec[0..str_len(spec)], false)
-    if profile.group_name == 0 || profile.symbols_name == 0 { return false }
+    if profile.symbols_name == 0 { return false }
+    if !layout_publish(s, &name.bases[0], &name.variants[0]) { return false }
     // Commit only after every type, symbol and modifier was represented.
     let state = s.input as *InputState
     state.profile = profile
@@ -216,7 +335,7 @@ fn layout_compile(s: *Server, spec: *const u8, name: *LayoutName, api: *LayoutAP
     state.per_modifier = per
     mem_copy_bytes(&state.control.repeats[0], &repeats[0], 32)
     for key in 8..256 {
-        for j in 0..LAYOUT_LEVELS { state.symbols[key * INPUT_KEYSYMS + j] = rows[key * LAYOUT_LEVELS + j] }
+        for j in 0..LAYOUT_ROW { state.symbols[key * INPUT_KEYSYMS + j] = rows[key * LAYOUT_ROW + j] }
     }
     for mod in 0..8 {
         var pos = mod * per as i64
@@ -236,14 +355,12 @@ fn layout_apply(s: *Server, layout: *const u8) -> bool {
     if state.profile.count != 0 { return false }
     for i in 0..MAX_CLIENTS { if s.clients[i].active { return false } }
     if str_equal(layout, "us") { return true }
-    var spec = layout
-    if str_equal(layout, "us-intl") { spec = "us(intl)" }
-    var name: LayoutName
-    if !layout_parse(spec, &name) { return false }
+    var name: LayoutList
+    if !layout_list(layout, &name) { return false }
     let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
     if lib == null { return false }
     defer dynlib_close_pinned(lib)
     var api: LayoutAPI
     if !layout_bind(lib, &api) { return false }
-    return layout_compile(s, spec, &name, &api)
+    return layout_compile(s, layout, &name, &api)
 }

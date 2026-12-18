@@ -1,0 +1,136 @@
+// Stock editors, private software-only display and one fresh document.
+// The controller changes XKB groups while the editor retains keyboard focus.
+// Only physical XTest keycodes reach the document, with no Unicode injection,
+// clipboard paste or replacement of keysyms.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display
+import clipboard_live as x
+
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbGetState(d: *void, device: u32, state: *u8) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dest: u64, sx: i32, sy: i32,
+    sw: u32, sh: u32, x: i32, y: i32) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, press: i32, delay: u64) -> i32
+
+const CORE_KEYBOARD: u32 = 0x100
+const EXPECTED = "Hello Привет Hello"
+var qt: bool = false
+var package_root: *const u8 = null
+
+fn group_is(d: *void, expected: u8) -> bool {
+    // XkbStateRec starts with the effective and locked group, respectively.
+    var state: [32]u8
+    return XkbGetState(d, CORE_KEYBOARD, &state[0]) == 0 &&
+           state[0] == expected && state[1] == expected
+}
+
+fn change_group(d: *void, window: u64, group: u8) -> bool {
+    if XkbLockGroup(d, CORE_KEYBOARD, group as u32) == 0 || !group_is(d, group) { return false }
+    var focused: u64
+    var revert: i32
+    XGetInputFocus(d, &focused, &revert)
+    return focused == window
+}
+
+fn key(d: *void, code: u32, modifier: u32) -> bool {
+    if modifier != 0 && XTestFakeKeyEvent(d, modifier, 1, 0) == 0 { return false }
+    let pressed = XTestFakeKeyEvent(d, code, 1, 0)
+    let released = XTestFakeKeyEvent(d, code, 0, 0)
+    if modifier != 0 && XTestFakeKeyEvent(d, modifier, 0, 0) == 0 { return false }
+    x.XSync(d, 0)
+    os_sleep_ms(15)
+    return pressed != 0 && released != 0
+}
+
+fn word(d: *void, codes: []const u8) -> bool {
+    // Left Shift for the initial capital in each group.
+    if !key(d, codes[0] as u32, 50) { return false }
+    for i in 1..codes.len {
+        if !key(d, codes[i] as u32, 0) { return false }
+    }
+    return true
+}
+
+fn edit(d: *void, root: u64, path: *const u8) -> bool {
+    let w = app_mapped(d, root, 0, null, false)
+    let focused = w != 0 && app_focus(d, w)
+    test_expect(focused, "map and focus the editor on the private display")
+    if !focused { return false }
+    os_sleep_ms(400)
+    XMoveResizeWindow(d, w, 12, 20, 886, 582)
+    x.XSync(d, 0)
+    os_sleep_ms(180)
+    // In Meld the left comparison pane owns the test document.
+    XWarpPointer(d, 0, w, 0, 0, 0, 0, 150, 260)
+    if XTestFakeButtonEvent(d, 1, 1, 0) == 0 || XTestFakeButtonEvent(d, 1, 0, 0) == 0 { return false }
+    x.XSync(d, 0)
+    os_sleep_ms(60)
+    let us: [5]u8 = [43, 26, 46, 46, 32] // H E L L O
+    let ru: [6]u8 = [42, 43, 56, 40, 28, 57] // G H B D T N on a US keyboard
+    let first = group_is(d, 0) && key(d, 110, 37) && word(d, us[..]) && key(d, 65, 0)
+    test_expect(first, "start in group 0 and type the English greeting")
+    if !first { return false }
+    let russian = change_group(d, w, 1)
+    test_expect(russian, "XkbLockGroup activates and locks Russian without changing focus")
+    if !russian || !word(d, ru[..]) || !key(d, 65, 0) { return false }
+    let english = change_group(d, w, 0)
+    test_expect(english, "XkbLockGroup restores US English in the same window")
+    if !english || !word(d, us[..]) || !key(d, 39, 37) { return false } // Ctrl+S
+    for i in 0..120 {
+        if app_document(path, EXPECTED, true) { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn workflow(opts: *ProcOpts, d: *void) {
+    var file: [128]u8
+    var other: [128]u8
+    let path = app_path(file[..], opts.cwd, "/Greetings.txt")
+    let reference = app_path(other[..], opts.cwd, "/Reference.txt")
+    if !app_write_text(path, "\n") || (!qt && !app_write_text(reference, "Reference\n")) {
+        test_expect(false, "create a blank private document")
+        return
+    }
+    let root = x.XDefaultRootWindow(d)
+    x.XSelectInput(d, root, 0x80000) // SubstructureNotifyMask
+    x.XSync(d, 1)
+    var sandbox: AppSandbox
+    let gtk_cmd: [6]*const u8 = ["env", "NO_AT_BRIDGE=1", "GDK_GL=disable", "/usr/bin/meld", path, reference]
+    let qt_cmd: [2]*const u8 = ["/usr/bin/featherpad", path]
+    var prepared: bool
+    if qt { prepared = app_sandbox(&sandbox, opts, package_root, qt_cmd[..]) }
+    else { prepared = app_sandbox(&sandbox, opts, null, gtk_cmd[..]) }
+    if !prepared { test_expect(false, "isolate the editor and its session bus"); return }
+    let child = proc_spawn(sandbox.args[..sandbox.used], opts)
+    test_expect(child != null, "start unmodified editor without network or host devices")
+    if child == null { return }
+    let saved = edit(d, root, path)
+    test_expect(saved, "Ctrl+S saves exactly Hello Привет Hello and one newline")
+    test_expect(app_quit_editor(opts, child, saved), "editor and private D-Bus session exit normally")
+    test_expect(app_document(path, EXPECTED, true) && (qt || app_document(reference, "Reference", true)),
+        "verify UTF-8 bytes and any untouched comparison file after close")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 3 || (argc >= 2 && !str_equal(argv[1], "--qt")) || (argc == 3 && argv[2][0] != 47) {
+        io_eprintln("Usage: build/test-multilingual_live [--qt [absolute-FeatherPad-package-root]]")
+        return 2
+    }
+    qt = argc >= 2
+    if qt {
+        var root: *const u8 = ""
+        if argc == 3 { package_root = argv[2]; root = argv[2] }
+        var path: [4096]u8
+        let editor = app_path(path[..], root, "/usr/bin/featherpad")
+        if editor == null || !fs_exists(editor) { io_eprintln("Missing FeatherPad"); return 2 }
+    } else if !fs_exists("/usr/bin/meld") { io_eprintln("Missing GTK 3 editor Meld"); return 2 }
+    return with_layout_display("us,ru", workflow)
+}

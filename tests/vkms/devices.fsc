@@ -16,6 +16,9 @@ extern "libX11.so.6" fn XSetInputFocus(d: *void, w: u64, revert: i32, time: u64)
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libX11.so.6" fn XPending(d: *void) -> i32
 extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbGetState(d: *void, device: u32, state: *u8) -> i32
+extern "libX11.so.6" fn XLookupString(event: *u64, buf: *u8, length: i32, symbol: *u64, status: *void) -> i32
 
 fn configure(fd: i64, keyboard: bool) -> bool {
     var setup = DeviceSetup { bus: 6, vendor: 1, product: 2, version: 1 }
@@ -26,6 +29,7 @@ fn configure(fd: i64, keyboard: bool) -> bool {
         for i in 1..89 {
             if @syscall(16, fd, 0x40045565, i) != 0 { return false }
         }
+        if @syscall(16, fd, 0x40045565, 100) != 0 { return false } // KEY_RIGHTALT
     } else {
         mem_copy_bytes(&setup.name[0], "Lopix mouse", 11)
         if @syscall(16, fd, 0x40045564, 2) != 0 ||
@@ -42,6 +46,46 @@ fn packet(fd: i64, kind: u16, code: u16, value: i32) -> bool {
     var report: [2]KernelInput
     report[0] = KernelInput { kind: kind, code: code, value: value }
     return os_write(fd, &report[0] as *u8, 48) == 48
+}
+
+// Send the same evdev key in each group. Compare both the pre-transition
+// state on the X11 event and the keysym decoded by the guest's own Xlib.
+fn guest_q(d: *void, keys: i64, group: u32, mods: u32, symbol: u64) -> bool {
+    if XkbLockGroup(d, 256, group) == 0 { return false }
+    XSync(d, 1)
+    if !packet(keys, 1, 16, 1) || !packet(keys, 1, 16, 0) { return false }
+    var event: [24]u64
+    for attempt in 0..40 {
+        while XPending(d) > 0 {
+            XNextEvent(d, &event[0])
+            if event[0] as u32 != 2 || event[10] >> 32 != 24 { continue }
+            var actual: u64
+            var buf: [16]u8
+            XLookupString(&event[0], &buf[0], 16, &actual, null)
+            return event[10] as u32 == (group << 13 | mods) && actual == symbol
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn guest_layouts(d: *void, keys: i64) -> bool {
+    if !guest_q(d, keys, 0, 0, 113) || !guest_q(d, keys, 2, 0, 0x06ca) { return false }
+    if XkbLockGroup(d, 256, 1) == 0 { return false }
+    XSync(d, 1)
+    if !packet(keys, 1, 100, 1) { return false }
+    var state: [32]u8
+    for attempt in 0..40 {
+        if XkbGetState(d, 256, &state[0]) != 0 { return false }
+        if state[6] == 128 { break }
+        os_sleep_ms(10)
+    }
+    if state[6] != 128 || !guest_q(d, keys, 1, 128, 64) { return false }
+    // Hold AltGr across a switch and unplug the device with another
+    // key down. Both actions must clear before the next keyboard arrives.
+    if XkbLockGroup(d, 256, 0) == 0 { return false }
+    XSync(d, 1)
+    return XkbGetState(d, 256, &state[0]) == 0 && state[0] == 0 && state[6] == 128
 }
 
 fn guest_input(d: *void, root: u64) -> bool {
@@ -82,8 +126,20 @@ fn guest_input(d: *void, root: u64) -> bool {
     if !guest_scroll(d, root, mouse) { io_eprintln("Guest wheel test failed"); return false }
     if !unplug_held(d, mouse, 273, 4, 3) { return false }
     io_println("Released pointer button on hot unplug")
+    let groups = fs_exists("/check-guest-groups")
+    if groups && !guest_layouts(d, keys) { io_eprintln("Guest layout check failed"); return false }
     if !unplug_held(d, keys, 30, 2, 38) { return false }
     io_println("Released key on hot unplug")
+    if groups {
+        var state: [32]u8
+        for attempt in 0..40 {
+            if XkbGetState(d, 256, &state[0]) != 0 { return false }
+            if state[6] == 0 { break }
+            os_sleep_ms(10)
+        }
+        if state[6] != 0 { return false }
+        io_println("Guest layout switching passed with AltGr unplug recovery")
+    }
     return true
 }
 

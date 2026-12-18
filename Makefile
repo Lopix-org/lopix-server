@@ -35,9 +35,10 @@ RENDER_ARG = $(if $(RENDER_NODE),--render-node "$(RENDER_NODE)")
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
 
-integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_live
+integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live
 	timeout 30 build/test-live $(RENDER_ARG)
 	timeout 30 build/test-layout_live
+	timeout 30 build/test-groups_live
 
 # A private /dev keeps automatic render-node discovery out of software CI.
 # Export just the test executables into a writable, disposable build directory.
@@ -50,17 +51,17 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 	$(SOFTWARE_FIXTURES) --chdir /work --
 
 .PHONY: test-software applications-software
-test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-refresh_live
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
-	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live; do \
+	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live build/test-groups_live; do \
 	    echo "$$binary"; $(SOFTWARE_SESSION) timeout 45 "$$binary"; done
 
 applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
 	    echo "$$client"; $(SOFTWARE_SESSION) timeout 75 build/test-$$client; done
 
-.PHONY: raster raster-arcs perf editors gtk-editor qt-editor
+.PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
 build/test-raster_live: tests/arc_compare.fsc
 build/test-raster_live build/test-gtk_workflow_live build/test-qt_workflow_live: tests/app_display.fsc tests/clipboard_live.fsc
 raster: $(BINARY) build/test-raster_live
@@ -72,14 +73,19 @@ raster-arcs: $(BINARY) build/test-raster_live
 perf: $(BINARY) build/test-perf_live
 	$(SOFTWARE_SESSION) timeout 75 build/test-perf_live
 
-editors: gtk-editor qt-editor
+editors: gtk-editor qt-editor multilingual
 gtk-editor: $(BINARY) build/test-gtk_workflow_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-gtk_workflow_live
 
 FEATHERPAD_ROOT ?=
-qt-editor: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
+qt-editor multilingual: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
 qt-editor: $(BINARY) build/test-qt_workflow_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-qt_workflow_live $(if $(FEATHERPAD_ROOT),/featherpad)
+
+build/test-multilingual_live: tests/app_display.fsc tests/clipboard_live.fsc
+multilingual: $(BINARY) build/test-multilingual_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-multilingual_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-multilingual_live --qt $(if $(FEATHERPAD_ROOT),/featherpad)
 
 .PHONY: gpu
 gpu: $(BINARY) build/test-live
@@ -92,6 +98,7 @@ VKMS_KERNEL ?= $(shell uname -r)
 VKMS_MODULES = /usr/lib/modules/$(VKMS_KERNEL)
 VKMS_VGEM ?= 0
 VKMS_SUSPEND ?= 0
+VKMS_GROUPS ?= 0
 VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
 VKMS_ROOT = $(VM_DIR)/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
@@ -150,11 +157,20 @@ endif
 ifeq ($(VKMS_SUSPEND),1)
 	touch $(VKMS_ROOT)/check-guest-suspend
 endif
+ifeq ($(VKMS_GROUPS),1)
+	mkdir -p $(VKMS_ROOT)/usr/share/X11
+	cp -L /usr/lib/libxkbcommon.so.0 $(VKMS_ROOT)/usr/lib/
+	cp -rL /usr/share/X11/xkb $(VKMS_ROOT)/usr/share/X11/
+	touch $(VKMS_ROOT)/check-guest-groups
+endif
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	$(VM_RUN) -- timeout -k 2 35 $(VM_QEMU) -m 640M -display none \
 	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+ifeq ($(VKMS_GROUPS),1)
+	grep -q '^Guest layout switching passed' build/vm/console.log
+endif
 ifeq ($(VKMS_SUSPEND),1)
 	grep -q '^Guest suspend ms ' build/vm/console.log
 endif
@@ -233,7 +249,7 @@ endif
 
 .PHONY: qualify-virtual
 qualify-virtual:
-	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1
+	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1
 	$(MAKE) virgl VIRGL_GAME=1 VIRGL_VULKAN=1
 
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
@@ -294,7 +310,7 @@ build/test-electron_live: tests/clipboard_live.fsc tests/app_display.fsc
 electron: $(BINARY) build/test-electron_live
 	timeout 65 build/test-electron_live
 
-build/test-layout_live: tests/xkb_live.fsc
+build/test-layout_live build/test-groups_live: tests/xkb_live.fsc
 build/test-refresh_live: tests/vkms/timing.fsc tests/present_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
 
 .PHONY: applications
@@ -366,9 +382,10 @@ verify-package: package
 	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
-check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-refresh_live
+check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live
 	@test -x "$(INSTALLED_SERVER)"
 	$(SOFTWARE_SESSION) timeout 45 build/test-live
 	$(SOFTWARE_SESSION) timeout 45 build/test-layout_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-groups_live
 	$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144

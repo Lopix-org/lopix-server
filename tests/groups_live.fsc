@@ -1,0 +1,319 @@
+// Two independent Xlib clients exercise the public XKB protocol, using
+// libxkbcommon-x11 to decode the server's map and live keyboard state.
+import std.env
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.process
+import std.testing
+import xkb_live as kb
+
+const CORE_KBD = 0x0100
+const GROUP_STATE = 0x10u32
+const GROUP_LATCH = 0x40u32
+const GROUP_LOCK = 0x80u32
+
+struct KeyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32,
+}
+struct StateNotify {
+    kind: i32, serial: u64, synthetic: i32, display: *void, time: u64, subtype: i32, device: i32,
+    changed: u32, group: i32, base: i32, latched: i32, locked: i32,
+}
+struct KeyboardState {
+    group: u8, locked: u8, base: u16, latched: u16, mods: u8, depressed: u8,
+    latched_mods: u8, locked_mods: u8, compat: u8, grab: u8, compat_grab: u8,
+    lookup: u8, compat_lookup: u8, buttons: u16,
+}
+struct Rules {
+    rules: *const u8, model: *const u8, layout: *const u8, variant: *const u8, options: *const u8,
+}
+struct Probe {
+    reader: *void, sender: *void, window: u64, xcb: *void, id: i32, map: *void, event: i32, groups: u32,
+}
+struct Expected {
+    lock: u32, latch: u32, held: u32, latched_mods: u32, locked_mods: u32,
+}
+
+extern "libc.so.6" fn mkdtemp(template: *u8) -> *u8
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, event: *u64) -> i32
+extern "libX11.so.6" fn XkbQueryExtension(d: *void, opcode: *i32, event: *i32, error: *i32,
+    major: *i32, minor: *i32) -> i32
+extern "libX11.so.6" fn XkbSelectEventDetails(d: *void, device: u32, kind: u32, mask: u64, bits: u64) -> i32
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbLatchGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbKeycodeToKeysym(d: *void, code: u8, group: i32, level: i32) -> u64
+extern "libxkbcommon.so.0" fn xkb_keymap_new_from_names(ctx: *void, names: *Rules, flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts(map: *void) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts_for_key(map: *void, key: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_layout_get_name(map: *void, group: u32) -> *const u8
+extern "libxkbcommon.so.0" fn xkb_keymap_key_get_syms_by_level(map: *void, key: u32, group: u32,
+    level: u32, symbols: **const u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_state_new(map: *void) -> *void
+extern "libxkbcommon.so.0" fn xkb_state_update_mask(state: *void, held: u32, latched: u32, locked: u32,
+    base_group: u32, latched_group: u32, locked_group: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_serialize_layout(state: *void, component: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_serialize_mods(state: *void, component: u32) -> u32
+
+// Client-side state updates exercise the SetMods actions in the downloaded
+// map, separately from the server's own handling of physical key events.
+fn right_alt(map: *void, group: u32) -> u32 {
+    let state = xkb_state_new(map)
+    if state == null { return 0 }
+    defer kb.xkb_state_unref(state)
+    xkb_state_update_mask(state, 0, 0, 0, 0, 0, group)
+    kb.xkb_state_update_key(state, 108, 1)
+    return xkb_state_serialize_mods(state, 1) & 255
+}
+
+// Let the system rules supply layout names, independent of the
+// server's atom choices or the version of the installed XKB data.
+fn map_matches(p: *Probe, ctx: *void) -> bool {
+    var rules = Rules { rules: "evdev", model: "pc105", layout: "us,de,fr,us", variant: ",,,intl", options: "" }
+    if p.groups == 2 { rules.layout = "us,ru"; rules.variant = "," }
+    let reference = xkb_keymap_new_from_names(ctx, &rules, 0)
+    if reference == null { return false }
+    defer kb.xkb_keymap_unref(reference)
+    if xkb_keymap_num_layouts(p.map) != p.groups || xkb_keymap_num_layouts(reference) != p.groups ||
+       xkb_keymap_num_layouts_for_key(p.map, 24) != p.groups { return false }
+    let keys: [4]u32 = [24, 29, 38, 48]
+    for i in 0..(p.groups as i64) {
+        let group = i as u32
+        let expected = xkb_keymap_layout_get_name(reference, group)
+        let actual = xkb_keymap_layout_get_name(p.map, group)
+        if actual == null || expected == null || !str_equal(actual, expected) { return false }
+        let mods = right_alt(reference, group)
+        test_expect(mods != 0 && right_alt(p.map, group) == mods, "Right Alt action matches the active group")
+        for code in keys {
+            var symbols: *const u32
+            if xkb_keymap_key_get_syms_by_level(reference, code, group, 0, &symbols) != 1 ||
+               XkbKeycodeToKeysym(p.reader, code as u8, i as i32, 0) != symbols[0] as u64 { return false }
+        }
+    }
+    return true
+}
+
+fn state_matches(p: *Probe, d: *void, e: Expected) -> bool {
+    var s: KeyboardState
+    return kb.XkbGetState(d, CORE_KBD, (&s) as *u8) == 0 &&
+        s.group as u32 == (e.lock + e.latch) % p.groups && s.base == 0 &&
+        s.locked as u32 == e.lock && s.latched as u32 == e.latch &&
+        s.mods as u32 == (e.held | e.latched_mods | e.locked_mods) && s.depressed as u32 == e.held &&
+        s.latched_mods as u32 == e.latched_mods && s.locked_mods as u32 == e.locked_mods
+}
+
+fn notified(p: *Probe, e: Expected, mask: u32) -> bool {
+    var raw: [24]u64
+    let event = &raw[0] as *StateNotify
+    while XCheckTypedEvent(p.reader, p.event, &raw[0]) != 0 {
+        if event.subtype == 2 && event.synthetic == 0 && event.device == p.id &&
+           (event.changed & mask) == mask && event.group as u32 == (e.lock + e.latch) % p.groups &&
+           event.base == 0 && event.locked as u32 == e.lock && event.latched as u32 == e.latch { return true }
+    }
+    return false
+}
+
+fn group_change(p: *Probe, e: Expected) {
+    kb.XSync(p.reader, 1)
+    var mask: u32 = GROUP_STATE | GROUP_LOCK
+    var ok: i32
+    if e.latch != 0 {
+        mask = GROUP_STATE | GROUP_LATCH
+        ok = XkbLatchGroup(p.sender, CORE_KBD, e.latch)
+    } else {
+        ok = XkbLockGroup(p.sender, CORE_KBD, e.lock)
+    }
+    kb.XSync(p.sender, 0)
+    kb.XSync(p.reader, 0)
+    test_expect(ok != 0 && state_matches(p, p.sender, e) && state_matches(p, p.reader, e),
+        "both XkbGetState clients agree on effective, locked and latched groups")
+    test_expect(notified(p, e, mask), "other client receives matching XkbStateNotify group changes")
+}
+
+fn decoded(p: *Probe, e: Expected, code: u32, sym: u32, scalar: u32) -> bool {
+    let state = kb.xkb_x11_state_new_from_device(p.map, p.xcb, p.id)
+    if state == null { return false }
+    defer kb.xkb_state_unref(state)
+    return xkb_state_serialize_layout(state, 128) == (e.lock + e.latch) % p.groups &&
+        xkb_state_serialize_layout(state, 64) == e.lock && xkb_state_serialize_layout(state, 32) == e.latch &&
+        (xkb_state_serialize_mods(state, 1) & 255) == e.held &&
+        (xkb_state_serialize_mods(state, 2) & 255) == e.latched_mods &&
+        (xkb_state_serialize_mods(state, 4) & 255) == e.locked_mods &&
+        kb.xkb_state_key_get_one_sym(state, code) == sym &&
+        (scalar == 0 || kb.xkb_state_key_get_utf32(state, code) == scalar)
+}
+
+fn typed(p: *Probe, e: Expected, code: u32, sym: u32, scalar: u32) -> bool {
+    kb.XSync(p.sender, 0)
+    kb.XSync(p.reader, 1)
+    let agrees = state_matches(p, p.reader, e) && decoded(p, e, code, sym, scalar)
+    test_expect(agrees, "libxkbcommon-x11 decodes group, modifiers, keysym and Unicode")
+    if kb.XTestFakeKeyEvent(p.sender, code, 1, 0) == 0 ||
+       kb.XTestFakeKeyEvent(p.sender, code, 0, 0) == 0 { return false }
+    kb.XSync(p.sender, 0)
+    kb.XSync(p.reader, 0)
+    var raw: [24]u64
+    let key = &raw[0] as *KeyEvent
+    let before = (((e.lock + e.latch) % p.groups) << 13) | e.held | e.latched_mods | e.locked_mods
+    if kb.XCheckTypedWindowEvent(p.reader, p.window, 2, &raw[0]) == 0 ||
+       key.synthetic != 0 || key.code != code || key.state != before { return false }
+    var buf: [16]u8
+    var result: u64
+    let n = kb.XLookupString(&raw[0], &buf[0], 16, &result, null)
+    if result != sym as u64 || (scalar > 0 && scalar < 256 && (n != 1 || buf[0] as u32 != scalar)) { return false }
+    // A regular key consumes both latches. KeyRelease sees only the locks
+    // and any modifiers still physically held.
+    let after = Expected { lock: e.lock, held: e.held, locked_mods: e.locked_mods }
+    if kb.XCheckTypedWindowEvent(p.reader, p.window, 3, &raw[0]) == 0 ||
+       key.code != code || key.state != ((e.lock << 13) | e.held | e.locked_mods) { return false }
+    if e.latch != 0 && !notified(p, after, GROUP_STATE | GROUP_LATCH) { return false }
+    return state_matches(p, p.reader, after) && state_matches(p, p.sender, after)
+}
+
+fn exercise(p: *Probe) {
+    test_expect(typed(p, Expected {}, 29, 121, 121), "initial US Y key")
+    let second = Expected { lock: 1 }
+    group_change(p, second)
+    if p.groups == 4 {
+        test_expect(typed(p, second, 29, 122, 122), "German group changes Y to Z")
+        kb.XTestFakeKeyEvent(p.sender, 108, 1, 0)
+        test_expect(typed(p, Expected { lock: 1, held: 128 }, 24, 64, 64), "German AltGr+Q produces @")
+        // Keep AltGr down while returning to US, where that physical key is
+        // Alt_R. Pressing Shift forces a fresh modifier calculation. The held
+        // key keeps its original Mod5 action until it is released.
+        group_change(p, Expected { held: 128 })
+        kb.XTestFakeKeyEvent(p.sender, 50, 1, 0)
+        test_expect(typed(p, Expected { held: 129 }, 24, 81, 81), "held AltGr survives a group change and Shift")
+        kb.XTestFakeKeyEvent(p.sender, 50, 0, 0)
+        kb.XTestFakeKeyEvent(p.sender, 108, 0, 0)
+        test_expect(typed(p, Expected {}, 24, 113, 113), "releasing AltGr after a group change clears Mod5")
+        kb.XTestFakeKeyEvent(p.sender, 108, 1, 0)
+        kb.XSync(p.sender, 0)
+        test_expect(state_matches(p, p.reader, Expected { held: 8 }), "pressing Right Alt again uses US Mod1")
+        kb.XTestFakeKeyEvent(p.sender, 108, 0, 0)
+        group_change(p, Expected { lock: 2 })
+        test_expect(typed(p, Expected { lock: 2 }, 24, 97, 97), "French AZERTY produces a")
+        group_change(p, Expected { lock: 3 })
+        test_expect(typed(p, Expected { lock: 3 }, 48, 0xfe51, 0), "US international dead acute")
+        kb.XTestFakeKeyEvent(p.sender, 108, 1, 0)
+        test_expect(typed(p, Expected { lock: 3, held: 128 }, 24, 0xe4, 0xe4), "US international AltGr+Q")
+        kb.XTestFakeKeyEvent(p.sender, 108, 0, 0)
+    } else {
+        test_expect(typed(p, second, 24, 0x06ca, 0x0439), "Russian Cyrillic short i")
+        kb.XkbLockModifiers(p.sender, CORE_KBD, 2, 2)
+        test_expect(typed(p, Expected { lock: 1, locked_mods: 2 }, 38, 0x06e6, 0x0424), "Russian Caps Lock produces capital ef")
+        kb.XkbLockModifiers(p.sender, CORE_KBD, 2, 0)
+    }
+    let wrapped = Expected { lock: p.groups - 1, latch: 1 }
+    group_change(p, wrapped)
+    kb.XkbLatchModifiers(p.sender, CORE_KBD, 1, 1)
+    test_expect(typed(p, Expected { lock: wrapped.lock, latch: 1, latched_mods: 1 }, 24, 81, 81),
+        "one-shot group wraps to US and combines with latched Shift")
+    if p.groups == 4 {
+        test_expect(typed(p, Expected { lock: 3 }, 48, 0xfe51, 0), "latched group reverts to US international")
+    } else {
+        test_expect(typed(p, second, 24, 0x06ca, 0x0439), "latched group reverts to Russian")
+    }
+    group_change(p, Expected {})
+    let once = Expected { latch: 1 }
+    group_change(p, once)
+    if p.groups == 4 {
+        test_expect(typed(p, once, 29, 122, 122), "latched German Z is delivered in group one")
+    } else {
+        test_expect(typed(p, once, 24, 0x06ca, 0x0439), "latched Cyrillic key is delivered in group one")
+    }
+    test_expect(typed(p, Expected {}, 48, 39, 39), "US apostrophe restored")
+}
+
+fn group_clients(display: *const u8, count: u32) {
+    let reader = kb.XOpenDisplay(display)
+    if reader == null { test_expect(false, "open keyboard reader"); return }
+    defer kb.XCloseDisplay(reader)
+    let sender = kb.XOpenDisplay(display)
+    if sender == null { test_expect(false, "open keyboard controller"); return }
+    defer kb.XCloseDisplay(sender)
+    if !str_equal(kb.XServerVendor(reader), "Lopix") || !str_equal(kb.XServerVendor(sender), "Lopix") {
+        test_expect(false, "private Lopix display")
+        return
+    }
+    var p = Probe { reader: reader, sender: sender, groups: count, xcb: kb.XGetXCBConnection(reader) }
+    var opcode: i32
+    var error: i32
+    var major: i32 = 1
+    var minor: i32
+    let mask = (GROUP_STATE | GROUP_LATCH | GROUP_LOCK) as u64
+    if p.xcb == null || XkbQueryExtension(reader, &opcode, &p.event, &error, &major, &minor) == 0 ||
+       XkbSelectEventDetails(reader, CORE_KBD, 2, mask, mask) == 0 ||
+       kb.xkb_x11_setup_xkb_extension(p.xcb, 1, 0, 0, null, null, null, null) == 0 {
+        test_expect(false, "XKB negotiation and group notifications")
+        return
+    }
+    let ctx = kb.xkb_context_new(0)
+    if ctx == null { test_expect(false, "create independent XKB context"); return }
+    defer kb.xkb_context_unref(ctx)
+    p.id = kb.xkb_x11_get_core_keyboard_device_id(p.xcb)
+    p.map = kb.xkb_x11_keymap_new_from_device(ctx, p.xcb, p.id, 0)
+    test_expect(p.map != null, "libxkbcommon-x11 reads the keyboard map")
+    if p.map == null { return }
+    defer kb.xkb_keymap_unref(p.map)
+    test_expect(map_matches(&p, ctx), "group count, layout names and keysyms match the system rules")
+    p.window = kb.XCreateSimpleWindow(reader, kb.XDefaultRootWindow(reader), 2, 2, 80, 60, 0, 0, 0)
+    defer XDestroyWindow(reader, p.window)
+    kb.XSelectInput(reader, p.window, 3)
+    kb.XMapWindow(reader, p.window)
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 1)
+    exercise(&p)
+}
+
+fn run_display(spec: *const u8, count: u32) {
+    io_print("XKB groups "); io_println(spec)
+    var dir: [64]u8
+    let pattern = "/tmp/lopix-groups-XXXXXX"
+    mem_copy_bytes(&dir[0], pattern, str_len(pattern) + 1)
+    let profile = mkdtemp(&dir[0])
+    if profile == null { test_expect(false, "private authority directory"); return }
+    defer fs_rmdir(profile)
+    var path: StrBuf
+    var number: StrBuf
+    strbuf_init(&path, 80)
+    strbuf_init(&number, 32)
+    defer strbuf_free(&path)
+    defer strbuf_free(&number)
+    strbuf_push_cstr(&path, profile)
+    strbuf_push_cstr(&path, "/auth")
+    strbuf_push_byte(&number, 58)
+    strbuf_push_i64(&number, 40000 + ((@syscall(39) + count as i64) % 15000))
+    let display = strbuf_cstr(&number)
+    let auth = strbuf_cstr(&path)
+    let args: [8]*const u8 = ["build/lopix-server", display, "--headless", "--software",
+        "--layout", spec, "--auth-out", auth]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stdin_mode: PROC_STDIO_NULL }
+    let child = proc_spawn(args[..], &opts)
+    test_expect(child != null, "launch private group server")
+    if child == null { return }
+    var byte: u8
+    var ready: bool
+    for i in 0..256 {
+        if proc_read_stdout(child, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    test_expect(ready && fs_exists(auth), "multi-group server ready")
+    if ready && fs_exists(auth) {
+        env_set("XAUTHORITY", auth)
+        group_clients(display, count)
+    }
+    @syscall(62, proc_pid(child), 15)
+    var status: ProcStatus
+    test_expect(proc_wait(child, &status) == 0 && status.exited && status.exit_code == 0 && !fs_exists(auth),
+        "group server exits and removes its cookie")
+}
+
+fn main() -> i64 {
+    run_display("us,de,fr,us(intl)", 4)
+    run_display("us,ru", 2)
+    return test_finish()
+}

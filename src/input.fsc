@@ -35,7 +35,7 @@ struct DeviceEvent {
 
 struct KeyboardControl {
     leds: u32, click: u8, bell: u8, pitch: u16, duration: u16,
-    auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16,
+    auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16, groups_wrap: u8,
 }
 
 struct InputState {
@@ -48,7 +48,8 @@ struct InputState {
     last_pointer: u32, last_keyboard: u32,
     buttons: [INPUT_BUTTONS]u8, down: [INPUT_BUTTONS]bool,
     modifiers: [2040]u8, per_modifier: u8,
-    unlock_on_release: [256]u8, latched_group: i16,
+    unlock_on_release: [256]u8, held_mods: [256]u8,
+    latched_group: i16, locked_group: u8, group: u8,
     symbols: [256 * INPUT_KEYSYMS]u32, per_code: u8,
     control: KeyboardControl, numerator: u16, denominator: u16, threshold: u16,
 }
@@ -68,7 +69,7 @@ fn input_init(s: *Server) -> bool {
         if key_modifier(state, key) == 0 { state.control.repeats[key >> 3] |= 1u8 << (key & 7) }
     }
     for i in 0..INPUT_BUTTONS { state.buttons[i] = (i + 1) as u8 }
-    return true
+    return layout_publish(s, "us", "")
 }
 
 fn input_clear_grab(s: *Server, g: *DeviceGrab) {
@@ -194,7 +195,8 @@ fn input_keyboard_map(s: *Server, c: *Client, q: []const u8) {
             let start = (first + i) * INPUT_KEYSYMS
             // An explicit core remap replaces this row's compiled symbols.
             state.profile.width[first + i] = 0
-            state.profile.key_type[first + i] = 0
+            state.profile.groups[first + i] = 0
+            for g in 0..LAYOUT_GROUPS { state.profile.key_type[(first + i) * LAYOUT_GROUPS + g] = 0 }
             for j in 0..per { state.symbols[start + j] = read32(q, 8 + (i * per + j) * 4, c.big) }
             for j in per..state.per_code as i64 { state.symbols[start + j] = 0 }
         }
@@ -207,13 +209,13 @@ fn input_keyboard_map(s: *Server, c: *Client, q: []const u8) {
         send_bytes(c, header[..])
         var row: [INPUT_KEYSYMS * 4]u8
         for i in 0..count {
-            for j in 0..per {
-                // XKB core compatibility order reserves two columns for the
-                // second group before extra levels of the first group.
-                var level = j
-                if state.profile.width[first + i] != 0 && j >= 2 { level -= 2 }
-                write32(row[..], j * 4, state.symbols[(first + i) * INPUT_KEYSYMS + level], c.big)
+            var symbols = &state.symbols[(first + i) * INPUT_KEYSYMS]
+            var core: [INPUT_KEYSYMS]u32
+            if state.profile.groups[first + i] != 0 {
+                layout_core_row(&state.profile, first + i, symbols, &core[0])
+                symbols = &core[0]
             }
+            for j in 0..per { write32(row[..], j * 4, symbols[j], c.big) }
             send_bytes(c, row[..per * 4])
         }
     }
@@ -246,6 +248,18 @@ fn input_device_map(s: *Server, c: *Client, q: []const u8) {
         for i in 0..(state.per_modifier as i64 * 8) {
             let key = state.modifiers[i]
             if key != 0 && input_key_down(s, key) { input_reply(c, 1); return }
+        }
+        // An explicit core modifier remap overrides changed keys in
+        // every group. Preserve untouched group-specific actions.
+        var binding: [256]u8
+        for mod in 0..8 {
+            for j in 0..n { binding[q[4 + mod * n + j]] |= 1u8 << mod }
+        }
+        for key in 8..256 {
+            if state.profile.groups[key] == 0 || binding[key] == key_modifier(state, key) { continue }
+            for g in 0..(state.profile.groups[key] as i64) {
+                state.profile.actions[key * LAYOUT_GROUPS + g] = binding[key]
+            }
         }
         state.per_modifier = q[1]
         for i in 0..n * 8 { state.modifiers[i] = q[4 + i] }
@@ -429,7 +443,9 @@ fn input_xy_packet(s: *Server, c: *Client, w: *Window, event: []u8, offset: i64,
     write16(event, offset + 6, s.pointer_y as u16, c.big)
     write16(event, offset + 8, x as u16, c.big)
     write16(event, offset + 10, y as u16, c.big)
-    write16(event, offset + 12, s.input_state, c.big)
+    var mask = s.input_state
+    if c.xkb { mask |= (s.input as *InputState).group as u16 << 13 }
+    write16(event, offset + 12, mask, c.big)
 }
 
 fn input_packet(s: *Server, c: *Client, w: *Window, child: u32, kind: u8, detail: u8, mode: u8, time: u32) {
@@ -765,16 +781,10 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
 
 fn input_depressed_modifiers(s: *Server) -> u8 {
     let state = s.input as *InputState
-    let stride = state.per_modifier as i64
     var mask: u8
-    for index in 0..8 {
-        for j in 0..stride {
-            let key = state.modifiers[index * stride + j]
-            if key != 0 && input_key_down(s, key) {
-                mask |= 1u8 << index
-                break
-            }
-        }
+    for index in 1..32 {
+        if s.keys[index] == 0 { continue }
+        for j in 0..8 { mask |= state.held_mods[index * 8 + j] }
     }
     return mask
 }
@@ -893,7 +903,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         if code < 8 { return false }
         if kind == 3 && !input_key_down(s, code) { return true }
         if kind == 2 && input_key_down(s, code) {
-            if key_modifier(state, code as i64) == 0 { input_repeat_key(s, code) }
+            if state.held_mods[code] == 0 { input_repeat_key(s, code) }
             return true
         }
         xi_raw(s, event, 0, 0, time, false)
