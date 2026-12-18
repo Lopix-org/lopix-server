@@ -22,6 +22,13 @@ const PUT = 3
 const SHARED = 4
 const SHM_CLIPPED = 5
 const SHM_SCROLL = 6
+const CROP_X = 137
+const CROP_Y = 91
+const CROP_W = 160
+const CROP_H = 120
+const READBACK_WARMUP = 4
+const READBACK_SAMPLES = 32
+const READBACK_BUDGET_NS = 2000000000
 
 // A browser viewport within the mapped window. The submitted rectangle
 // extends past each edge, and the source moves inside a full-width image.
@@ -104,6 +111,8 @@ extern "libXext.so.6" fn XShmCreateImage(d: *void, visual: *void, depth: u32, fo
     data: *u8, info: *Segment, w: u32, h: u32) -> *Image
 extern "libXext.so.6" fn XShmPutImage(d: *void, id: u64, gc: *void, img: *Image,
     x: i32, y: i32, dx: i32, dy: i32, w: u32, h: u32, notify: i32) -> i32
+extern "libXext.so.6" fn XShmGetImage(d: *void, id: u64, img: *Image,
+    x: i32, y: i32, mask: u64) -> i32
 extern "libXext.so.6" fn XShapeCombineRectangles(d: *void, win: u64, kind: i32, x: i32, y: i32,
     rects: *Rectangle, count: i32, op: i32, ordering: i32)
 extern "libXext.so.6" fn XShapeGetRectangles(d: *void, win: u64, kind: i32,
@@ -234,6 +243,124 @@ fn checkpoint(s: *Bench, op: i64, frame: i64) -> bool {
     return true
 }
 
+fn readback_color(frame: i64, tag: i64) -> u32 {
+    let r = (frame * 37 + tag * 53 + 0x11) & 0xff
+    let g = (frame * 71 + tag * 29 + 0x22) & 0xff
+    let b = (frame * 113 + tag * 17 + 0x33) & 0xff
+    return ((r << 16) | (g << 8) | b) as u32
+}
+
+fn readback_quadrant(frame: i64, x: i64, y: i64) -> u32 {
+    var q: i64 = 0
+    if x >= WIDTH / 2 { q += 1 }
+    if y >= HEIGHT / 2 { q += 2 }
+    return readback_color(frame, q + 1)
+}
+
+fn draw_readback_pattern(s: *Bench, frame: i64) {
+    let half_w = WIDTH / 2
+    let half_h = HEIGHT / 2
+    XSetForeground(s.d, s.gc, readback_color(frame, 1) as u64)
+    XFillRectangle(s.d, s.win, s.gc, 0, 0, half_w as u32, half_h as u32)
+    XSetForeground(s.d, s.gc, readback_color(frame, 2) as u64)
+    XFillRectangle(s.d, s.win, s.gc, half_w as i32, 0, half_w as u32, half_h as u32)
+    XSetForeground(s.d, s.gc, readback_color(frame, 3) as u64)
+    XFillRectangle(s.d, s.win, s.gc, 0, half_h as i32, half_w as u32, half_h as u32)
+    XSetForeground(s.d, s.gc, readback_color(frame, 4) as u64)
+    XFillRectangle(s.d, s.win, s.gc, half_w as i32, half_h as i32, half_w as u32, half_h as u32)
+    let lx: [9]i64 = [CROP_X, CROP_X+CROP_W-1, CROP_X, CROP_X+CROP_W-1,
+        CROP_X+CROP_W/2, CROP_X+CROP_W/4, CROP_X+CROP_W/2, CROP_X+CROP_W/2, CROP_X+CROP_W*3/4]
+    let ly: [9]i64 = [CROP_Y, CROP_Y, CROP_Y+CROP_H-1, CROP_Y+CROP_H-1,
+        CROP_Y+CROP_H/2, CROP_Y+CROP_H/2, CROP_Y+CROP_H/4, CROP_Y+CROP_H*3/4, CROP_Y+CROP_H/2]
+    for i in 0..9 {
+        XSetForeground(s.d, s.gc, readback_color(frame, 9 + i) as u64)
+        XFillRectangle(s.d, s.win, s.gc, lx[i] as i32, ly[i] as i32, 1, 1)
+    }
+}
+
+fn check_image_pixel(img: *Image, label: *const u8, frame: i64, x: i64, y: i64,
+    expected: u32) -> bool {
+    let pixel = (XGetPixel(img, x as i32, y as i32) & 0xffffff) as u32
+    if pixel == expected { return true }
+    io_print("readback image mismatch case=")
+    io_print(label)
+    field(" frame=", frame)
+    field(" x=", x)
+    field(" y=", y)
+    field(" pixel=", pixel as i64)
+    field(" expected=", expected as i64)
+    io_println("")
+    return false
+}
+
+fn verify_full_image(img: *Image, label: *const u8, frame: i64) -> bool {
+    if img == null || !layout(img) {
+        io_print("readback image layout mismatch case=")
+        io_println(label)
+        return false
+    }
+    let xs: [14]i64 = [0, WIDTH-1, 0, WIDTH-1, WIDTH/2, 0, WIDTH-1, WIDTH/2,
+        WIDTH/4, WIDTH*3/4, WIDTH/4, WIDTH*3/4, WIDTH/2+17, 333]
+    let ys: [14]i64 = [0, 0, HEIGHT-1, HEIGHT-1, 0, HEIGHT/2, HEIGHT/2, HEIGHT-1,
+        HEIGHT/4, HEIGHT/4, HEIGHT*3/4, HEIGHT*3/4, HEIGHT/2+71, 777]
+    for i in 0..14 {
+        if !check_image_pixel(img, label, frame, xs[i], ys[i],
+            readback_quadrant(frame, xs[i], ys[i])) { return false }
+    }
+    return true
+}
+
+fn poison_full_image(img: *Image, frame: i64) {
+    let words = img.data as *u32
+    let xs: [14]i64 = [0, WIDTH-1, 0, WIDTH-1, WIDTH/2, 0, WIDTH-1, WIDTH/2,
+        WIDTH/4, WIDTH*3/4, WIDTH/4, WIDTH*3/4, WIDTH/2+17, 333]
+    let ys: [14]i64 = [0, 0, HEIGHT-1, HEIGHT-1, 0, HEIGHT/2, HEIGHT/2, HEIGHT-1,
+        HEIGHT/4, HEIGHT/4, HEIGHT*3/4, HEIGHT*3/4, HEIGHT/2+71, 777]
+    for i in 0..14 {
+        words[ys[i] * WIDTH + xs[i]] = readback_quadrant(frame, xs[i], ys[i]) ^ 0xffffffu32
+    }
+}
+
+fn verify_crop_image(img: *Image, label: *const u8, frame: i64) -> bool {
+    if img == null || !crop_layout(img) {
+        io_print("cropped readback layout mismatch case=")
+        io_println(label)
+        return false
+    }
+    let lx: [9]i64 = [CROP_X, CROP_X+CROP_W-1, CROP_X, CROP_X+CROP_W-1,
+        CROP_X+CROP_W/2, CROP_X+CROP_W/4, CROP_X+CROP_W/2, CROP_X+CROP_W/2, CROP_X+CROP_W*3/4]
+    let ly: [9]i64 = [CROP_Y, CROP_Y, CROP_Y+CROP_H-1, CROP_Y+CROP_H-1,
+        CROP_Y+CROP_H/2, CROP_Y+CROP_H/2, CROP_Y+CROP_H/4, CROP_Y+CROP_H*3/4, CROP_Y+CROP_H/2]
+    for i in 0..9 {
+        if !check_image_pixel(img, label, frame, lx[i]-CROP_X, ly[i]-CROP_Y,
+            readback_color(frame, 9 + i)) { return false }
+    }
+    let bx: [6]i64 = [5, CROP_W-6, CROP_W/2, 5, CROP_W/2+31, CROP_W-40]
+    let by: [6]i64 = [5, 5, CROP_H/2+13, CROP_H/2, CROP_H-8, CROP_H-23]
+    for i in 0..6 {
+        if !check_image_pixel(img, label, frame, bx[i], by[i], readback_color(frame, 1)) { return false }
+    }
+    return true
+}
+
+fn poison_crop_image(img: *Image, frame: i64) {
+    let words = img.data as *u32
+    let lx: [9]i64 = [CROP_X, CROP_X+CROP_W-1, CROP_X, CROP_X+CROP_W-1,
+        CROP_X+CROP_W/2, CROP_X+CROP_W/4, CROP_X+CROP_W/2, CROP_X+CROP_W/2, CROP_X+CROP_W*3/4]
+    let ly: [9]i64 = [CROP_Y, CROP_Y, CROP_Y+CROP_H-1, CROP_Y+CROP_H-1,
+        CROP_Y+CROP_H/2, CROP_Y+CROP_H/2, CROP_Y+CROP_H/4, CROP_Y+CROP_H*3/4, CROP_Y+CROP_H/2]
+    for i in 0..9 {
+        let x = lx[i] - CROP_X
+        let y = ly[i] - CROP_Y
+        words[y * CROP_W + x] = readback_color(frame, 9 + i) ^ 0xffffffu32
+    }
+    let bx: [6]i64 = [5, CROP_W-6, CROP_W/2, 5, CROP_W/2+31, CROP_W-40]
+    let by: [6]i64 = [5, 5, CROP_H/2+13, CROP_H/2, CROP_H-8, CROP_H-23]
+    for i in 0..6 {
+        words[by[i] * CROP_W + bx[i]] = readback_color(frame, 1) ^ 0xffffffu32
+    }
+}
+
 fn drawing(s: *Bench, op: i64, image: *Image) -> bool {
     let labels: [7]*const u8 = ["fill_window", "copy_pixmap", "scroll_pixmap", "put_image",
         "shm_put_image", "shm_put_image_clipped", "shm_scroll_clipped_1200x800"]
@@ -296,6 +423,122 @@ fn drawing(s: *Bench, op: i64, image: *Image) -> bool {
 fn layout(img: *Image) -> bool {
     return img != null && img.width == WIDTH && img.height == HEIGHT && img.depth == 24 &&
            img.bpp == 32 && img.order == 0 && img.stride == STRIDE
+}
+
+fn crop_layout(img: *Image) -> bool {
+    return img != null && img.width == CROP_W && img.height == CROP_H && img.depth == 24 &&
+           img.bpp == 32 && img.order == 0 && img.stride == (CROP_W * 4) as i32
+}
+
+fn readback_full(s: *Bench, shared: *Image, case_id: i64, use_shm: bool,
+    use_root: bool) -> bool {
+    var label: *const u8 = "get_image_window_1920x1080"
+    if use_shm {
+        label = "shm_get_image_window_1920x1080"
+        if use_root { label = "shm_get_image_root_1920x1080" }
+    } else if use_root {
+        label = "get_image_root_1920x1080"
+    }
+    var drawable = s.win
+    if use_root { drawable = s.root }
+    var samples: Samples
+    let frame_base = case_id * 64
+    for i in 0..(READBACK_WARMUP + READBACK_SAMPLES) {
+        let frame = frame_base + i
+        draw_readback_pattern(s, frame)
+        XSync(s.d, 1)
+        if use_shm { poison_full_image(shared, frame) }
+        var img: *Image
+        var delta: i64
+        var ok: bool
+        if use_shm {
+            let start = os_clock_ns()
+            let got = XShmGetImage(s.d, drawable, shared, 0, 0, 0xffffff)
+            delta = os_clock_ns() - start
+            img = shared
+            ok = got != 0
+        } else {
+            let start = os_clock_ns()
+            img = XGetImage(s.d, drawable, 0, 0, WIDTH as u32, HEIGHT as u32, 0xffffff, 2)
+            delta = os_clock_ns() - start
+            ok = img != null
+        }
+        if !ok {
+            if !use_shm && img != null { XDestroyImage(img) }
+            io_print("readback call failed case=")
+            io_println(label)
+            return false
+        }
+        let valid = verify_full_image(img, label, frame)
+        if !use_shm { XDestroyImage(img) }
+        if !valid { return false }
+        if i >= READBACK_WARMUP { measure(&samples, delta) }
+        if samples.elapsed >= READBACK_BUDGET_NS { break }
+    }
+    report(label, &samples, WIDTH * HEIGHT)
+    return true
+}
+
+fn readback_crop(s: *Bench, crop_image: *Image) -> bool {
+    let frames: [2]i64 = [900, 901]
+    for k in 0..2 {
+        let frame = frames[k]
+        draw_readback_pattern(s, frame)
+        XSync(s.d, 1)
+        for t in 0..2 {
+            var target = s.win
+            if t == 1 { target = s.root }
+            let core = XGetImage(s.d, target, CROP_X, CROP_Y,
+                CROP_W as u32, CROP_H as u32, 0xffffff, 2)
+            if core == null {
+                io_println("cropped XGetImage failed")
+                return false
+            }
+            let core_ok = verify_crop_image(core, "get_image_crop_160x120_at_137_91", frame)
+            XDestroyImage(core)
+            if !core_ok { return false }
+            poison_crop_image(crop_image, frame)
+            if XShmGetImage(s.d, target, crop_image, CROP_X, CROP_Y, 0xffffff) == 0 {
+                io_println("cropped XShmGetImage failed")
+                return false
+            }
+            if !verify_crop_image(crop_image, "shm_get_image_crop_160x120_at_137_91", frame) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn readbacks(s: *Bench) -> bool {
+    if XShmQueryExtension(s.d) == 0 { return false }
+    var info = Segment { readonly: 0 }
+    info.id = shmget(0, BYTES, 0x380)
+    if info.id < 0 { return false }
+    info.address = shmat(info.id, null, 0)
+    let removed = shmctl(info.id, 0, null) == 0
+    if info.address as i64 == -1 { return false }
+    defer shmdt(info.address)
+    if !removed { return false }
+    let full = XShmCreateImage(s.d, XDefaultVisual(s.d, 0), 24, 2, info.address,
+        &info, WIDTH as u32, HEIGHT as u32)
+    if full == null { return false }
+    defer { full.data = null; XDestroyImage(full) }
+    if !layout(full) || XShmAttach(s.d, &info) == 0 { return false }
+    defer { XShmDetach(s.d, &info); XSync(s.d, 0) }
+    let crop = XShmCreateImage(s.d, XDefaultVisual(s.d, 0), 24, 2, info.address,
+        &info, CROP_W as u32, CROP_H as u32)
+    if crop == null { return false }
+    defer { crop.data = null; XDestroyImage(crop) }
+    if !crop_layout(crop) { return false }
+    var clip = Rectangle { width: WIDTH as u16, height: HEIGHT as u16 }
+    XSetClipRectangles(s.d, s.gc, 0, 0, &clip, 1, 0)
+    test_expect(readback_full(s, full, 0, false, false), "XGetImage reads the full window leaf")
+    test_expect(readback_full(s, full, 1, false, true), "XGetImage reads the root containing the mapped window")
+    test_expect(readback_full(s, full, 2, true, false), "XShmGetImage reads the full window leaf")
+    test_expect(readback_full(s, full, 3, true, true), "XShmGetImage reads the root containing the mapped window")
+    test_expect(readback_crop(s, crop), "cropped readbacks preserve nonzero offsets and landmarks")
+    return true
 }
 
 fn shared_upload(s: *Bench, pixels: *u8) -> bool {
@@ -374,6 +617,7 @@ fn exercises(d: *void) {
     test_expect(drawing(&s, SCROLL, img), "overlapping scroll preserves source rows")
     test_expect(drawing(&s, PUT, img), "ordinary image uploads visible on the root")
     test_expect(shared_upload(&s, data), "MIT-SHM uploads visible on the root")
+    test_expect(readbacks(&s), "synchronous core and MIT-SHM image readbacks")
 }
 
 fn client(display: *const u8) -> i64 {
