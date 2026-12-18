@@ -255,20 +255,72 @@ fn xi_name(device: u16) -> *const u8 {
     }
 }
 
-fn xi_buttons(s: *Server, held: bool) -> u32 {
+fn xi_mask_length(highest: i64) -> i64 {
+    if highest <= 0 { return 4 }
+    var bytes = (highest >> 3) + 1
+    bytes = ((bytes + 3) / 4) * 4
+    if bytes < 4 { bytes = 4 }
+    if bytes > 32 { bytes = 32 }
+    return bytes
+}
+
+fn xi_mask_set(mask: []u8, button: i64) {
+    if button < 1 || button > 255 { return }
+    mask[button >> 3] |= 1u8 << ((button & 7) as u8)
+}
+
+fn xi_logical_mask(s: *Server, held: bool, mask: []u8) -> i64 {
+    for i in 0..32 { mask[i] = 0 }
     let state = s.input as *InputState
-    if state.replay_delivery_valid { return state.replay_delivery.xi_buttons }
-    var result: u32
+    if state.replay_delivery_valid {
+        let snap = &state.replay_delivery
+        var len = snap.xi_mask_len
+        if len < 4 || len > 32 || (len % 4) != 0 { len = 4 }
+        for i in 0..len { mask[i] = snap.xi_mask[i] }
+        return len
+    }
+    var highest: i64
     for i in 0..INPUT_BUTTONS {
         let button = state.buttons[i]
         var down = state.down[i]
         if held && state.held_buttons_live { down = state.held_buttons[i] }
-        if down && button != 0 && button < 32 { result |= (1u32 << button) }
+        if down && button != 0 {
+            xi_mask_set(mask, button as i64)
+            if button as i64 > highest { highest = button as i64 }
+        }
     }
+    return xi_mask_length(highest)
+}
+
+fn xi_buttons(s: *Server, held: bool) -> u32 {
+    var mask: [32]u8
+    xi_logical_mask(s, held, mask[..])
+    var result: u32
+    for i in 0..4 { result |= (mask[i] as u32) << (i * 8) }
     return result
 }
 
-fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool, held: bool) {
+fn xi_physical_mask(s: *Server, held: bool, mask: []u8) -> i64 {
+    for i in 0..32 { mask[i] = 0 }
+    let state = s.input as *InputState
+    var highest: i64
+    for i in 0..INPUT_BUTTONS {
+        var down = state.down[i]
+        if held && state.held_buttons_live { down = state.held_buttons[i] }
+        if down {
+            xi_mask_set(mask, i + 1)
+            if i + 1 > highest { highest = i + 1 }
+        }
+    }
+    return xi_mask_length(highest)
+}
+
+fn xi_event_mask(s: *Server, held: bool, physical: bool, mask: []u8) -> i64 {
+    if physical { return xi_physical_mask(s, held, mask) }
+    return xi_logical_mask(s, held, mask)
+}
+
+fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool, held_keyboard: bool) {
     let keyboard = s.input as *InputState
     if keyboard.replay_delivery_valid {
         let snap = &keyboard.replay_delivery
@@ -282,20 +334,31 @@ fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool, held: bool) {
         return
     }
     var base = s.base_mods
+    var latched = s.latched_mods
+    var locked = s.locked_mods
     var effective = (s.input_state & 255) as u32
-    if held {
-        base = input_held_depressed_modifiers(s, keyboard)
-        effective = (base | s.latched_mods | s.locked_mods) as u32
+    var latched_group = keyboard.latched_group
+    var locked_group = keyboard.locked_group
+    var group = keyboard.group
+    if held_keyboard && keyboard.held_keyboard.live {
+        let queued = &keyboard.held_keyboard
+        base = queued.base
+        latched = queued.latched
+        locked = queued.locked
+        effective = (base | latched | locked) as u32
+        latched_group = queued.latched_group
+        locked_group = queued.locked_group
+        group = queued.group
     }
     write32(b, off, base as u32, big)
-    write32(b, off + 4, s.latched_mods as u32, big)
-    write32(b, off + 8, s.locked_mods as u32, big)
+    write32(b, off + 4, latched as u32, big)
+    write32(b, off + 8, locked as u32, big)
     write32(b, off + 12, effective, big)
     // XIGroupState immediately follows XIModifierState in pointer
     // queries, key/button/motion events and crossing/focus events.
-    b[off + 17] = keyboard.latched_group as u8
-    b[off + 18] = keyboard.locked_group
-    b[off + 19] = keyboard.group
+    b[off + 17] = latched_group as u8
+    b[off + 18] = locked_group
+    b[off + 19] = group
 }
 
 fn xi_version(s: *Server, c: *Client, q: []const u8) {
@@ -353,7 +416,11 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> 
     write16(b, off + 2, (3 + INPUT_BUTTONS) as u16, big)
     write16(b, off + 4, source, big)
     write16(b, off + 6, INPUT_BUTTONS as u16, big)
-    write32(b, off + 8, xi_buttons(s, false), big)
+    var class_mask: [32]u8
+    var class_held: bool
+    if device == XI_POINTER { class_held = true }
+    xi_physical_mask(s, class_held, class_mask[..])
+    for i in 0..4 { b[off + 8 + i] = class_mask[i] }
     for i in 0..INPUT_BUTTONS { write32(b, off + 12 + i * 4, state.labels[i], big) }
     off += 12 + 4 * INPUT_BUTTONS
     for i in 0..axes {
@@ -500,8 +567,10 @@ fn xi_query_pointer(s: *Server, c: *Client, q: []const u8) {
     var x: i64
     var y: i64
     input_xy(s, w, &x, &y)
-    var b: [60]u8
-    reply_header(c, b[..], 0, 28)
+    var b: [88]u8
+    var mask: [32]u8
+    let mask_len = xi_logical_mask(s, false, mask[..])
+    reply_header(c, b[..], 0, 24 + mask_len)
     write32(b[..], 8, ROOT, c.big)
     write32(b[..], 12, input_child(w, pointer_window(s)), c.big)
     write32(b[..], 16, s.pointer_x as u32 << 16, c.big)
@@ -509,10 +578,10 @@ fn xi_query_pointer(s: *Server, c: *Client, q: []const u8) {
     write32(b[..], 24, x as u32 << 16, c.big)
     write32(b[..], 28, y as u32 << 16, c.big)
     b[32] = 1
-    write16(b[..], 34, 1, c.big)
+    write16(b[..], 34, (mask_len / 4) as u16, c.big)
     xi_modifiers(s, b[..], 36, c.big, false)
-    write32(b[..], 56, xi_buttons(s, false), c.big)
-    send_bytes(c, b[..])
+    for i in 0..mask_len { b[56 + i] = mask[i] }
+    send_bytes(c, b[..56 + mask_len])
 }
 
 fn xi_warp_pointer(s: *Server, c: *Client, q: []const u8) {
@@ -920,71 +989,96 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bo
     }
 }
 
+fn xi_xy_at(w: *Window, px: i64, py: i64, x: *i64, y: *i64) {
+    window_origin(w, x, y)
+    x[0] = px - x[0]
+    y[0] = py - y[0]
+}
+
 fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8,
              detail: u8, mode: u8, time: u32, event: *DeviceEvent) {
-    xi_packet_state(s, c, w, child, device, source, kind, detail, mode, time, event, false)
+    xi_packet_state(s, c, w, child, device, source, kind, detail, mode, time, event, false, false)
 }
 
 fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8,
-                   detail: u8, mode: u8, time: u32, event: *DeviceEvent, held: bool) {
+                   detail: u8, mode: u8, time: u32, event: *DeviceEvent, held: bool,
+                   physical: bool) {
     // XI2 identifies repeat presses via XIKeyRepeat, without a fake release.
     if kind == 3 && (s.input as *InputState).repeating { return }
-    var b: [104]u8
+    var b: [144]u8
+    var mask: [32]u8
+    let mask_len = xi_event_mask(s, held, physical, mask[..])
     var x: i64
     var y: i64
-    input_xy(s, w, &x, &y)
     let inputs = s.input as *InputState
     var root_x = s.pointer_x as i64
     var root_y = s.pointer_y as i64
     if inputs.replay_delivery_valid {
         root_x = inputs.replay_delivery.root_x as i64
         root_y = inputs.replay_delivery.root_y as i64
+    } else if physical && event != null && event.source_pos {
+        root_x = event.source_x
+        root_y = event.source_y
     }
+    xi_xy_at(w, root_x, root_y, &x, &y)
     write32(b[..], 20, ROOT, c.big)
     write32(b[..], 24, w.id, c.big)
     write32(b[..], 28, child, c.big)
-    write32(b[..], 32, (root_x as u32) << 16, c.big)
-    write32(b[..], 36, (root_y as u32) << 16, c.big)
+    write32(b[..], 32, root_x as u32 << 16, c.big)
+    write32(b[..], 36, root_y as u32 << 16, c.big)
     write32(b[..], 40, x as u32 << 16, c.big)
     write32(b[..], 44, y as u32 << 16, c.big)
-    var len = 84
+    var len: i64
     if kind >= 7 {
-        len = 76
+        len = 72 + mask_len
         write16(b[..], 16, source, c.big)
         b[18] = mode
         b[19] = detail
         b[48] = 1
         if s.focus == 1 || input_contains(find_window(s, s.focus), w) { b[49] = 1 }
-        write16(b[..], 50, 1, c.big)
-        xi_modifiers(s, b[..], 52, c.big, held)
-        write32(b[..], 72, xi_buttons(s, held), c.big)
+        write16(b[..], 50, (mask_len / 4) as u16, c.big)
+        xi_modifiers(s, b[..], 52, c.big, held && kind <= 3)
+        for i in 0..mask_len { b[72 + i] = mask[i] }
     } else {
         write32(b[..], 16, detail as u32, c.big)
-        write16(b[..], 48, 1, c.big)
+        write16(b[..], 48, (mask_len / 4) as u16, c.big)
         write16(b[..], 52, source, c.big)
-        if kind == 2 && !inputs.replay_delivery_valid && input_key_down(s, detail) { write32(b[..], 56, 65536, c.big) }
+        if kind == 2 && !inputs.replay_delivery_valid {
+            let keyboard = s.input as *InputState
+            var down = input_key_down(s, detail)
+            if held { down = input_held_key_down(s, keyboard, detail) }
+            if down { write32(b[..], 56, 65536, c.big) }
+        }
         let state = s.xi as *XiState
         if event != null && event.emulated && state.minor[c.slot] >= 1 { write32(b[..], 56, XI_EMULATED, c.big) }
-        xi_modifiers(s, b[..], 60, c.big, held)
-        write32(b[..], 80, xi_buttons(s, held), c.big)
+        xi_modifiers(s, b[..], 60, c.big, held && kind <= 3)
+        for i in 0..mask_len { b[80 + i] = mask[i] }
+        len = 80 + mask_len
         if kind == 6 {
             write16(b[..], 50, 1, c.big)
+            let voff = 80 + mask_len
             if event != null && event.kind == 7 {
                 // Enter carries no axes. Its companion position sample only
                 // establishes the two cumulative wheel values, never X/Y.
-                len = 104
-                b[84] = (1u8 << XI_SCROLL_H) | (1u8 << XI_SCROLL_V)
-                xi_axis(b[..], 88, state.scroll[0], c.big)
-                xi_axis(b[..], 96, state.scroll[1], c.big)
+                len = voff + 4 + 16
+                b[voff] = (1u8 << XI_SCROLL_H) | (1u8 << XI_SCROLL_V)
+                xi_axis(b[..], voff + 4, state.scroll[0], c.big)
+                xi_axis(b[..], voff + 12, state.scroll[1], c.big)
             } else if event != null && event.scroll_axis != 0 {
-                len = 96
-                b[84] = 1u8 << event.scroll_axis
-                xi_axis(b[..], 88, state.scroll[event.scroll_axis - 2], c.big)
+                len = voff + 4 + 8
+                b[voff] = 1u8 << event.scroll_axis
+                xi_axis(b[..], voff + 4, state.scroll[event.scroll_axis - 2], c.big)
             } else {
-                len = 104
-                b[84] = 3
-                write32(b[..], 88, state.dx as u32, c.big)
-                write32(b[..], 96, state.dy as u32, c.big)
+                len = voff + 4 + 16
+                b[voff] = 3
+                var dest_x = s.pointer_x as i64
+                var dest_y = s.pointer_y as i64
+                if event != null {
+                    dest_x = event.x
+                    dest_y = event.y
+                }
+                xi_axis(b[..], voff + 4, dest_x as f64, c.big)
+                xi_axis(b[..], voff + 12, dest_y as f64, c.big)
             }
         }
     }
@@ -1037,6 +1131,9 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     var master = XI_MASTER_POINTER
     if key { master = XI_MASTER_KEYBOARD }
     let source = master + 2
+    var source_detail = detail
+    if !key && (kind == 4 || kind == 5) && event != null { source_detail = event.detail }
+    let physical = !key
     var at = src
     while at != null {
         var matched = false
@@ -1047,7 +1144,7 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
                 let mask = xi_mask(at, i, source)
                 if (mask & bit) == 0 { continue }
                 xi_packet_state(s, &s.clients[i], at, input_child(at, p), source, source,
-                    kind, detail, 0, time, event, held)
+                    kind, source_detail, 0, time, event, held, physical)
                 matched = true
             }
         }
@@ -1110,7 +1207,13 @@ fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: 
     if s.xi == null { return 0 }
     let state = s.input as *InputState
     if state.replay == null && !state.suppress_source && (event == null || !event.source_sent) {
-        xi_deliver_source(s, src, p, kind, detail, time, event, false)
+        var source_src = src
+        var source_p = p
+        if kind > 3 && event != null && event.source_pos {
+            source_p = window_at(s, event.source_x, event.source_y)
+            source_src = input_source(s, false, source_p)
+        }
+        xi_deliver_source(s, source_src, source_p, kind, detail, time, event, false)
     }
     return xi_deliver_master(s, src, p, kind, detail, time, event)
 }

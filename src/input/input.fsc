@@ -21,7 +21,8 @@ const INPUT_HELD_CAPACITY = INPUT_HELD_LIMIT + INPUT_HELD_RESERVE
 
 struct GrabReplay {
     valid: bool, time: u32, kind: u8, detail: u8,
-    core_state: u16, xi_buttons: u32, any_down: bool,
+    core_state: u16, any_down: bool,
+    xi_mask: [32]u8, xi_mask_len: i64,
     base_mods: u8, latched_mods: u8, locked_mods: u8, effective_mods: u8,
     latched_group: i16, locked_group: u8, group: u8,
     root_x: i32, root_y: i32,
@@ -46,11 +47,20 @@ struct DeviceEvent {
     dx: f64, dy: f64, raw_dx: f64, raw_dy: f64,
     scroll_axis: u8, time: u32, scroll_delta: f64,
     emulated: bool, raw_posted: bool, timed: bool, source_sent: bool,
+    source_x: i64, source_y: i64, source_pos: bool,
 }
 
 struct KeyboardControl {
     leds: u32, click: u8, bell: u8, pitch: u16, duration: u16,
     auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16, groups_wrap: u8,
+}
+
+struct HeldKeyboard {
+    live: bool,
+    base: u8, latched: u8, locked: u8, group: u8,
+    latched_group: i16, locked_group: u8,
+    held_mods: [256]u8, held_kind: [256]u8,
+    chorded: [256]u8, unlock_on_release: [256]u8,
 }
 
 struct InputState {
@@ -61,6 +71,7 @@ struct InputState {
     held: [INPUT_HELD_CAPACITY]DeviceEvent, held_count: i64, draining: bool,
     held_x: i64, held_y: i64, held_keys: [32]u8, held_buttons: [INPUT_BUTTONS]bool,
     held_pointer_live: bool, held_keys_live: bool, held_buttons_live: bool,
+    held_keyboard: HeldKeyboard,
     held_compact_blocked: bool,
     step_pointer: bool, step_keyboard: bool, repeating: bool, suppress_source: bool, replay: *Window,
     last_pointer: u32, last_keyboard: u32,
@@ -760,6 +771,21 @@ fn input_source(s: *Server, key: bool, p: *Window) -> *Window {
     return focus
 }
 
+fn input_source_event(s: *Server, key: bool, kind: u8, detail: u8, time: u32,
+                      event: *DeviceEvent, held: bool) {
+    let state = s.input as *InputState
+    if state.replay != null || state.suppress_source { return }
+    var p: *Window
+    if !key && event != null && event.source_pos {
+        p = window_at(s, event.source_x, event.source_y)
+    } else {
+        p = pointer_window(s)
+    }
+    let src = input_source(s, key, p)
+    if src == null { return }
+    xi_deliver_source(s, src, p, kind, detail, time, event, held)
+}
+
 fn input_activate_passive(s: *Server, src: *Window, key: bool, detail: u8, t: u32) {
     let state = s.input as *InputState
     var candidate: *PassiveGrab
@@ -801,9 +827,11 @@ fn input_any_button_down(state: *InputState) -> bool {
 fn input_capture_replay(s: *Server, state: *InputState, kind: u8, detail: u8, time: u32,
                         event: *DeviceEvent) -> GrabReplay {
     let any_down = input_any_button_down(state)
-    return GrabReplay {
+    var mask: [32]u8
+    let mask_len = xi_logical_mask(s, false, mask[..])
+    var snap = GrabReplay {
         valid: true, time: time, kind: kind, detail: detail,
-        core_state: s.input_state, xi_buttons: xi_buttons(s, false), any_down: any_down,
+        core_state: s.input_state, any_down: any_down, xi_mask_len: mask_len,
         base_mods: s.base_mods, latched_mods: s.latched_mods, locked_mods: s.locked_mods,
         effective_mods: (s.input_state & 255) as u8,
         latched_group: state.latched_group, locked_group: state.locked_group, group: state.group,
@@ -812,6 +840,8 @@ fn input_capture_replay(s: *Server, state: *InputState, kind: u8, detail: u8, ti
         source_sent: event != null && event.source_sent,
         raw_posted: event != null && event.raw_posted,
     }
+    for i in 0..32 { snap.xi_mask[i] = mask[i] }
+    return snap
 }
 
 fn input_replay_refresh(s: *Server, saved: GrabReplay) -> GrabReplay {
@@ -872,7 +902,7 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
     var p = current
     var src = current_src
     if state.replay_delivery_valid && !activated {
-        p = pointer_window_at(s, state.replay_delivery.root_x as i64, state.replay_delivery.root_y as i64)
+        p = window_at(s, state.replay_delivery.root_x as i64, state.replay_delivery.root_y as i64)
         src = input_source(s, key, p)
     }
     state.activation_delivery = activated
@@ -916,38 +946,21 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
     return sent
 }
 
-fn input_depressed_modifiers(s: *Server) -> u8 {
-    let state = s.input as *InputState
+fn input_depressed_modifiers_for(keys: *const u8, held_mods: *const u8) -> u8 {
     var mask: u8
     for index in 1..32 {
-        if s.keys[index] == 0 { continue }
-        for j in 0..8 { mask |= state.held_mods[index * 8 + j] }
+        let bits = keys[index]
+        if bits == 0 { continue }
+        for j in 0..8 {
+            if (bits & (1u8 << j)) != 0 { mask |= held_mods[index * 8 + j] }
+        }
     }
     return mask
 }
 
-// Source-device events can precede the master/core event that updates the
-// logical keyboard state. Derive their pre-event modifiers from the queued
-// held key set without touching the frozen logical state.
-fn input_held_depressed_modifiers(s: *Server, state: *InputState) -> u8 {
-    var mask: u8
-    for index in 1..32 {
-        var bits = s.keys[index]
-        if state.held_keys_live { bits = state.held_keys[index] }
-        if bits == 0 { continue }
-        for j in 0..8 {
-            if (bits & (1u8 << j)) == 0 { continue }
-            let code = (index * 8 + j) as u8
-            var mods = state.held_mods[code]
-            if mods == 0 {
-                let active = (mask | (s.input_state as u8)) as u8
-                let level = xkb_key_level(state, code as i64, state.group, active)
-                mods = layout_action_mask(xkb_key_action(state, code as i64, state.group, level))
-            }
-            mask |= mods
-        }
-    }
-    return mask
+fn input_depressed_modifiers(s: *Server) -> u8 {
+    let state = s.input as *InputState
+    return input_depressed_modifiers_for(&s.keys[0], &state.held_mods[0])
 }
 
 fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
@@ -993,17 +1006,23 @@ fn input_motion(s: *Server, x: i64, y: i64, t: u32) {
     var next_x = x
     var next_y = y
     if !input_confine(s, state.pointer.confine, &next_x, &next_y) { return }
-    if next_x == s.pointer_x as i64 && next_y == s.pointer_y as i64 { return }
+    let pre_x = s.pointer_x as i64
+    let pre_y = s.pointer_y as i64
+    if next_x == pre_x && next_y == pre_y { return }
     let before = pointer_window(s)
     if s.xi != null {
         let axes = s.xi as *XiState
-        axes.dx = next_x - s.pointer_x as i64
-        axes.dy = next_y - s.pointer_y as i64
+        axes.dx = next_x - pre_x
+        axes.dy = next_y - pre_y
     }
     s.pointer_x = next_x as i16
     s.pointer_y = next_y as i16
     input_cross(s, before, pointer_window(s), 0, t)
-    input_deliver(s, 6, 0, t)
+    var motion = DeviceEvent {
+        kind: 6, detail: 0, x: next_x, y: next_y,
+        source_x: pre_x, source_y: pre_y, source_pos: true,
+    }
+    input_deliver_event(s, 6, 0, t, &motion)
 }
 
 fn input_frozen(state: *InputState, key: bool) -> bool {
@@ -1246,11 +1265,38 @@ fn input_held_pointer_ensure(s: *Server, state: *InputState) {
     }
 }
 
-fn input_held_key_ensure(s: *Server, state: *InputState) {
-    if !state.held_keys_live {
-        mem_copy_bytes(&state.held_keys[0], &s.keys[0], 32)
-        state.held_keys_live = true
-    }
+fn input_held_keyboard_clear(state: *InputState) {
+    state.held_keyboard.live = false
+    state.held_keyboard.base = 0
+    state.held_keyboard.latched = 0
+    state.held_keyboard.locked = 0
+    state.held_keyboard.group = 0
+    state.held_keyboard.latched_group = 0
+    state.held_keyboard.locked_group = 0
+    state.held_keys_live = false
+}
+
+fn input_held_keyboard_ensure(s: *Server, state: *InputState) {
+    if state.held_keyboard.live { return }
+    mem_copy_bytes(&state.held_keys[0], &s.keys[0], 32)
+    state.held_keys_live = true
+    let q = &state.held_keyboard
+    q.live = true
+    q.base = s.base_mods
+    q.latched = s.latched_mods
+    q.locked = s.locked_mods
+    q.group = state.group
+    q.latched_group = state.latched_group
+    q.locked_group = state.locked_group
+    mem_copy_bytes(&q.held_mods[0], &state.held_mods[0], 256)
+    mem_copy_bytes(&q.held_kind[0], &state.held_kind[0], 256)
+    mem_copy_bytes(&q.chorded[0], &state.chorded[0], 256)
+    mem_copy_bytes(&q.unlock_on_release[0], &state.unlock_on_release[0], 256)
+}
+
+fn input_held_key_held_mods(s: *Server, state: *InputState, code: u8) -> u8 {
+    if state.held_keyboard.live { return state.held_keyboard.held_mods[code] }
+    return state.held_mods[code]
 }
 
 fn input_held_key_down(s: *Server, state: *InputState, code: u8) -> bool {
@@ -1366,11 +1412,15 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
     let kind = event.kind
     let key = kind == 2 || kind == 3
     var release = false
+    var held_down = false
     if key {
         let down = input_held_key_down(s, state, event.detail)
+        held_down = down
         if kind == 3 {
             if !down { return true }
             release = true
+        } else if down && input_held_key_held_mods(s, state, event.detail) != 0 {
+            return true
         }
     } else if kind == 4 || kind == 5 {
         let down = input_held_button_down(s, state, event.detail)
@@ -1420,6 +1470,11 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
         raw_x = state.held_x
         raw_y = state.held_y
     }
+    if !key && (kind == 4 || kind == 5 || motion) {
+        stored.source_x = raw_x
+        stored.source_y = raw_y
+        stored.source_pos = true
+    }
     let target = state.held_count
     state.held_count += 1
     state.held[target] = stored
@@ -1429,14 +1484,20 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
         state.held_y = move_y
     }
     var source_event: bool
+    var key_transition = false
+    var source_detail = event.detail
     if key {
-        input_held_key_ensure(s, state)
+        input_held_keyboard_ensure(s, state)
         source_event = true
+        key_transition = kind == 3 || !held_down
     } else if kind == 4 || kind == 5 {
         if event.detail >= 1 && event.detail <= INPUT_BUTTONS as u8 {
             input_held_button_ensure(s, state)
             source_event = true
         }
+    } else if motion && (move_x != raw_x || move_y != raw_y) {
+        source_detail = 0
+        source_event = true
     }
     // A synchronous grab freezes master/core delivery. XI 2.1 raw listeners
     // still receive each sample immediately, once, including on thaw.
@@ -1453,15 +1514,18 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
         state.held[target].raw_posted = true
     }
     if source_event {
-        let p = pointer_window(s)
-        let src = input_source(s, key, p)
-        if src != null {
-            xi_deliver_source(s, src, p, kind, event.detail, time, &state.held[target], true)
+        if key {
+            input_source_event(s, true, kind, source_detail, time,
+                &state.held[target], true)
+        } else {
+            input_source_event(s, false, kind, source_detail, time,
+                &state.held[target], true)
         }
         state.held[target].source_sent = true
     }
     if key {
         input_held_key_set(state, event.detail, kind == 2)
+        if key_transition { xkb_queued_key_transition(s, state, event.detail, kind) }
     } else if kind == 4 || kind == 5 {
         if event.detail >= 1 && event.detail <= INPUT_BUTTONS as u8 {
             input_held_button_set(state, event.detail, kind == 4)
@@ -1513,7 +1577,10 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         // Keep driver axes independent of cursor confinement and screen edges.
         if !event.warp { xi_raw(s, event, x - s.pointer_x as i64, y - s.pointer_y as i64, time, false) }
         if event.detail == 1 && !event.warp { regions_constrain(s, &x, &y) }
+        let previous_suppress = state.suppress_source
+        if event.source_sent { state.suppress_source = true }
         input_motion(s, x, y, time)
+        state.suppress_source = previous_suppress
         return true
     }
     let snap = input_step_snapshot(state)
@@ -1557,6 +1624,8 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             state.current_replay = input_capture_replay(s, state, kind, logical, time, event)
             state.current_replay_valid = true
             sent = input_deliver_event(s, kind, logical, time, event)
+        } else if !event.source_sent {
+            input_source_event(s, false, kind, event.detail, time, event, false)
         }
         state.down[i] = kind == 4
         if logical >= 1 && logical <= 5 {
@@ -1625,7 +1694,7 @@ fn input_drain(s: *Server) {
         kept += 1
     }
     state.held_count = kept
-    if !kept_key { state.held_keys_live = false }
+    if !kept_key { input_held_keyboard_clear(state) }
     if !kept_button { state.held_buttons_live = false }
     if !kept_pointer { state.held_pointer_live = false }
     state.held_compact_blocked = false

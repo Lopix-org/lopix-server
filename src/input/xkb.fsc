@@ -1259,13 +1259,8 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
         5 => {
             if q[8] > 1 || q[13] > 1 { send_error(c, XKB_OP, 2, 0); return }
             if (q[7] & ~q[6]) != 0 || (q[11] & ~q[10]) != 0 { send_error(c, XKB_OP, 8, 0); return }
-            let locked = (s.locked_mods & ~q[6]) | (q[7] & q[6])
-            let latched = (s.latched_mods & ~q[10]) | (q[11] & q[10])
-            var group = state.latched_group
-            var lock = state.locked_group
-            if q[8] != 0 { lock = xkb_group(state, q[9] as i64) }
-            if q[13] != 0 { group = read16(q, 14, c.big) as i16 }
-            xkb_change_mods(s, s.base_mods, latched, locked, group, lock, 0, 0)
+            xkb_explicit_state(s, state, q[6], q[7], q[8], q[9], q[10], q[11],
+                q[13], read16(q, 14, c.big) as i16)
             return
         }
         6 => {
@@ -1377,6 +1372,30 @@ fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, lo
     }
 }
 
+fn xkb_explicit_state(s: *Server, state: *InputState,
+                       affect_locks: u8, mod_locks: u8, lock_group: u8, group_lock: u8,
+                       affect_latches: u8, mod_latches: u8, latch_group: u8, group_latch: i16) {
+    let locked = (s.locked_mods & ~affect_locks) | (mod_locks & affect_locks)
+    let latched = (s.latched_mods & ~affect_latches) | (mod_latches & affect_latches)
+    var group = state.latched_group
+    var lock = state.locked_group
+    if lock_group != 0 { lock = xkb_group(state, group_lock as i64) }
+    if latch_group != 0 { group = group_latch }
+    xkb_change_mods(s, s.base_mods, latched, locked, group, lock, 0, 0)
+    if state.held_keyboard.live {
+        let queued = &state.held_keyboard
+        var q_group = queued.latched_group
+        var q_lock = queued.locked_group
+        if lock_group != 0 { q_lock = xkb_group(state, group_lock as i64) }
+        if latch_group != 0 { q_group = group_latch }
+        queued.locked = (queued.locked & ~affect_locks) | (mod_locks & affect_locks)
+        queued.latched = (queued.latched & ~affect_latches) | (mod_latches & affect_latches)
+        queued.latched_group = q_group
+        queued.locked_group = q_lock
+        queued.group = xkb_group(state, q_lock as i64 + q_group as i64)
+    }
+}
+
 fn xkb_state_notify(s: *Server, changed: u16, code: u8, kind: u8) {
     xkb_state_event(s, changed, code, kind, 5)
 }
@@ -1409,44 +1428,51 @@ fn xkb_state_event(s: *Server, changed: u16, code: u8, kind: u8, minor: u8) {
     }
 }
 
-fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
-    let state = s.input as *InputState
-    var latched = s.latched_mods
-    var locked = s.locked_mods
-    var group = state.latched_group
+struct XkbKeyTransition {
+    keys: *u8,
+    held_mods: *u8, held_kind: *u8, chorded: *u8, unlock_on_release: *u8,
+    base: u8, latched: u8, locked: u8, active: u8, group: u8,
+    latched_group: i16, locked_group: u8,
+}
+
+fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransition,
+                            code: u8, kind: u8) {
+    var latched = kt.latched
+    var locked = kt.locked
+    var latched_group = kt.latched_group
     if kind == 2 {
         // A key pressed while a modifier action key is held turns that key
         // into a chord: its release neither latches nor clears locks.
         for k in 8..256 {
-            if k as u8 != code && input_key_down(s, k as u8) { state.chorded[k] = 1 }
+            if k as u8 != code && (kt.keys[k >> 3] & (1u8 << (k & 7))) != 0 { kt.chorded[k] = 1 }
         }
-        state.chorded[code] = 0
+        kt.chorded[code] = 0
         // Hold the action selected on press for this group and shift level,
         // even across release order or later group changes.
-        let level = xkb_key_level(state, code as i64, state.group, s.input_state as u8)
-        let action = xkb_key_action(state, code as i64, state.group, level)
+        let level = xkb_key_level(state, code as i64, kt.group, kt.active)
+        let action = xkb_key_action(state, code as i64, kt.group, level)
         let mods = layout_action_mask(action)
         let act_kind = layout_action_kind(action)
-        state.held_mods[code] = mods
-        state.held_kind[code] = act_kind
+        kt.held_mods[code] = mods
+        kt.held_kind[code] = act_kind
         if act_kind == LAYOUT_ACTION_LOCK {
             // SA_LockMods sets the lock on press. A key which was already
             // locked when pressed unlocks on release, even with keys in between.
-            state.unlock_on_release[code] = locked & mods
+            kt.unlock_on_release[code] = locked & mods
             locked |= mods
         } else {
-            state.unlock_on_release[code] = 0
+            kt.unlock_on_release[code] = 0
         }
-        if mods == 0 { latched = 0; group = 0 }
+        if mods == 0 { latched = 0; latched_group = 0 }
     } else {
-        let held = state.held_mods[code]
-        let act_kind = state.held_kind[code]
-        let chord = state.chorded[code]
-        state.held_mods[code] = 0
-        state.held_kind[code] = 0
-        state.chorded[code] = 0
-        locked &= ~state.unlock_on_release[code]
-        state.unlock_on_release[code] = 0
+        let held = kt.held_mods[code]
+        let act_kind = kt.held_kind[code]
+        let chord = kt.chorded[code]
+        kt.held_mods[code] = 0
+        kt.held_kind[code] = 0
+        kt.chorded[code] = 0
+        locked &= ~kt.unlock_on_release[code]
+        kt.unlock_on_release[code] = 0
         if held != 0 && chord == 0 {
             if act_kind == LAYOUT_ACTION_LATCH {
                 // ClearLocks unlocks matching locks and leaves those bits out
@@ -1463,7 +1489,44 @@ fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
             }
         }
     }
-    xkb_change_mods(s, input_depressed_modifiers(s), latched, locked, group, state.locked_group, code, kind)
+    kt.latched = latched
+    kt.locked = locked
+    kt.latched_group = latched_group
+    kt.base = input_depressed_modifiers_for(kt.keys, kt.held_mods)
+    kt.group = xkb_group(state, kt.locked_group as i64 + latched_group as i64)
+}
+
+fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
+    let state = s.input as *InputState
+    var kt = XkbKeyTransition {
+        keys: &s.keys[0],
+        held_mods: &state.held_mods[0], held_kind: &state.held_kind[0],
+        chorded: &state.chorded[0], unlock_on_release: &state.unlock_on_release[0],
+        base: s.base_mods, latched: s.latched_mods, locked: s.locked_mods,
+        active: s.input_state as u8, group: state.group,
+        latched_group: state.latched_group, locked_group: state.locked_group,
+    }
+    xkb_key_transition_apply(s, state, &kt, code, kind)
+    xkb_change_mods(s, kt.base, kt.latched, kt.locked, kt.latched_group, kt.locked_group, code, kind)
+}
+
+fn xkb_queued_key_transition(s: *Server, state: *InputState, code: u8, kind: u8) {
+    let q = &state.held_keyboard
+    var kt = XkbKeyTransition {
+        keys: &state.held_keys[0],
+        held_mods: &q.held_mods[0], held_kind: &q.held_kind[0],
+        chorded: &q.chorded[0], unlock_on_release: &q.unlock_on_release[0],
+        base: q.base, latched: q.latched, locked: q.locked,
+        active: (q.base | q.latched | q.locked) as u8, group: q.group,
+        latched_group: q.latched_group, locked_group: q.locked_group,
+    }
+    xkb_key_transition_apply(s, state, &kt, code, kind)
+    q.base = kt.base
+    q.latched = kt.latched
+    q.locked = kt.locked
+    q.group = kt.group
+    q.latched_group = kt.latched_group
+    q.locked_group = kt.locked_group
 }
 
 fn xkb_map_notify(s: *Server, request: u8, first: u8, count: u8) {
