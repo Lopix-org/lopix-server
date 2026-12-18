@@ -91,17 +91,32 @@ VKMS_TOOLS ?= $(if $(wildcard build/virtual-tools/usr/bin/qemu-system-x86_64),$(
 VKMS_KERNEL ?= $(shell uname -r)
 VKMS_MODULES = /usr/lib/modules/$(VKMS_KERNEL)
 VKMS_VGEM ?= 0
+VKMS_SUSPEND ?= 0
 VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
 VKMS_ROOT = $(VM_DIR)/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
 VKMS_LIB = $(VKMS_TOOLS)/usr/lib
 VKMS_QEMU = $(VKMS_BIN)/qemu-system-x86_64
-VKMS_FIRMWARE = $(VKMS_TOOLS)/usr/share/qemu
 VKMS_LIBS = /usr/lib/libkmod.so.2 /usr/lib/libinput.so.10 /usr/lib/libudev.so.1 $(VKMS_LIB)/libseat.so.1
+
+# Both QEMU processes have a private /dev, network and /tmp. The test
+# display sockets and the virtual render node stay inside the guest.
+VM_USR = --ro-bind /usr /usr
+VM_RUN = bwrap --unshare-all --die-with-parent --new-session --clearenv \
+	$(VM_USR) --ro-bind /etc /etc --ro-bind "$(VKMS_TOOLS)/usr" /tools/usr \
+	--symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+	--dev /dev --dev-bind /dev/kvm /dev/kvm --proc /proc --tmpfs /tmp \
+	--setenv LANG C.UTF-8 --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
+	--setenv QEMU_MODULE_DIR /tools/usr/lib/qemu --setenv LD_LIBRARY_PATH /tools/usr/lib \
+	--ro-bind "$(VKMS_MODULES)/vmlinuz" /kernel --ro-bind "$(CURDIR)/$(VM_DIR)/initramfs" /initramfs \
+	--chdir /tmp
+VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
+	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
+	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
 build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc
-build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc
+build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
 	mkdir -p $(@D)
@@ -132,29 +147,43 @@ vkms: $(BINARY) build/vm/init
 ifeq ($(VKMS_VGEM),1)
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vgem/vgem.ko.zst > $(VKMS_ROOT)/vgem.ko
 endif
+ifeq ($(VKMS_SUSPEND),1)
+	touch $(VKMS_ROOT)/check-guest-suspend
+endif
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
-	LD_LIBRARY_PATH=$(VKMS_LIB) timeout 35 $(VKMS_QEMU) -L $(VKMS_FIRMWARE) -no-user-config -nodefaults -cpu host -accel kvm -m 640M -no-reboot -display none -serial stdio -nic none -monitor none -kernel $(VKMS_MODULES)/vmlinuz -initrd build/vm/initramfs -append "console=ttyS0 panic=-1 loglevel=4" > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
+	$(VM_RUN) -- timeout -k 2 35 $(VM_QEMU) -m 640M -display none \
+	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+ifeq ($(VKMS_SUSPEND),1)
+	grep -q '^Guest suspend ms ' build/vm/console.log
+endif
 
 # Keep both host render nodes and desktop sockets out of the virtual GPU
-# test. The only host device exposed is KVM. The SDL window lives on Xvfb.
-VIRGL_RUN = bwrap --unshare-all --die-with-parent --new-session --clearenv \
-	--ro-bind /usr /usr --ro-bind /etc /etc --ro-bind "$(VKMS_TOOLS)/usr" /tools/usr \
-	--symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-	--dev /dev --dev-bind /dev/kvm /dev/kvm --proc /proc --tmpfs /tmp \
-	--perms 1777 --dir /tmp/.X11-unix --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
-	--setenv LANG C.UTF-8 --setenv SDL_VIDEODRIVER x11 --setenv SDL_AUDIODRIVER dummy \
+# test. Optional Vulkan uses udmabuf for CPU memory. SDL runs on Xvfb.
+VIRGL_RUN = $(VM_RUN) $(VENUS_HOST) --perms 1777 --dir /tmp/.X11-unix \
+	--setenv SDL_VIDEODRIVER x11 --setenv SDL_AUDIODRIVER dummy \
 	--setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe \
-	--setenv QEMU_MODULE_DIR /tools/usr/lib/qemu --setenv LD_LIBRARY_PATH /tools/usr/lib \
-	--ro-bind "$(VKMS_MODULES)/vmlinuz" /kernel --ro-bind "$(CURDIR)/build/virgl/initramfs" /initramfs \
 	--ro-bind "$(CURDIR)/build/test-virtual_monitor" /monitor \
-	--chdir /tmp -- xvfb-run -a -s '-screen 0 1600x1200x24 -nolisten tcp'
+	-- xvfb-run -a -s '-screen 0 1600x1200x24 -nolisten tcp'
 VIRGL_CLIENT = build/test-virgl_live
 VIRGL_SWAPS ?= 40
 VIRGL_TIMEOUT ?= 120
 VIRGL_GAME ?= 0
+VIRGL_VULKAN ?= 0
+VENUS_ROOT ?= $(if $(wildcard build/venus/usr/lib/libvulkan_virtio.so),$(CURDIR)/build/venus)
 VIRGL_LIBS = /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/lib/dri/virtio_gpu_dri.so
+ifeq ($(VIRGL_VULKAN),1)
+ifneq ($(VKMS_TOOLS),)
+# virglrenderer invokes its render server by its absolute installation path.
+virgl: private VM_USR = --overlay-src /usr --overlay-src "$(VKMS_TOOLS)/usr" --ro-overlay /usr
+endif
+VENUS_HOST = --dev-bind /dev/udmabuf /dev/udmabuf --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/lvp_icd.json
+VENUS_MEMORY = -object memory-backend-memfd,id=mem,size=1792M,share=on -machine memory-backend=mem
+VENUS_GPU = ,blob=on,hostmem=512M,venus=on
+VENUS_LIBS = $(VENUS_ROOT)/usr/lib/libvulkan_virtio.so /usr/lib/libvulkan.so.1
+VIRGL_LIBS += $(VENUS_LIBS) /usr/bin/vkcube /usr/bin/timeout
+endif
 ifeq ($(VIRGL_GAME),1)
 VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 /usr/lib/libSDL3.so.0 /usr/lib/libXcursor.so.1 /usr/lib/libXfixes.so.3 /usr/lib/libXi.so.6 \
 	/usr/lib/libXrandr.so.2 /usr/lib/libXss.so.1 /usr/lib/libXinerama.so.1 $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
@@ -170,6 +199,12 @@ virgl: $(BINARY) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
 	cp -L /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 $(VKMS_ROOT)/usr/lib/
 	cp /usr/share/glvnd/egl_vendor.d/50_mesa.json $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d/
 	cp $(VIRGL_CLIENT) $(VKMS_ROOT)/bin/test-virgl
+ifeq ($(VIRGL_VULKAN),1)
+	mkdir -p $(VKMS_ROOT)/usr/share/vulkan/icd.d
+	cp /usr/bin/timeout /usr/bin/vkcube $(VKMS_ROOT)/bin/
+	cp -L $(VENUS_LIBS) $(VKMS_ROOT)/usr/lib/
+	cp $(VENUS_ROOT)/usr/share/vulkan/icd.d/virtio_icd.json $(VKMS_ROOT)/usr/share/vulkan/icd.d/
+endif
 ifeq ($(VIRGL_GAME),1)
 	mkdir -p $(VKMS_ROOT)/usr/bin
 	cp build/test-native_game_live $(VKMS_ROOT)/bin/test-game
@@ -183,16 +218,23 @@ endif
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	$(VIRGL_RUN) glxinfo -B > build/virgl/renderer.log
 	grep 'OpenGL renderer string: llvmpipe' build/virgl/renderer.log
-	$(VIRGL_RUN) /monitor $(VIRGL_GAME) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
-	  -no-user-config -nodefaults -cpu host -accel kvm -smp 2 -m 1792M -no-reboot \
-	  -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768 \
-	  -serial stdio -nic none -monitor none -kernel /kernel -initrd /initramfs \
-	  -append "console=ttyS0 panic=-1 loglevel=4" > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
+	$(VIRGL_RUN) /monitor $(VIRGL_GAME) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) $(VM_QEMU) -smp 2 -m 1792M \
+	  $(VENUS_MEMORY) -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768$(VENUS_GPU) \
+	  > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
 ifeq ($(VIRGL_GAME),1)
 	grep -q '^LOPIX_VIRGL_GAME_PASS' build/virgl/console.log
 endif
+ifeq ($(VIRGL_VULKAN),1)
+	grep -q '^LOPIX_VENUS_PASS' build/virgl/console.log
+	test "$$(grep -c 'Selected GPU .*Virtio-GPU Venus (llvmpipe' build/virgl/console.log)" -eq 2
+endif
+
+.PHONY: qualify-virtual
+qualify-virtual:
+	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1
+	$(MAKE) virgl VIRGL_GAME=1 VIRGL_VULKAN=1
 
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
 
