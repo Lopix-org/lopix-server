@@ -100,6 +100,7 @@ VKMS_VGEM ?= 0
 VKMS_SUSPEND ?= 0
 VKMS_GROUPS ?= 0
 VM_DIR = $(if $(filter virgl,$@),build/virgl,build/vm)
+VM_SERVER ?= $(BINARY)
 VKMS_ROOT = $(VM_DIR)/root
 VKMS_BIN = $(VKMS_TOOLS)/usr/bin
 VKMS_LIB = $(VKMS_TOOLS)/usr/lib
@@ -137,17 +138,18 @@ define VM_BASE
 	ln -s usr/lib $(VKMS_ROOT)/lib
 	cp $(VM_DIR)/init $(VKMS_ROOT)/init
 	touch $(VKMS_ROOT)/lopix-vkms-initramfs
-	cp $(BINARY) $(VKMS_BIN)/busybox $(VKMS_BIN)/seatd $(VKMS_ROOT)/bin/
+	cp "$(VM_SERVER)" $(VKMS_ROOT)/bin/lopix-server
+	cp $(VKMS_BIN)/busybox $(VKMS_BIN)/seatd $(VKMS_ROOT)/bin/
 	cp -r /usr/share/libinput $(VKMS_ROOT)/usr/share/
 	mkdir -p $(VKMS_ROOT)/usr/lib/udev/rules.d
 	cp /usr/lib/udev/rules.d/60-input-id.rules $(VKMS_ROOT)/usr/lib/udev/rules.d/
 	cp /usr/bin/udevadm $(VKMS_ROOT)/bin/systemd-udevd
 	cp -L $(VKMS_LIBS) $(VKMS_ROOT)/usr/lib/
-	ldd /usr/bin/udevadm $(BINARY) $(VM_DIR)/init $(VKMS_BIN)/seatd $(VKMS_LIBS) $(VM_EXTRA_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
+	ldd /usr/bin/udevadm "$(VM_SERVER)" $(VM_DIR)/init $(VKMS_BIN)/seatd $(VKMS_LIBS) $(VM_EXTRA_LIBS) | awk '$$2 == "=>" && $$3 ~ /^\// {print $$3}' | sort -u | xargs -r cp -L -t $(VKMS_ROOT)/usr/lib/
 endef
 
 .PHONY: vkms virgl
-vkms: $(BINARY) build/vm/init
+vkms: $(VM_SERVER) build/vm/init
 	$(VM_BASE)
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
@@ -240,7 +242,7 @@ VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_AP
 virgl: $(VIRGL_APP_TEST)
 endif
 virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT)
-virgl: $(BINARY) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
+virgl: $(VM_SERVER) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
 	$(VM_BASE)
 	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d
 	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
@@ -420,7 +422,7 @@ install: $(BINARY)
 	install -m644 README.md docs/*.md "$(DESTDIR)$(DOCDIR)/"
 
 # Build both archives from one local commit, even with a dirty working tree.
-ifneq ($(filter dist package verify-package,$(MAKECMDGOALS)),)
+ifneq ($(filter dist package verify-package verify-virtual-package,$(MAKECMDGOALS)),)
 REVISION := $(shell git rev-parse --verify HEAD)
 SNAPSHOT := lopix-server-$(shell git show $(REVISION):VERSION)-$(shell git rev-parse --short=12 $(REVISION))
 SOURCE_DATE_EPOCH ?= $(shell git show -s --format=%ct $(REVISION))
@@ -449,7 +451,7 @@ package: dist
 
 # Compare two fresh builds of the same revision. Test clients come from the
 # source archive, the server exclusively from the unpacked binary archive.
-.PHONY: verify-package check-installed
+.PHONY: verify-package verify-virtual-package check-installed
 verify-package: package
 	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
 	 stage=$$(mktemp -d "$$PWD/build/verify.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
@@ -461,6 +463,24 @@ verify-package: package
 	 test -s "$$stage/usr/share/man/man1/lopix-server.1"; \
 	 test -s "$$stage/usr/share/doc/lopix-server/status.md"; \
 	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
+
+# Exercise the packaged executable and its matching test sources, even
+# when the working copy has moved on. Retain the console logs only.
+verify-virtual-package: verify-package
+	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
+	 stage=$$(mktemp -d "$$PWD/build/verify-vm.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
+	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
+	 server="$$stage/usr/bin/lopix-server"; \
+	 for target in vkms virgl; do \
+	   dir=vm; if test "$$target" = virgl; then dir=virgl; fi; \
+	   image="$$stage/$$name/build/$$dir"; result=0; \
+	   $(MAKE) -C "$$stage/$$name" "$$target" VM_SERVER="$$server" \
+	     VKMS_TOOLS="$(abspath $(VKMS_TOOLS))" VENUS_ROOT="$(abspath $(VENUS_ROOT))" BLOBBY_ROOT="$(abspath $(BLOBBY_ROOT))" \
+	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP=chromium VIRGL_APP_DMA=1 || result=$$?; \
+	   if test -f "$$image/console.log"; then cp "$$image/console.log" "build/$$name-$$target.log"; fi; \
+	   test "$$result" = 0; cmp "$$server" "$$image/root/bin/lopix-server"; \
+	 done
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
 check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live
