@@ -309,6 +309,362 @@ fn check_upload_boxes() -> bool {
     return true
 }
 
+const UPLOAD_GUARD = 3
+
+struct UploadCase {
+    now: *u32, old: *u32, target: *u32,
+    offset: i64, pitch: i64, width: i64, height: i64,
+}
+
+fn upload_alloc(pitch: i64, height: i64, offset: i64) -> *u32 {
+    let count = offset + pitch * height + UPLOAD_GUARD
+    let storage = heap_alloc_zeroed(count * 4) as *u32
+    if storage == null { return null }
+    for i in 0..count { storage[i] = SCAN_PAD }
+    return storage
+}
+
+fn upload_seed_pair(now_base: *u32, old_base: *u32, offset: i64,
+                    pitch: i64, width: i64, height: i64, seed: u32) {
+    let now = now_base + offset
+    let old = old_base + offset
+    for y in 0..height {
+        for x in 0..width {
+            let value = seed + (y * width + x) as u32
+            now[y * pitch + x] = value
+            old[y * pitch + x] = value
+        }
+    }
+}
+
+fn upload_open(width: i64, height: i64, pitch: i64, offset: i64, seed: u32) -> UploadCase {
+    var c = UploadCase { width: width, height: height, pitch: pitch, offset: offset }
+    c.now = upload_alloc(pitch, height, offset)
+    c.old = upload_alloc(pitch, height, offset)
+    c.target = upload_alloc(pitch, height, offset)
+    if c.now == null || c.old == null || c.target == null { return c }
+    upload_seed_pair(c.now, c.old, offset, pitch, width, height, seed)
+    return c
+}
+
+fn upload_close(c: *UploadCase) {
+    if c.now != null { heap_free(c.now as *u8) }
+    if c.old != null { heap_free(c.old as *u8) }
+    if c.target != null { heap_free(c.target as *u8) }
+    c.now = null
+    c.old = null
+    c.target = null
+}
+
+fn upload_mark(c: *UploadCase, x: i64, y: i64, width: i64, height: i64) {
+    let now = c.now + c.offset
+    for row in 0..height {
+        for col in 0..width {
+            let px = x + col
+            let py = y + row
+            now[py * c.pitch + px] = 0x80000000u32 | ((py as u32) << 16) |
+                ((px as u32) << 8) | ((row + col) as u32)
+        }
+    }
+}
+
+fn upload_plan_pixels(plan: host.HostPlan) -> i64 {
+    var total: i64
+    for i in 0..plan.count {
+        total += plan.rects[i].width * plan.rects[i].height
+    }
+    return total
+}
+
+fn upload_plan_verify(label: *const u8, c: *UploadCase) -> host.HostPlan {
+    let now = c.now + c.offset
+    let old = c.old + c.offset
+    let target = c.target + c.offset
+    // Poison row padding so the planner and each upload rectangle must ignore it.
+    for y in 0..c.height {
+        for x in c.width..c.pitch {
+            now[y * c.pitch + x] = 0xd00d0000u32 + (y * c.pitch + x) as u32
+            old[y * c.pitch + x] = 0x0bad0000u32 + (y * c.pitch + x) as u32
+        }
+    }
+    for y in 0..c.height {
+        for x in 0..c.width { target[y * c.pitch + x] = old[y * c.pitch + x] }
+    }
+    var plan = host.host_plan(now, old, c.pitch, c.width, c.height)
+    let box = host.host_changes(now, old, c.pitch, c.width, c.height)
+    var ok = plan.count >= 0 && plan.count <= host.HOST_PLAN_MAX
+    var total: i64
+    var checked: i64
+    var limit = plan.count
+    if limit < 0 || limit > host.HOST_PLAN_MAX { limit = 0 }
+    for i in 0..limit {
+        let r = plan.rects[i]
+        if r.width <= 0 || r.height <= 0 || r.x < 0 || r.y < 0 ||
+            r.x + r.width > c.width || r.y + r.height > c.height {
+            ok = false
+            continue
+        }
+        for row in 0..r.height {
+            let dst_row = target + (r.y + row) * c.pitch + r.x
+            let src_row = now + (r.y + row) * c.pitch + r.x
+            mem_copy_bytes(dst_row as *u8, src_row as *const u8, r.width * 4)
+        }
+        total += r.width * r.height
+        checked += 1
+    }
+    var exact = checked == plan.count && limit == plan.count
+    for y in 0..c.height {
+        for x in 0..c.width {
+            if target[y * c.pitch + x] != now[y * c.pitch + x] { exact = false }
+        }
+        for x in c.width..c.pitch {
+            if target[y * c.pitch + x] != SCAN_PAD { exact = false }
+        }
+    }
+    var guards = true
+    for i in 0..c.offset {
+        if c.target[i] != SCAN_PAD { guards = false }
+    }
+    let end = c.offset + c.pitch * c.height
+    for i in 0..UPLOAD_GUARD {
+        if c.target[end + i] != SCAN_PAD { guards = false }
+    }
+    if total > box.width * box.height { ok = false }
+    if box.width == 0 && total != 0 { ok = false }
+    if plan.count == 0 && total != 0 { ok = false }
+    test_expect(ok && exact && guards, label)
+    return plan
+}
+
+fn upload_plan_cases() {
+    let odd_offset = UPLOAD_GUARD + 1
+    // Zero differences in padded odd rows with a non-aligned view offset.
+    var c = upload_open(37, 9, 45, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null {
+        test_expect(false, "upload zero diff storage")
+        upload_close(&c)
+        return
+    }
+    var plan = upload_plan_verify("padded zero diff reconstructs exactly and preserves guards", &c)
+    test_expect(plan.count == 0, "zero diff plans no upload call")
+    upload_close(&c)
+
+    // One changed pixel stays a single call.
+    c = upload_open(37, 9, 45, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload single pixel storage"); upload_close(&c); return }
+    upload_mark(&c, 29, 7, 1, 1)
+    plan = upload_plan_verify("single changed pixel reconstructs and preserves guards", &c)
+    test_expect(plan.count == 1 && plan.rects[0].x == 29 && plan.rects[0].y == 7 &&
+        plan.rects[0].width == 1 && plan.rects[0].height == 1,
+        "single changed pixel keeps one tight upload")
+    upload_close(&c)
+
+    // Small dense box stays one call.
+    c = upload_open(67, 53, 75, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload small dense storage"); upload_close(&c); return }
+    upload_mark(&c, 30, 20, 5, 4)
+    plan = upload_plan_verify("small dense box reconstructs and preserves guards", &c)
+    test_expect(plan.count == 1 && plan.rects[0].x == 30 && plan.rects[0].y == 20 &&
+        plan.rects[0].width == 5 && plan.rects[0].height == 4,
+        "small dense box keeps one upload")
+    upload_close(&c)
+
+    // Full-frame dense image stays one call.
+    c = upload_open(73, 41, 80, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload dense image storage"); upload_close(&c); return }
+    upload_mark(&c, 0, 0, 73, 41)
+    plan = upload_plan_verify("dense image reconstructs and preserves guards", &c)
+    test_expect(plan.count == 1 && plan.rects[0].x == 0 && plan.rects[0].y == 0 &&
+        plan.rects[0].width == 73 && plan.rects[0].height == 41,
+        "dense image keeps one full bounding-box upload")
+    upload_close(&c)
+
+    // Two small changes in opposite corners.
+    c = upload_open(320, 200, 333, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload opposite corner storage"); upload_close(&c); return }
+    upload_mark(&c, 0, 0, 3, 2)
+    upload_mark(&c, 317, 198, 3, 2)
+    plan = upload_plan_verify("opposite corner changes reconstruct and preserve guards", &c)
+    var viewport: i64 = 320 * 200
+    test_expect(plan.count == 2 && upload_plan_pixels(plan) * 10 < viewport,
+        "opposite corner changes use two uploads below ten percent of the viewport")
+    upload_close(&c)
+
+    // Left/right on one row.
+    c = upload_open(401, 9, 409, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload same row endpoints storage"); upload_close(&c); return }
+    upload_mark(&c, 0, 4, 2, 1)
+    upload_mark(&c, 399, 4, 2, 1)
+    plan = upload_plan_verify("left and right same-row changes reconstruct and preserve guards", &c)
+    viewport = 401 * 9
+    test_expect(plan.count == 2 && upload_plan_pixels(plan) * 10 < viewport,
+        "left and right same-row changes stay below ten percent of the viewport")
+    upload_close(&c)
+
+    // Top/bottom in a tall narrow viewport.
+    c = upload_open(11, 405, 19, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload top bottom storage"); upload_close(&c); return }
+    upload_mark(&c, 3, 0, 2, 2)
+    upload_mark(&c, 8, 403, 2, 2)
+    plan = upload_plan_verify("top and bottom changes reconstruct and preserve guards", &c)
+    viewport = 11 * 405
+    test_expect(plan.count == 2 && upload_plan_pixels(plan) * 10 < viewport,
+        "top and bottom changes stay below ten percent of the viewport")
+    upload_close(&c)
+
+    // Many separated regions stay within the fixed upload cap.
+    c = upload_open(97, 65, 109, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload many regions storage"); upload_close(&c); return }
+    for gy in 0..3 {
+        for gx in 0..4 {
+            upload_mark(&c, 2 + gx * 23, 3 + gy * 18, 2, 2)
+        }
+    }
+    plan = upload_plan_verify("many separated regions reconstruct and preserve guards", &c)
+    let box = host.host_changes(c.now + c.offset, c.old + c.offset, c.pitch, c.width, c.height)
+    test_expect(plan.count >= 1 && plan.count <= host.HOST_PLAN_MAX &&
+        upload_plan_pixels(plan) <= box.width * box.height,
+        "many separated regions stay capped and never exceed the one-box area")
+    upload_close(&c)
+
+    // A pattern that exercises the full fixed leaf cap.
+    c = upload_open(200, 200, 211, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload cap pattern storage"); upload_close(&c); return }
+    upload_mark(&c, 5, 5, 10, 10)
+    upload_mark(&c, 55, 5, 10, 10)
+    upload_mark(&c, 115, 5, 10, 10)
+    upload_mark(&c, 165, 5, 10, 10)
+    upload_mark(&c, 5, 175, 10, 10)
+    upload_mark(&c, 55, 175, 10, 10)
+    upload_mark(&c, 115, 175, 10, 10)
+    upload_mark(&c, 165, 175, 10, 10)
+    plan = upload_plan_verify("full leaf cap reconstructs and preserves guards", &c)
+    test_expect(plan.count == host.HOST_PLAN_MAX && upload_plan_pixels(plan) * 10 < 200 * 200,
+        "the upload plan stays within the fixed cap and sparse area")
+    upload_close(&c)
+
+    // Odd wide one-row viewport with opposite ends.
+    c = upload_open(2063, 1, 2071, odd_offset, 0x00100000u32)
+    if c.now == null || c.old == null || c.target == null { test_expect(false, "upload wide row storage"); upload_close(&c); return }
+    upload_mark(&c, 0, 0, 2, 1)
+    upload_mark(&c, 2061, 0, 2, 1)
+    plan = upload_plan_verify("odd wide row changes reconstruct and preserve guards", &c)
+    test_expect(plan.count == 2 && upload_plan_pixels(plan) * 10 < 2063,
+        "odd wide row opposite ends stay sparse")
+    upload_close(&c)
+}
+
+const HOST_PUT_LOG = 16
+
+var upload_put_count: i64
+var upload_put_sx: [HOST_PUT_LOG]i64
+var upload_put_sy: [HOST_PUT_LOG]i64
+var upload_put_dx: [HOST_PUT_LOG]i64
+var upload_put_dy: [HOST_PUT_LOG]i64
+var upload_put_w: [HOST_PUT_LOG]i64
+var upload_put_h: [HOST_PUT_LOG]i64
+
+fn upload_host_hints(dpy: *void, window: u64, hints: *i32) {
+}
+
+fn upload_host_resize(dpy: *void, window: u64, width: u32, height: u32) -> i32 {
+    return 0
+}
+
+fn upload_host_flush(dpy: *void) -> i32 {
+    return 0
+}
+
+fn upload_host_put(dpy: *void, window: u64, gc: *void, image: *host.HostImage,
+                   sx: i32, sy: i32, dx: i32, dy: i32, w: u32, h: u32) -> i32 {
+    if upload_put_count < HOST_PUT_LOG {
+        upload_put_sx[upload_put_count] = sx as i64
+        upload_put_sy[upload_put_count] = sy as i64
+        upload_put_dx[upload_put_count] = dx as i64
+        upload_put_dy[upload_put_count] = dy as i64
+        upload_put_w[upload_put_count] = w as i64
+        upload_put_h[upload_put_count] = h as i64
+    }
+    upload_put_count += 1
+    return 0
+}
+
+fn upload_host_paint_case() {
+    let s = server_new(70, 50)
+    if s == null { test_expect(false, "nested host paint test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    root.background = 0x101010
+    let left = layer_window(s, 1, root, 6, 5, 3, 2, 0)
+    layer_window(s, 2, root, 60, 40, 3, 2, 0)
+    // A clipped translated viewport inside the larger host image.
+    let list = &s.monitor.list
+    list.virtual = true
+    list.current = 0
+    list.entries[0].width = 60
+    list.entries[0].height = 40
+    list.x = 5
+    list.y = 4
+    let pixels = heap_alloc_zeroed(70 * 50 * 4) as *u32
+    let previous = heap_alloc_zeroed(70 * 50 * 4) as *u32
+    if pixels == null || previous == null {
+        test_expect(false, "nested host paint storage")
+        if pixels != null { heap_free(pixels as *u8) }
+        if previous != null { heap_free(previous as *u8) }
+        return
+    }
+    var image = host.HostImage { width: 70 as i32, height: 50 as i32,
+        stride: 280 as i32, data: pixels as *u8 }
+    var h = host.HostDisplay {
+        image: &image, pixels: pixels, previous: previous,
+        hints: upload_host_hints, resize: upload_host_resize,
+        put: upload_host_put, flush: upload_host_flush,
+    }
+    upload_put_count = 0
+    s.nested_paints = 0
+    s.nested_pixels = 0
+    s.nested_sent = 0
+    s.repaint = true
+    host.host_paint(s, &h, 0)
+    test_expect(upload_put_count == 1 && upload_put_w[0] == 60 && upload_put_h[0] == 40 &&
+        upload_put_sx[0] == 5 && upload_put_sy[0] == 4 &&
+        upload_put_dx[0] == 0 && upload_put_dy[0] == 0 && s.nested_sent == 2400,
+        "initial nested view uploads the full translated viewport once")
+    let first_pixels = h.pixels
+    left.background = 0xaa1122
+    let right = &s.windows[2]
+    right.background = 0x22aa11
+    s.repaint = true
+    host.host_paint(s, &h, 0)
+    let second_calls = upload_put_count - 1
+    var second_pixels: i64
+    var translated = second_calls == 2
+    for i in 1..upload_put_count {
+        second_pixels += upload_put_w[i] * upload_put_h[i]
+        if upload_put_sx[i] - upload_put_dx[i] != 5 ||
+            upload_put_sy[i] - upload_put_dy[i] != 4 { translated = false }
+        if upload_put_dx[i] < 0 || upload_put_dy[i] < 0 ||
+            upload_put_dx[i] + upload_put_w[i] > 60 ||
+            upload_put_dy[i] + upload_put_h[i] > 40 { translated = false }
+    }
+    test_expect(second_calls == 2 && second_pixels == 12 && translated &&
+        s.nested_sent == 2412 && s.nested_paints == 2 && s.nested_pixels == 4800,
+        "same-view sparse changes use two clipped translated uploads and rotate storage")
+    test_expect(h.previous == first_pixels && h.pixels != first_pixels &&
+        h.image != null && h.image.data == h.pixels as *u8,
+        "same-view sparse uploads retain rotation and image storage")
+    s.repaint = true
+    h.valid = false
+    host.host_paint(s, &h, 0)
+    test_expect(upload_put_count == 4 && upload_put_w[3] == 60 && upload_put_h[3] == 40 &&
+        upload_put_sx[3] == 5 && upload_put_sy[3] == 4 && s.nested_sent == 4812,
+        "forced Expose still uploads one full translated viewport")
+    heap_free(pixels as *u8)
+    heap_free(previous as *u8)
+}
+
 fn upload_cases() {
     test_expect(check_upload_boxes(), "all 4096 change masks in a padded 4x3 viewport")
     var old: [3075]u32
@@ -322,6 +678,8 @@ fn upload_cases() {
     let full = host.host_changes(&now[1], &old[1], 1025, 1023, 3)
     test_expect(full.x == 0 && full.y == 0 && full.width == 1023 && full.height == 3,
                 "opposite corners require a full upload")
+    upload_plan_cases()
+    upload_host_paint_case()
 }
 
 
