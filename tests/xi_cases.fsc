@@ -1,0 +1,161 @@
+// Protocol tests use opposite byte orders for the two clients. Masks are
+// octet arrays even when their enclosing request is big-endian.
+import std.testing
+import model
+import input
+import windows
+import wire
+import xi
+
+fn send_xi(s: *Server, c: *Client, b: []u8, minor: u8) {
+    b[0] = 134
+    b[1] = minor
+    write16(b, 2, (b.len / 4) as u16, c.big)
+    c.minor = minor as u16
+    c.seq += 1
+    c.out_len = 0
+    if !handle_xi(s, c, b) { test_expect(false, "XI2 request recognized") }
+}
+
+fn xi16(c: *Client, off: i64) -> u16 {
+    if c.out_len < off + 2 { return 0xffff }
+    return read16(c.output[0..c.out_len], off, c.big)
+}
+
+fn xi32(c: *Client, off: i64) -> u32 {
+    if c.out_len < off + 4 { return 0xffffffff }
+    return read32(c.output[0..c.out_len], off, c.big)
+}
+
+fn xi_error(c: *Client, error: u8, minor: u16) -> bool {
+    return c.out_len == 32 && c.output[0] == 0 && c.output[1] == error &&
+        c.output[10] == 134 && xi16(c, 8) == minor
+}
+
+fn xi_discovery(s: *Server, c: *Client) {
+    var q: [24]u8
+    write16(q[..], 4, 2, c.big)
+    write16(q[..], 6, 4, c.big)
+    send_xi(s, c, q[..8], 47)
+    test_expect(c.out_len == 32 && xi16(c, 8) == 2 && xi16(c, 10) == 0, "negotiate virtual XI 2.0 device set")
+    write16(q[..], 4, 0, c.big)
+    send_xi(s, c, q[..8], 48)
+    test_expect(xi16(c, 8) == 4 && c.out_len == 32 + xi32(c, 4) as i64 * 4, "QueryDevice AllDevices")
+    var off = 32
+    let attachments: [4]u16 = [3, 2, 2, 3]
+    for i in 0..4 {
+        test_expect(xi16(c, off) == (i + 2) as u16 && xi16(c, off + 2) == (i + 1) as u16 &&
+            xi16(c, off + 4) == attachments[i], "device identity and pairing")
+        let n = xi16(c, off + 6)
+        off += 12 + pad4(xi16(c, off + 8) as i64)
+        if (i & 1) == 0 {
+            test_expect(n == 3 && xi16(c, off) == 1 && xi16(c, off + 4) == 4, "button class")
+            off += 4 * xi16(c, off + 2) as i64
+            for axis in 0..2 {
+                test_expect(xi16(c, off) == 2 && xi16(c, off + 6) == axis as u16, "relative axis")
+                off += 4 * xi16(c, off + 2) as i64
+            }
+        } else {
+            test_expect(n == 1 && xi16(c, off) == 0 && xi16(c, off + 6) == 248 &&
+                xi32(c, off + 8) == 8 && xi32(c, off + 996) == 255, "keyboard class")
+            off += 4 * xi16(c, off + 2) as i64
+        }
+    }
+    test_expect(off == c.out_len, "class lengths exhaust the reply")
+    write16(q[..], 4, 1, c.big)
+    send_xi(s, c, q[..8], 48)
+    test_expect(xi16(c, 8) == 2, "QueryDevice AllMasterDevices")
+    write16(q[..], 4, 99, c.big)
+    send_xi(s, c, q[..8], 48)
+    test_expect(xi_error(c, 140, 48), "BadDevice and extension minor")
+    send_xi(s, c, q[..4], 2)
+    test_expect(c.out_len > 64 && c.output[1] == 2 && c.output[8] == 4, "legacy device discovery")
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 2, c.big)
+    send_xi(s, c, q[..12], 40)
+    test_expect(c.out_len == 60 && xi16(c, 34) == 1 && xi32(c, 8) == ROOT &&
+        xi32(c, 16) == (320u32 << 16) && xi32(c, 20) == (240u32 << 16), "query pointer FP1616")
+}
+
+fn xi_selections(s: *Server, c: *Client, other: *Client) {
+    var q: [28]u8
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 1, c.big)
+    write16(q[..], 12, 1, c.big)
+    write16(q[..], 14, 1, c.big)
+    write32(q[..], 16, 0x2004c, false)
+    send_xi(s, c, q[..20], 46)
+    test_expect(c.out_len == 0, "master input selection")
+    write16(q[..], 8, 2, c.big)
+    write32(q[..], 16, 0, false)
+    write16(q[..], 20, 2, c.big)
+    write16(q[..], 22, 1, c.big)
+    write32(q[..], 24, 0x800, false)
+    send_xi(s, c, q[..], 46)
+    test_expect(xi_error(c, 2, 46), "HierarchyChanged needs AllDevices")
+    send_xi(s, c, q[..8], 60)
+    test_expect(c.out_len == 40 && xi16(c, 8) == 1 && xi16(c, 32) == 1 &&
+        c.output[36] == 0x4c && c.output[38] == 2, "invalid second event mask rolled back")
+    write32(q[..], 4, ROOT, other.big)
+    send_xi(s, other, q[..8], 60)
+    test_expect(other.out_len == 32 && xi16(other, 8) == 0, "per-client selection")
+    c.out_len = 0
+    var motion = DeviceEvent { kind: 6, detail: 1, x: -7, y: 15 }
+    input_inject(s, &motion)
+    test_expect(c.out_len == 172 && c.output[0] == 35 && c.output[1] == 134 &&
+        xi32(c, 4) == 9 && xi16(c, 8) == 17 && xi16(c, 10) == 2, "raw motion XGE header")
+    test_expect(xi32(c, 36) as i32 == -7 && xi32(c, 44) == 15 && xi32(c, 52) as i32 == -7, "raw FP3232 axes")
+    test_expect(xi32(c, 72) == 18 && xi16(c, 76) == 6 && xi32(c, 100) == (313u32 << 16) &&
+        xi32(c, 104) == (255u32 << 16) && xi16(c, 120) == 4, "motion source and transformed position")
+    var key = DeviceEvent { kind: 2, detail: 38 }
+    c.out_len = 0
+    input_inject(s, &key)
+    key.kind = 3
+    input_inject(s, &key)
+    test_expect(c.out_len == 168 && xi16(c, 8) == 2 && xi16(c, 10) == 3 && xi16(c, 52) == 5 &&
+        xi16(c, 92) == 3 && xi32(c, 100) == 38, "master key press and release")
+}
+
+fn xi_grabs(s: *Server, c: *Client, other: *Client) {
+    var q: [28]u8
+    write32(q[..], 4, ROOT, other.big)
+    write16(q[..], 16, 2, other.big)
+    q[18] = 1
+    q[19] = 1
+    write16(q[..], 22, 1, other.big)
+    write32(q[..], 24, 64, false)
+    send_xi(s, other, q[..], 51)
+    test_expect(other.out_len == 32 && other.output[8] == 0 && s.pointer_grab == other.slot, "XIGrabDevice")
+    c.out_len = 0
+    other.out_len = 0
+    var motion = DeviceEvent { kind: 6, x: 86, y: 126 }
+    input_inject(s, &motion)
+    test_expect(c.out_len == 0 && other.out_len == 104 && xi16(other, 8) == 6, "XI2.0 active grab routes motion")
+    write32(q[..], 4, 0, other.big)
+    write16(q[..], 8, 2, other.big)
+    send_xi(s, other, q[..12], 52)
+    test_expect(s.pointer_grab < 0, "XIUngrabDevice")
+    server_disconnect(s, c.slot)
+    test_expect(xi_mask(&s.windows[0], c.slot, 2) == 0, "disconnect clears selection")
+}
+
+fn xi_cases(big: bool) -> i64 {
+    let s = server_new(640, 480)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let other = &s.clients[1]
+    c.active = true
+    other.active = true
+    c.big = big
+    other.big = !big
+    xi_discovery(s, c)
+    xi_selections(s, c, other)
+    xi_grabs(s, c, other)
+    return 0
+}
+
+fn main() -> i64 {
+    if xi_cases(false) != 0 || xi_cases(true) != 0 { return 1 }
+    return test_finish()
+}

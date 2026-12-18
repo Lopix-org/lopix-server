@@ -1,0 +1,320 @@
+import std.mem
+import std.testing
+import wire
+import model
+import regions
+import properties
+import windows
+import draw
+import render
+import colors
+
+fn request(s: *Server, c: *Client, op: u8, minor: u8, q: []u8) -> []const u8 {
+    c.out_len = 0
+    q[0] = op
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    test_expect(handle_regions(s, c, q), "recognized extension request")
+    return c.output[0..c.out_len]
+}
+
+fn check_error(r: []const u8, op: u8, code: u8) -> bool {
+    return r.len == 32 && r[0] == 0 && r[1] == code && r[10] == op
+}
+
+fn rect(q: []u8, off: i64, x: i16, y: i16, w: u16, h: u16, big: bool) {
+    write16(q, off, x as u16, big)
+    write16(q, off + 2, y as u16, big)
+    write16(q, off + 4, w, big)
+    write16(q, off + 6, h, big)
+}
+
+fn fixture(s: *Server, c: *Client) -> *Window {
+    var q: [32]u8
+    q[0] = 1
+    let id = c.base + 9
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    rect(q[..], 12, 4, 4, 20, 16, c.big)
+    write16(q[..], 20, 2, c.big)
+    handle_window(s, c, q[..])
+    q[0] = 8
+    handle_window(s, c, q[..8])
+    return find_window(s, id)
+}
+
+fn shape_cases(s: *Server, c: *Client, observer: *Client, w: *Window) {
+    var q: [32]u8
+    let ver = request(s, c, SHAPE_OPCODE, 0, q[..4])
+    test_expect(ver.len == 32 && read16(ver, 8, c.big) == 1 && read16(ver, 10, c.big) == 1, "SHAPE 1.1")
+    write32(q[..], 4, w.id, c.big)
+    let defaults = request(s, c, SHAPE_OPCODE, 5, q[..8])
+    test_expect(defaults[8] == 0 && read16(defaults, 12, c.big) == 0xfffe &&
+                read16(defaults, 16, c.big) == 24 && read16(defaults, 24, c.big) == 20,
+                "default bounding includes border, clip uses interior")
+    write32(q[..], 4, w.id, observer.big)
+    q[8] = 1
+    request(s, observer, SHAPE_OPCODE, 6, q[..12])
+    test_expect(request(s, observer, SHAPE_OPCODE, 7, q[..8])[1] == 1, "ShapeInputSelected")
+    observer.out_len = 0
+    mem_set_bytes(&q, 0, 32)
+    write32(q[..], 8, w.id, c.big)
+    rect(q[..], 16, 1, 2, 8, 8, c.big)
+    rect(q[..], 24, 5, 2, 7, 8, c.big)
+    test_expect(request(s, c, SHAPE_OPCODE, 1, q[..]).len == 0, "ShapeRectangles")
+    let notice = observer.output[0..observer.out_len]
+    test_expect(notice.len == 32 && notice[0] == SHAPE_EVENT && notice[1] == 0 &&
+                read32(notice, 4, observer.big) == w.id && read16(notice, 12, observer.big) == 11 &&
+                notice[20] == 1, "notify observer of merged shape")
+    test_expect(!shape_bounding(w, 0, 3) && shape_bounding(w, 1, 3) &&
+                window_child_at(&s.windows[0], 6, 9) == null &&
+                window_child_at(&s.windows[0], 7, 9) == w, "border-relative pointer hit testing")
+    q[5] = 2
+    request(s, c, SHAPE_OPCODE, 1, q[..16])
+    test_expect(!shape_input(w, 4, 4) && shape_clip(w, 4, 4), "empty input region has no hits")
+    write32(q[..], 16, 0, c.big)
+    request(s, c, SHAPE_OPCODE, 2, q[..20])
+    test_expect(shape_input(w, 4, 4), "None mask restores default")
+    q[5] = 1
+    q[6] = 0
+    write32(q[..], 16, w.id, c.big)
+    write16(q[..], 12, 2, c.big)
+    request(s, c, SHAPE_OPCODE, 3, q[..20])
+    test_expect(!shape_clip(w, 2, 4) && shape_clip(w, 3, 4) && shape_input(w, 2, 4),
+                "shape combine snapshots and translates")
+    q[4] = 1
+    q[5] = 0
+    write16(q[..], 12, 0xfffe, c.big)
+    request(s, c, SHAPE_OPCODE, 4, q[..16])
+    test_expect(shape_clip(w, 2, 4), "ShapeOffset signed delta")
+    write32(q[..], 4, w.id, c.big)
+    q[8] = 0
+    let canonical = request(s, c, SHAPE_OPCODE, 8, q[..12])
+    test_expect(canonical.len == 40 && canonical[1] == 3 && read32(canonical, 8, c.big) == 1 &&
+                read16(canonical, 36, c.big) == 11, "ordered non-overlapping rectangles")
+    q[8] = 3
+    test_expect(check_error(request(s, c, SHAPE_OPCODE, 8, q[..12]), SHAPE_OPCODE, 2), "bad shape kind")
+}
+
+fn region_new_rect(s: *Server, c: *Client, id: u32, x: i16, y: i16, width: u16, height: u16) {
+    var q: [16]u8
+    write32(q[..], 4, id, c.big)
+    rect(q[..], 8, x, y, width, height, c.big)
+    test_expect(request(s, c, FIXES_OPCODE, 5, q[..]).len == 0 && regions_has_id(s, id), "create region")
+}
+
+fn fetch(s: *Server, c: *Client, id: u32) -> []const u8 {
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    return request(s, c, FIXES_OPCODE, 19, q[..])
+}
+
+fn math_cases(s: *Server, c: *Client, w: *Window) {
+    let a = c.base + 1
+    let b = c.base + 2
+    let d = c.base + 3
+    region_new_rect(s, c, a, 2, 1, 8, 7)
+    region_new_rect(s, c, b, 5, 1, 8, 7)
+    region_new_rect(s, c, d, 0, 0, 0, 0)
+    var q: [32]u8
+    write32(q[..], 4, a, c.big)
+    write32(q[..], 8, b, c.big)
+    write32(q[..], 12, d, c.big)
+    request(s, c, FIXES_OPCODE, 13, q[..16])
+    let merged = fetch(s, c, d)
+    test_expect(merged.len == 40 && read16(merged, 12, c.big) == 11, "union")
+    request(s, c, FIXES_OPCODE, 14, q[..16])
+    let overlap = fetch(s, c, d)
+    test_expect(read16(overlap, 8, c.big) == 5 && read16(overlap, 12, c.big) == 5, "intersection")
+    write32(q[..], 12, a, c.big)
+    request(s, c, FIXES_OPCODE, 15, q[..16])
+    test_expect(read16(fetch(s, c, a), 12, c.big) == 3, "subtract aliases first source")
+    rect(q[..], 8, 0, 0, 20, 10, c.big)
+    write32(q[..], 16, d, c.big)
+    request(s, c, FIXES_OPCODE, 16, q[..20])
+    test_expect(fetch(s, c, d).len == 64, "invert around inner hole yields four bands/rectangles")
+    write32(q[..], 4, d, c.big)
+    write32(q[..], 8, b, c.big)
+    request(s, c, FIXES_OPCODE, 18, q[..12])
+    test_expect(fetch(s, c, b).len == 40, "RegionExtents creates one rectangle")
+    write32(q[..], 4, b, c.big)
+    write32(q[..], 8, d, c.big)
+    request(s, c, FIXES_OPCODE, 12, q[..12])
+    write16(q[..], 8, 0xfffe, c.big)
+    write16(q[..], 10, 0xffff, c.big)
+    request(s, c, FIXES_OPCODE, 17, q[..12])
+    test_expect(read16(fetch(s, c, b), 8, c.big) == 0xfffe &&
+                read16(fetch(s, c, d), 8, c.big) == 0, "Translate does not mutate copied region")
+    write32(q[..], 4, w.id, c.big)
+    q[8] = 2
+    write16(q[..], 12, 1, c.big)
+    write16(q[..], 14, 0, c.big)
+    write32(q[..], 16, a, c.big)
+    request(s, c, FIXES_OPCODE, 21, q[..20])
+    test_expect(shape_input(w, 4, 4) && !shape_input(w, 6, 4), "SetWindowShapeRegion")
+    write32(q[..], 4, a, c.big)
+    request(s, c, FIXES_OPCODE, 11, q[..8])
+    test_expect(shape_input(w, 4, 4) && fetch(s, c, a).len == 32, "SetRegion cannot mutate window clip")
+    request(s, c, FIXES_OPCODE, 10, q[..8])
+    test_expect(check_error(fetch(s, c, a), FIXES_OPCODE, BAD_REGION), "destroyed region")
+    write32(q[..], 4, a, c.big)
+    write32(q[..], 8, w.id, c.big)
+    q[12] = 2
+    request(s, c, FIXES_OPCODE, 7, q[..16])
+    test_expect(read16(fetch(s, c, a), 8, c.big) == 3, "region snapshot from window")
+}
+
+fn clip_cases(s: *Server, c: *Client) {
+    let gc_id = c.base + 4
+    let picture_id = c.base + 5
+    let src = c.base + 1
+    let gc_region = c.base + 6
+    let pic_region = c.base + 7
+    var q: [24]u8
+    q[0] = 55
+    write32(q[..], 4, gc_id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    handle_draw(s, c, q[..16])
+    write32(q[..], 8, src, c.big)
+    write16(q[..], 12, 4, c.big)
+    request(s, c, FIXES_OPCODE, 20, q[..16])
+    let gc = draw_gc(s, gc_id)
+    test_expect(gc != null && in_clip(gc, 7, 2) && !in_clip(gc, 6, 2), "SetGCClipRegion offset")
+    write32(q[..], 4, gc_region, c.big)
+    write32(q[..], 8, gc_id, c.big)
+    request(s, c, FIXES_OPCODE, 8, q[..12])
+    test_expect(read16(fetch(s, c, gc_region), 8, c.big) == 3, "CreateRegionFromGC uses clip coordinates")
+    q[0] = RENDER_OPCODE
+    q[1] = 4
+    write32(q[..], 4, picture_id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write32(q[..], 12, RF_RGB, c.big)
+    handle_render(s, c, q[..20])
+    write32(q[..], 8, src, c.big)
+    write32(q[..], 12, 0, c.big)
+    request(s, c, FIXES_OPCODE, 22, q[..16])
+    let pic = render_picture(s, picture_id)
+    test_expect(pic != null && pic.clip != null && pic.clip.extents.x1 == 3, "SetPictureClipRegion")
+    write32(q[..], 4, pic_region, c.big)
+    write32(q[..], 8, picture_id, c.big)
+    request(s, c, FIXES_OPCODE, 9, q[..12])
+    test_expect(read16(fetch(s, c, pic_region), 8, c.big) == 3, "CreateRegionFromPicture")
+    let bitmap_id = c.base + 8
+    q[0] = 53
+    q[1] = 1
+    write32(q[..], 4, bitmap_id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 12, 4, c.big)
+    write16(q[..], 14, 1, c.big)
+    handle_draw(s, c, q[..16])
+    let bitmap = pixmap_lookup(s, bitmap_id)
+    if bitmap == null { test_expect(false, "bitmap available"); return }
+    bitmap.surface.pixels[1] = 1
+    bitmap.surface.pixels[2] = 1
+    write32(q[..], 4, c.base + 10, c.big)
+    write32(q[..], 8, bitmap_id, c.big)
+    request(s, c, FIXES_OPCODE, 6, q[..12])
+    let r = fetch(s, c, c.base + 10)
+    test_expect(r.len == 40 && read16(r, 8, c.big) == 1 && read16(r, 12, c.big) == 2, "bitmap runs")
+}
+
+fn watch_cases(s: *Server, c: *Client, observer: *Client, w: *Window) {
+    var q: [32]u8
+    write32(q[..], 4, ROOT, observer.big)
+    write32(q[..], 8, 1, observer.big)
+    write32(q[..], 12, 7, observer.big)
+    request(s, observer, FIXES_OPCODE, 2, q[..16])
+    update_selection(s, c, 1, w.id, 0)
+    let event = observer.output[0..observer.out_len]
+    test_expect(event.len == 32 && event[0] == SELECTION_EVENT && event[1] == 0 &&
+        read32(event, 4, observer.big) == ROOT && read32(event, 8, observer.big) == w.id &&
+        read32(event, 12, observer.big) == 1, "selection watcher reports new owner")
+    let changed = read32(event, 20, observer.big)
+    properties_disconnect(s, c.slot)
+    test_expect(observer.out_len == 64 && observer.output[33] == 2 &&
+        read32(observer.output[0..64], 52, observer.big) == changed, "client-close notification retains selection time")
+    update_selection(s, c, 1, w.id, 0)
+    properties_free_window(s, w)
+    test_expect(observer.out_len == 128 && observer.output[97] == 1 &&
+        read32(observer.output[0..128], 104, observer.big) == 0, "window destruction clears owner")
+    write32(q[..], 12, 0, observer.big)
+    request(s, observer, FIXES_OPCODE, 2, q[..16])
+    update_selection(s, c, 1, ROOT, 0)
+    test_expect(observer.out_len == 0, "selection watcher removed")
+    request(s, observer, FIXES_OPCODE, 3, q[..12])
+    let cursor_id = c.base + 11
+    let source = c.base + 12
+    test_expect(new_item(s, c, cursor_id, 93, 68) && new_item(s, c, source, 93, 34), "glyph resources")
+    write32(q[..], 4, cursor_id, c.big)
+    write16(q[..], 8, 3, c.big)
+    mem_copy_bytes(&q[12], "pen", 3)
+    request(s, c, FIXES_OPCODE, 23, q[..16])
+    let name = request(s, c, FIXES_OPCODE, 24, q[..8])
+    let atom = read32(name, 8, c.big)
+    test_expect(name.len == 36 && atom != 0 && read16(name, 12, c.big) == 3 &&
+        mem_cmp_bytes(name.ptr + 32, "pen", 3) == 0, "cursor name")
+    s.windows[0].meta.cursor = cursor_id
+    regions_cursor_changed(s)
+    test_expect(observer.out_len == 32 && observer.output[0] == CURSOR_EVENT &&
+        read32(observer.output[0..32], 16, observer.big) == atom, "cursor observer")
+    let serial = read32(observer.output[0..32], 8, observer.big)
+    let image = request(s, c, FIXES_OPCODE, 25, q[..4])
+    test_expect(image.len == 32 + 16 * 16 * 4 + 4 && read32(image, 20, c.big) == serial &&
+        read32(image, 24, c.big) == atom && image[1056] == 'p', "GetCursorImageAndName payload")
+    regions_cursor_changed(s)
+    test_expect(observer.out_len == 32, "unchanged cursor does not notify")
+    write32(q[..], 4, source, c.big)
+    request(s, c, FIXES_OPCODE, 27, q[..16])
+    let next = request(s, c, FIXES_OPCODE, 4, q[..4])
+    test_expect(next.len == 1056 && read16(next, 16, c.big) == 7 && read32(next, 20, c.big) != serial,
+                "ChangeCursorByName and GetCursorImage")
+    write32(q[..], 8, cursor_id, c.big)
+    test_expect(request(s, c, FIXES_OPCODE, 26, q[..12]).len == 0, "ChangeCursor")
+    mem_set_bytes(&q, 0, 32)
+    q[5] = 1
+    q[6] = 1
+    write32(q[..], 8, w.id, observer.big)
+    request(s, observer, FIXES_OPCODE, 1, q[..12])
+    let bit = 1u64 << observer.slot
+    test_expect((w.meta.saved & bit) != 0 && (w.meta.saved_unmap & bit) != 0 &&
+                (w.meta.saved_root & bit) != 0, "extended save-set options")
+    q[4] = 1
+    request(s, observer, FIXES_OPCODE, 1, q[..12])
+}
+
+fn run_cases(big: bool) {
+    let s = server_new(100, 64)
+    if s == null { test_expect(false, "server startup"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let observer = &s.clients[1]
+    c.active = true
+    observer.active = true
+    c.big = big
+    observer.big = !big
+    let w = fixture(s, c)
+    if w == null { test_expect(false, "window fixture"); return }
+    var q: [12]u8
+    write32(q[..], 4, 6, c.big)
+    let ver = request(s, c, FIXES_OPCODE, 0, q[..])
+    test_expect(ver.len == 32 && read32(ver, 8, c.big) == 2, "XFIXES version capped at 2")
+    shape_cases(s, c, observer, w)
+    math_cases(s, c, w)
+    clip_cases(s, c)
+    watch_cases(s, c, observer, w)
+    for i in 1..9 {
+        test_expect(check_error(request(s, c, SHAPE_OPCODE, i as u8, q[..4]), SHAPE_OPCODE, 16), "short shape")
+    }
+    for j in 0..28 {
+        if j == 4 || j == 25 { continue }
+        test_expect(check_error(request(s, c, FIXES_OPCODE, j as u8, q[..4]), FIXES_OPCODE, 16), "short fixes")
+    }
+    regions_disconnect(s, c.slot)
+    test_expect(!regions_has_id(s, c.base + 1) && shape_input(w, 4, 4), "shape outlives region names")
+}
+
+fn main() -> i64 {
+    run_cases(false)
+    run_cases(true)
+    return test_finish()
+}

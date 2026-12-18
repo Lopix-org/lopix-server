@@ -1,0 +1,236 @@
+// Linux MIT-SHM tests exercise real SysV mappings, memfd descriptors and
+// SCM_RIGHTS over a private socketpair. No live user display is involved.
+import std.testing
+import std.os
+import std.mem
+import model
+import draw
+import wire
+import shm
+import ancillary
+
+fn request_shm(s: *Server, c: *Client, q: []u8) -> []const u8 {
+    c.out_len = 0
+    q[0] = SHM_OPCODE
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    test_expect(handle_shm(s, c, q), "dispatched MIT-SHM")
+    return c.output[0..c.out_len]
+}
+
+fn shm_fault(c: *Client, r: []const u8, minor: u16, code: u8) -> bool {
+    return r.len == 32 && r[0] == 0 && r[1] == code && read16(r, 8, c.big) == minor &&
+           r[10] == SHM_OPCODE
+}
+
+fn make_context(s: *Server, c: *Client) {
+    var q: [24]u8
+    q[0] = 55
+    write16(q[..], 2, 6, c.big)
+    write32(q[..], 4, c.base + 1, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write32(q[..], 12, 12, c.big)
+    write32(q[..], 16, 0x00ffffff, c.big)
+    write32(q[..], 20, 0, c.big)
+    handle_draw(s, c, q[..])
+    test_expect(draw_gc(s, c.base + 1) != null, "allocated graphics context")
+}
+
+fn detach_test(s: *Server, c: *Client, id: u32) {
+    var q: [8]u8
+    q[1] = 2
+    write32(q[..], 4, id, c.big)
+    test_expect(request_shm(s, c, q[..]).len == 0 && !shm_has_id(s, id), "detach segment")
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 2, SHM_BAD_SEGMENT), "second detach BadSeg")
+}
+
+fn image_readback(s: *Server, c: *Client, id: u32, offset: u32, format: u8, mask: u32) -> []const u8 {
+    var q: [32]u8
+    q[1] = 4
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 2, c.big)
+    write16(q[..], 10, 3, c.big)
+    write16(q[..], 12, 2, c.big)
+    write16(q[..], 14, 1, c.big)
+    write32(q[..], 16, mask, c.big)
+    q[20] = format
+    write32(q[..], 24, id, c.big)
+    write32(q[..], 28, offset, c.big)
+    return request_shm(s, c, q[..])
+}
+
+fn images(s: *Server, c: *Client, id: u32) {
+    let seg = shm_lookup(s, id)
+    if seg == null { return }
+    var image: [32]u8
+    // Total 4x2, crop (1,1)..(3,2), image LSBFirst even for MSBFirst clients.
+    write32(image[..], 20, 0x00430102, false)
+    write32(image[..], 24, 0x00050401, false)
+    test_expect(shm_transfer(seg, 4, image[..], true), "populate local image")
+    var q: [40]u8
+    q[1] = 3
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, c.base + 1, c.big)
+    write16(q[..], 12, 4, c.big)
+    write16(q[..], 14, 2, c.big)
+    write16(q[..], 16, 1, c.big)
+    write16(q[..], 18, 1, c.big)
+    write16(q[..], 20, 2, c.big)
+    write16(q[..], 22, 1, c.big)
+    write16(q[..], 24, 2, c.big)
+    write16(q[..], 26, 3, c.big)
+    q[28] = 24
+    q[29] = 2
+    q[30] = 1
+    write32(q[..], 32, id, c.big)
+    write32(q[..], 36, 4, c.big)
+    let event = request_shm(s, c, q[..])
+    test_expect(event.len == 32 && event[0] == SHM_COMPLETION && event[10] == SHM_OPCODE &&
+                read16(event, 2, c.big) == c.seq && read32(event, 4, c.big) == ROOT &&
+                read16(event, 8, c.big) == 3 && read32(event, 12, c.big) == id &&
+                read32(event, 16, c.big) == 4, "completion includes drawable, minor, segment and offset")
+    let z = image_readback(s, c, id, 48, 2, 0xffffff)
+    test_expect(z.len == 32 && z[0] == 1 && z[1] == 24 && read32(z, 8, c.big) == VISUAL &&
+                read32(z, 12, c.big) == 8, "ZPixmap size and visual")
+    var out: [8]u8
+    test_expect(shm_transfer(seg, 48, out[..], false) && read32(out[..], 0, false) == 0x430102 &&
+                read32(out[..], 4, false) == 0x050401, "cropped source pitch, destination offset")
+    let xy = image_readback(s, c, id, 48, 1, 3)
+    test_expect(read32(xy, 12, c.big) == 8 && shm_transfer(seg, 48, out[..], false) &&
+                read32(out[..], 0, false) == 1 && read32(out[..], 4, false) == 2,
+                "XYPixmap high planes first, zero padding")
+    test_expect(shm_fault(c, image_readback(s, c, id, 0xffffffff, 2, 1), 4, 2), "unaddressable offset")
+    test_expect(shm_fault(c, image_readback(s, c, id, 60, 2, 1), 4, 2), "checked end offset")
+    test_expect(shm_fault(c, image_readback(s, c, id, 1, 2, 1), 4, 2), "misaligned offset")
+    test_expect(shm_fault(c, image_readback(s, c, id, 0, 0, 1), 4, 2), "GetImage format")
+    q[28] = 8
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 3, 8), "depth mismatch")
+    q[28] = 1
+    q[29] = 0
+    q[30] = 0
+    write16(q[..], 16, 0, c.big)
+    write16(q[..], 18, 0, c.big)
+    write32(q[..], 36, 48, c.big)
+    test_expect(request_shm(s, c, q[..]).len == 0, "XYBitmap without completion")
+    let pixels = s.windows[0].pixels
+    test_expect(pixels != null && pixels[26] == 0xffffff && pixels[27] == 0, "foreground/background")
+    write16(q[..], 16, 3, c.big)
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 3, 2), "source crop bounds")
+}
+
+fn sysv_test(s: *Server, c: *Client) {
+    test_expect(offsetof(ShmStatus, bytes) == 48, "Linux IPC_STAT offsets")
+    let sysv = @syscall(29, 0, 64, 384) // IPC_PRIVATE, owner rw
+    test_expect(sysv >= 0, "create SysV segment")
+    if sysv < 0 { return }
+    var marked = false
+    defer {
+        if !marked { @syscall(31, sysv, 0, 0) }
+    }
+    let id = c.base + 2
+    var q: [16]u8
+    q[1] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, sysv as u32, c.big)
+    let uid = c.uid
+    c.uid = uid + 1
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 1, 10), "peer uid must match owner")
+    c.uid = uid
+    test_expect(request_shm(s, c, q[..]).len == 0 && shm_has_id(s, id), "attach SysV")
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 1, 14), "duplicate ID")
+    marked = @syscall(31, sysv, 0, 0) == 0 // IPC_RMID while server attachment remains
+    test_expect(marked, "mark segment for final removal")
+    images(s, c, id)
+    detach_test(s, c, id)
+    test_expect(shm_sysv_size(sysv, c.uid) == -1, "last detach releases SysV segment")
+}
+
+fn fd_test(s: *Server, c: *Client, peer: *Client) {
+    var pair: [2]i32
+    let status = @syscall(53, 1, 0x80001, 0, &pair[0]) // socketpair, AF_UNIX, CLOEXEC
+    test_expect(status == 0, "private Unix socketpair")
+    if status != 0 { return }
+    c.fd = pair[0] as i64
+    peer.fd = pair[1] as i64
+    let id = c.base + 3
+    var q: [16]u8
+    q[1] = 7
+    write32(q[..], 4, id, c.big)
+    test_expect(shm_fault(c, request_shm(s, c, q[..]), 7, 2), "zero size invalid")
+    write32(q[..], 8, 64, c.big)
+    let reply = request_shm(s, c, q[..])
+    test_expect(reply.len == 32 && reply[0] == 1 && reply[1] == 1 &&
+                c.outgoing_count == 1 && c.offsets[0] == 0, "CreateSegment one descriptor")
+    if c.outgoing_count == 0 { return }
+    var packet: [32]u8
+    test_expect(send_packet(c) == 32 && c.outgoing_count == 0, "send descriptor with reply")
+    test_expect(receive_packet(peer, &packet[0], 32) == 32 && peer.received_count == 1,
+                "receive one descriptor")
+    let fd = take_fd(peer)
+    test_expect(fd >= 0 && shm_file_size(fd, false) == 64, "received segment size")
+    if fd < 0 { return }
+    images(s, c, id)
+    var bytes: [8]u8
+    test_expect(@syscall(17, fd, &bytes, 8, 48) == 8 && bytes[0] == 1 && bytes[4] == 2,
+                "received fd sees shared data")
+    detach_test(s, c, id)
+    let next = c.base + 4
+    var attach: [12]u8
+    attach[0] = SHM_OPCODE
+    attach[1] = 6
+    write16(attach[..], 2, 3, c.big)
+    write32(attach[..], 4, next, c.big)
+    attach[8] = 1
+    send_fd(peer, fd)
+    send_bytes(peer, attach[..])
+    test_expect(send_packet(peer) == 12, "return descriptor over SCM_RIGHTS")
+    test_expect(receive_packet(c, &packet[0], 12) == 12 && c.received_count == 1, "AttachFd packet")
+    test_expect(request_shm(s, c, packet[..12]).len == 0 && c.received_count == 0 &&
+                shm_has_id(s, next), "attach supplied fd read only")
+    test_expect(shm_fault(c, image_readback(s, c, next, 0, 2, 0xffffff), 4, 10),
+                "read-only segment rejects GetImage")
+    detach_test(s, c, next)
+    test_expect(shm_fault(c, request_shm(s, c, attach[..]), 6, 16), "missing descriptor")
+}
+
+fn resized_test(s: *Server, c: *Client) {
+    let fd = @syscall(319, "lopix-test-shm", 1)
+    test_expect(fd >= 0, "new memfd")
+    if fd < 0 { return }
+    let id = c.base + 5
+    var q: [12]u8
+    q[1] = 6
+    write32(q[..], 4, id, c.big)
+    c.received[0] = fd
+    c.received_count = 1
+    test_expect(@syscall(77, fd, 64) == 0, "grow segment")
+    test_expect(request_shm(s, c, q[..]).len == 0 && shm_has_id(s, id), "attach writable descriptor")
+    test_expect(@syscall(77, fd, 4) == 0, "resize after attach")
+    test_expect(shm_fault(c, image_readback(s, c, id, 0, 2, 1), 4, 10), "resized segment rejected")
+    shm_disconnect(s, c.slot)
+    test_expect(!shm_has_id(s, id) && @syscall(72, fd, 1) == -9, "disconnect closes owned descriptors")
+}
+
+fn main() -> i64 {
+    let s = server_new(8, 6)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let peer = &s.clients[1]
+    c.active = true
+    peer.active = true
+    c.seq = 0x2486
+    make_context(s, c)
+    var q: [4]u8
+    let version = request_shm(s, c, q[..])
+    test_expect(version.len == 32 && version[1] == 0 && read16(version, 8, c.big) == 1 &&
+                read16(version, 10, c.big) == 2, "1.2 without shared pixmaps")
+    for i in 1..8 {
+        q[1] = i as u8
+        test_expect(shm_fault(c, request_shm(s, c, q[..]), i as u16, 16), "truncated request")
+    }
+    sysv_test(s, c)
+    c.big = true
+    fd_test(s, c, peer)
+    resized_test(s, c)
+    return test_finish()
+}

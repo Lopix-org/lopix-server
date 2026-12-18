@@ -5,6 +5,8 @@ import std.math
 import model
 import wire
 import windows
+import regions
+import composite
 
 fn depth_mask(depth: u8) -> u32 {
     if depth == 32 { return 0xffffffff }
@@ -37,10 +39,16 @@ fn raster_op(op: u32, src: u32, dst: u32) -> u32 {
 // are borrowed only until the next request (which may resize/free them).
 struct Surface {
     width: i64, height: i64, depth: u8, pixels: *u32, visual: u32,
-    window: *Window, server: *Server,
+    window: *Window, server: *Server, pitch: i64,
+}
+
+fn surface_pitch(d: *Surface) -> i64 {
+    if d.pitch != 0 { return d.pitch }
+    return d.width
 }
 
 struct Pixmap {
+    backing: *CompositeBacking, dma: *void,
     id: u32, owner: i64, refs: i64, surface: Surface,
 }
 
@@ -152,6 +160,10 @@ fn draw_resize(s: *Server, w: *Window, width: u16, height: u16) -> bool {
     return true
 }
 
+fn pixmap_access(pm: *Pixmap) -> bool {
+    return pm.surface.pixels != null
+}
+
 fn draw_surface(s: *Server, id: u32, out: *Surface) -> u8 {
     let w = find_window(s, id)
     if w != null {
@@ -166,6 +178,7 @@ fn draw_surface(s: *Server, id: u32, out: *Surface) -> u8 {
     }
     let pm = pixmap_lookup(s, id)
     if pm == null { return 9 }
+    if !pixmap_access(pm) { return 11 }
     out[0] = pm.surface
     return 0
 }
@@ -189,6 +202,11 @@ fn pixmap_drop(s: *Server, pm: *Pixmap) {
     if pm == null { return }
     pm.refs -= 1
     if pm.refs == 0 {
+        if pm.backing != null {
+            backing_drop(s, pm.backing)
+            pm[0] = Pixmap {}
+            return
+        }
         let state = s.draw as *DrawState
         state.pixels_used -= pm.surface.width * pm.surface.height
         heap_free(pm.surface.pixels as *u8)
@@ -235,6 +253,7 @@ fn draw_disconnect(s: *Server, slot: i64) {
     for i in 0..DRAW_MAX_PIXMAPS {
         let pm = &state.pixmaps[i]
         if pm.id != 0 && (pm.owner == slot || slot < 0) {
+            damage_forget(s, pm.id)
             pm.id = 0
             pixmap_drop(s, pm)
         }
@@ -258,14 +277,14 @@ fn draw_destroy(s: *Server) {
 // An InputOnly window participates in pointer hit testing but never occludes
 // a drawable. Inspect children in top-to-bottom stacking order.
 fn draw_child(w: *Window, x: i64, y: i64) -> *Window {
+    let overlay = composite_overlay(w)
+    if overlay != null && shape_bounding(overlay, x, y) { return overlay }
     var child = w.meta.top
     while child != null {
-        if child.mapped && !child.input_only {
-            let dx = x - child.x as i64
-            let dy = y - child.y as i64
-            let edges = child.border as i64 * 2
-            if dx >= 0 && dx < child.width as i64 + edges &&
-                dy >= 0 && dy < child.height as i64 + edges { return child }
+        if child.mapped && !child.input_only && !composite_manual(child) {
+            let dx = x - child.x as i64 - child.border as i64
+            let dy = y - child.y as i64 - child.border as i64
+            if shape_bounding(child, dx, dy) { return child }
         }
         child = child.meta.below
     }
@@ -273,11 +292,12 @@ fn draw_child(w: *Window, x: i64, y: i64) -> *Window {
 }
 
 fn draw_tile_sample(pm: *Pixmap, x: i64, y: i64) -> u32 {
+    if !pixmap_access(pm) { return 0 }
     var u = x % pm.surface.width
     var v = y % pm.surface.height
     if u < 0 { u += pm.surface.width }
     if v < 0 { v += pm.surface.height }
-    return pm.surface.pixels[v * pm.surface.width + u]
+    return pm.surface.pixels[v * surface_pitch(&pm.surface) + u]
 }
 
 // Descend iteratively, even for very deep trees. Coordinates are relative
@@ -287,7 +307,7 @@ fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
     var u = x
     var v = y
     loop {
-        if u < 0 || v < 0 || u >= at.width as i64 || v >= at.height as i64 {
+        if !shape_clip(at, u, v) {
             if at.meta.border_pixmap != null { return draw_tile_sample(at.meta.border_pixmap, u, v) }
             return at.meta.border_pixel
         }
@@ -304,13 +324,14 @@ fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
 
 fn draw_read(d: *Surface, x: i64, y: i64) -> u32 {
     if d.window != null { return draw_window_pixel(d.window, x, y) }
-    return d.pixels[y * d.width + x]
+    return d.pixels[y * surface_pitch(d) + x]
 }
 
 fn draw_pixel(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, pixel: u32) {
     if x < 0 || x >= d.width || y < 0 || y >= d.height { return }
     if !in_clip(gc, x, y) { return }
-    var target = d.pixels + y * d.width + x
+    if d.window != null && d.window.shape != null && !shape_clip(d.window, x, y) { return }
+    var target = d.pixels + y * surface_pitch(d) + x
     if d.window != null && d.window.meta.top != null {
         var u = x
         var v = y
@@ -319,7 +340,7 @@ fn draw_pixel(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, pixel: u32) {
             if gc.values[15] == 0 || child.depth != d.depth { return }
             u -= child.x as i64 + child.border as i64
             v -= child.y as i64 + child.border as i64
-            if u < 0 || v < 0 || u >= child.width as i64 || v >= child.height as i64 { return }
+            if !shape_clip(child, u, v) { return }
             if child.pixels == null {
                 child.pixels = draw_window_buffer(d.server, child, child.width as i64, child.height as i64)
                 if child.pixels == null { return }
@@ -349,27 +370,40 @@ fn draw_new_pixmap(s: *Server, c: *Client, q: []const u8) {
         return
     }
     let depth = q[1]
-    if depth != 1 && depth != 8 && depth != 24 && depth != 32 {
+    if depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32 {
         send_error(c, 53, 2, depth as u32)
         return
     }
     let width = read16(q, 12, c.big) as i64
     let height = read16(q, 14, c.big) as i64
     if width == 0 || height == 0 { send_error(c, 53, 2, 0); return }
+    if draw_allocate_pixmap(s, c, id, width, height, depth, null) == null { send_error(c, 53, 11, 0) }
+}
+
+fn pixmap_slot(s: *Server) -> *Pixmap {
     let state = s.draw as *DrawState
     for i in 0..DRAW_MAX_PIXMAPS {
-        let pm = &state.pixmaps[i]
-        if pm.refs == 0 {
-            let ptr = draw_allocate(s, width * height, 0)
-            if ptr == null { break }
-            pm.surface = Surface { width: width, height: height, depth: depth, pixels: ptr }
-            pm.id = id
-            pm.refs = 1
-            pm.owner = c.slot
-            return
-        }
+        if state.pixmaps[i].refs == 0 { return &state.pixmaps[i] }
     }
-    send_error(c, 53, 11, 0)
+    return null
+}
+
+fn draw_allocate_pixmap(s: *Server, c: *Client, id: u32, width: i64, height: i64,
+    depth: u8, pixels: *u32) -> *Pixmap {
+    if width <= 0 || height <= 0 || width > 65535 || height > 65535 || !valid_new_id(s, c, id) { return null }
+    let state = s.draw as *DrawState
+    let pm = pixmap_slot(s)
+    if pm == null || width * height > DRAW_PIXEL_LIMIT - state.pixels_used { return null }
+    var storage = pixels
+    if storage == null {
+        storage = draw_allocate(s, width * height, 0)
+        if storage == null { return null }
+    } else { state.pixels_used += width * height }
+    pm.surface = Surface { width: width, height: height, depth: depth, pixels: storage }
+    pm.id = id
+    pm.refs = 1
+    pm.owner = c.slot
+    return pm
 }
 
 fn draw_signed(n: u32) -> i64 { return (n as i16) as i64 }
@@ -524,7 +558,7 @@ fn in_clip(gc: *GraphicsContext, x: i64, y: i64) -> bool {
     let b = y - draw_signed(gc.values[18])
     if gc.clip_mask != null {
         let d = &gc.clip_mask.surface
-        return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * d.width + a] != 0
+        return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * surface_pitch(d) + a] != 0
     }
     for i in 0..gc.clip.count {
         let rect = &gc.clip.rects[i]
@@ -559,7 +593,8 @@ fn draw_pattern(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, odd: bool) {
 // with the most significant selected plane. Every scanline is word-padded.
 fn image_stride(width: i64, depth: u8) -> i64 {
     if depth == 1 { return ((width + 31) / 32) * 4 }
-    if depth == 8 { return pad4(width) }
+    if depth == 4 || depth == 8 { return pad4(width) }
+    if depth == 16 { return pad4(width * 2) }
     return width * 4
 }
 
@@ -598,8 +633,10 @@ fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) 
                 if format == 0 {
                     if pixel != 0 { pixel = gc.values[2] } else { pixel = gc.values[3] }
                 }
-            } else if packed_depth == 8 {
+            } else if packed_depth == 4 || packed_depth == 8 {
                 pixel = q[row + i] as u32
+            } else if packed_depth == 16 {
+                pixel = read16(q, row + i * 2, false) as u32
             } else {
                 pixel = read32(q, row + i * 4, false)
             }
@@ -669,7 +706,8 @@ fn draw_get_image(c: *Client, q: []const u8, d: *Surface) {
             let row = 32 + j * stride
             for i in 0..width {
                 let pixel = draw_read(d, i + x, j + y) & mask
-                if d.depth == 8 { b[row + i] = pixel as u8 }
+                if d.depth == 4 || d.depth == 8 { b[row + i] = pixel as u8 }
+                else if d.depth == 16 { write16(b, row + i * 2, pixel as u16, false) }
                 else { write32(b, row + i * 4, pixel, false) }
             }
         }
@@ -685,12 +723,12 @@ fn draw_fill_rect(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: 
     if right <= left || bottom <= top { return }
     // Most toolkit fills are unmasked GXcopy. Keep the inner loop a plain store.
     let mask = depth_mask(d.depth)
-    if (d.window == null || d.window.meta.top == null) &&
+    if (d.window == null || (d.window.meta.top == null && d.window.shape == null)) &&
         gc.clip == null && gc.clip_mask == null && gc.values[0] == 3 &&
         (gc.values[1] & mask) == mask && gc.values[8] == 0 {
         let pixel = gc.values[2] & mask
         for row in top..bottom {
-            let off = row * d.width
+            let off = row * surface_pitch(d)
             for i in left..right { d.pixels[off + i] = pixel }
         }
         return
@@ -716,10 +754,13 @@ fn draw_clear(s: *Server, c: *Client, q: []const u8, d: *Surface) {
     if width != 0 { right = min_i64(right, x + width) }
     if height != 0 { bottom = min_i64(bottom, y + height) }
     if right <= left || bottom <= top { return }
-    if window_has_background(w) {
+    let redirect = w.composite as *Redirect
+    if window_has_background(w) && (redirect == null || redirect.children_manual == 0) {
         for row in top..bottom {
             for i in left..right {
-                if draw_child(w, i, row) == null { d.pixels[row * d.width + i] = window_background(w, i, row) }
+                if shape_clip(w, i, row) && draw_child(w, i, row) == null {
+                    d.pixels[row * d.width + i] = window_background(w, i, row)
+                }
             }
         }
     }
@@ -947,6 +988,7 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
         54 => {
             let pm = pixmap_lookup(s, id)
             if pm == null { send_error(c, op, 4, id); return }
+            damage_forget(s, pm.id)
             pm.id = 0
             pixmap_drop(s, pm)
             return

@@ -10,11 +10,15 @@ import wire
 import setup
 import dispatch
 import ancillary
+import nested
+import input
+import syncproto
 
 @packed struct PollEvent { flags: u32, token: u64 }
 const TOKEN_LISTENER: u64 = 64
 const TOKEN_ABSTRACT: u64 = 65
 const TOKEN_STOP: u64 = 66
+const TOKEN_HOST: u64 = 67
 
 fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
     var event = PollEvent { flags: flags, token: token }
@@ -108,7 +112,12 @@ fn flush_client(c: *Client) {
 }
 
 fn run_batch(s: *Server, c: *Client) -> bool {
-    for i in 0..128 {
+    let priority = sync_priority(s, c.slot)
+    var quota: i64 = 128
+    if priority < 0 { quota = 64 }
+    if priority > 0 { quota = 192 }
+    for i in 0..quota {
+        if c.sync_wait || c.wake_ns != 0 { return false }
         if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { return false }
         let b = c.input[c.start..c.in_len]
         if !c.active {
@@ -155,16 +164,31 @@ fn run_batch(s: *Server, c: *Client) -> bool {
     return true
 }
 
-fn service(s: *Server, ep: i64, listener: i64, abstract: i64) -> i64 {
+fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay) -> i64 {
     var events: [68]PollEvent
     var timeout: i64 = -1
     loop {
+        if s.nested {
+            if !host_events(s, host) { return 0 }
+            if s.repaint {
+                let delay = host.next_frame - os_clock_ns()
+                if delay <= 0 { host_paint(s, host) }
+                else {
+                    let ms = (delay + 999999) / 1000000
+                    if timeout < 0 || timeout > ms { timeout = ms }
+                }
+            }
+        }
         let count = @syscall(232, ep, &events[0], 68, timeout)
         if count == -4 { continue }
         if count < 0 { return 1 }
         for i in 0..count {
             let token = events[i].token
             if token == TOKEN_STOP { return 0 }
+            if token == TOKEN_HOST {
+                if (events[i].flags & 24) != 0 { return 0 }
+                continue
+            }
             if token == TOKEN_LISTENER { accept_client(s, ep, listener); continue }
             if token == TOKEN_ABSTRACT { accept_client(s, ep, abstract); continue }
             let c = &s.clients[token as i64]
@@ -176,13 +200,23 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64) -> i64 {
         for i in 0..MAX_CLIENTS {
             let c = &s.clients[i]
             if c.fd < 0 { continue }
+            let can_run = s.grab < 0 || s.grab == i || c.impervious
+            if !c.failed && can_run && c.wake_ns != 0 && c.wake_ns <= os_clock_ns() { input_wake(s, c) }
             if run_batch(s, c) { timeout = 0 }
+            if can_run && c.wake_ns != 0 {
+                var wait = (c.wake_ns - os_clock_ns() + 999999) / 1000000
+                if wait < 0 { wait = 0 }
+                if wait > 1000000 { wait = 1000000 }
+                if timeout < 0 || wait < timeout { timeout = wait }
+            }
             if !c.active {
                 if os_clock_ns() >= c.deadline { c.failed = true }
-                if timeout < 0 { timeout = 1000 }
+                if timeout < 0 || timeout > 1000 { timeout = 1000 }
             }
             if c.failed { server_disconnect(s, i) }
         }
+        let sync_delay = sync_tick(s)
+        if sync_delay >= 0 && (timeout < 0 || sync_delay < timeout) { timeout = sync_delay }
         // A later client can enqueue output on an earlier one.
         for i in 0..MAX_CLIENTS {
             let c = &s.clients[i]
@@ -191,7 +225,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64) -> i64 {
             flush_client(c)
             if throttled && c.out_len <= MAX_OUTPUT / 2 { timeout = 0 }
             var flags: u32 = 1
-            if c.closing || c.out_len > MAX_OUTPUT / 2 || (s.grab >= 0 && s.grab != i && c.active && !c.impervious) { flags = 0 }
+            if c.closing || c.sync_wait || c.wake_ns != 0 || c.out_len > MAX_OUTPUT / 2 || (s.grab >= 0 && s.grab != i && c.active && !c.impervious) { flags = 0 }
             if c.out_len > 0 { flags |= 4 }
             if c.failed || !watch_fd(ep, 3, c.fd, flags, i as u64) {
                 server_disconnect(s, i)
@@ -212,6 +246,14 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8) -> i64 {
     let ep = @syscall(291, 0x80000)
     if ep < 0 { return 1 }
     defer os_close(ep)
+    var host: HostDisplay
+    defer host_close(&host)
+    if s.nested {
+        if !host_open(s, &host) || !watch_fd(ep, 1, host.fd, 1, TOKEN_HOST) {
+            io_eprintln("Cannot open 24-bit nested host on the parent DISPLAY")
+            return 1
+        }
+    }
     var path: StrBuf
     strbuf_init(&path, 64)
     defer strbuf_free(&path)
@@ -238,5 +280,5 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8) -> i64 {
     io_print(display)
     io_print("   XAUTHORITY=")
     io_println(auth)
-    return service(s, ep, listener, abstract)
+    return service(s, ep, listener, abstract, &host)
 }

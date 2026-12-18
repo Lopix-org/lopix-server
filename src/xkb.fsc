@@ -1,0 +1,404 @@
+// X Keyboard Extension, read-side US keyboard profile. Reuse the core key
+// table so that remapped keys have the same symbols on both interfaces.
+import std.mem
+import model
+import wire
+import input
+import properties
+
+const XKB_OP: u8 = 137
+const XKB_EVENT: u8 = 67
+const XKB_ERROR: u8 = 138
+const KBD: u8 = 3
+
+fn key_modifier(state: *InputState, code: i64) -> u8 {
+    let per = state.per_modifier as i64
+    var mask: u8
+    for i in 0..8 {
+        for j in 0..per {
+            if state.modifiers[i * per + j] as i64 == code { mask |= 1u8 << i; break }
+        }
+    }
+    return mask
+}
+
+fn key_type(b: []u8, pos: i64, index: i64) -> i64 {
+    let masks: [4]u8 = [0, 1, 3, 17]
+    let entries: [4]u8 = [0, 1, 2, 1]
+    b[pos] = masks[index]
+    b[pos + 1] = masks[index]
+    b[pos + 4] = 1
+    if index != 0 { b[pos + 4] = 2 }
+    b[pos + 5] = entries[index]
+    var next = pos + 8
+    for j in 0..entries[index] as i64 {
+        var mod = (j + 1) as u8
+        if index == 3 { mod = 16 }
+        b[next] = 1
+        b[next + 1] = mod
+        b[next + 2] = 1
+        b[next + 3] = mod
+        next += 8
+    }
+    return next
+}
+
+fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let full = read16(q, 6, c.big)
+    let partial = read16(q, 8, c.big)
+    let parts = full | partial
+    if (full & partial) != 0 || parts > 255 { send_error(c, XKB_OP, 2, parts as u32); return }
+    var b: [8192]u8
+    b[10] = 8
+    b[11] = 255
+    write16(b[..], 12, parts, c.big)
+    b[16] = 4
+    // Index the selectors by section, in the order required on the wire.
+    let masks: [7]u16 = [1, 2, 16, 32, 8, 4, 128]
+    let src: [7]i64 = [10, 12, 14, 16, 20, 22, 24]
+    let dst: [7]i64 = [14, 17, 21, 25, 28, 31, 34]
+    let count_at: [7]i64 = [15, 20, 24, 26, 29, 32, 35]
+    var pos: i64 = 40
+    for section in 0..7 {
+        if section == 4 && (parts & 64) != 0 {
+            var active: u16 = 15
+            if (partial & 64) != 0 { active &= read16(q, 18, c.big) }
+            let mods: [4]u8 = [16, 8, 64, 128]
+            write16(b[..], 38, active, c.big)
+            for i in 0..4 {
+                if (active & (1u16 << i)) != 0 { b[pos] = mods[i]; pos += 1 }
+            }
+            pos = pad4(pos)
+        }
+        if (parts & masks[section]) == 0 { continue }
+        var first: i64 = 8
+        var end: i64 = 256
+        if section == 0 { first = 0; end = 4 }
+        var count = end - first
+        if (partial & masks[section]) != 0 {
+            let start = q[src[section]] as i64
+            count = q[src[section] + 1] as i64
+            if count > 0 && (start < first || start + count > end) {
+                send_error(c, XKB_OP, 2, start as u32)
+                return
+            }
+            first = start
+        }
+        b[dst[section]] = first as u8
+        b[count_at[section]] = count as u8
+        match section {
+            0 => { for i in first..(first + count) { pos = key_type(b[..], pos, i) } }
+            1 => {
+                var total: u16
+                for code in first..(first + count) {
+                    let index = code * INPUT_KEYSYMS
+                    let symbol = state.symbols[index]
+                    var width: i64
+                    if symbol != 0 { width = 1 }
+                    if state.symbols[index + 1] != 0 {
+                        width = 2
+                        b[pos] = 1
+                        if symbol >= 97 && symbol <= 122 { b[pos] = 2 }
+                        if symbol >= 0xff80 && symbol <= 0xffbd { b[pos] = 3 }
+                    }
+                    if width > 0 { b[pos + 4] = 1 }
+                    b[pos + 5] = width as u8
+                    write16(b[..], pos + 6, width as u16, c.big)
+                    pos += 8
+                    for j in 0..width {
+                        write32(b[..], pos, state.symbols[index + j], c.big)
+                        pos += 4
+                    }
+                    total += width as u16
+                }
+                write16(b[..], 18, total, c.big)
+            }
+            2 => {
+                let counts = pos
+                pos += pad4(count)
+                var total: u16
+                for code in first..(first + count) {
+                    let mods = key_modifier(state, code)
+                    if mods == 0 { continue }
+                    b[counts + code - first] = 1
+                    b[pos] = 1 // SetMods
+                    if mods == 2 || mods == 16 { b[pos] = 3 }
+                    b[pos + 2] = mods
+                    b[pos + 3] = mods
+                    total += 1
+                    pos += 8
+                }
+                write16(b[..], 22, total, c.big)
+            }
+            5 => {
+                for code in first..(first + count) {
+                    let mods = key_modifier(state, code)
+                    if mods != 0 {
+                        b[33] += 1
+                        b[pos] = code as u8
+                        b[pos + 1] = mods
+                        pos += 2
+                    }
+                }
+                pos = pad4(pos)
+            }
+        }
+    }
+    reply_header(c, b[..], KBD, pos - 32)
+    send_bytes(c, b[..pos])
+}
+
+fn name_atom(s: *Server, name: *const u8) -> u32 {
+    return atom_intern(s, name[0..str_len(name)], false)
+}
+
+fn xkb_names(s: *Server, c: *Client, q: []const u8) {
+    let which = read32(q, 8, c.big) & 0x3fff
+    var b: [1280]u8
+    write32(b[..], 8, which, c.big)
+    b[12] = 8
+    b[13] = 255
+    b[14] = 4
+    var pos: i64 = 32
+    let names: [10]*const u8 = ["evdev", "pc105", "pc+us", "pc+us", "complete",
+        "complete", "ONE_LEVEL", "TWO_LEVEL", "ALPHABETIC", "KEYPAD"]
+    for i in 0..10 {
+        var bit = i
+        if bit > 6 { bit = 6 }
+        if (which & (1u32 << bit)) != 0 {
+            write32(b[..], pos, name_atom(s, names[i]), c.big)
+            pos += 4
+        }
+    }
+    if (which & 128) != 0 {
+        b[pos] = 1
+        b[pos + 1] = 2
+        b[pos + 2] = 2
+        b[pos + 3] = 2
+        pos += 4
+        write16(b[..], 26, 7, c.big)
+        for i in 0..7 {
+            var name = "Base"
+            if i == 2 || i == 4 || i == 6 { name = "Shift" }
+            write32(b[..], pos, name_atom(s, name), c.big)
+            pos += 4
+        }
+    }
+    if (which & 256) != 0 {
+        write32(b[..], 20, 3, c.big)
+        write32(b[..], pos, name_atom(s, "Caps Lock"), c.big)
+        write32(b[..], pos + 4, name_atom(s, "Num Lock"), c.big)
+        pos += 8
+    }
+    if (which & 2048) != 0 {
+        let mods: [4]*const u8 = ["NumLock", "Alt", "Super", "LevelThree"]
+        write16(b[..], 16, 15, c.big)
+        for name in mods {
+            write32(b[..], pos, name_atom(s, name), c.big)
+            pos += 4
+        }
+    }
+    if (which & 4096) != 0 {
+        b[15] = 1
+        write32(b[..], pos, name_atom(s, "English (US)"), c.big)
+        pos += 4
+    }
+    if (which & 512) != 0 {
+        b[18] = 8
+        b[19] = 248
+        for code in 8..256 {
+            b[pos] = 73
+            b[pos + 1] = (48 + code / 100) as u8
+            b[pos + 2] = (48 + (code / 10) % 10) as u8
+            b[pos + 3] = (48 + code % 10) as u8
+            pos += 4
+        }
+    }
+    reply_header(c, b[..], KBD, pos - 32)
+    send_bytes(c, b[..pos])
+}
+
+fn xkb_select(c: *Client, q: []const u8) {
+    if q.len < 16 { send_error(c, XKB_OP, 16, 0); return }
+    let change = read16(q, 6, c.big)
+    let clear = read16(q, 8, c.big)
+    let all = read16(q, 10, c.big)
+    let details = change & ~clear & ~all
+    let sizes: [12]i64 = [4, 0, 4, 8, 8, 8, 4, 2, 2, 2, 4, 4]
+    var pos: i64 = 16
+    for i in 0..12 { if (details & (1u16 << i)) != 0 { pos += sizes[i] } }
+    if q.len != pad4(pos) { send_error(c, XKB_OP, 16, 0); return }
+    let affect = read16(q, 12, c.big)
+    c.xkb_map = (c.xkb_map & ~affect) | (read16(q, 14, c.big) & affect)
+    if (change & 4) == 0 { return }
+    if (clear & 4) != 0 { c.xkb_state = 0 }
+    else if (all & 4) != 0 { c.xkb_state = 65535 }
+    else {
+        pos = 16
+        if (details & 1) != 0 { pos += 4 }
+        let mask = read16(q, pos, c.big)
+        c.xkb_state = (c.xkb_state & ~mask) | (read16(q, pos + 2, c.big) & mask)
+    }
+}
+
+fn xkb_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[1]
+    if op == 1 { xkb_select(c, q); return }
+    let sizes: [25]i64 = [8,0,0,28,8,16,8,0,28,0,12,0,8,12,0,16,0,12,0,12,0,28,0,0,16]
+    if op >= 25 || sizes[op] == 0 { send_error(c, XKB_OP, 1, 0); return }
+    if q.len != sizes[op] { send_error(c, XKB_OP, 16, 0); return }
+    var b: [512]u8
+    var detail = KBD
+    var pos: i64 = 32
+    let device = read16(q, 4, c.big)
+    if op != 0 && device != 256 && device != 3 && device != 5 {
+        send_error(c, XKB_OP, XKB_ERROR, 0xff000000 | device as u32)
+        return
+    }
+    let state = s.input as *InputState
+    match op {
+        0 => {
+            detail = 0
+            if device == 1 { detail = 1; c.xkb = true }
+            write16(b[..], 8, 1, c.big)
+        }
+        3 => { return }
+        4 => {
+            let mods = s.input_state as u8
+            b[8] = mods
+            b[9] = s.base_mods
+            b[10] = s.latched_mods
+            b[11] = s.locked_mods
+            for i in 18..23 { b[i] = mods }
+            write16(b[..], 24, s.input_state & 0x1f00, c.big)
+        }
+        5 => {
+            if q[8] > 1 || q[13] > 1 { send_error(c, XKB_OP, 2, 0); return }
+            let locked = (s.locked_mods & ~q[6]) | (q[7] & q[6])
+            let latched = (s.latched_mods & ~q[10]) | (q[11] & q[10])
+            xkb_change_mods(s, s.base_mods, latched, locked, 0, 0)
+            return
+        }
+        6 => {
+            b[8] = 1
+            b[9] = 1
+            write16(b[..], 20, 500, c.big)
+            write16(b[..], 22, 33, c.big)
+            write32(b[..], 56, state.control.auto_repeat as u32, c.big)
+            mem_copy_bytes(&b[60], &state.control.repeats[0], 32)
+            pos = 92
+        }
+        8 => { xkb_map_reply(s, c, q); return }
+        10 => {
+            b[8] = q[6] & 15
+            for i in 0..4 { if (b[8] & (1u8 << i)) != 0 { pos += 4 } }
+        }
+        12 => { write32(b[..], 8, state.control.leds, c.big) }
+        13 => {
+            let which = read32(q, 8, c.big)
+            write32(b[..], 8, which, c.big)
+            write32(b[..], 12, 3, c.big)
+            for i in 0..32 {
+                if (which & (1u32 << i)) == 0 { continue }
+                if i < 2 {
+                    b[pos + 3] = 4
+                    b[pos + 4] = 2
+                    if i == 1 { b[pos + 4] = 16 }
+                    b[pos + 5] = b[pos + 4]
+                }
+                pos += 12
+                b[16] += 1
+            }
+        }
+        15 => { write32(b[..], 8, read32(q, 12, c.big), c.big) }
+        17 => { xkb_names(s, c, q); return }
+        19 => { write32(b[..], 8, read32(q, 8, c.big), c.big) }
+        21 => {
+            let affect = read32(q, 8, c.big) & 1
+            c.xkb_flags = (c.xkb_flags & ~affect) | (read32(q, 12, c.big) & affect)
+            write32(b[..], 8, 1, c.big)
+            write32(b[..], 12, c.xkb_flags, c.big)
+        }
+        24 => {
+            b[21] = 1
+            write16(b[..], 10, 1, c.big)
+            write16(b[..], 12, read16(q, 6, c.big) & 0xfffe, c.big)
+            write32(b[..], 28, name_atom(s, "KEYBOARD"), c.big)
+            write16(b[..], 32, 14, c.big)
+            mem_copy_bytes(&b[34], "Lopix keyboard", 14)
+            pos = 48
+        }
+        _ => { send_error(c, XKB_OP, 1, 0); return }
+    }
+    reply_header(c, b[..], detail, pos - 32)
+    send_bytes(c, b[..pos])
+}
+
+fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, code: u8, kind: u8) {
+    var changed: u16
+    if base != s.base_mods { changed |= 2 }
+    if latched != s.latched_mods { changed |= 4 }
+    if locked != s.locked_mods { changed |= 8 }
+    if changed == 0 { return }
+    let mask = base | latched | locked
+    if s.input_state as u8 != mask { changed |= 0x1f01 }
+    s.base_mods = base
+    s.latched_mods = latched
+    s.locked_mods = locked
+    s.input_state = (s.input_state & 0xff00) | mask as u16
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if !c.active || (c.xkb_state & changed) == 0 { continue }
+        var e: [32]u8
+        e[0] = XKB_EVENT
+        e[1] = 2
+        write32(e[..], 4, now_ms(), c.big)
+        e[8] = KBD
+        e[9] = mask
+        e[10] = base
+        e[11] = latched
+        e[12] = locked
+        for j in 19..24 { e[j] = mask }
+        write16(e[..], 24, s.input_state & 0x1f00, c.big)
+        write16(e[..], 26, changed, c.big)
+        e[28] = code
+        e[29] = kind
+        if code == 0 { e[30] = XKB_OP; e[31] = 5 }
+        send_event(c, e[..])
+    }
+}
+
+fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
+    let state = s.input as *InputState
+    let mods = key_modifier(state, code as i64)
+    var latched = s.latched_mods
+    var locked = s.locked_mods
+    if kind == 2 {
+        locked ^= mods & 18
+        if mods == 0 { latched = 0 }
+    }
+    xkb_change_mods(s, s.input_state as u8 & ~18u8, latched, locked, code, kind)
+    s.input_state = (s.input_state & 0xff00) | (s.base_mods | s.latched_mods | s.locked_mods) as u16
+}
+
+fn xkb_map_notify(s: *Server, request: u8, first: u8, count: u8) {
+    if request > 1 { return }
+    var changed: u16 = 2
+    if request == 0 { changed = 4 }
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if !c.active || (c.xkb_map & changed) == 0 { continue }
+        var e: [32]u8
+        e[0] = XKB_EVENT
+        e[1] = 1
+        write32(e[..], 4, now_ms(), c.big)
+        e[8] = KBD
+        write16(e[..], 10, changed, c.big)
+        e[12] = 8
+        e[13] = 255
+        if request == 1 { e[16] = first; e[17] = count }
+        else { e[24] = 8; e[25] = 248 }
+        send_event(c, e[..])
+    }
+}

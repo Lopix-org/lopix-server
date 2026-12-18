@@ -1,0 +1,720 @@
+// DAMAGE 1.1 and Composite 0.4. The CPU backend already keeps independent
+// window contents. Redirection controls parent clipping and external names.
+import std.mem
+import std.math
+import model
+import windows
+import wire
+import regions
+import pixman
+import draw
+import render
+
+const DAMAGE_OPCODE: u8 = 140
+const COMPOSITE_OPCODE: u8 = 141
+const DAMAGE_NOTIFY: u8 = 95
+const BAD_DAMAGE: u8 = 149
+const DAMAGE_LIMIT = 4096
+const OVERLAY_ID: u32 = 0x300
+
+struct Damage {
+    id: u32, owner: i64, level: u8, drawable: u32, pending: PxRegion,
+}
+
+struct CompositeBacking {
+    window: *Window, refs: i64, surface: Surface, border: i64,
+}
+
+struct Redirect {
+    automatic: u64, manual: u64, children_auto: u64, children_manual: u64,
+    backing: *CompositeBacking, overlay: *Window,
+}
+
+struct CompositeState {
+    damages: [DAMAGE_LIMIT]Damage, damage_count: i64, backing_count: i64,
+    overlay_users: [64]u32, damage_versions: [64]u8, versions: [64]u8,
+}
+
+fn composite_init(s: *Server) -> bool {
+    if s.composite != null { return true }
+    s.composite = heap_alloc_zeroed(sizeof(CompositeState)) as *void
+    return s.composite != null
+}
+
+fn damage_find(s: *Server, id: u32) -> *Damage {
+    if id == 0 || s.composite == null { return null }
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 { return null }
+    for i in 0..DAMAGE_LIMIT {
+        if state.damages[i].id == id { return &state.damages[i] }
+    }
+    return null
+}
+
+fn composite_has_id(s: *Server, id: u32) -> bool {
+    return damage_find(s, id) != null
+}
+
+fn damage_release(state: *CompositeState, damage: *Damage) {
+    pixman_region32_fini(&damage.pending)
+    damage[0] = Damage {}
+    state.damage_count -= 1
+}
+
+fn damage_forget(s: *Server, drawable: u32) {
+    if s.composite == null || drawable == 0 { return }
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 { return }
+    for i in 0..DAMAGE_LIMIT {
+        let d = &state.damages[i]
+        if d.id != 0 && d.drawable == drawable { damage_release(state, d) }
+    }
+}
+
+fn redirect_get(w: *Window) -> *Redirect {
+    if w.composite == null { w.composite = heap_alloc_zeroed(sizeof(Redirect)) as *void }
+    return w.composite as *Redirect
+}
+
+fn composite_manual(w: *Window) -> bool {
+    if w.id == OVERLAY_ID { return false }
+    let redirect = w.composite as *Redirect
+    if redirect != null && redirect.manual != 0 { return true }
+    if w.meta.parent == null { return false }
+    let parent = w.meta.parent.composite as *Redirect
+    return parent != null && parent.children_manual != 0
+}
+
+fn redirected(w: *Window) -> bool {
+    if w.id == OVERLAY_ID || w.input_only { return false }
+    let redirect = w.composite as *Redirect
+    if redirect != null && (redirect.manual != 0 || redirect.automatic != 0) { return true }
+    if w.meta.parent == null { return false }
+    let parent = w.meta.parent.composite as *Redirect
+    return parent != null && (parent.children_manual != 0 || parent.children_auto != 0)
+}
+
+fn composite_overlay(w: *Window) -> *Window {
+    let redirect = w.composite as *Redirect
+    if redirect == null { return null }
+    let overlay = redirect.overlay
+    if overlay != null && overlay.mapped { return overlay }
+    return null
+}
+
+fn backing_drop(s: *Server, backing: *CompositeBacking) {
+    backing.refs -= 1
+    if backing.refs == 1 && backing.window != null {
+        backing_detach(s, backing.window)
+        return
+    }
+    if backing.refs != 0 { return }
+    let state = s.draw as *DrawState
+    state.pixels_used -= backing.surface.width * backing.surface.height
+    heap_free(backing.surface.pixels as *u8)
+    heap_free(backing as *u8)
+}
+
+fn backing_detach(s: *Server, w: *Window) {
+    let r = w.composite as *Redirect
+    if r == null || r.backing == null { return }
+    let state = s.composite as *CompositeState
+    state.backing_count -= 1
+    let backing = r.backing
+    backing.window = null
+    r.backing = null
+    backing_drop(s, backing)
+}
+
+fn composite_free_window(s: *Server, w: *Window) {
+    damage_forget(s, w.id)
+    if w.composite == null { return }
+    backing_detach(s, w)
+    heap_free(w.composite as *u8)
+    w.composite = null
+}
+
+fn composite_disconnect(s: *Server, slot: i64) {
+    if s.composite == null { return }
+    let state = s.composite as *CompositeState
+    state.damage_versions[slot] = 0
+    state.versions[slot] = 0
+    state.overlay_users[slot] = 0
+    for i in 0..DAMAGE_LIMIT {
+        let d = &state.damages[i]
+        if d.id != 0 && d.owner == slot { damage_release(state, d) }
+    }
+    let keep = ~(1u64 << slot)
+    for i in 0..MAX_WINDOWS {
+        let r = s.windows[i].composite as *Redirect
+        if r == null { continue }
+        r.automatic &= keep
+        r.manual &= keep
+        r.children_auto &= keep
+        r.children_manual &= keep
+    }
+    for i in 0..MAX_WINDOWS {
+        let w = &s.windows[i]
+        if w.composite != null && !redirected(w) { backing_detach(s, w) }
+    }
+    let overlay = composite_overlay(&s.windows[0])
+    if overlay != null {
+        for i in 0..MAX_CLIENTS { if state.overlay_users[i] > 0 { return } }
+        overlay.mapped = false
+    }
+    s.repaint = true
+}
+
+fn composite_destroy(s: *Server) {
+    if s.composite == null { return }
+    let state = s.composite as *CompositeState
+    for i in 0..DAMAGE_LIMIT {
+        let d = &state.damages[i]
+        if d.id != 0 { damage_release(state, d) }
+    }
+    for i in 0..MAX_WINDOWS {
+        let w = &s.windows[i]
+        if w.composite != null { composite_free_window(s, w) }
+    }
+    heap_free(state as *u8)
+    s.composite = null
+}
+
+fn damage_geometry(s: *Server, id: u32, geometry: *PxBox) -> bool {
+    let w = find_window(s, id)
+    if w != null {
+        if w.input_only { return false }
+        var x: i64
+        var y: i64
+        window_origin(w, &x, &y)
+        geometry[0] = PxBox { x1: x as i32, y1: y as i32,
+            x2: x as i32 + w.width as i32, y2: y as i32 + w.height as i32 }
+        return true
+    }
+    let pm = pixmap_lookup(s, id)
+    if pm == null { return false }
+    geometry[0] = PxBox { x2: pm.surface.width as i32, y2: pm.surface.height as i32 }
+    return true
+}
+
+fn damage_emit(s: *Server, d: *Damage, changed: *PxRegion, geometry: *PxBox) {
+    let c = &s.clients[d.owner]
+    if !c.active { return }
+    var count: i32
+    var boxes = pixman_region32_rectangles(changed, &count)
+    if count == 0 { return }
+    if d.level >= 2 {
+        count = 1
+        boxes = pixman_region32_extents(changed)
+    }
+    var b: [32]u8
+    b[0] = DAMAGE_NOTIFY
+    write32(b[..], 4, d.drawable, c.big)
+    write32(b[..], 8, d.id, c.big)
+    write32(b[..], 12, now_ms(), c.big)
+    region_encode_box(b[..], 24, geometry, c.big)
+    for i in 0..count as i64 {
+        b[1] = d.level
+        if i + 1 < count as i64 { b[1] |= 128 }
+        region_encode_box(b[..], 16, &boxes[i], c.big)
+        send_event(c, b[..])
+        if c.failed { break }
+    }
+}
+
+fn damage_accumulate(s: *Server, d: *Damage, changed: *PxRegion, geometry: *PxBox) {
+    let before = d.pending.extents
+    var delta: PxRegion
+    pixman_region32_init(&delta)
+    defer pixman_region32_fini(&delta)
+    if d.level == 1 && pixman_region32_subtract(&delta, changed, &d.pending) == 0 { return }
+    if pixman_region32_union(&d.pending, &d.pending, changed) == 0 { return }
+    let after = d.pending.extents
+    match d.level {
+        0 => { damage_emit(s, d, changed, geometry) }
+        1 => { damage_emit(s, d, &delta, geometry) }
+        2 => {
+            if before.x1 != after.x1 || before.y1 != after.y1 || before.x2 != after.x2 || before.y2 != after.y2 {
+                damage_emit(s, d, &d.pending, geometry)
+            }
+        }
+        3 => {
+            if before.x1 == before.x2 { damage_emit(s, d, &d.pending, geometry) }
+        }
+    }
+}
+
+fn damage_create(s: *Server, c: *Client, q: []const u8) {
+    let state = s.composite as *CompositeState
+    let id = read32(q, 4, c.big)
+    let drawable = read32(q, 8, c.big)
+    var geometry: PxBox
+    if !valid_new_id(s, c, id) { send_error(c, DAMAGE_OPCODE, 14, id); return }
+    if !damage_geometry(s, drawable, &geometry) { send_error(c, DAMAGE_OPCODE, 9, drawable); return }
+    if q[12] > 3 { send_error(c, DAMAGE_OPCODE, 2, q[12] as u32); return }
+    for i in 0..DAMAGE_LIMIT {
+        let d = &state.damages[i]
+        if d.id != 0 { continue }
+        d.id = id
+        d.level = q[12]
+        d.owner = c.slot
+        d.drawable = drawable
+        state.damage_count += 1
+        pixman_region32_init(&d.pending)
+        // Initial damage covers the existing contents of a visible window.
+        let w = find_window(s, drawable)
+        if w != null && window_viewable(w) {
+            var all: PxRegion
+            pixman_region32_init_rect(&all, 0, 0, w.width as u32, w.height as u32)
+            damage_accumulate(s, d, &all, &geometry)
+            pixman_region32_fini(&all)
+        }
+        return
+    }
+    send_error(c, DAMAGE_OPCODE, 11, 0)
+}
+
+fn damage_subtract(s: *Server, c: *Client, d: *Damage, q: []const u8) {
+    let repair_id = read32(q, 8, c.big)
+    let parts_id = read32(q, 12, c.big)
+    var repair: *NamedRegion
+    var parts: *NamedRegion
+    if repair_id != 0 {
+        repair = region_find(s, repair_id)
+        if repair == null { send_error(c, DAMAGE_OPCODE, BAD_REGION, repair_id); return }
+    }
+    if parts_id != 0 {
+        parts = region_find(s, parts_id)
+        if parts == null { send_error(c, DAMAGE_OPCODE, BAD_REGION, parts_id); return }
+    }
+    var fixed: PxRegion
+    pixman_region32_init(&fixed)
+    defer pixman_region32_fini(&fixed)
+    if repair != null {
+        if pixman_region32_intersect(&fixed, &d.pending, &repair.data) == 0 ||
+            pixman_region32_subtract(&d.pending, &d.pending, &fixed) == 0 { send_error(c, DAMAGE_OPCODE, 11, 0); return }
+    } else {
+        if pixman_region32_copy(&fixed, &d.pending) == 0 { send_error(c, DAMAGE_OPCODE, 11, 0); return }
+        pixman_region32_fini(&d.pending)
+        pixman_region32_init(&d.pending)
+    }
+    if parts != null && pixman_region32_copy(&parts.data, &fixed) == 0 { send_error(c, DAMAGE_OPCODE, 11, 0); return }
+    var geometry: PxBox
+    if repair != null && damage_geometry(s, d.drawable, &geometry) { damage_emit(s, d, &d.pending, &geometry) }
+}
+
+fn backing_update(back: *CompositeBacking, clip: *PxBox) {
+    let w = back.window
+    if w == null { return }
+    let b = back.border
+    let width = back.surface.width
+    let height = back.surface.height
+    let left = max_i64(0, clip.x1 as i64 + b)
+    let top = max_i64(0, clip.y1 as i64 + b)
+    let right = min_i64(width, clip.x2 as i64 + b)
+    let bottom = min_i64(height, clip.y2 as i64 + b)
+    if left >= right || top >= bottom { return }
+    for y in top..bottom {
+        if b == 0 && w.meta.top == null && w.shape == null && w.pixels != null {
+            let offset = y * width + left
+            mem_copy_bytes((back.surface.pixels + offset) as *u8, (w.pixels + offset) as *u8, (right - left) * 4)
+        } else {
+            for x in left..right { back.surface.pixels[y * width + x] = draw_window_pixel(w, x - b, y - b) }
+        }
+    }
+}
+
+fn damage_at(s: *Server, id: u32, changed: *PxRegion, geometry: *PxBox) {
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 { return }
+    for i in 0..DAMAGE_LIMIT {
+        let d = &state.damages[i]
+        if d.id != 0 && d.drawable == id { damage_accumulate(s, d, changed, geometry) }
+    }
+}
+
+fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
+    if s.composite == null { return }
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 && state.backing_count == 0 { return }
+    var geometry: PxBox
+    if !damage_geometry(s, drawable, &geometry) { return }
+    var changed: PxRegion
+    pixman_region32_init_rect(&changed, 0, 0, (geometry.x2 - geometry.x1) as u32, (geometry.y2 - geometry.y1) as u32)
+    defer pixman_region32_fini(&changed)
+    if pixman_region32_intersect(&changed, &changed, area) == 0 || changed.extents.x1 == changed.extents.x2 { return }
+    var w = find_window(s, drawable)
+    if w == null {
+        damage_at(s, drawable, &changed, &geometry)
+        let pm = pixmap_lookup(s, drawable)
+        if pm == null || pm.backing == null || pm.backing.window == null { return }
+        // A named pixmap can also be a drawing target. Copy changed pixels to
+        // the live window while the name still refers to its current storage.
+        let back = pm.backing
+        w = back.window
+        var dst: Surface
+        if draw_surface(s, w.id, &dst) != 0 { return }
+        let b = back.border
+        let rect = changed.extents
+        let left = max_i64(b, rect.x1 as i64)
+        let top = max_i64(b, rect.y1 as i64)
+        let right = min_i64(b + dst.width, rect.x2 as i64)
+        let bottom = min_i64(b + dst.height, rect.y2 as i64)
+        for y in top..bottom {
+            for x in left..right { dst.pixels[(y - b) * dst.width + x - b] = pm.surface.pixels[y * pm.surface.width + x] }
+        }
+        pixman_region32_translate(&changed, -b as i32, -b as i32)
+        if !damage_geometry(s, w.id, &geometry) { return }
+    }
+    while w != null {
+        if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
+        let r = w.composite as *Redirect
+        if r != null && r.backing != null { backing_update(r.backing, &changed.extents) }
+        damage_at(s, w.id, &changed, &geometry)
+        if composite_manual(w) || !w.mapped { return }
+        let dx = w.x as i32 + w.border as i32
+        let dy = w.y as i32 + w.border as i32
+        pixman_region32_translate(&changed, dx, dy)
+        w = w.meta.parent
+        if w != null {
+            geometry.x1 -= dx
+            geometry.y1 -= dy
+            geometry.x2 = geometry.x1 + w.width as i32
+            geometry.y2 = geometry.y1 + w.height as i32
+        }
+    }
+}
+
+fn damage_post(s: *Server, id: u32, x: i32, y: i32, width: u32, height: u32) {
+    if s.composite == null || width == 0 || height == 0 { return }
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 && state.backing_count == 0 { return }
+    var area: PxRegion
+    pixman_region32_init_rect(&area, x, y, width, height)
+    damage_region(s, id, &area)
+    pixman_region32_fini(&area)
+}
+
+fn composite_window_changed(s: *Server, w: *Window, detach: bool) {
+    if detach { backing_detach(s, w) }
+    if w.mapped { damage_post(s, w.id, 0, 0, w.width as u32, w.height as u32) }
+    if w.meta.parent != null && !composite_manual(w) {
+        let parent = w.meta.parent
+        damage_post(s, parent.id, 0, 0, parent.width as u32, parent.height as u32)
+    }
+}
+
+fn damage_request(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    if minor == 1 { damage_create(s, c, q); return }
+    let id = read32(q, 4, c.big)
+    if minor == 4 {
+        let region_id = read32(q, 8, c.big)
+        var geometry: PxBox
+        if !damage_geometry(s, id, &geometry) { send_error(c, DAMAGE_OPCODE, 9, id); return }
+        let r = region_find(s, region_id)
+        if region_id == 0 || r == null { send_error(c, DAMAGE_OPCODE, BAD_REGION, region_id); return }
+        damage_region(s, id, &r.data)
+        s.repaint = true
+        return
+    }
+    let d = damage_find(s, id)
+    if d == null { send_error(c, DAMAGE_OPCODE, BAD_DAMAGE, id); return }
+    if minor == 2 { damage_release(s.composite as *CompositeState, d) }
+    else { damage_subtract(s, c, d, q) }
+}
+
+// Damage may conservatively cover more than the changed pixels. Exact bounds
+// for high-volume uploads/copies/fills keep desktop redraws and readback small.
+fn composite_after_request(s: *Server, c: *Client, q: []const u8) {
+    if c.request_error || s.composite == null || q.len < 8 { return }
+    let state = s.composite as *CompositeState
+    if state.damage_count == 0 && state.backing_count == 0 { return }
+    let op = q[0]
+    var id = read32(q, 4, c.big)
+    var pos: i64
+    var size: i64
+    var rects: i64
+    match op {
+        61 => { pos = 8; size = 12 }
+        62, 63 => { id = read32(q, 8, c.big); pos = 20; size = 24 }
+        70 => { rects = 12 }
+        72 => { pos = 16; size = 12 }
+        64, 65, 66, 67, 68, 69, 71, 74, 75, 76, 77 => {}
+        133 => {
+            if q[1] != 3 { return }
+            pos = 24
+            size = 20
+        }
+        RENDER_OPCODE => {
+            var offset: i64
+            match q[1] {
+                8 => { offset = 16; pos = 28; size = 32 }
+                10, 11, 12, 13, 23, 24, 25 => { offset = 12 }
+                26 => { offset = 8; rects = 20 }
+                32 => { offset = 4 }
+                _ => { return }
+            }
+            let p = render_picture(s, read32(q, offset, c.big))
+            if p == null { return }
+            if p.window != null { id = p.window.id }
+            else if p.pixmap != null { id = p.pixmap.id }
+            else { return }
+        }
+        _ => { return }
+    }
+    if rects != 0 {
+        let region = region_rectangles(q, rects, c.big)
+        if region != null {
+            damage_region(s, id, region)
+            picture_free_clip(region)
+            return
+        }
+    }
+    if pos != 0 {
+        let x = render_i16(c, q, pos)
+        let y = render_i16(c, q, pos + 2)
+        var width = read16(q, size, c.big) as u32
+        var height = read16(q, size + 2, c.big) as u32
+        if op == 61 {
+            if width == 0 { width = 131072 }
+            if height == 0 { height = 131072 }
+        }
+        damage_post(s, id, x, y, width, height)
+    } else { damage_post(s, id, 0, 0, 65535, 65535) }
+}
+
+fn composite_request(s: *Server, c: *Client, q: []const u8) -> bool {
+    let op = q[0]
+    if op != DAMAGE_OPCODE && op != COMPOSITE_OPCODE { return false }
+    let state = s.composite as *CompositeState
+    let minor = q[1]
+    c.minor = minor as u16
+    if minor == 0 {
+        if q.len != 12 { send_error(c, op, 16, 0); return true }
+        var major: u32
+        var version: u32 = 4
+        if op == DAMAGE_OPCODE { major = 1; version = 1 }
+        let want_major = read32(q, 4, c.big)
+        let want_minor = read32(q, 8, c.big)
+        if want_major < major { major = 0; version = 0 }
+        if want_major == major && want_minor < version { version = want_minor }
+        if op == DAMAGE_OPCODE {
+            if major != 0 { state.damage_versions[c.slot] = version as u8 + 1 }
+        } else { state.versions[c.slot] = version as u8 + 1 }
+        var reply: [32]u8
+        reply_header(c, reply[..], 0, 0)
+        write32(reply[..], 8, major, c.big)
+        write32(reply[..], 12, version, c.big)
+        send_bytes(c, reply[..])
+        return true
+    }
+    if op == DAMAGE_OPCODE {
+        let version = state.damage_versions[c.slot]
+        if minor > 4 || version == 0 || (minor == 4 && version < 2) {
+            send_error(c, op, 1, 0)
+            return true
+        }
+        let lengths: [5]i64 = [12, 16, 8, 16, 12]
+        if q.len != lengths[minor] { send_error(c, op, 16, 0); return true }
+        damage_request(s, c, q)
+        return true
+    }
+    redirect_request(s, c, q)
+    return true
+}
+
+fn redirect_window(s: *Server, c: *Client, w: *Window, q: []const u8) {
+    let minor = q[1]
+    let children = minor == 2 || minor == 4
+    let enable = minor <= 2
+    let manual = q[8] == 1
+    if q[8] > 1 { send_error(c, COMPOSITE_OPCODE, 2, q[8] as u32); return }
+    if w.id == OVERLAY_ID { return }
+    if !children && enable && (w.id == ROOT || w.input_only) {
+        send_error(c, COMPOSITE_OPCODE, 8, w.id)
+        return
+    }
+    let r = redirect_get(w)
+    if r == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    var selection = &r.automatic
+    if manual { selection = &r.manual }
+    if children {
+        selection = &r.children_auto
+        if manual { selection = &r.children_manual }
+    }
+    let bit = 1u64 << c.slot
+    if !enable {
+        if (selection[0] & bit) == 0 { send_error(c, COMPOSITE_OPCODE, 2, q[8] as u32); return }
+        selection[0] &= ~bit
+    } else {
+        if manual {
+            if selection[0] != 0 || (!children && composite_manual(w)) {
+                send_error(c, COMPOSITE_OPCODE, 10, w.id)
+                return
+            }
+            if children {
+                var child = w.meta.bottom
+                while child != null {
+                    if composite_manual(child) { send_error(c, COMPOSITE_OPCODE, 10, child.id); return }
+                    child = child.meta.above
+                }
+            }
+        }
+        selection[0] |= bit
+    }
+    if children {
+        var child = w.meta.bottom
+        while child != null {
+            if !redirected(child) { backing_detach(s, child) }
+            child = child.meta.above
+        }
+        if manual && window_viewable(w) { win_expose(s, w) }
+        damage_post(s, w.id, 0, 0, w.width as u32, w.height as u32)
+    } else {
+        if !redirected(w) { backing_detach(s, w) }
+        let parent = w.meta.parent
+        if manual && parent != null && window_viewable(parent) { win_expose(s, parent) }
+        if parent != null { damage_post(s, parent.id, 0, 0, parent.width as u32, parent.height as u32) }
+    }
+    s.repaint = true
+}
+
+fn border_clip(w: *Window, region: *PxRegion) -> bool {
+    if !window_viewable(w) { return true }
+    let border = w.border as i32
+    var bounds: PxRegion
+    pixman_region32_init_rect(&bounds, -border, -border,
+        w.width as u32 + w.border as u32 * 2, w.height as u32 + w.border as u32 * 2)
+    defer pixman_region32_fini(&bounds)
+    let shape = shape_part(w, 0)
+    if shape != null && pixman_region32_intersect(&bounds, &bounds, shape) == 0 { return false }
+    var current = w
+    var x: i32
+    var y: i32
+    while current.meta.parent != null {
+        let dx = current.x as i32 + current.border as i32
+        let dy = current.y as i32 + current.border as i32
+        pixman_region32_translate(&bounds, dx, dy)
+        x += dx
+        y += dy
+        var sibling = current.meta.above
+        while sibling != null {
+            if sibling.mapped && !sibling.input_only && !shape_subtract_child(sibling, &bounds) { return false }
+            sibling = sibling.meta.above
+        }
+        current = current.meta.parent
+        if !shape_intersect(current, &bounds) { return false }
+    }
+    pixman_region32_translate(&bounds, -x, -y)
+    return region_bounded(&bounds) && pixman_region32_copy(region, &bounds) != 0
+}
+
+fn composite_clip(s: *Server, c: *Client, w: *Window, id: u32) {
+    if !valid_new_id(s, c, id) { send_error(c, COMPOSITE_OPCODE, 14, id); return }
+    let dest = region_find(s, 0)
+    if dest == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    pixman_region32_init(&dest.data)
+    if !border_clip(w, &dest.data) {
+        pixman_region32_fini(&dest.data)
+        send_error(c, COMPOSITE_OPCODE, 11, 0)
+        return
+    }
+    dest.id = id
+    dest.owner = c.slot
+}
+
+// All names share one border-inclusive storage snapshot. Further changes to
+// this hierarchy refresh only its damaged area until resize, unmap or unredirect.
+fn composite_name_pixmap(s: *Server, c: *Client, w: *Window, id: u32) {
+    if !valid_new_id(s, c, id) { send_error(c, COMPOSITE_OPCODE, 14, id); return }
+    if !window_viewable(w) || !redirected(w) { send_error(c, COMPOSITE_OPCODE, 8, w.id); return }
+    let slot = pixmap_slot(s)
+    let r = redirect_get(w)
+    if slot == null || r == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    if r.backing == null {
+        let b = w.border as i64
+        let width = w.width as i64 + 2 * b
+        let height = w.height as i64 + 2 * b
+        if width > 65535 || height > 65535 { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+        let back = heap_alloc_zeroed(sizeof(CompositeBacking)) as *CompositeBacking
+        if back == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+        let ptr = draw_allocate(s, width * height, 0)
+        if ptr == null { heap_free(back as *u8); send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+        back.window = w
+        back.refs = 1
+        back.surface = Surface { width: width, height: height, pixels: ptr, depth: w.depth }
+        back.border = b
+        r.backing = back
+        let state = s.composite as *CompositeState
+        state.backing_count += 1
+        var all = PxBox { x1: -b as i32, y1: -b as i32, x2: (width - b) as i32, y2: (height - b) as i32 }
+        backing_update(back, &all)
+    }
+    slot[0] = Pixmap { id: id, owner: c.slot, refs: 1, surface: r.backing.surface, backing: r.backing }
+    r.backing.refs += 1
+}
+
+fn overlay_request(s: *Server, c: *Client, get: bool) {
+    let root = &s.windows[0]
+    let r = redirect_get(root)
+    if r == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    let state = s.composite as *CompositeState
+    if !get {
+        if state.overlay_users[c.slot] == 0 { send_error(c, COMPOSITE_OPCODE, 8, ROOT); return }
+        state.overlay_users[c.slot] -= 1
+        for i in 0..MAX_CLIENTS { if state.overlay_users[i] != 0 { return } }
+        if r.overlay != null { r.overlay.mapped = false }
+        s.repaint = true
+        return
+    }
+    if r.overlay == null {
+        // Separate from the ordinary sibling list, so stacking requests and
+        // QueryTree cannot accidentally expose or displace the overlay.
+        for i in 1..MAX_WINDOWS rev {
+            let w = &s.windows[i]
+            if w.id != 0 { continue }
+            w[0] = Window { id: OVERLAY_ID, parent: ROOT, owner: -1, depth: root.depth,
+                width: root.width, height: root.height, visual: root.visual,
+                colormap: root.colormap, override_redirect: true }
+            w.meta.parent = root
+            w.meta.win_gravity = 1
+            w.meta.planes = 0xffffffff
+            r.overlay = w
+            break
+        }
+        if r.overlay == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    }
+    if state.overlay_users[c.slot] == 0xffffffff { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
+    state.overlay_users[c.slot] += 1
+    r.overlay.mapped = true
+    s.repaint = true
+    var reply: [32]u8
+    reply_header(c, reply[..], 0, 0)
+    write32(reply[..], 8, OVERLAY_ID, c.big)
+    send_bytes(c, reply[..])
+}
+
+fn redirect_request(s: *Server, c: *Client, q: []const u8) {
+    let state = s.composite as *CompositeState
+    let version = state.versions[c.slot]
+    let minor = q[1]
+    if version == 0 || minor > 8 || (minor == 6 && version < 3) || (minor >= 7 && version < 4) {
+        send_error(c, COMPOSITE_OPCODE, 1, 0)
+        return
+    }
+    var len: i64 = 12
+    if minor >= 7 { len = 8 }
+    if len != q.len { send_error(c, COMPOSITE_OPCODE, 16, 0); return }
+    var offset: i64 = 4
+    if minor == 5 { offset = 8 }
+    let id = read32(q, offset, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, COMPOSITE_OPCODE, 3, id); return }
+    match minor {
+        1, 2, 3, 4 => { redirect_window(s, c, w, q) }
+        5 => { composite_clip(s, c, w, read32(q, 4, c.big)) }
+        6 => { composite_name_pixmap(s, c, w, read32(q, 8, c.big)) }
+        7, 8 => { overlay_request(s, c, minor == 7) }
+    }
+}

@@ -1,0 +1,597 @@
+// X Synchronization Extension 3.1. All waits suspend one client, never
+// the dispatch thread. A wait list is bounded and copied out of request storage.
+import std.mem
+import std.os
+import wire
+import model
+import draw
+
+const SYNC_OP = 142u8
+const SYNC_BAD_COUNTER = 150u8
+const SYNC_BAD_ALARM = 151u8
+const SYNC_BAD_FENCE = 152u8
+const SYNC_TIME = 0x110u32
+const SYNC_COUNTERS = 2048
+const SYNC_ALARMS = 1024
+const SYNC_WAIT_LIMIT = 256
+
+struct SyncCounter {
+    id: u32, owner: i64, value: i64, fence: bool,
+}
+
+struct SyncTrigger {
+    counter: *SyncCounter, relative: u32, value: i64, test: u32, target: i64,
+}
+
+struct SyncCondition {
+    trigger: SyncTrigger, threshold: i64,
+}
+
+struct SyncWait {
+    items: [SYNC_WAIT_LIMIT]SyncCondition, count: i64, fences: bool,
+}
+
+struct SyncAlarm {
+    id: u32, owner: i64, trigger: SyncTrigger, delta: i64, listeners: u64, status: u8,
+}
+
+struct SyncState {
+    counters: [SYNC_COUNTERS]SyncCounter, alarms: [SYNC_ALARMS]SyncAlarm,
+    waits: [MAX_CLIENTS]SyncWait, priorities: [MAX_CLIENTS]i32,
+    woke: bool, next_ms: i64, recalculate: bool,
+}
+
+fn sync_init(s: *Server) -> bool {
+    let state = heap_alloc_zeroed(sizeof(SyncState)) as *SyncState
+    if state == null { return false }
+    state.next_ms = -1
+    state.counters[0] = SyncCounter { id: SYNC_TIME, owner: -1, value: os_clock_ns() / 1000000 }
+    s.sync_state = state as *void
+    return true
+}
+
+fn sync_destroy(s: *Server) {
+    if s.sync_state == null { return }
+    heap_free(s.sync_state as *u8)
+    s.sync_state = null
+}
+
+fn sync_counter(state: *SyncState, id: u32, fence: bool) -> *SyncCounter {
+    if state == null || id == 0 { return null }
+    for i in 0..SYNC_COUNTERS {
+        let r = &state.counters[i]
+        if r.id == id && r.fence == fence { return r }
+    }
+    return null
+}
+
+fn sync_alarm(state: *SyncState, id: u32) -> *SyncAlarm {
+    if state == null || id == 0 { return null }
+    for i in 0..SYNC_ALARMS {
+        if state.alarms[i].id == id { return &state.alarms[i] }
+    }
+    return null
+}
+
+fn sync_has_id(s: *Server, id: u32) -> bool {
+    let state = s.sync_state as *SyncState
+    if state == null || id == 0 { return false }
+    for i in 0..SYNC_COUNTERS { if state.counters[i].id == id { return true } }
+    return sync_alarm(state, id) != null
+}
+
+fn sync_priority(s: *Server, slot: i64) -> i32 {
+    let state = s.sync_state as *SyncState
+    if state == null { return 0 }
+    return state.priorities[slot]
+}
+
+// The high 32-bit word always comes first, even for little-endian clients.
+fn sync_read(q: []const u8, offset: i64, big: bool) -> i64 {
+    let hi = read32(q, offset, big) as u64
+    let lo = read32(q, offset + 4, big) as u64
+    return ((hi << 32) | lo) as i64
+}
+
+fn sync_write(b: []u8, offset: i64, value: i64, big: bool) {
+    write32(b, offset, (value as u64 >> 32) as u32, big)
+    write32(b, offset + 4, value as u32, big)
+}
+
+fn sync_add(a: i64, b: i64, out: *i64) -> bool {
+    let sum = (a as u64 + b as u64) as i64
+    if ((a ^ sum) & (b ^ sum)) < 0 { return false }
+    out[0] = sum
+    return true
+}
+
+fn sync_goal(trigger: *SyncTrigger) -> bool {
+    trigger.target = trigger.value
+    if trigger.relative == 0 { return true }
+    if trigger.counter == null { return false }
+    return sync_add(trigger.counter.value, trigger.value, &trigger.target)
+}
+
+fn sync_ready(t: *SyncTrigger, previous: i64) -> bool {
+    if t.counter == null { return true }
+    let value = t.counter.value
+    match t.test {
+        0 => { return previous < t.target && value >= t.target }
+        1 => { return previous > t.target && value <= t.target }
+        2 => { return value >= t.target }
+        _ => { return value <= t.target }
+    }
+}
+
+// A jump by billions with delta=1 still produces one notification. Compute
+// the first unfulfilled threshold in constant time across the whole i64 range.
+fn sync_advance(alarm: *SyncAlarm) -> bool {
+    let t = &alarm.trigger
+    if t.counter == null { return false }
+    let step = alarm.delta
+    if step == 0 && t.test >= 2 { return false }
+    var next: i64
+    if !sync_add(t.value, step, &next) { return false }
+    var limit = t.counter.value
+    if t.relative != 0 { limit = 0 }
+    if t.test == 2 && next <= limit {
+        let gap = limit as u64 - next as u64
+        let remainder = (gap % step as u64) as i64
+        if !sync_add(limit, step - remainder, &next) { return false }
+    }
+    if t.test == 3 && next >= limit {
+        let gap = next as u64 - limit as u64
+        let magnitude = 0u64 - step as u64
+        let remainder = (gap % magnitude) as i64
+        if !sync_add(limit, step + remainder, &next) { return false }
+    }
+    var updated = t[0]
+    updated.value = next
+    if !sync_goal(&updated) { return false }
+    t[0] = updated
+    return true
+}
+
+fn sync_alarm_event(s: *Server, a: *SyncAlarm, value: i64, target: i64) {
+    let time = now_ms()
+    for i in 0..MAX_CLIENTS {
+        if (a.listeners & (1u64 << i)) == 0 { continue }
+        let c = &s.clients[i]
+        if !c.active { continue }
+        var b: [32]u8
+        b[0] = 97
+        b[1] = 1
+        sync_write(b[..], 8, value, c.big)
+        sync_write(b[..], 16, target, c.big)
+        write32(b[..], 4, a.id, c.big)
+        write32(b[..], 24, time, c.big)
+        b[28] = a.status
+        send_event(c, b[..])
+    }
+}
+
+fn sync_fire(s: *Server, a: *SyncAlarm) {
+    let target = a.trigger.target
+    var value: i64
+    if a.trigger.counter != null { value = a.trigger.counter.value }
+    if !sync_advance(a) { a.status = 1 }
+    sync_alarm_event(s, a, value, target)
+}
+
+fn sync_destroy_alarm(s: *Server, a: *SyncAlarm) {
+    a.status = 2
+    var value: i64
+    if a.trigger.counter != null { value = a.trigger.counter.value }
+    sync_alarm_event(s, a, value, a.trigger.target)
+    a[0] = SyncAlarm {}
+}
+
+fn sync_threshold(item: *SyncCondition) -> bool {
+    let trigger = &item.trigger
+    if trigger.counter == null { return false }
+    let value = trigger.counter.value
+    let target = trigger.target
+    let diff = (value as u64 - target as u64) as i64
+    if ((value ^ target) & (value ^ diff)) < 0 { return false }
+    if (trigger.test & 1) == 0 { return diff >= item.threshold }
+    return diff <= item.threshold
+}
+
+fn sync_release(s: *Server, slot: i64, destroyed: *SyncCounter) {
+    let state = s.sync_state as *SyncState
+    let c = &s.clients[slot]
+    let wait = &state.waits[slot]
+    if c.sync_wait { state.woke = true }
+    c.sync_wait = false
+    if !wait.fences && c.active {
+        var marked: [SYNC_WAIT_LIMIT]bool
+        var count: u16
+        for j in 0..wait.count {
+            let item = &wait.items[j]
+            if item.trigger.counter != null && (item.trigger.counter == destroyed || sync_threshold(item)) {
+                marked[j] = true
+                count += 1
+            }
+        }
+        let time = now_ms()
+        for j in 0..wait.count {
+            if !marked[j] { continue }
+            let t = &wait.items[j].trigger
+            var b: [32]u8
+            count -= 1
+            b[0] = 96
+            write32(b[..], 4, t.counter.id, c.big)
+            sync_write(b[..], 8, t.target, c.big)
+            sync_write(b[..], 16, t.counter.value, c.big)
+            write32(b[..], 24, time, c.big)
+            write16(b[..], 28, count, c.big)
+            if t.counter == destroyed { b[30] = 1 }
+            send_event(c, b[..])
+        }
+    }
+    wait.count = 0
+    state.recalculate = true
+}
+
+fn sync_changed(s: *Server, counter: *SyncCounter, before: i64, destroyed: bool) {
+    let state = s.sync_state as *SyncState
+    for i in 0..MAX_CLIENTS {
+        let wait = &state.waits[i]
+        if wait.count == 0 || wait.fences != counter.fence { continue }
+        for j in 0..wait.count {
+            let t = &wait.items[j].trigger
+            if t.counter != counter { continue }
+            if destroyed { sync_release(s, i, counter); break }
+            if sync_ready(t, before) { sync_release(s, i, null); break }
+        }
+    }
+    if counter.fence { return }
+    for i in 0..SYNC_ALARMS {
+        let a = &state.alarms[i]
+        if a.id == 0 || a.trigger.counter != counter { continue }
+        if destroyed {
+            a.status = 1
+            a.trigger.counter = null
+            sync_alarm_event(s, a, counter.value, a.trigger.target)
+        } else if a.status == 0 && sync_ready(&a.trigger, before) {
+            sync_fire(s, a)
+        }
+    }
+}
+
+fn sync_drop_counter(s: *Server, counter: *SyncCounter) {
+    sync_changed(s, counter, counter.value, true)
+    counter[0] = SyncCounter {}
+}
+
+fn sync_disconnect(s: *Server, slot: i64) {
+    let state = s.sync_state as *SyncState
+    if state == null { return }
+    state.waits[slot].count = 0
+    s.clients[slot].sync_wait = false
+    state.priorities[slot] = 0
+    for i in 0..SYNC_ALARMS {
+        let a = &state.alarms[i]
+        if a.id == 0 { continue }
+        a.listeners &= ~(1u64 << slot)
+        if a.owner == slot { sync_destroy_alarm(s, a) }
+    }
+    for i in 1..SYNC_COUNTERS {
+        let counter = &state.counters[i]
+        if counter.id != 0 && counter.owner == slot { sync_drop_counter(s, counter) }
+    }
+    state.recalculate = true
+}
+
+fn sync_schedule(state: *SyncState, t: *SyncTrigger) {
+    // SERVERTIME never decreases. Negative transitions and already-passed
+    // positive transitions need no timer.
+    let clock = &state.counters[0]
+    if t.counter != clock || (t.test & 1) != 0 || t.target <= clock.value { return }
+    if state.next_ms < 0 || t.target < state.next_ms { state.next_ms = t.target }
+}
+
+fn sync_refresh(s: *Server, now: i64) {
+    let state = s.sync_state as *SyncState
+    let clock = &state.counters[0]
+    if now <= clock.value { return }
+    let last = clock.value
+    clock.value = now
+    if state.recalculate || (state.next_ms >= 0 && now >= state.next_ms) {
+        sync_changed(s, clock, last, false)
+        state.recalculate = true
+    }
+}
+
+fn sync_tick(s: *Server) -> i64 {
+    let state = s.sync_state as *SyncState
+    if state == null { return -1 }
+    let now = os_clock_ns() / 1000000
+    sync_refresh(s, now)
+    if state.recalculate {
+        state.next_ms = -1
+        for i in 0..SYNC_ALARMS {
+            let a = &state.alarms[i]
+            if a.id != 0 && a.status == 0 { sync_schedule(state, &a.trigger) }
+        }
+        for i in 0..MAX_CLIENTS {
+            let wait = &state.waits[i]
+            for j in 0..wait.count { sync_schedule(state, &wait.items[j].trigger) }
+        }
+        state.recalculate = false
+    }
+    if state.woke { state.woke = false; return 0 }
+    if state.next_ms < 0 { return -1 }
+    let timeout = state.next_ms - now
+    if timeout > 1000000 { return 1000000 }
+    if timeout < 0 { return 0 }
+    return timeout
+}
+
+fn sync_fence_state(s: *Server, id: u32) -> i64 {
+    let fence = sync_counter(s.sync_state as *SyncState, id, true)
+    if fence == null { return -1 }
+    return fence.value
+}
+
+fn sync_trigger_fence(s: *Server, id: u32) -> bool {
+    let fence = sync_counter(s.sync_state as *SyncState, id, true)
+    if fence == null { return false }
+    if fence.value == 0 {
+        fence.value = 1
+        sync_changed(s, fence, 0, false)
+    }
+    return true
+}
+
+fn sync_bind_trigger(state: *SyncState, c: *Client, t: *SyncTrigger, id: u32) -> bool {
+    t.counter = sync_counter(state, id, false)
+    if id != 0 && t.counter == null { send_error(c, SYNC_OP, SYNC_BAD_COUNTER, id); return false }
+    if t.relative > 1 { send_error(c, SYNC_OP, 2, t.relative); return false }
+    if t.test > 3 { send_error(c, SYNC_OP, 2, t.test); return false }
+    if t.relative == 1 && t.counter == null { send_error(c, SYNC_OP, 8, 0); return false }
+    if !sync_goal(t) { send_error(c, SYNC_OP, 2, t.value as u32); return false }
+    return true
+}
+
+fn sync_await(s: *Server, c: *Client, q: []const u8, fences: bool) {
+    let state = s.sync_state as *SyncState
+    let wait = &state.waits[c.slot]
+    var stride = 28
+    if fences { stride = 4 }
+    if (q.len - 4) % stride != 0 { send_error(c, SYNC_OP, 16, 0); return }
+    let n = (q.len - 4) / stride
+    if n == 0 { send_error(c, SYNC_OP, 2, 0); return }
+    if n > SYNC_WAIT_LIMIT { send_error(c, SYNC_OP, 11, 0); return }
+    var ready = false
+    // Validate all conditions before deciding to suspend. A satisfied first
+    // condition does not hide an invalid resource later in the same list.
+    for j in 0..n {
+        let off = 4 + j * stride
+        let id = read32(q, off, c.big)
+        let item = &wait.items[j]
+        let t = &item.trigger
+        if fences {
+            let resource = sync_counter(state, id, true)
+            if resource == null { send_error(c, SYNC_OP, SYNC_BAD_FENCE, id); return }
+            t[0] = SyncTrigger { counter: resource, test: 2, value: 1, target: 1 }
+            if resource.value != 0 { ready = true }
+        } else {
+            t.relative = read32(q, off + 4, c.big)
+            t.value = sync_read(q, off + 8, c.big)
+            t.test = read32(q, off + 16, c.big)
+            item.threshold = sync_read(q, off + 20, c.big)
+            if !sync_bind_trigger(state, c, t, id) { return }
+            if t.counter == null || sync_ready(t, t.counter.value) { ready = true }
+        }
+    }
+    wait.count = n
+    wait.fences = fences
+    if ready {
+        sync_release(s, c.slot, null)
+    } else {
+        c.sync_wait = true
+        state.recalculate = true
+    }
+}
+
+fn sync_new_counter(s: *Server, c: *Client, q: []const u8, fence: bool) {
+    let state = s.sync_state as *SyncState
+    var id = read32(q, 4, c.big)
+    var value: i64
+    if fence {
+        if find_window(s, id) == null && pixmap_lookup(s, id) == null { send_error(c, SYNC_OP, 9, id); return }
+        if q[12] > 1 { send_error(c, SYNC_OP, 2, q[12] as u32); return }
+        id = read32(q, 8, c.big)
+        value = q[12] as i64
+    } else { value = sync_read(q, 8, c.big) }
+    if !valid_new_id(s, c, id) { send_error(c, SYNC_OP, 14, id); return }
+    for i in 1..SYNC_COUNTERS {
+        if state.counters[i].id != 0 { continue }
+        state.counters[i] = SyncCounter { id: id, owner: c.slot, value: value, fence: fence }
+        return
+    }
+    send_error(c, SYNC_OP, 11, 0)
+}
+
+fn sync_counter_request(s: *Server, c: *Client, q: []const u8) {
+    let state = s.sync_state as *SyncState
+    let id = read32(q, 4, c.big)
+    let counter = sync_counter(state, id, false)
+    if counter == null { send_error(c, SYNC_OP, SYNC_BAD_COUNTER, id); return }
+    if q[1] == 5 {
+        var b: [32]u8
+        reply_header(c, b[..], 0, 0)
+        sync_write(b[..], 8, counter.value, c.big)
+        send_bytes(c, b[..])
+        return
+    }
+    if id == SYNC_TIME { send_error(c, SYNC_OP, 10, id); return }
+    if q[1] == 6 { sync_drop_counter(s, counter); return }
+    let before = counter.value
+    var value = sync_read(q, 8, c.big)
+    if q[1] == 4 && !sync_add(before, value, &value) { send_error(c, SYNC_OP, 2, value as u32); return }
+    counter.value = value
+    sync_changed(s, counter, before, false)
+}
+
+fn sync_fence_request(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let fence = sync_counter(s.sync_state as *SyncState, id, true)
+    if fence == null { send_error(c, SYNC_OP, SYNC_BAD_FENCE, id); return }
+    match q[1] {
+        15 => { sync_trigger_fence(s, id) }
+        16 => {
+            if fence.value == 0 { send_error(c, SYNC_OP, 8, 0); return }
+            fence.value = 0
+        }
+        17 => { sync_drop_counter(s, fence) }
+        18 => {
+            var b: [32]u8
+            reply_header(c, b[..], 0, 0)
+            b[8] = fence.value as u8
+            send_bytes(c, b[..])
+        }
+    }
+}
+
+fn sync_set_alarm(s: *Server, c: *Client, q: []const u8) {
+    if q.len < 12 { send_error(c, SYNC_OP, 16, 0); return }
+    let state = s.sync_state as *SyncState
+    let id = read32(q, 4, c.big)
+    let mask = read32(q, 8, c.big)
+    if mask > 63 { send_error(c, SYNC_OP, 2, mask); return }
+    var bytes = 12
+    for i in 0..6 {
+        if (mask & (1u32 << i)) == 0 { continue }
+        bytes += 4
+        if i == 2 || i == 4 { bytes += 4 }
+    }
+    if q.len != bytes { send_error(c, SYNC_OP, 16, 0); return }
+    let listener = 1u64 << c.slot
+    var out: *SyncAlarm
+    var next: SyncAlarm
+    var counter_id: u32
+    if q[1] == 8 {
+        if !valid_new_id(s, c, id) { send_error(c, SYNC_OP, 14, id); return }
+        for i in 0..SYNC_ALARMS {
+            if state.alarms[i].id == 0 { out = &state.alarms[i]; break }
+        }
+        if out == null { send_error(c, SYNC_OP, 11, 0); return }
+        next.id = id
+        next.owner = c.slot
+        next.delta = 1
+        next.trigger.test = 2
+        next.listeners = listener
+    } else {
+        out = sync_alarm(state, id)
+        if out == null { send_error(c, SYNC_OP, SYNC_BAD_ALARM, id); return }
+        next = out[0]
+        if next.trigger.counter != null { counter_id = next.trigger.counter.id }
+    }
+    var off = 12
+    if (mask & 1) != 0 { counter_id = read32(q, off, c.big); off += 4 }
+    if (mask & 2) != 0 { next.trigger.relative = read32(q, off, c.big); off += 4 }
+    if (mask & 4) != 0 { next.trigger.value = sync_read(q, off, c.big); off += 8 }
+    if (mask & 8) != 0 { next.trigger.test = read32(q, off, c.big); off += 4 }
+    if (mask & 16) != 0 { next.delta = sync_read(q, off, c.big); off += 8 }
+    if (mask & 32) != 0 {
+        let events = read32(q, off, c.big)
+        if events > 1 { send_error(c, SYNC_OP, 2, events); return }
+        if events == 1 { next.listeners |= listener } else { next.listeners &= ~listener }
+    }
+    if !sync_bind_trigger(state, c, &next.trigger, counter_id) { return }
+    let positive = (next.trigger.test & 1) == 0
+    if (positive && next.delta < 0) || (!positive && next.delta > 0) {
+        send_error(c, SYNC_OP, 8, 0)
+        return
+    }
+    next.status = 0
+    out[0] = next
+    let counter = next.trigger.counter
+    if counter == null || sync_ready(&out.trigger, counter.value) { sync_fire(s, out) }
+    state.recalculate = true
+}
+
+fn sync_alarm_request(s: *Server, c: *Client, q: []const u8) {
+    let state = s.sync_state as *SyncState
+    let id = read32(q, 4, c.big)
+    let alarm = sync_alarm(state, id)
+    if alarm == null { send_error(c, SYNC_OP, SYNC_BAD_ALARM, id); return }
+    if q[1] == 11 {
+        sync_destroy_alarm(s, alarm)
+        state.recalculate = true
+        return
+    }
+    var b: [40]u8
+    reply_header(c, b[..], 0, 8)
+    let t = &alarm.trigger
+    if t.counter != null { write32(b[..], 8, t.counter.id, c.big) }
+    write32(b[..], 12, t.relative, c.big)
+    sync_write(b[..], 16, t.value, c.big)
+    write32(b[..], 24, t.test, c.big)
+    sync_write(b[..], 28, alarm.delta, c.big)
+    if (alarm.listeners & (1u64 << c.slot)) != 0 { b[36] = 1 }
+    b[37] = alarm.status
+    send_bytes(c, b[..])
+}
+
+fn sync_client_priority(s: *Server, c: *Client, q: []const u8) {
+    let state = s.sync_state as *SyncState
+    let id = read32(q, 4, c.big)
+    var slot = c.slot
+    if id != 0 {
+        slot = ((id >> 21) as i64) - 1
+        if slot < 0 || slot >= MAX_CLIENTS || !s.clients[slot].active || valid_new_id(s, &s.clients[slot], id) {
+            send_error(c, SYNC_OP, 8, 0)
+            return
+        }
+    }
+    if q[1] == 12 { state.priorities[slot] = read32(q, 8, c.big) as i32; return }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    write32(b[..], 8, state.priorities[slot] as u32, c.big)
+    send_bytes(c, b[..])
+}
+
+fn handle_sync(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != SYNC_OP { return false }
+    let minor = q[1]
+    var size: i64
+    match minor {
+        0, 5, 6, 10, 11, 13, 15, 16, 17, 18 => { size = 8 }
+        1 => { size = 4 }
+        2, 3, 4, 14 => { size = 16 }
+        12 => { size = 12 }
+    }
+    if size != 0 && q.len != size { send_error(c, SYNC_OP, 16, 0); return true }
+    sync_refresh(s, os_clock_ns() / 1000000)
+    match minor {
+        0 => {
+            var b: [32]u8
+            reply_header(c, b[..], 0, 0)
+            b[8] = 3
+            b[9] = 1
+            send_bytes(c, b[..])
+        }
+        1 => {
+            var b: [56]u8
+            reply_header(c, b[..], 0, 24)
+            write32(b[..], 8, 1, c.big)
+            write32(b[..], 32, SYNC_TIME, c.big)
+            sync_write(b[..], 36, 1, c.big)
+            write16(b[..], 44, 10, c.big)
+            mem_copy_bytes(&b[46], "SERVERTIME", 10)
+            send_bytes(c, b[..])
+        }
+        2, 14 => { sync_new_counter(s, c, q, minor == 14) }
+        3, 4, 5, 6 => { sync_counter_request(s, c, q) }
+        7, 19 => { sync_await(s, c, q, minor == 19) }
+        8, 9 => { sync_set_alarm(s, c, q) }
+        10, 11 => { sync_alarm_request(s, c, q) }
+        12, 13 => { sync_client_priority(s, c, q) }
+        15, 16, 17, 18 => { sync_fence_request(s, c, q) }
+        _ => { send_error(c, SYNC_OP, 1, 0) }
+    }
+    return true
+}

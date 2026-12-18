@@ -1,0 +1,159 @@
+// Development display backend. The host sees a single ordinary X11 window.
+// Child XIDs, drawing and input policy belong to the independent Lopix server.
+import std.dynlib
+import std.mem
+import std.os
+import std.io
+import model
+import draw
+import input
+import regions
+
+// Public prefixes of the LP64 XImage and XKeyEvent ABI. XMotionEvent and
+// XButtonEvent have the same common prefix up through state.
+struct HostImage {
+    width: i32, height: i32, xoffset: i32, format: i32, data: *u8,
+    order: i32, unit: i32, bit_order: i32, pad: i32, depth: i32,
+    stride: i32, bpp: i32, red: u64, green: u64, blue: u64,
+}
+
+struct HostKey {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    root: u64, subwindow: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32,
+    state: u32, detail: u32,
+}
+
+struct HostDisplay {
+    lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
+    close_atom: u64, protocols: u64, fd: i64, next_frame: i64,
+    pending: extern fn(*void) -> i32,
+    next: extern fn(*void, *u64) -> i32,
+    flush: extern fn(*void) -> i32,
+    put: extern fn(*void, u64, *void, *HostImage, i32, i32, i32, i32, u32, u32) -> i32,
+}
+
+fn host_close(host: *HostDisplay) {
+    if host.lib == null { return }
+    if host.image != null {
+        // XDestroyImage expects libc storage. Detach the FicshScript allocation.
+        host.image.data = null
+        let destroy = dynlib_sym(host.lib, "XDestroyImage") as extern fn(*HostImage) -> i32
+        destroy(host.image)
+    }
+    if host.pixels != null { heap_free(host.pixels as *u8) }
+    if host.dpy != null {
+        let close = dynlib_sym(host.lib, "XCloseDisplay") as extern fn(*void) -> i32
+        close(host.dpy)
+    }
+    dynlib_close_pinned(host.lib)
+    host[0] = HostDisplay {}
+}
+
+fn host_open(s: *Server, h: *HostDisplay) -> bool {
+    let lib = dynlib_open_pinned("libX11.so.6", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return false }
+    h.lib = lib
+    let symbols: [21]*const u8 = [
+        "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XDefaultVisual", "XDefaultDepth",
+        "XDefaultRootWindow", "XDefaultGC", "XCreateSimpleWindow", "XCreateImage", "XDestroyImage",
+        "XStoreName", "XSelectInput", "XMapWindow", "XConnectionNumber", "XPending", "XNextEvent",
+        "XFlush", "XPutImage", "XInternAtom", "XSetWMProtocols", "XSetWMNormalHints",
+    ]
+    for symbol in symbols { if dynlib_sym(lib, symbol) == null { return false } }
+    let open = dynlib_sym(lib, "XOpenDisplay") as extern fn(*const u8) -> *void
+    let d = open(null)
+    if d == null { return false }
+    h.dpy = d
+    let default_screen = dynlib_sym(lib, "XDefaultScreen") as extern fn(*void) -> i32
+    let default_depth = dynlib_sym(lib, "XDefaultDepth") as extern fn(*void, i32) -> i32
+    let visual = dynlib_sym(lib, "XDefaultVisual") as extern fn(*void, i32) -> *void
+    let root = dynlib_sym(lib, "XDefaultRootWindow") as extern fn(*void) -> u64
+    let default_gc = dynlib_sym(lib, "XDefaultGC") as extern fn(*void, i32) -> *void
+    let create = dynlib_sym(lib, "XCreateSimpleWindow") as extern fn(*void, u64, i32, i32, u32, u32, u32, u64, u64) -> u64
+    let create_image = dynlib_sym(lib, "XCreateImage") as extern fn(*void, *void, u32, i32, i32, *u8, u32, u32, i32, i32) -> *HostImage
+    let title = dynlib_sym(lib, "XStoreName") as extern fn(*void, u64, *const u8) -> i32
+    let select = dynlib_sym(lib, "XSelectInput") as extern fn(*void, u64, i64) -> i32
+    let map = dynlib_sym(lib, "XMapWindow") as extern fn(*void, u64) -> i32
+    let connection = dynlib_sym(lib, "XConnectionNumber") as extern fn(*void) -> i32
+    let atom = dynlib_sym(lib, "XInternAtom") as extern fn(*void, *const u8, i32) -> u64
+    let set_protocols = dynlib_sym(lib, "XSetWMProtocols") as extern fn(*void, u64, *u64, i32) -> i32
+    let set_hints = dynlib_sym(lib, "XSetWMNormalHints") as extern fn(*void, u64, *i32)
+    h.pending = dynlib_sym(lib, "XPending") as extern fn(*void) -> i32
+    h.next = dynlib_sym(lib, "XNextEvent") as extern fn(*void, *u64) -> i32
+    h.put = dynlib_sym(lib, "XPutImage") as extern fn(*void, u64, *void, *HostImage, i32, i32, i32, i32, u32, u32) -> i32
+    h.flush = dynlib_sym(lib, "XFlush") as extern fn(*void) -> i32
+    let screen = default_screen(d)
+    if default_depth(d, screen) != 24 { return false }
+    let width = s.windows[0].width as u32
+    let height = s.windows[0].height as u32
+    h.pixels = heap_alloc_zeroed(width as i64 * height as i64 * 4) as *u32
+    if h.pixels == null { return false }
+    h.image = create_image(d, visual(d, screen), 24, 2, 0, h.pixels as *u8, width, height, 32, width as i32 * 4)
+    if h.image == null || h.image.bpp != 32 || h.image.order != 0 ||
+        h.image.red != 0xff0000 || h.image.green != 0xff00 || h.image.blue != 0xff { return false }
+    h.gc = default_gc(d, screen)
+    h.fd = connection(d) as i64
+    h.window = create(d, root(d), 0, 0, width, height, 0, 0, 0)
+    if h.window == 0 { return false }
+    title(d, h.window, "Lopix Server")
+    var hints: [20]i32
+    hints[0] = 48 // PMinSize | PMaxSize
+    hints[6] = width as i32
+    hints[7] = height as i32
+    hints[8] = width as i32
+    hints[9] = height as i32
+    set_hints(d, h.window, &hints[0])
+    h.protocols = atom(d, "WM_PROTOCOLS", 0)
+    h.close_atom = atom(d, "WM_DELETE_WINDOW", 0)
+    set_protocols(d, h.window, &h.close_atom, 1)
+    select(d, h.window, 0x22804f)
+    map(d, h.window)
+    h.flush(d)
+    s.repaint = true
+    return true
+}
+
+fn host_events(s: *Server, h: *HostDisplay) -> bool {
+    var data: [24]u64
+    let key = (&data[0]) as *HostKey
+    while h.pending(h.dpy) > 0 {
+        h.next(h.dpy, &data[0])
+        let kind = key.kind
+        if kind == 17 { return false }
+        if kind == 33 && data[5] == h.protocols && data[7] == h.close_atom { return false }
+        if kind == 12 { s.repaint = true }
+        if kind == 10 {
+            for code in 8..256 {
+                if !input_key_down(s, code as u8) { continue }
+                var up = DeviceEvent { kind: 3, detail: code as u8 }
+                input_inject(s, &up)
+            }
+        }
+        if kind < 2 || kind > 6 { continue }
+        if kind >= 4 {
+            var move = DeviceEvent { kind: 6, x: key.x as i64, y: key.y as i64 }
+            input_inject(s, &move)
+            regions_cursor_changed(s)
+        }
+        if kind != 6 {
+            var ev = DeviceEvent { kind: kind as u8, detail: key.detail as u8 }
+            input_inject(s, &ev)
+        }
+    }
+    return true
+}
+
+fn host_paint(s: *Server, h: *HostDisplay) {
+    let root = &s.windows[0]
+    let width = root.width as i64
+    let height = root.height as i64
+    for y in 0..height {
+        for x in 0..width {
+            h.pixels[y * width + x] = draw_window_pixel(root, x, y)
+        }
+    }
+    h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, root.width as u32, root.height as u32)
+    h.flush(h.dpy)
+    s.repaint = false
+    h.next_frame = os_clock_ns() + 16666667
+}

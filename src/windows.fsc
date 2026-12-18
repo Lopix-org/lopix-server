@@ -4,7 +4,11 @@ import model
 import wire
 import draw
 import properties
+import render
 import input
+import xi
+import regions
+import composite
 
 const MASK_EXPOSURE = 0x00008000u32
 const MASK_STRUCTURE = 0x00020000u32
@@ -39,8 +43,9 @@ fn gravity_delta(gravity: i64, span_delta: i64, origin_delta: i64, vertical: boo
 // Links refer to stable slots owned by Server. Child lists are maintained in
 // stacking order, so pointer hit tests and QueryTree never sort resource IDs.
 struct WindowMeta {
+    xi: *XiSelections,
     parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
-    saved: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
+    saved: u64, saved_root: u64, saved_unmap: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
     planes: u32, backing_pixel: u32, save_under: bool,
     cursor: u32, border_pixel: u32, border_pixmap: *Pixmap, background_pixmap: *Pixmap, parent_relative: bool, solid_background: bool,
 }
@@ -66,13 +71,17 @@ fn window_origin(w: *Window, x: *i64, y: *i64) {
 }
 
 fn window_child_at(w: *Window, x: i64, y: i64) -> *Window {
+    if !shape_clip(w, x, y) { return null }
+    let overlay = composite_overlay(w)
+    if overlay != null && shape_input(overlay, x, y) { return overlay }
     var child = w.meta.top
     while child != null {
         let left = child.x as i64
         let top = child.y as i64
         let edges = 2 * child.border as i64
         if child.mapped && x >= left && y >= top &&
-           x < left + child.width as i64 + edges && y < top + child.height as i64 + edges {
+           x < left + child.width as i64 + edges && y < top + child.height as i64 + edges &&
+           shape_input(child, x - left - child.border as i64, y - top - child.border as i64) {
             return child
         }
         child = child.meta.below
@@ -205,6 +214,7 @@ fn win_map(s: *Server, w: *Window, slot: i64) {
     let old_pointer = pointer_window(s)
     w.mapped = true
     win_notify(s, w, 19, 0)
+    composite_window_changed(s, w, false)
     input_cross(s, old_pointer, pointer_window(s), 0)
     if window_viewable(w) { win_expose_tree(s, w) }
 }
@@ -214,6 +224,7 @@ fn win_unmap(s: *Server, w: *Window, from_configure: u8) {
     let old_pointer = pointer_window(s)
     w.mapped = false
     win_notify(s, w, 18, from_configure)
+    composite_window_changed(s, w, true)
     input_unmapped(s, w)
     input_cross(s, old_pointer, pointer_window(s), 0)
 }
@@ -243,8 +254,12 @@ fn win_destroy(s: *Server, w: *Window) {
         let parent = at.meta.parent
         win_notify(s, at, 17, 0)
         input_forget_window(s, at)
+        xi_free_window(s, at)
+        composite_free_window(s, at)
+        regions_free_window(s, at)
         win_detach(at)
         properties_free_window(s, at)
+        render_free_window(s, at)
         draw_free_window(s, at)
         pixmap_drop(s, at.meta.background_pixmap)
         pixmap_drop(s, at.meta.border_pixmap)
@@ -524,11 +539,7 @@ fn window_background(w: *Window, x: i64, y: i64) -> u32 {
     }
     let pm = at.meta.background_pixmap
     if pm == null { return at.background }
-    u %= pm.surface.width
-    v %= pm.surface.height
-    if u < 0 { u += pm.surface.width }
-    if v < 0 { v += pm.surface.height }
-    return pm.surface.pixels[v * pm.surface.width + u]
+    return draw_tile_sample(pm, u, v)
 }
 
 fn windows_disconnect(s: *Server, slot: i64) {
@@ -538,6 +549,10 @@ fn windows_disconnect(s: *Server, slot: i64) {
         w.masks[slot] = 0
         if w.id == 0 || (w.meta.saved & bit) == 0 { continue }
         w.meta.saved &= ~bit
+        let to_root = (w.meta.saved_root & bit) != 0
+        let unmap = (w.meta.saved_unmap & bit) != 0
+        w.meta.saved_root &= ~bit
+        w.meta.saved_unmap &= ~bit
         // Preserve the outer corner while moving above the highest ancestor
         // owned by the exiting client. Unsaved children stay with the window.
         var target = w.meta.parent
@@ -552,10 +567,12 @@ fn windows_disconnect(s: *Server, slot: i64) {
             if at.owner == slot { target = at.meta.parent; x = dx; y = dy }
             at = at.meta.parent
         }
+        if to_root && w.id != ROOT { target = &s.windows[0]; x = dx; y = dy }
+        if unmap { win_unmap(s, w, 0) }
         if target != w.meta.parent {
             win_reparent(s, w, target, x as i16, y as i16, slot)
         }
-        if !w.mapped { win_map(s, w, slot) }
+        if !unmap && !w.mapped { win_map(s, w, slot) }
     }
     for i in 1..MAX_WINDOWS {
         let w = &s.windows[i]
@@ -692,7 +709,7 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
                 cfg.sibling = value
                 sibling = find_window(s, value)
                 if sibling == null { send_error(c, 12, 3, value); return }
-                if sibling == w || sibling.parent != w.parent || (mask & 64) == 0 {
+                if sibling == w || sibling.id == OVERLAY_ID || sibling.parent != w.parent || (mask & 64) == 0 {
                     send_error(c, 12, 8, 0)
                     return
                 }
@@ -742,6 +759,7 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
     let moved = (mask & 64) != 0 && win_restack(w, sibling, cfg.mode)
     if resized || dx != 0 || dy != 0 || db != 0 || moved {
         win_notify(s, w, 22, 0)
+        composite_window_changed(s, w, resized || db != 0)
         input_cross(s, old_pointer, pointer_window(s), 0)
         if resized {
             win_gravity(s, w, dw, dh, dx, dy)
@@ -780,6 +798,7 @@ fn win_dispatch(s: *Server, c: *Client, q: []const u8) {
         if op == 14 { draw_geometry(s, c, q) } else { send_error(c, op, 3, id) }
         return
     }
+    if w.id == OVERLAY_ID && (op == 4 || op == 7 || op == 8 || op == 10 || op == 12) { return }
     match op {
         2 => { win_change(s, w, c, q) }
         3 => { win_get_attributes(s, c, w) }
@@ -789,6 +808,8 @@ fn win_dispatch(s: *Server, c: *Client, q: []const u8) {
             if q[1] > 1 { send_error(c, 6, 2, q[1] as u32); return }
             if w.owner == c.slot { send_error(c, 6, 8, 0); return }
             let bit = 1u64 << c.slot
+            w.meta.saved_root &= ~bit
+            w.meta.saved_unmap &= ~bit
             if q[1] == 0 { w.meta.saved |= bit } else { w.meta.saved &= ~bit }
         }
         7 => { win_reparent_request(s, c, w, q) }

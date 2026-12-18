@@ -1,0 +1,757 @@
+// Independent black-box X11 wire conformance client.
+// Uses raw Linux AF_UNIX syscalls; does not import or link any server module.
+//
+// Usage: wire_client <display-number> <xauthority-file>
+import std.io
+import std.mem
+import std.testing
+import std.os
+
+const X11_SOCKET_PREFIX = "/tmp/.X11-unix/X"
+const ATOM_NAME_LSB = "LOPIX_WIRE_ATOM_LSB"
+const ATOM_NAME_MSB = "LOPIX_WIRE_ATOM_MSB"
+const BIG_REQUESTS_NAME = "BIG-REQUESTS"
+
+const AF_UNIX = 1
+const SOCK_STREAM = 1
+const MSG_NOSIGNAL = 0x4000
+const POLLIN = 1
+const POLLOUT = 4
+const EINTR = -4
+const IO_TIMEOUT_MS = 5000
+
+@packed struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+struct AuthRecord {
+    name_len: i64,
+    data_len: i64,
+    name: [256]u8,
+    data: [256]u8,
+}
+
+struct SetupInfo {
+    valid: bool,
+    status: u8,
+    major: u16,
+    minor: u16,
+    release: u32,
+    base: u32,
+    mask: u32,
+    max_req: u16,
+    root: u32,
+    root_visual: u32,
+    root_depth: u8,
+    default_visual_ok: bool,
+}
+
+struct Conn {
+    fd: i64,
+    big: bool,
+    next_seq: i64,
+    base: u32,
+    mask: u32,
+    root: u32,
+    root_visual: u32,
+    root_depth: u8,
+}
+
+fn pad4(n: i64) -> i64 {
+    return ((n + 3) / 4) * 4
+}
+
+fn r16(buf: []const u8, off: i64, big: bool) -> u16 {
+    let a = buf[off] as u16
+    let b = buf[off + 1] as u16
+    if big {
+        return (a << 8) | b
+    }
+    return (b << 8) | a
+}
+
+fn r32(buf: []const u8, off: i64, big: bool) -> u32 {
+    let a = buf[off] as u32
+    let b = buf[off + 1] as u32
+    let c = buf[off + 2] as u32
+    let d = buf[off + 3] as u32
+    if big {
+        return (a << 24) | (b << 16) | (c << 8) | d
+    }
+    return (d << 24) | (c << 16) | (b << 8) | a
+}
+
+fn w16(buf: []u8, off: i64, v: u16, big: bool) {
+    if big {
+        buf[off] = ((v >> 8) & 0xff) as u8
+        buf[off + 1] = (v & 0xff) as u8
+    } else {
+        buf[off] = (v & 0xff) as u8
+        buf[off + 1] = ((v >> 8) & 0xff) as u8
+    }
+}
+
+fn w32(buf: []u8, off: i64, v: u32, big: bool) {
+    if big {
+        buf[off] = ((v >> 24) & 0xff) as u8
+        buf[off + 1] = ((v >> 16) & 0xff) as u8
+        buf[off + 2] = ((v >> 8) & 0xff) as u8
+        buf[off + 3] = (v & 0xff) as u8
+    } else {
+        buf[off] = (v & 0xff) as u8
+        buf[off + 1] = ((v >> 8) & 0xff) as u8
+        buf[off + 2] = ((v >> 16) & 0xff) as u8
+        buf[off + 3] = ((v >> 24) & 0xff) as u8
+    }
+}
+
+fn sys_read_call(fd: i64, buf: *u8, len: i64) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(63, fd, buf, len)
+    } else {
+        return @syscall(0, fd, buf, len)
+    }
+}
+
+fn sys_send_call(fd: i64, buf: *const u8, len: i64) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(206, fd, buf, len, MSG_NOSIGNAL, null, 0)
+    } else {
+        return @syscall(44, fd, buf, len, MSG_NOSIGNAL, null, 0)
+    }
+}
+
+fn sys_close_call(fd: i64) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(57, fd)
+    } else {
+        return @syscall(3, fd)
+    }
+}
+
+fn sys_poll_call(pfd: *PollFd, nfds: i64, timeout_ms: i64) -> i64 {
+    when arch == "aarch64" {
+        var ts = Timespec { tv_sec: timeout_ms / 1000, tv_nsec: (timeout_ms % 1000) * 1000000 }
+        return @syscall(73, pfd, nfds, &ts, null, 8)
+    } else {
+        return @syscall(7, pfd, nfds, timeout_ms)
+    }
+}
+
+fn sys_socket_unix() -> i64 {
+    when arch == "aarch64" {
+        return @syscall(198, AF_UNIX, SOCK_STREAM, 0)
+    } else {
+        return @syscall(41, AF_UNIX, SOCK_STREAM, 0)
+    }
+}
+
+fn sys_connect_unix(fd: i64, addr: *const u8, len: i64) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(203, fd, addr, len)
+    } else {
+        return @syscall(42, fd, addr, len)
+    }
+}
+
+fn sys_open_ro(path: *const u8) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(56, -100, path, 0, 0)
+    } else {
+        return @syscall(257, -100, path, 0, 0)
+    }
+}
+
+fn poll_fd(fd: i64, events: i16, timeout_ms: i64) -> bool {
+    var pfd = PollFd { fd: fd as i32, events: events, revents: 0 }
+    loop {
+        let r = sys_poll_call(&pfd, 1, timeout_ms)
+        if r < 0 {
+            if r == EINTR { continue }
+            return false
+        }
+        if r == 0 { return false }
+        return true
+    }
+}
+
+fn read_exact(fd: i64, buf: *u8, len: i64) -> bool {
+    var got: i64 = 0
+    while got < len {
+        if !poll_fd(fd, POLLIN, IO_TIMEOUT_MS) { return false }
+        let n = sys_read_call(fd, buf + got, len - got)
+        if n < 0 {
+            if n == EINTR { continue }
+            return false
+        }
+        if n == 0 { return false }
+        got += n
+    }
+    return true
+}
+
+fn write_all(fd: i64, buf: *const u8, len: i64) -> bool {
+    var sent: i64 = 0
+    while sent < len {
+        if !poll_fd(fd, POLLOUT, IO_TIMEOUT_MS) { return false }
+        let n = sys_send_call(fd, buf + sent, len - sent)
+        if n < 0 {
+            if n == EINTR { continue }
+            return false
+        }
+        if n == 0 { return false }
+        sent += n
+    }
+    return true
+}
+
+fn connect_x11(display: i64) -> i64 {
+    if display < 0 { return -1 }
+    var addr: [110]u8
+    mem_set_bytes(&addr[0], 0, 110)
+    addr[0] = 1
+    addr[1] = 0
+    let prefix = X11_SOCKET_PREFIX[..]
+    var pos: i64 = 2
+    if pos + prefix.len + 22 >= 110 { return -1 }
+    for i in 0..prefix.len {
+        addr[pos + i] = prefix[i]
+    }
+    pos += prefix.len
+    var digits: [20]u8
+    var n = display
+    var count: i64 = 0
+    if n == 0 {
+        digits[0] = 48
+        count = 1
+    } else {
+        while n > 0 {
+            digits[count] = (48 + ((n % 10) as u8)) as u8
+            n = n / 10
+            count += 1
+        }
+    }
+    for i in 0..count {
+        addr[pos + i] = digits[count - 1 - i]
+    }
+    pos += count
+    addr[pos] = 0
+    let fd = sys_socket_unix()
+    if fd < 0 { return -1 }
+    let r = sys_connect_unix(fd, &addr[0], 110)
+    if r != 0 {
+        sys_close_call(fd)
+        return -1
+    }
+    return fd
+}
+
+fn parse_auth(raw: []const u8, out: *AuthRecord) -> bool {
+    let total = raw.len
+    var off: i64 = 0
+    var found: bool = false
+    while off < total {
+        if off + 4 > total { return false }
+        let family = r16(raw, off, true)
+        let alen = r16(raw, off + 2, true) as i64
+        off += 4
+        if off + alen > total { return false }
+        off += alen
+        if off + 2 > total { return false }
+        let nlen = r16(raw, off, true) as i64
+        off += 2
+        if off + nlen > total { return false }
+        off += nlen
+        if off + 2 > total { return false }
+        let namelen = r16(raw, off, true) as i64
+        off += 2
+        if off + namelen > total { return false }
+        let name_off = off
+        off += namelen
+        if off + 2 > total { return false }
+        let dlen = r16(raw, off, true) as i64
+        off += 2
+        if off + dlen > total { return false }
+        let data_off = off
+        off += dlen
+        if family == 0xffff {
+            if found { return false }
+            if namelen <= 0 || dlen <= 0 || namelen > 256 || dlen > 256 { return false }
+            out.name_len = namelen
+            out.data_len = dlen
+            for i in 0..namelen {
+                out.name[i] = raw[name_off + i]
+            }
+            for i in 0..dlen {
+                out.data[i] = raw[data_off + i]
+            }
+            found = true
+        }
+    }
+    return found
+}
+
+fn read_auth_file(path: *const u8, out: *AuthRecord) -> bool {
+    let fd = sys_open_ro(path)
+    if fd < 0 { return false }
+    defer sys_close_call(fd)
+    var raw: [4096]u8
+    var total: i64 = 0
+    loop {
+        if total >= 4096 { return false }
+        let n = sys_read_call(fd, &raw[total], 4096 - total)
+        if n < 0 {
+            if n == EINTR { continue }
+            return false
+        }
+        if n == 0 { break }
+        total += n
+    }
+    let sl = raw[0..total]
+    return parse_auth(sl, out)
+}
+
+fn send_setup_split(fd: i64, auth: *const AuthRecord, big: bool) -> bool {
+    let nlen = auth.name_len
+    let dlen = auth.data_len
+    let total = 12 + pad4(nlen) + pad4(dlen)
+    if total > 2048 { return false }
+    var req: [2048]u8
+    mem_set_bytes(&req[0], 0, total)
+    if big {
+        req[0] = 0x42
+    } else {
+        req[0] = 0x6c
+    }
+    w16(req[..], 2, 11, big)
+    w16(req[..], 4, 0, big)
+    w16(req[..], 6, nlen as u16, big)
+    w16(req[..], 8, dlen as u16, big)
+    for i in 0..nlen {
+        req[12 + i] = auth.name[i]
+    }
+    let data_off = 12 + pad4(nlen)
+    for i in 0..dlen {
+        req[data_off + i] = auth.data[i]
+    }
+    var off: i64 = 0
+    while off < total {
+        var chunk: i64 = 3
+        if off + chunk > total { chunk = total - off }
+        if !write_all(fd, &req[off], chunk) { return false }
+        off += chunk
+        if off < total { os_sleep_ms(5) }
+    }
+    return true
+}
+
+fn read_setup(fd: i64, big: bool, info: *SetupInfo) -> bool {
+    var hdr: [8]u8
+    if !read_exact(fd, &hdr[0], 8) { return false }
+    let len_words = r16(hdr[..], 6, big) as i64
+    let total = 8 + len_words * 4
+    if total < 8 || total > 1048576 { return false }
+    let full = heap_alloc_zeroed(total)
+    if full == null { return false }
+    defer heap_free(full)
+    mem_copy_bytes(full, &hdr[0], 8)
+    if total > 8 {
+        if !read_exact(fd, full + 8, total - 8) { return false }
+    }
+    let sl = full[0..total]
+    return parse_setup(sl, big, info)
+}
+
+fn parse_setup(raw: []const u8, big: bool, info: *SetupInfo) -> bool {
+    let total = raw.len
+    if total < 40 { return false }
+    info.status = raw[0]
+    if info.status != 1 { return false }
+    info.major = r16(raw, 2, big)
+    info.minor = r16(raw, 4, big)
+    let len_words = r16(raw, 6, big) as i64
+    if 8 + len_words * 4 != total { return false }
+    info.release = r32(raw, 8, big)
+    info.base = r32(raw, 12, big)
+    info.mask = r32(raw, 16, big)
+    let vendor_len = r16(raw, 24, big) as i64
+    info.max_req = r16(raw, 26, big)
+    let roots_len = raw[28] as i64
+    let formats_len = raw[29] as i64
+    var off: i64 = 40
+    if off + pad4(vendor_len) > total { return false }
+    off += pad4(vendor_len)
+    if off + formats_len * 8 > total { return false }
+    off += formats_len * 8
+    if roots_len < 1 { return false }
+    info.root = 0
+    info.root_visual = 0
+    info.root_depth = 0
+    info.default_visual_ok = false
+    var screen_index: i64 = 0
+    while screen_index < roots_len {
+        if off + 40 > total { return false }
+        let root = r32(raw, off, big)
+        let colormap = r32(raw, off + 4, big)
+        let root_visual = r32(raw, off + 32, big)
+        let root_depth = raw[off + 38]
+        let depths_len = raw[off + 39] as i64
+        off += 40
+        var found_visual: bool = false
+        var d: i64 = 0
+        while d < depths_len {
+            if off + 8 > total { return false }
+            let depth = raw[off]
+            let visuals_len = r16(raw, off + 2, big) as i64
+            off += 8
+            var v: i64 = 0
+            while v < visuals_len {
+                if off + 24 > total { return false }
+                let vid = r32(raw, off, big)
+                let vclass = raw[off + 4]
+                if screen_index == 0 && root_visual != 0 && vid == root_visual &&
+                    depth == root_depth && root_depth != 0 && vclass <= 5 {
+                    found_visual = true
+                }
+                off += 24
+                v += 1
+            }
+            d += 1
+        }
+        if screen_index == 0 {
+            info.root = root
+            info.root_visual = root_visual
+            info.root_depth = root_depth
+            info.default_visual_ok = found_visual && root != 0 && root_visual != 0 && colormap != 0
+        }
+        screen_index += 1
+    }
+    if off != total { return false }
+    info.valid = true
+    return true
+}
+
+fn put_intern_atom(buf: []u8, off: i64, big: bool, name: *const u8,
+                   name_len: i64, only_if_exists: u8) -> i64 {
+    let words = (8 + pad4(name_len)) / 4
+    let bytes = words * 4
+    for i in 0..bytes {
+        buf[off + i] = 0
+    }
+    buf[off] = 16
+    buf[off + 1] = only_if_exists
+    w16(buf, off + 2, words as u16, big)
+    w16(buf, off + 4, name_len as u16, big)
+    for i in 0..name_len {
+        buf[off + 8 + i] = name[i]
+    }
+    return bytes
+}
+
+fn put_get_atom_name(buf: []u8, off: i64, big: bool, atom: u32) -> i64 {
+    for i in 0..8 {
+        buf[off + i] = 0
+    }
+    buf[off] = 17
+    w16(buf, off + 2, 2, big)
+    w32(buf, off + 4, atom, big)
+    return 8
+}
+
+fn put_get_geometry(buf: []u8, off: i64, big: bool, drawable: u32) -> i64 {
+    for i in 0..8 {
+        buf[off + i] = 0
+    }
+    buf[off] = 14
+    w16(buf, off + 2, 2, big)
+    w32(buf, off + 4, drawable, big)
+    return 8
+}
+
+fn put_noop(buf: []u8, off: i64, big: bool) -> i64 {
+    for i in 0..4 {
+        buf[off + i] = 0
+    }
+    buf[off] = 127
+    w16(buf, off + 2, 1, big)
+    return 4
+}
+
+fn put_query_extension(buf: []u8, off: i64, big: bool, name: *const u8,
+                       name_len: i64) -> i64 {
+    let words = (8 + pad4(name_len)) / 4
+    let bytes = words * 4
+    for i in 0..bytes {
+        buf[off + i] = 0
+    }
+    buf[off] = 98
+    w16(buf, off + 2, words as u16, big)
+    w16(buf, off + 4, name_len as u16, big)
+    for i in 0..name_len {
+        buf[off + 8 + i] = name[i]
+    }
+    return bytes
+}
+
+fn alloc_seq(c: *Conn) -> u16 {
+    let s = (c.next_seq & 0xffff) as u16
+    c.next_seq += 1
+    return s
+}
+
+fn popcount32(x: u32) -> i64 {
+    var v = x
+    var n: i64 = 0
+    while v != 0 {
+        n += (v & 1) as i64
+        v = v >> 1
+    }
+    return n
+}
+
+fn read_packet(fd: i64, big: bool, buf: []u8) -> i64 {
+    if buf.len < 32 { return -1 }
+    if !read_exact(fd, &buf[0], 32) { return -1 }
+    if buf[0] != 1 {
+        return 32
+    }
+    let extra_words = r32(buf, 4, big) as i64
+    if extra_words < 0 || extra_words > 262144 { return -1 }
+    let total = 32 + extra_words * 4
+    if total > buf.len { return -1 }
+    if total > 32 {
+        if !read_exact(fd, &buf[32], total - 32) { return -1 }
+    }
+    return total
+}
+
+fn run_order(display: i64, auth: *const AuthRecord, big: bool) {
+    if big {
+        io_println("== MSBFirst ==")
+    } else {
+        io_println("== LSBFirst ==")
+    }
+    let fd = connect_x11(display)
+    if fd < 0 {
+        test_expect(false, "connect X11 AF_UNIX socket")
+        return
+    }
+    defer sys_close_call(fd)
+    if !send_setup_split(fd, auth, big) {
+        test_expect(false, "send split setup request")
+        return
+    }
+    var info: SetupInfo
+    if !read_setup(fd, big, &info) {
+        test_expect(false, "read and parse setup reply")
+        return
+    }
+    test_expect(info.valid && info.status == 1 && info.major == 11 && info.minor == 0,
+                "setup success with protocol 11.0")
+    test_expect(info.release > 0, "setup release number nonzero")
+    let mask = info.mask
+    let pop = popcount32(mask)
+    let lowbit = mask & ((~mask) + 1)
+    let contiguous = mask != 0 && ((mask + lowbit) & mask) == 0
+    test_expect(info.base != 0 && mask != 0, "setup resource base and mask nonzero")
+    test_expect((info.base & mask) == 0, "setup resource base aligned to mask")
+    test_expect(contiguous && pop >= 18, "setup resource mask contiguous with at least 18 bits")
+    test_expect(info.root != 0 && info.root_visual != 0 && info.root_depth != 0 &&
+                info.default_visual_ok, "setup default visual declared for root depth")
+    if info.base == 0 || mask == 0 || lowbit == 0 {
+        return
+    }
+
+    var conn = Conn {
+        fd: fd,
+        big: big,
+        next_seq: 1,
+        base: info.base,
+        mask: info.mask,
+        root: info.root,
+        root_visual: info.root_visual,
+        root_depth: info.root_depth,
+    }
+    let bad_id = conn.base | lowbit
+    var atom_name: *const u8 = ATOM_NAME_LSB
+    if big {
+        atom_name = ATOM_NAME_MSB
+    }
+    let atom_len = str_len(atom_name)
+    var resp: [1024]u8
+    var req: [128]u8
+
+    let qlen = put_intern_atom(req[..], 0, big, atom_name, atom_len, 0)
+    let seq_create = alloc_seq(&conn)
+    if !write_all(conn.fd, &req[0], qlen) {
+        test_expect(false, "send InternAtom")
+        return
+    }
+    let n_create = read_packet(conn.fd, big, resp[..])
+    let ok_create = n_create == 32 && resp[0] == 1 &&
+                    r16(resp[..], 2, big) == seq_create &&
+                    r32(resp[..], 4, big) == 0
+    test_expect(ok_create, "InternAtom reply type, length, and sequence")
+    if !ok_create { return }
+    let atom_id = r32(resp[..], 8, big)
+    test_expect(atom_id > 68, "InternAtom creates new atom id")
+    if atom_id == 0 { return }
+
+    let seq_name = alloc_seq(&conn)
+    let seq_geom = alloc_seq(&conn)
+    let seq_intern = alloc_seq(&conn)
+    let seq_noop = alloc_seq(&conn)
+    var batch: [128]u8
+    var boff: i64 = 0
+    boff += put_get_atom_name(batch[..], boff, big, atom_id)
+    boff += put_get_geometry(batch[..], boff, big, bad_id)
+    boff += put_intern_atom(batch[..], boff, big, atom_name, atom_len, 1)
+    boff += put_noop(batch[..], boff, big)
+    if !write_all(conn.fd, &batch[0], boff) {
+        test_expect(false, "send batched requests")
+        return
+    }
+    let n_name = read_packet(conn.fd, big, resp[..])
+    let name_pad = pad4(atom_len)
+    let ok_name = n_name == 32 + name_pad && resp[0] == 1 &&
+                  r16(resp[..], 2, big) == seq_name &&
+                  r32(resp[..], 4, big) == (name_pad / 4) as u32 &&
+                  (r16(resp[..], 8, big) as i64) == atom_len
+    test_expect(ok_name, "batched GetAtomName reply header and sequence")
+    if !ok_name { return }
+    var name_matches: bool = true
+    for i in 0..atom_len {
+        if resp[32 + i] != atom_name[i] {
+            name_matches = false
+        }
+    }
+    test_expect(name_matches, "batched GetAtomName roundtrip payload")
+
+    let n_geom = read_packet(conn.fd, big, resp[..])
+    let ok_geom = n_geom == 32 && resp[0] == 0 && resp[1] == 9 &&
+                  r16(resp[..], 2, big) == seq_geom &&
+                  r32(resp[..], 4, big) == bad_id &&
+                  r16(resp[..], 8, big) == 0 && resp[10] == 14
+    test_expect(ok_geom, "batched GetGeometry BadDrawable sequence and fields")
+    if n_geom != 32 { return }
+
+    let n_intern = read_packet(conn.fd, big, resp[..])
+    let ok_intern = n_intern == 32 && resp[0] == 1 &&
+                    r16(resp[..], 2, big) == seq_intern &&
+                    r32(resp[..], 4, big) == 0
+    test_expect(ok_intern, "batched InternAtom reply after error sequence")
+    if !ok_intern { return }
+    test_expect(r32(resp[..], 8, big) == atom_id, "batched InternAtom finds existing atom")
+
+    let br_len = str_len(BIG_REQUESTS_NAME)
+    let qlen_big = put_query_extension(req[..], 0, big, BIG_REQUESTS_NAME, br_len)
+    let seq_query = alloc_seq(&conn)
+    if !write_all(conn.fd, &req[0], qlen_big) {
+        test_expect(false, "send QueryExtension BIG-REQUESTS")
+        return
+    }
+    let n_query = read_packet(conn.fd, big, resp[..])
+    let ok_query = n_query == 32 && resp[0] == 1 &&
+                   r16(resp[..], 2, big) == seq_query &&
+                   r32(resp[..], 4, big) == 0 &&
+                   resp[8] == 1 && resp[9] != 0
+    test_expect(ok_query, "QueryExtension BIG-REQUESTS present")
+    if !ok_query { return }
+    let ext_major = resp[9]
+
+    var en: [4]u8
+    for i in 0..4 {
+        en[i] = 0
+    }
+    en[0] = ext_major
+    w16(en[..], 2, 1, big)
+    let seq_enable = alloc_seq(&conn)
+    if !write_all(conn.fd, &en[0], 4) {
+        test_expect(false, "send BIG-REQUESTS enable")
+        return
+    }
+    let n_enable = read_packet(conn.fd, big, resp[..])
+    let ok_enable = n_enable == 32 && resp[0] == 1 &&
+                    r16(resp[..], 2, big) == seq_enable &&
+                    r32(resp[..], 4, big) == 0
+    test_expect(ok_enable, "BIG-REQUESTS enable reply header and sequence")
+    if !ok_enable { return }
+    let max_req = r32(resp[..], 8, big) as i64
+    test_expect(max_req > 65535, "BIG-REQUESTS maximum request length above 65535 words")
+
+    let large_words: i64 = 65540
+    if max_req < large_words {
+        test_expect(false, "BIG-REQUESTS maximum accommodates large NoOperation")
+        return
+    }
+    let total_bytes = large_words * 4
+    let bigbuf = heap_alloc_zeroed(total_bytes)
+    if bigbuf == null {
+        test_expect(false, "allocate large NoOperation request")
+        return
+    }
+    defer heap_free(bigbuf)
+    let big_slice = bigbuf[0..total_bytes]
+    big_slice[0] = 127
+    big_slice[1] = 0
+    w16(big_slice, 2, 0, big)
+    w32(big_slice, 4, large_words as u32, big)
+    let seq_big = alloc_seq(&conn)
+    if !write_all(conn.fd, bigbuf, total_bytes) {
+        test_expect(false, "send large NoOperation")
+        return
+    }
+    let flen = put_intern_atom(req[..], 0, big, atom_name, atom_len, 1)
+    let seq_follow = alloc_seq(&conn)
+    if !write_all(conn.fd, &req[0], flen) {
+        test_expect(false, "send request after large NoOperation")
+        return
+    }
+    let n_follow = read_packet(conn.fd, big, resp[..])
+    let ok_follow = n_follow == 32 && resp[0] == 1 &&
+                    r16(resp[..], 2, big) == seq_follow &&
+                    r32(resp[..], 4, big) == 0
+    test_expect(ok_follow, "request after large NoOperation stays synchronized")
+    if !ok_follow { return }
+    test_expect(r32(resp[..], 8, big) == atom_id, "large NoOperation normalized as one request")
+}
+
+fn parse_decimal(s: *const u8, out: *i64) -> bool {
+    var v: i64 = 0
+    var i: i64 = 0
+    var any: bool = false
+    loop {
+        let ch = s[i]
+        if ch == 0 { break }
+        if ch < 48 || ch > 57 { return false }
+        v = v * 10 + ((ch - 48) as i64)
+        any = true
+        i += 1
+        if i > 10 { return false }
+    }
+    if !any { return false }
+    out[0] = v
+    return true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 3 {
+        io_eprintln("usage: wire_client <display-number> <xauthority-file>")
+        return 2
+    }
+    var display: i64 = 0
+    if !parse_decimal(argv[1], &display) {
+        io_eprintln("invalid display number")
+        return 2
+    }
+    var auth: AuthRecord
+    if !read_auth_file(argv[2], &auth) {
+        io_eprintln("failed to read FamilyWild Xauthority record")
+        return 2
+    }
+    run_order(display, &auth, false)
+    run_order(display, &auth, true)
+    return test_finish()
+}

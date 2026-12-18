@@ -8,6 +8,13 @@ import properties
 import draw
 import input
 import colors
+import render
+import shm
+import xi
+import regions
+import monitors
+import syncproto
+import composite
 
 const MAX_CLIENTS = 64
 const MAX_WINDOWS = 4096
@@ -20,8 +27,10 @@ const MAX_REQUEST = 16777216
 const MAX_OUTPUT = 33554432
 
 struct Client {
-    active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
+    request_error: bool, sync_wait: bool, active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
     fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
+    xkb: bool, xkb_flags: u32, xkb_map: u16, xkb_state: u16,
+    next_xid: u32,
     input: *u8, in_len: i64, in_cap: i64, start: i64,
     output: *u8, out_len: i64, out_cap: i64, written: i64,
     received: [64]i64, received_count: i64,
@@ -32,17 +41,21 @@ struct Window {
     id: u32, owner: i64, parent: u32, x: i16, y: i16, width: u16, height: u16,
     border: u16, depth: u8, visual: u32, colormap: u32, background: u32,
     mapped: bool, override_redirect: bool, input_only: bool, masks: [64]u32,
-    do_not_propagate: u16, pixels: *u32, meta: WindowMeta,
+    randr_masks: [MAX_CLIENTS]u16,
+    do_not_propagate: u16, pixels: *u32, meta: WindowMeta, shape: *void, composite: *void,
 }
 
-struct Item { id: u32, owner: i64, kind: u8, value: u32, cursor_fg: u32, cursor_bg: u32, hotspot_x: u16, hotspot_y: u16, cursor_width: u16, cursor_height: u16, cursor_bits: *u8 }
+struct Item { id: u32, owner: i64, kind: u8, value: u32, cursor_serial: u32, cursor_name: u32, cursor_fg: u32, cursor_bg: u32, hotspot_x: u16, hotspot_y: u16, cursor_width: u16, cursor_height: u16, cursor_bits: *u8 }
 struct Server {
     clients: [64]Client, windows: [4096]Window, items: [4096]Item,
     focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
     grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
-    trace: bool, focus_time: u32, input_state: u16, keys: [32]u8,
+    base_mods: u8, latched_mods: u8, locked_mods: u8,
+    trace: bool, nested: bool, repaint: bool, focus_time: u32, input_state: u16, keys: [32]u8,
     glyphs: [32768]u8, glyphs_ready: bool,
-    render: *void, shm: *void,
+    composite: *void, sync_state: *void,
+    monitor: MonState, dri3: *void,
+    render: *void, shm: *void, xi: *void, regions: *void,
     input: *void, installed_map: u32, cookie: [16]u8,
 }
 
@@ -88,7 +101,9 @@ fn valid_cursor(s: *Server, id: u32) -> bool { return find_item(s, id, 93) != nu
 
 fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
     return (id & ~ID_MASK) == c.base && find_window(s, id) == null &&
-        find_item(s, id, 0) == null && !draw_has_id(s, id)
+        find_item(s, id, 0) == null && !draw_has_id(s, id) &&
+        !render_has_id(s, id) && !shm_has_id(s, id) && !regions_has_id(s, id) &&
+        !sync_has_id(s, id) && !composite_has_id(s, id)
 }
 
 // Keep copies of pending output independent of the caller and request arena.
@@ -113,6 +128,7 @@ fn send_bytes(c: *Client, data: []const u8) {
 }
 
 fn send_error(c: *Client, opcode: u8, code: u8, value: u32) {
+    c.request_error = true
     var e: [32]u8
     e[1] = code
     write16(e[..], 2, c.seq, c.big)
@@ -145,11 +161,19 @@ fn reset_client(c: *Client, slot: i64) {
 fn server_disconnect(s: *Server, slot: i64) {
     let c = &s.clients[slot]
     if c.active {
+        s.repaint = true
         c.active = false
         if s.grab == slot { s.grab = -1 }
         input_disconnect(s, slot)
-        windows_disconnect(s, slot)
         properties_disconnect(s, slot)
+        xi_disconnect(s, slot)
+        regions_disconnect(s, slot)
+        sync_disconnect(s, slot)
+        composite_disconnect(s, slot)
+        for i in 0..MAX_WINDOWS { s.windows[i].randr_masks[slot] = 0 }
+        windows_disconnect(s, slot)
+        render_disconnect(s, slot)
+        shm_disconnect(s, slot)
         draw_disconnect(s, slot)
         for i in 0..4096 {
             if s.items[i].owner == slot {
@@ -189,12 +213,20 @@ fn server_new(width: u16, height: u16) -> *Server {
     if !properties_init(s) { heap_free(s as *u8); return null }
     if !draw_init(s) { properties_destroy(s); heap_free(s as *u8); return null }
     if !input_init(s) { draw_destroy(s); properties_destroy(s); heap_free(s as *u8); return null }
+    if !render_init(s) || !shm_init(s) || !xi_init(s) || !regions_init(s) ||
+        !sync_init(s) || !composite_init(s) { server_free(s); return null }
     return s
 }
 
 fn server_free(@consume s: *Server) {
     for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    sync_destroy(s)
+    composite_destroy(s)
+    xi_destroy(s)
+    regions_destroy(s)
     input_destroy(s)
+    render_destroy(s)
+    shm_destroy(s)
     draw_destroy(s)
     properties_destroy(s)
     heap_free(s as *u8)

@@ -1,0 +1,949 @@
+// SHAPE and XFIXES use a shared representation of canonical YX-banded
+// rectangles. Explicit shapes live in window-local coordinates so resizing
+// changes the effective region without mutating the application's shape.
+import std.mem
+import model
+import wire
+import windows
+import properties
+import pixman
+import draw
+import render
+import input
+
+const SHAPE_OPCODE: u8 = 138
+const FIXES_OPCODE: u8 = 139
+const SHAPE_EVENT: u8 = 92
+const SELECTION_EVENT: u8 = 93
+const CURSOR_EVENT: u8 = 94
+const BAD_REGION: u8 = 148
+const REGION_LIMIT = 4096
+const REGION_RECTS = 65536
+const REGION_WATCHES = 4096
+
+struct WindowShape {
+    parts: [3]*PxRegion,
+    subscribers: u64,
+}
+struct NamedRegion {
+    id: u32, owner: i64, data: PxRegion,
+}
+struct RegionWatch {
+    window: u32, slot: i64, atom: u32, mask: u32,
+}
+struct RegionState {
+    regions: [4096]NamedRegion,
+    watches: [4096]RegionWatch,
+    cursor_subscribers: i64,
+    serial: u32,
+    displayed: u32,
+}
+
+fn regions_init(s: *Server) -> bool {
+    if s.regions != null { return true }
+    s.regions = heap_alloc_zeroed(sizeof(RegionState)) as *void
+    if s.regions == null { return false }
+    let state = s.regions as *RegionState
+    state.serial = 1
+    state.displayed = 1
+    return true
+}
+
+fn region_find(s: *Server, id: u32) -> *NamedRegion {
+    if s.regions == null { return null }
+    let state = s.regions as *RegionState
+    for i in 0..REGION_LIMIT {
+        let r = &state.regions[i]
+        if r.id == id { return r }
+    }
+    return null
+}
+
+fn regions_has_id(s: *Server, id: u32) -> bool {
+    return id != 0 && region_find(s, id) != null
+}
+
+fn region_drop(r: *NamedRegion) {
+    pixman_region32_fini(&r.data)
+    r.id = 0
+}
+
+fn shape_clear(w: *Window) {
+    let shape = w.shape as *WindowShape
+    if shape == null { return }
+    for i in 0..3 { picture_free_clip(shape.parts[i]) }
+    w.shape = null
+    heap_free(shape as *u8)
+}
+
+fn watch_clear(state: *RegionState, watch: *RegionWatch) {
+    if watch.window != 0 && watch.atom == 0 { state.cursor_subscribers -= 1 }
+    watch.window = 0
+}
+
+fn regions_free_window(s: *Server, w: *Window) {
+    shape_clear(w)
+    let state = s.regions as *RegionState
+    if state == null { return }
+    for i in 0..REGION_WATCHES {
+        let watch = &state.watches[i]
+        if watch.window == w.id { watch_clear(state, watch) }
+    }
+}
+
+fn regions_disconnect(s: *Server, slot: i64) {
+    let state = s.regions as *RegionState
+    if state == null { return }
+    for i in 0..REGION_LIMIT {
+        let r = &state.regions[i]
+        if r.id != 0 && r.owner == slot { region_drop(r) }
+    }
+    for i in 0..REGION_WATCHES {
+        let watch = &state.watches[i]
+        if watch.slot == slot { watch_clear(state, watch) }
+    }
+    for i in 0..MAX_WINDOWS {
+        let shape = s.windows[i].shape as *WindowShape
+        if shape != null { shape.subscribers &= ~(1u64 << slot) }
+    }
+}
+
+fn regions_destroy(s: *Server) {
+    let state = s.regions as *RegionState
+    if state == null { return }
+    for i in 0..MAX_WINDOWS { shape_clear(&s.windows[i]) }
+    for i in 0..REGION_LIMIT {
+        let r = &state.regions[i]
+        if r.id != 0 { region_drop(r) }
+    }
+    s.regions = null
+    heap_free(state as *u8)
+}
+
+fn shape_ensure(w: *Window) -> *WindowShape {
+    if w.shape == null { w.shape = heap_alloc_zeroed(sizeof(WindowShape)) as *void }
+    return w.shape as *WindowShape
+}
+
+fn shape_part(w: *Window, kind: u8) -> *PxRegion {
+    let shape = w.shape as *WindowShape
+    if shape == null { return null }
+    return shape.parts[kind]
+}
+
+fn shape_contains(part: *PxRegion, x: i64, y: i64) -> bool {
+    return part == null || pixman_region32_contains_point(part, x as i32, y as i32, null) != 0
+}
+
+fn shape_bounding(w: *Window, x: i64, y: i64) -> bool {
+    let b = w.border as i64
+    return x >= -b && y >= -b && x < w.width as i64 + b && y < w.height as i64 + b &&
+           shape_contains(shape_part(w, 0), x, y)
+}
+
+fn shape_input(w: *Window, x: i64, y: i64) -> bool {
+    return shape_bounding(w, x, y) && shape_contains(shape_part(w, 2), x, y)
+}
+
+fn shape_clip(w: *Window, x: i64, y: i64) -> bool {
+    return x >= 0 && y >= 0 && x < w.width as i64 && y < w.height as i64 &&
+           shape_contains(shape_part(w, 0), x, y) && shape_contains(shape_part(w, 1), x, y)
+}
+
+fn shape_intersect(w: *Window, region: *PxRegion) -> bool {
+    let bounds = shape_part(w, 0)
+    let clip = shape_part(w, 1)
+    var base: PxRegion
+    pixman_region32_init_rect(&base, 0, 0, w.width as u32, w.height as u32)
+    defer pixman_region32_fini(&base)
+    return pixman_region32_intersect(region, region, &base) != 0 &&
+           (bounds == null || pixman_region32_intersect(region, region, bounds) != 0) &&
+           (clip == null || pixman_region32_intersect(region, region, clip) != 0)
+}
+
+fn shape_default(w: *Window, kind: u8, region: *PxRegion) {
+    var border = w.border as i32
+    if kind == 1 { border = 0 }
+    let extra = 2 * border as u32
+    pixman_region32_init_rect(region, -border, -border, w.width as u32 + extra, w.height as u32 + extra)
+}
+
+fn shape_subtract_child(child: *Window, region: *PxRegion) -> bool {
+    var child_region: PxRegion
+    shape_default(child, 0, &child_region)
+    defer pixman_region32_fini(&child_region)
+    let bounds = shape_part(child, 0)
+    if bounds != null && pixman_region32_intersect(&child_region, &child_region, bounds) == 0 {
+        return false
+    }
+    let b = child.border as i32
+    pixman_region32_translate(&child_region, child.x as i32 + b, child.y as i32 + b)
+    return pixman_region32_subtract(region, region, &child_region) != 0
+}
+
+fn region_box(q: []const u8, off: i64, big: bool) -> PxBox {
+    let x = read16(q, off, big) as i16 as i32
+    let y = read16(q, off + 2, big) as i16 as i32
+    return PxBox { x1: x, y1: y, x2: x + read16(q, off + 4, big) as i32,
+                   y2: y + read16(q, off + 6, big) as i32 }
+}
+
+fn region_encode_box(b: []u8, off: i64, box: *const PxBox, big: bool) {
+    write16(b, off, box.x1 as u16, big)
+    write16(b, off + 2, box.y1 as u16, big)
+    write16(b, off + 4, (box.x2 - box.x1) as u16, big)
+    write16(b, off + 6, (box.y2 - box.y1) as u16, big)
+}
+
+fn region_new() -> *PxRegion {
+    let result = heap_alloc_zeroed(sizeof(PxRegion)) as *PxRegion
+    if result == null { return null }
+    pixman_region32_init(result)
+    return result
+}
+
+fn region_copy(source: *PxRegion) -> *PxRegion {
+    let next = region_new()
+    if next == null { return null }
+    if source != null && pixman_region32_copy(next, source) == 0 {
+        picture_free_clip(next)
+        return null
+    }
+    return next
+}
+
+fn region_from_boxes(boxes: *PxBox, count: i64) -> *PxRegion {
+    if count == 0 { return region_new() }
+    let result = heap_alloc_zeroed(sizeof(PxRegion)) as *PxRegion
+    if result == null { return null }
+    if pixman_region32_init_rects(result, boxes, count as i32) == 0 {
+        picture_free_clip(result)
+        return null
+    }
+    return result
+}
+
+fn region_rectangles(q: []const u8, off: i64, big: bool) -> *PxRegion {
+    let n = (q.len - off) / 8
+    if n == 0 { return region_new() }
+    if n > REGION_RECTS { return null }
+    let boxes = heap_alloc(n * sizeof(PxBox)) as *PxBox
+    if boxes == null { return null }
+    defer heap_free(boxes as *u8)
+    var count: i64
+    for i in 0..n {
+        let b = region_box(q, off + i * 8, big)
+        if b.x1 == b.x2 || b.y1 == b.y2 { continue }
+        boxes[count] = b
+        count += 1
+    }
+    return region_from_boxes(boxes, count)
+}
+
+fn region_bounded(r: *PxRegion) -> bool {
+    var count: i32
+    pixman_region32_rectangles(r, &count)
+    return count >= 0 && count as i64 <= REGION_RECTS
+}
+
+fn region_send(c: *Client, r: *PxRegion, shapes: bool) {
+    var n: i32
+    let boxes = pixman_region32_rectangles(r, &n)
+    var b: [32]u8
+    var detail: u8
+    if shapes { detail = 3 } // YXBanded
+    reply_header(c, b[..], detail, n as i64 * 8)
+    if shapes { write32(b[..], 8, n as u32, c.big) }
+    else { region_encode_box(b[..], 8, &r.extents, c.big) }
+    send_bytes(c, b[..])
+    for i in 0..(n as i64) {
+        region_encode_box(b[..], 0, &boxes[i], c.big)
+        send_bytes(c, b[..8])
+    }
+}
+
+fn shape_bounds(w: *Window, kind: u8) -> PxBox {
+    let r = shape_part(w, kind)
+    if r != null { return r.extents }
+    var temp: PxRegion
+    shape_default(w, kind, &temp)
+    defer pixman_region32_fini(&temp)
+    return temp.extents
+}
+
+fn shape_snapshot(w: *Window, kind: u8) -> *PxRegion {
+    let r = shape_part(w, kind)
+    if r != null { return region_copy(r) }
+    var temp: PxRegion
+    shape_default(w, kind, &temp)
+    defer pixman_region32_fini(&temp)
+    return region_copy(&temp)
+}
+
+fn shape_notify(s: *Server, w: *Window, kind: u8) {
+    let shape = w.shape as *WindowShape
+    if shape == null || shape.subscribers == 0 { return }
+    let now = now_ms()
+    let box = shape_bounds(w, kind)
+    for i in 0..MAX_CLIENTS {
+        if (shape.subscribers & (1u64 << i)) == 0 { continue }
+        let c = &s.clients[i]
+        if !c.active { continue }
+        var e: [32]u8
+        e[0] = SHAPE_EVENT
+        e[1] = kind
+        write32(e[..], 4, w.id, c.big)
+        region_encode_box(e[..], 8, &box, c.big)
+        write32(e[..], 16, now, c.big)
+        if shape.parts[kind] != null { e[20] = 1 }
+        send_event(c, e[..])
+    }
+}
+
+fn combine_regions(dst: *PxRegion, a: *PxRegion, b: *PxRegion, op: u8) -> bool {
+    match op {
+        0 => { return pixman_region32_copy(dst, b) != 0 }
+        1 => { return pixman_region32_union(dst, a, b) != 0 }
+        2 => { return pixman_region32_intersect(dst, a, b) != 0 }
+        3 => { return pixman_region32_subtract(dst, a, b) != 0 }
+        4 => { return pixman_region32_subtract(dst, b, a) != 0 }
+    }
+    return false
+}
+
+// Consume a private snapshot. The source resource can be freed or modified
+// immediately after this operation, even when it is the destination itself.
+fn shape_apply(s: *Server, w: *Window, kind: u8, op: u8, @consume src: *PxRegion, x: i32, y: i32) -> bool {
+    let shape = shape_ensure(w)
+    if shape == null { picture_free_clip(src); return false }
+    if src != null {
+        pixman_region32_translate(src, x, y)
+        if op != 0 {
+            var base: PxRegion
+            shape_default(w, kind, &base)
+            defer pixman_region32_fini(&base)
+            var previous = shape.parts[kind]
+            if previous == null { previous = &base }
+            if !combine_regions(src, previous, src, op) { picture_free_clip(src); return false }
+        }
+        if !region_bounded(src) { picture_free_clip(src); return false }
+    }
+    picture_free_clip(shape.parts[kind])
+    shape.parts[kind] = src
+    shape_notify(s, w, kind)
+    return true
+}
+
+fn shape_valid(c: *Client, w: *Window, kind: u8, opcode: u8) -> bool {
+    if kind > 2 { send_error(c, opcode, 2, kind as u32); return false }
+    if kind == 1 && w.input_only { send_error(c, opcode, 8, 0); return false }
+    return true
+}
+
+fn shape_bitmap(s: *Server, c: *Client, opcode: u8, id: u32) -> *PxRegion {
+    let pm = pixmap_lookup(s, id)
+    if pm == null { send_error(c, opcode, 4, id); return null }
+    if pm.surface.depth != 1 { send_error(c, opcode, 8, 0); return null }
+    let result = clip_from_bitmap(s, pm)
+    if result == null { send_error(c, opcode, 11, 0) }
+    return result
+}
+
+fn shape_change(s: *Server, c: *Client, w: *Window, q: []const u8) {
+    let x = read16(q, 12, c.big) as i16 as i32
+    let y = read16(q, 14, c.big) as i16 as i32
+    if q[1] == 4 {
+        if !shape_valid(c, w, q[4], SHAPE_OPCODE) { return }
+        let r = shape_part(w, q[4])
+        if r != null {
+            pixman_region32_translate(r, x, y)
+            shape_notify(s, w, q[4])
+        }
+        return
+    }
+    let op = q[4]
+    let kind = q[5]
+    if op > 4 { send_error(c, SHAPE_OPCODE, 2, op as u32); return }
+    if !shape_valid(c, w, kind, SHAPE_OPCODE) { return }
+    var src: *PxRegion
+    if q[1] == 1 {
+        if q[6] > 3 { send_error(c, SHAPE_OPCODE, 2, q[6] as u32); return }
+        src = region_rectangles(q, 16, c.big)
+        if src == null { send_error(c, SHAPE_OPCODE, 11, 0); return }
+    } else {
+        let id = read32(q, 16, c.big)
+        if q[1] == 2 {
+            if id != 0 {
+                src = shape_bitmap(s, c, SHAPE_OPCODE, id)
+                if src == null { return }
+            }
+        } else {
+            let source = find_window(s, id)
+            if source == null { send_error(c, SHAPE_OPCODE, 3, id); return }
+            if !shape_valid(c, source, q[6], SHAPE_OPCODE) { return }
+            src = shape_snapshot(source, q[6])
+            if src == null { send_error(c, SHAPE_OPCODE, 11, 0); return }
+        }
+    }
+    if !shape_apply(s, w, kind, op, src, x, y) { send_error(c, SHAPE_OPCODE, 11, 0) }
+}
+
+fn shape_request(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    let sizes: [9]i64 = [4, 16, 20, 20, 16, 8, 12, 8, 12]
+    if minor > 8 { send_error(c, SHAPE_OPCODE, 1, 0); return }
+    if (minor == 1 && (q.len < 16 || (q.len - 16) % 8 != 0)) ||
+       (minor != 1 && sizes[minor] != q.len) { send_error(c, SHAPE_OPCODE, 16, 0); return }
+    var reply: [32]u8
+    reply_header(c, reply[..], 0, 0)
+    if minor == 0 {
+        write16(reply[..], 8, 1, c.big)
+        write16(reply[..], 10, 1, c.big)
+        send_bytes(c, reply[..])
+        return
+    }
+    var off: i64 = 4
+    if minor < 5 { off = 8 }
+    let id = read32(q, off, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, SHAPE_OPCODE, 3, id); return }
+    let bit = 1u64 << c.slot
+    match minor {
+        1, 2, 3, 4 => { shape_change(s, c, w, q) }
+        5 => {
+            if shape_part(w, 0) != null { reply[8] = 1 }
+            if shape_part(w, 1) != null { reply[9] = 1 }
+            let bounds = shape_bounds(w, 0)
+            let clip = shape_bounds(w, 1)
+            region_encode_box(reply[..], 12, &bounds, c.big)
+            region_encode_box(reply[..], 20, &clip, c.big)
+            send_bytes(c, reply[..])
+        }
+        6 => {
+            if q[8] > 1 { send_error(c, SHAPE_OPCODE, 2, q[8] as u32); return }
+            let shape = shape_ensure(w)
+            if shape == null { send_error(c, SHAPE_OPCODE, 11, 0); return }
+            if q[8] == 1 { shape.subscribers |= bit } else { shape.subscribers &= ~bit }
+        }
+        7 => {
+            let shape = w.shape as *WindowShape
+            if shape != null && (shape.subscribers & bit) != 0 { reply[1] = 1 }
+            send_bytes(c, reply[..])
+        }
+        8 => {
+            if !shape_valid(c, w, q[8], SHAPE_OPCODE) { return }
+            let r = shape_snapshot(w, q[8])
+            if r == null { send_error(c, SHAPE_OPCODE, 11, 0); return }
+            defer picture_free_clip(r)
+            region_send(c, r, true)
+        }
+    }
+}
+
+// XFIXES selection and cursor subscriptions. Atom zero is reserved here for
+// cursor watches; SelectSelectionInput only accepts nonzero selection atoms.
+fn region_watch(s: *Server, c: *Client, window: u32, atom: u32, mask: u32) {
+    let state = s.regions as *RegionState
+    var free: *RegionWatch
+    for i in 0..REGION_WATCHES {
+        let watch = &state.watches[i]
+        if watch.window == 0 {
+            if free == null { free = watch }
+        } else if watch.window == window && watch.atom == atom && watch.slot == c.slot {
+            if mask == 0 { watch_clear(state, watch) }
+            else { watch.mask = mask }
+            return
+        }
+    }
+    if mask == 0 { return }
+    if free == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    free[0] = RegionWatch { window: window, slot: c.slot, atom: atom, mask: mask }
+    if atom == 0 {
+        if state.cursor_subscribers == 0 { state.displayed = active_serial(s) }
+        state.cursor_subscribers += 1
+    }
+}
+
+fn regions_selection_changed(s: *Server, atom: u32, owner: u32, changed: u32, cause: u8) {
+    let state = s.regions as *RegionState
+    if state == null { return }
+    let now = now_ms()
+    for i in 0..REGION_WATCHES {
+        let watch = &state.watches[i]
+        if watch.window == 0 || watch.atom != atom || (watch.mask & (1u32 << cause)) == 0 { continue }
+        let c = &s.clients[watch.slot]
+        if !c.active { continue }
+        var e: [32]u8
+        e[0] = SELECTION_EVENT
+        e[1] = cause
+        write32(e[..], 4, watch.window, c.big)
+        write32(e[..], 8, owner, c.big)
+        write32(e[..], 12, atom, c.big)
+        write32(e[..], 16, now, c.big)
+        write32(e[..], 20, changed, c.big)
+        send_event(c, e[..])
+    }
+}
+
+fn active_cursor_item(s: *Server) -> *Item {
+    return find_item(s, input_active_cursor(s), 93)
+}
+
+fn active_serial(s: *Server) -> u32 {
+    let state = s.regions as *RegionState
+    let it = active_cursor_item(s)
+    if it == null { return 1 }
+    if it.cursor_serial == 0 {
+        state.serial += 1
+        if state.serial < 2 { state.serial = 2 }
+        it.cursor_serial = state.serial
+    }
+    return it.cursor_serial
+}
+
+fn regions_cursor_changed(s: *Server) {
+    let state = s.regions as *RegionState
+    if state == null || state.cursor_subscribers == 0 { return }
+    let serial = active_serial(s)
+    if serial == state.displayed { return }
+    state.displayed = serial
+    let it = active_cursor_item(s)
+    let now = now_ms()
+    for i in 0..REGION_WATCHES {
+        let watch = &state.watches[i]
+        if watch.window == 0 || watch.atom != 0 { continue }
+        let c = &s.clients[watch.slot]
+        if !c.active { continue }
+        var e: [32]u8
+        e[0] = CURSOR_EVENT
+        write32(e[..], 4, watch.window, c.big)
+        write32(e[..], 8, serial, c.big)
+        write32(e[..], 12, now, c.big)
+        if it != null { write32(e[..], 16, it.cursor_name, c.big) }
+        send_event(c, e[..])
+    }
+}
+
+fn fixes_watch(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    var pos: i64 = 4
+    if minor == 1 { pos = 8 }
+    let id = read32(q, pos, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, FIXES_OPCODE, 3, id); return }
+    if minor == 1 {
+        if w.owner == c.slot { send_error(c, FIXES_OPCODE, 8, 0); return }
+        for i in 4..7 {
+            if q[i] > 1 { send_error(c, FIXES_OPCODE, 2, q[i] as u32); return }
+        }
+        let bit = 1u64 << c.slot
+        w.meta.saved &= ~bit
+        w.meta.saved_root &= ~bit
+        w.meta.saved_unmap &= ~bit
+        if q[4] == 0 {
+            w.meta.saved |= bit
+            if q[5] == 1 { w.meta.saved_root |= bit }
+            if q[6] == 1 { w.meta.saved_unmap |= bit }
+        }
+        return
+    }
+    var atom: u32
+    var allowed: u32 = 1
+    if minor == 2 {
+        atom = read32(q, 8, c.big)
+        if !valid_atom(s, atom) { send_error(c, FIXES_OPCODE, 5, atom); return }
+        allowed = 7
+    }
+    let mask = read32(q, q.len - 4, c.big)
+    if (mask & ~allowed) != 0 { send_error(c, FIXES_OPCODE, 2, mask); return }
+    region_watch(s, c, id, atom, mask)
+}
+
+// XFIXES v2 region objects are independent snapshots. Updates construct a
+// private region before committing so aliased source/destination IDs work.
+fn checked_region(s: *Server, c: *Client, id: u32) -> *NamedRegion {
+    if id != 0 {
+        let result = region_find(s, id)
+        if result != null { return result }
+    }
+    send_error(c, FIXES_OPCODE, BAD_REGION, id)
+    return null
+}
+
+fn commit_region(c: *Client, dest: *NamedRegion, id: u32, @consume next: *PxRegion) {
+    if next == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    if !region_bounded(next) {
+        picture_free_clip(next)
+        send_error(c, FIXES_OPCODE, 11, 0)
+        return
+    }
+    if dest.id != 0 { pixman_region32_fini(&dest.data) }
+    else { dest.id = id; dest.owner = c.slot }
+    dest.data = next[0]
+    heap_free(next as *u8)
+}
+
+fn region_from_gc(s: *Server, gc: *GraphicsContext) -> *PxRegion {
+    if gc.clip_mask != null { return clip_from_bitmap(s, gc.clip_mask) }
+    if gc.clip == null || gc.clip.count == 0 { return region_new() }
+    let n = gc.clip.count
+    let boxes = heap_alloc(n * sizeof(PxBox)) as *PxBox
+    if boxes == null { return null }
+    defer heap_free(boxes as *u8)
+    for i in 0..n {
+        let rect = &gc.clip.rects[i]
+        let b = &boxes[i]
+        b.x1 = rect.x as i32
+        b.y1 = rect.y as i32
+        b.x2 = b.x1 + rect.width as i32
+        b.y2 = b.y1 + rect.height as i32
+    }
+    return region_from_boxes(boxes, n)
+}
+
+fn fixes_define(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    let id = read32(q, 4, c.big)
+    var dest: *NamedRegion
+    if minor == 11 {
+        dest = checked_region(s, c, id)
+        if dest == null { return }
+    } else {
+        if !valid_new_id(s, c, id) { send_error(c, FIXES_OPCODE, 14, id); return }
+        dest = region_find(s, 0)
+        if dest == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    }
+    if minor == 5 || minor == 11 {
+        commit_region(c, dest, id, region_rectangles(q, 8, c.big))
+        return
+    }
+    let src = read32(q, 8, c.big)
+    match minor {
+        6 => {
+            let region = shape_bitmap(s, c, FIXES_OPCODE, src)
+            if region != null { commit_region(c, dest, id, region) }
+        }
+        7 => {
+            let w = find_window(s, src)
+            if w == null { send_error(c, FIXES_OPCODE, 3, src); return }
+            if !shape_valid(c, w, q[12], FIXES_OPCODE) { return }
+            commit_region(c, dest, id, shape_snapshot(w, q[12]))
+        }
+        8 => {
+            let gc = draw_gc(s, src)
+            if gc == null { send_error(c, FIXES_OPCODE, 13, src); return }
+            commit_region(c, dest, id, region_from_gc(s, gc))
+        }
+        9 => {
+            let picture = render_picture(s, src)
+            if picture == null { send_error(c, FIXES_OPCODE, BAD_PICTURE, src); return }
+            commit_region(c, dest, id, region_copy(picture.clip))
+        }
+    }
+}
+
+fn fixes_math(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    let src = checked_region(s, c, read32(q, 4, c.big))
+    if src == null { return }
+    match minor {
+        10 => { region_drop(src); return }
+        17 => {
+            pixman_region32_translate(&src.data, read16(q, 8, c.big) as i16 as i32,
+                                     read16(q, 10, c.big) as i16 as i32)
+            return
+        }
+        19 => { region_send(c, &src.data, false); return }
+    }
+    let id = read32(q, q.len - 4, c.big)
+    let dest = checked_region(s, c, id)
+    if dest == null { return }
+    if minor == 12 { commit_region(c, dest, id, region_copy(&src.data)); return }
+    if minor == 18 {
+        let bounds = &src.data.extents
+        if bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1 {
+            commit_region(c, dest, id, region_new())
+        } else { commit_region(c, dest, id, region_from_boxes(bounds, 1)) }
+        return
+    }
+    var other: *PxRegion
+    var temp: PxRegion
+    pixman_region32_init(&temp)
+    defer pixman_region32_fini(&temp)
+    if minor == 16 {
+        let b = region_box(q, 8, c.big)
+        if b.x2 > b.x1 && b.y2 > b.y1 {
+            pixman_region32_init_rect(&temp, b.x1, b.y1, (b.x2 - b.x1) as u32, (b.y2 - b.y1) as u32)
+        }
+        other = &temp
+    } else {
+        let right = checked_region(s, c, read32(q, 8, c.big))
+        if right == null { return }
+        other = &right.data
+    }
+    let next = region_new()
+    if next == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    if !combine_regions(next, &src.data, other, minor - 12) {
+        picture_free_clip(next)
+        send_error(c, FIXES_OPCODE, 11, 0)
+        return
+    }
+    commit_region(c, dest, id, next)
+}
+
+fn fixes_gc_clip(s: *Server, c: *Client, gc: *GraphicsContext, region: *PxRegion, x: u16, y: u16) {
+    var staged = gc[0]
+    staged.clip_mask = null
+    staged.clip = null
+    staged.values[17] = x as u32
+    staged.values[18] = y as u32
+    staged.values[19] = 0
+    if region != null {
+        var count: i32
+        let boxes = pixman_region32_rectangles(region, &count)
+        let n = count as i64
+        if n > 8192 { send_error(c, FIXES_OPCODE, 11, 0); return }
+        let list = heap_alloc_zeroed(sizeof(ClipList) + n * sizeof(ClipRect)) as *ClipList
+        if list == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+        list.count = n
+        list.rects = ((list as *u8) + sizeof(ClipList)) as *ClipRect
+        for i in 0..n {
+            let b = &boxes[i]
+            list.rects[i] = ClipRect { x: b.x1 as i16, y: b.y1 as i16,
+                width: (b.x2 - b.x1) as u16, height: (b.y2 - b.y1) as u16 }
+        }
+        staged.clip = list
+    }
+    gc_replace(s, gc, &staged)
+}
+
+fn fixes_clip(s: *Server, c: *Client, q: []const u8) {
+    let target = read32(q, 4, c.big)
+    var index: i64 = 8
+    if q[1] == 21 { index = 16 }
+    let id = read32(q, index, c.big)
+    let x = read16(q, 12, c.big)
+    let y = read16(q, 14, c.big)
+    var region: *PxRegion
+    if id != 0 {
+        let src = checked_region(s, c, id)
+        if src == null { return }
+        region = &src.data
+    }
+    if q[1] == 20 {
+        let gc = draw_gc(s, target)
+        if gc == null { send_error(c, FIXES_OPCODE, 13, target); return }
+        fixes_gc_clip(s, c, gc, region, x, y)
+        return
+    }
+    var copy: *PxRegion
+    if region != null {
+        copy = region_copy(region)
+        if copy == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    }
+    if q[1] == 21 {
+        let w = find_window(s, target)
+        if w == null {
+            picture_free_clip(copy)
+            send_error(c, FIXES_OPCODE, 3, target)
+            return
+        }
+        if !shape_valid(c, w, q[8], FIXES_OPCODE) { picture_free_clip(copy); return }
+        if !shape_apply(s, w, q[8], 0, copy, x as i16 as i32, y as i16 as i32) {
+            send_error(c, FIXES_OPCODE, 11, 0)
+        }
+        return
+    }
+    let picture = render_picture(s, target)
+    if picture == null {
+        picture_free_clip(copy)
+        send_error(c, FIXES_OPCODE, BAD_PICTURE, target)
+        return
+    }
+    picture_free_clip(picture.clip)
+    picture.clip = copy
+    picture.attr[4] = x as u32
+    picture.attr[5] = y as u32
+    picture.attr[6] = 0
+}
+
+// Default headless pointer. Built-in cursor font IDs use this fallback when
+// no bitmap was supplied; explicit bitmap and ARGB pixels are kept as-is.
+fn default_cursor_pixel(it: *Item, x: i64, y: i64) -> u32 {
+    var fg: u32 = 0xff141414
+    var bg: u32 = 0xffffffff
+    var glyph: u32 = 68
+    if it != null { fg = it.cursor_fg | 0xff000000; bg = it.cursor_bg | 0xff000000; glyph = it.value & 255 }
+    if glyph == 34 || glyph == 30 || glyph == 90 {
+        if x == 7 || y == 7 { return fg }
+        if x == 6 || x == 8 || y == 6 || y == 8 { return bg }
+        return 0
+    }
+    if glyph == 152 {
+        if (x == 7 && y > 1 && y < 14) || ((y == 1 || y == 14) && x >= 4 && x < 11) { return fg }
+        return 0
+    }
+    if y < 12 && x <= y {
+        if x == 0 || x == y || (y == 11 && x > 7) { return bg }
+        return fg
+    }
+    if x >= 5 && x < 9 && y >= 11 { return fg }
+    return 0
+}
+
+fn regions_cursor_pixel(frame: *Item, x: i64, y: i64) -> u32 {
+    if frame == null || frame.cursor_bits == null { return default_cursor_pixel(frame, x, y) }
+    let index = y * frame.cursor_width as i64 + x
+    if frame.value == CURSOR_ARGB { return (frame.cursor_bits as *u32)[index] }
+    let v = frame.cursor_bits[index]
+    if v == 0 { return 0 }
+    if v == 1 { return 0xff000000 | frame.cursor_bg }
+    return 0xff000000 | frame.cursor_fg
+}
+
+fn cursor_reply(s: *Server, c: *Client, it: *Item, minor: u8) {
+    let image = minor != 24
+    var name: u32
+    if minor != 4 && it != null { name = it.cursor_name }
+    let atoms = property_state(s)
+    let atom = &atoms.names[name]
+    let n = atom.length
+    var width: i64
+    var height: i64
+    var hx: u16
+    var hy: u16
+    var frame: *Item
+    if image {
+        frame = render_cursor_frame(it, now_ms())
+        if frame == null || frame.cursor_bits == null {
+            width = 16
+            height = 16
+            if frame != null {
+                let glyph = frame.value & 255
+                if glyph == 30 || glyph == 34 || glyph == 90 || glyph == 152 { hx = 7; hy = 7 }
+            }
+        } else {
+            width = frame.cursor_width as i64
+            height = frame.cursor_height as i64
+            hx = frame.hotspot_x
+            hy = frame.hotspot_y
+        }
+    }
+    let size = 32 + 4 * width * height + pad4(n)
+    let data = heap_alloc_zeroed(size)
+    if data == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    defer heap_free(data)
+    let b = data[0..size]
+    reply_header(c, b, 0, size - 32)
+    var off: i64 = 8
+    if image {
+        write16(b, 8, s.pointer_x as u16, c.big)
+        write16(b, 10, s.pointer_y as u16, c.big)
+        write16(b, 12, width as u16, c.big)
+        write16(b, 14, height as u16, c.big)
+        write16(b, 16, hx, c.big)
+        write16(b, 18, hy, c.big)
+        write32(b, 20, active_serial(s), c.big)
+        off = 24
+        for y in 0..height {
+            for x in 0..width {
+                write32(b, 32 + (y * width + x) * 4, regions_cursor_pixel(frame, x, y), c.big)
+            }
+        }
+    }
+    if minor != 4 {
+        write32(b, off, name, c.big)
+        write16(b, off + 4, n as u16, c.big)
+        if n != 0 { mem_copy_bytes(data + 32 + width * height * 4, atom.name, n) }
+    }
+    send_bytes(c, b)
+}
+
+fn replace_cursor(src: *Item, dest: *Item) -> bool {
+    if src == dest { return true }
+    var next = src[0]
+    next.id = dest.id
+    next.owner = dest.owner
+    let bytes = render_cursor_bytes(src)
+    if bytes > 0 {
+        next.cursor_bits = heap_alloc(bytes)
+        if next.cursor_bits == null { return false }
+        mem_copy_bytes(next.cursor_bits, src.cursor_bits, bytes)
+    }
+    if dest.cursor_bits != null { heap_free(dest.cursor_bits) }
+    dest[0] = next
+    return true
+}
+
+fn fixes_cursor(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    if minor == 4 || minor == 25 {
+        cursor_reply(s, c, active_cursor_item(s), minor)
+        return
+    }
+    let id = read32(q, 4, c.big)
+    let it = find_item(s, id, 93)
+    if it == null { send_error(c, FIXES_OPCODE, 6, id); return }
+    if minor == 24 { cursor_reply(s, c, it, minor); return }
+    if minor == 26 {
+        let other = read32(q, 8, c.big)
+        let dest = find_item(s, other, 93)
+        if dest == null { send_error(c, FIXES_OPCODE, 6, other); return }
+        if !replace_cursor(it, dest) { send_error(c, FIXES_OPCODE, 11, 0) }
+        return
+    }
+    let n = read16(q, 8, c.big) as i64
+    if q.len != 12 + pad4(n) { send_error(c, FIXES_OPCODE, 16, 0); return }
+    let atom = atom_intern(s, q[12..(12 + n)], minor == 27)
+    if minor == 23 {
+        if atom == 0 { send_error(c, FIXES_OPCODE, 11, 0); return }
+        it.cursor_name = atom
+        return
+    }
+    if atom == 0 { return }
+    for i in 0..4096 {
+        let other = &s.items[i]
+        if other.id != 0 && other.kind == 93 && other.cursor_name == atom {
+            if !replace_cursor(it, other) { send_error(c, FIXES_OPCODE, 11, 0); return }
+        }
+    }
+}
+
+fn fixes_request(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    let sizes: [28]i64 = [
+        12, 12, 16, 12, 4, 8, 12, 16, 12, 12, 8, 8, 12, 16,
+        16, 16, 20, 12, 12, 8, 16, 20, 16, 12, 8, 4, 12, 12,
+    ]
+    if minor > 27 { send_error(c, FIXES_OPCODE, 1, 0); return }
+    if q.len < sizes[minor] { send_error(c, FIXES_OPCODE, 16, 0); return }
+    if minor == 5 || minor == 11 {
+        if (q.len - 8) % 8 != 0 { send_error(c, FIXES_OPCODE, 16, 0); return }
+    } else if minor != 23 && minor != 27 && q.len != sizes[minor] {
+        send_error(c, FIXES_OPCODE, 16, 0)
+        return
+    }
+    match minor {
+        0 => {
+            var major = read32(q, 4, c.big)
+            if major > 2 { major = 2 }
+            var b: [32]u8
+            reply_header(c, b[..], 0, 0)
+            write32(b[..], 8, major, c.big)
+            send_bytes(c, b[..])
+        }
+        1, 2, 3 => { fixes_watch(s, c, q) }
+        4, 23, 24, 25, 26, 27 => { fixes_cursor(s, c, q) }
+        5, 6, 7, 8, 9, 11 => { fixes_define(s, c, q) }
+        10, 12, 13, 14, 15, 16, 17, 18, 19 => { fixes_math(s, c, q) }
+        20, 21, 22 => { fixes_clip(s, c, q) }
+    }
+}
+
+fn handle_regions(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != SHAPE_OPCODE && q[0] != FIXES_OPCODE { return false }
+    c.minor = q[1] as u16
+    if q[0] == SHAPE_OPCODE { shape_request(s, c, q) }
+    else { fixes_request(s, c, q) }
+    return true
+}
