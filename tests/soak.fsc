@@ -24,6 +24,10 @@ extern "libX11.so.6" fn XDestroyWindow(d: *void, window: u64) -> i32
 extern "libX11.so.6" fn XMapWindow(d: *void, window: u64) -> i32
 extern "libX11.so.6" fn XSelectInput(d: *void, window: u64, mask: i64) -> i32
 extern "libX11.so.6" fn XCreateGC(d: *void, drawable: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XDefaultGC(d: *void, screen: i32) -> *void
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
+extern "libxcb.so.1" fn xcb_generate_id(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_create_gc(c: *void, id: u32, drawable: u32, mask: u32, values: *void) -> u32
 extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
 extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, pixel: u64) -> i32
 extern "libX11.so.6" fn XFillRectangle(d: *void, drawable: u64, gc: *void, x: i32, y: i32, w: u32, h: u32) -> i32
@@ -85,6 +89,7 @@ struct Metrics {
     fds: i64,
     rss_ok: bool,
     fds_ok: bool,
+    client_rss: i64, client_fds: i64, client_ok: bool,
 }
 
 struct Observer {
@@ -113,7 +118,6 @@ struct BatchClient {
     pm_exp: u64,
     pm_auto: u64,
     gc_exp: *void,
-    gc_auto: *void,
     x: i32,
     y_exp: i32,
     y_auto: i32,
@@ -243,6 +247,7 @@ fn cleanup_batch_clients(cs: *BatchClient, count: i64) {
     for i in 0..count {
         let d = cs[i].d
         if d != null {
+            if cs[i].gc_exp != null { XFreeGC(d, cs[i].gc_exp); cs[i].gc_exp = null }
             XCloseDisplay(d)
             cs[i].d = null
         }
@@ -712,9 +717,8 @@ fn run_batch(obs: *Observer, display: *const u8, iter: i64, nclients: i64, ops: 
         XMapWindow(d, we)
         XMapWindow(d, wa)
         let gce = XCreateGC(d, we, 0, null)
-        let gca = XCreateGC(d, wa, 0, null)
+        let gca = XDefaultGC(d, 0)
         cs[i].gc_exp = gce
-        cs[i].gc_auto = gca
         if gce == null || gca == null {
             test_expect(false, "batch GC creation")
             return false
@@ -747,6 +751,15 @@ fn run_batch(obs: *Observer, display: *const u8, iter: i64, nclients: i64, ops: 
             XChangeProperty(d, root, obs.root_atom, 31, 8, 0, &cs[i].payload[0], 8)
         }
         XStoreName(d, wa, "lopix-soak-auto")
+        // XCloseDisplay doesn't free a user-created Xlib GC wrapper. Leave
+        // one server GC for disconnect cleanup through a plain XCB XID.
+        let connection = XGetXCBConnection(d)
+        if connection == null { test_expect(false, "shared XCB connection"); return false }
+        let automatic = xcb_generate_id(connection)
+        if automatic == 0xffffffff || xcb_create_gc(connection, automatic, wa as u32, 0, null) == 0 {
+            test_expect(false, "queue server-only GC")
+            return false
+        }
         XSync(d, 0)
         ops[0] += 14
     }
@@ -983,7 +996,7 @@ fn parse_status_kb(buf: *const u8, len: i64, key: *const u8) -> i64 {
     return -1
 }
 
-fn read_server_rss_kb(pid: i64, out_kb: *i64) -> bool {
+fn read_process_rss_kb(pid: i64, out_kb: *i64) -> bool {
     var path: StrBuf
     strbuf_init(&path, 64)
     defer strbuf_free(&path)
@@ -1015,7 +1028,7 @@ fn read_server_rss_kb(pid: i64, out_kb: *i64) -> bool {
     return true
 }
 
-fn count_server_fds(pid: i64, out_fds: *i64) -> bool {
+fn count_process_fds(pid: i64, out_fds: *i64) -> bool {
     var path: StrBuf
     strbuf_init(&path, 64)
     defer strbuf_free(&path)
@@ -1043,10 +1056,12 @@ fn collect_metrics(out: *Metrics, iterations: i64, ops: i64, start_ns: i64, serv
     out.elapsed_ms = (now - start_ns) / 1000000
     var rss: i64 = -1
     var fds: i64 = -1
-    out.rss_ok = read_server_rss_kb(server_pid, &rss)
-    out.fds_ok = count_server_fds(server_pid, &fds)
+    out.rss_ok = read_process_rss_kb(server_pid, &rss)
+    out.fds_ok = count_process_fds(server_pid, &fds)
     out.rss_kb = rss
     out.fds = fds
+    let client = @syscall(39)
+    out.client_ok = read_process_rss_kb(client, &out.client_rss) && count_process_fds(client, &out.client_fds)
 }
 
 fn print_metrics(label: *const u8, m: *const Metrics) {
@@ -1062,6 +1077,10 @@ fn print_metrics(label: *const u8, m: *const Metrics) {
     io_print_i64(m.rss_kb)
     io_print(" server_fds=")
     io_print_i64(m.fds)
+    io_print(" client_rss_kb=")
+    io_print_i64(m.client_rss)
+    io_print(" client_fds=")
+    io_print_i64(m.client_fds)
     io_println("")
 }
 
@@ -1114,6 +1133,9 @@ fn run_soak(obs: *Observer, cfg: *const Config, display: *const u8, server_pid: 
     print_metrics("exit", out_exit)
     test_expect(out_exit.rss_ok, "server RSS readable at exit")
     test_expect(out_exit.fds_ok, "server descriptors readable at exit")
+    test_expect(out_warm.client_ok && out_exit.client_ok, "client RSS and descriptors readable")
+    test_expect(out_exit.client_rss <= out_warm.client_rss + 16384 &&
+                out_exit.client_fds <= out_warm.client_fds + 2, "test client stays bounded")
     if out_warm.rss_ok && out_exit.rss_ok && out_warm.fds_ok && out_exit.fds_ok {
         io_print("soak growth rss_kb_delta=")
         io_print_i64(out_exit.rss_kb - out_warm.rss_kb)

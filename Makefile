@@ -130,9 +130,16 @@ toolkits: $(BINARY) build/test-toolkit_live build/test-xdnd_live
 	timeout 40 build/test-toolkit_live
 	timeout 40 build/test-xdnd_live
 
-.PHONY: soak
+SOAK_SECONDS ?= 8
+SOAK_CLIENTS ?= 4
+.PHONY: soak qualify-software
 soak: $(BINARY) build/test-soak
-	timeout 30 build/test-soak
+	$(SOFTWARE_SESSION) timeout $$(( $(SOAK_SECONDS) + 30 )) build/test-soak --seconds "$(SOAK_SECONDS)" --clients "$(SOAK_CLIENTS)"
+
+# Run timing-sensitive probes separately from the application launches.
+qualify-software: test-software applications-software editors native-game raster-arcs
+	$(MAKE) perf
+	$(MAKE) soak
 
 .PHONY: browsers
 browsers: $(BINARY) build/test-browser_live
@@ -201,7 +208,7 @@ install: $(BINARY)
 	install -m644 README.md docs/*.md "$(DESTDIR)$(DOCDIR)/"
 
 # Build both archives from one local commit, even with a dirty working tree.
-ifneq ($(filter dist package,$(MAKECMDGOALS)),)
+ifneq ($(filter dist package verify-package,$(MAKECMDGOALS)),)
 REVISION := $(shell git rev-parse --verify HEAD)
 SNAPSHOT := lopix-server-$(shell git show $(REVISION):VERSION)-$(shell git rev-parse --short=12 $(REVISION))
 SOURCE_DATE_EPOCH ?= $(shell git show -s --format=%ct $(REVISION))
@@ -227,3 +234,24 @@ package: dist
 	 gzip -n -9 < "$$stage/image.tar" > "$$stage/image.tar.gz"; \
 	 mv "$$stage/image.tar.gz" "build/$$name-$$platform.tar.gz"; \
 	 sha256sum "build/$$name-$$platform.tar.gz"
+
+# Compare two fresh builds of the same revision. Test clients come from the
+# source archive, the server exclusively from the unpacked binary archive.
+.PHONY: verify-package check-installed
+verify-package: package
+	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
+	 stage=$$(mktemp -d "$$PWD/build/verify.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	 sha256sum "build/$$name.tar.gz" "build/$$name-$$platform.tar.gz" > "$$stage/sums"; \
+	 $(MAKE) -s package REVISION="$(REVISION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)"; \
+	 sha256sum -c "$$stage/sums"; \
+	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
+	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
+	 test -s "$$stage/usr/share/man/man1/lopix-server.1"; \
+	 test -s "$$stage/usr/share/doc/lopix-server/status.md"; \
+	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server"
+
+check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
+check-installed: build/test-live build/test-wire_client build/test-layout_live
+	@test -x "$(INSTALLED_SERVER)"
+	$(SOFTWARE_SESSION) timeout 45 build/test-live
+	$(SOFTWARE_SESSION) timeout 45 build/test-layout_live
