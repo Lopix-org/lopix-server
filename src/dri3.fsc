@@ -4,6 +4,7 @@ import std.mem
 import std.os
 import gbm
 import transfer
+import timeline
 import model
 import wire
 import draw
@@ -15,7 +16,7 @@ const DRI3_LIMIT = 512 * 1024 * 1024
 struct DriState {
     transfer: Transfer,
     fd: i64, device: *void, used: i64, active: *DriBuffer,
-    rgb: DriModifiers, argb: DriModifiers,
+    rgb: DriModifiers, argb: DriModifiers, timelines: Timelines,
 }
 
 struct DriModifiers {
@@ -30,7 +31,25 @@ struct DriLayout {
 struct DriBuffer {
     state: *DriState, next: *DriBuffer, pm: *Pixmap,
     fd: i64, bo: *void, bytes: i64, layout: DriLayout,
-    mapping: *u8, map_data: *void, pixels: *u32, pitch: i64, failed: bool,
+    mapping: *u8, map_data: *void, pixels: *u32, pitch: i64, failed: bool, read_only: bool,
+}
+
+fn dri3_explicit_sync(s: *Server) -> bool {
+    let state = s.dri3 as *DriState
+    return state != null && state.timelines.available
+}
+
+fn dri3_timeline(s: *Server, id: u32) -> *Timeline {
+    let state = s.dri3 as *DriState
+    if state == null { return null }
+    return timeline_find(&state.timelines, id)
+}
+
+fn dri3_has_id(s: *Server, id: u32) -> bool { return dri3_timeline(s, id) != null }
+
+fn dri3_disconnect(s: *Server, slot: i64) {
+    let state = s.dri3 as *DriState
+    if state != null { timeline_disconnect(&state.timelines, slot) }
 }
 
 fn dri3_format(depth: u8) -> u32 {
@@ -53,17 +72,21 @@ fn dri3_planes(list: *DriModifiers, modifier: u64) -> i64 {
 }
 
 // Only buffers touched by this request are visited when dispatch ends.
-fn dri3_begin(buf: *DriBuffer) -> bool {
+fn dri3_begin(buf: *DriBuffer, read_only: bool) -> bool {
+    if buf.pixels != null && buf.read_only && !read_only { dri3_end(buf) }
     if buf.failed { return false }
     if buf.pixels != null { return true }
+    buf.read_only = read_only
     let layout = &buf.layout
     if buf.mapping != null {
-        if !dma_sync(buf.fd, false) { return false }
+        if !dma_sync(buf.fd, false, read_only) { return false }
         buf.pixels = (buf.mapping + layout.offsets[0] as i64) as *u32
         buf.pitch = layout.strides[0] as i64 / 4
     } else {
         var stride: u32
-        let ptr = gbm_bo_map(buf.bo, 0, 0, layout.width, layout.height, 3,
+        var flags: u32 = 3
+        if read_only { flags = 1 }
+        let ptr = gbm_bo_map(buf.bo, 0, 0, layout.width, layout.height, flags,
                              &stride, &buf.map_data)
         if ptr == null { return false }
         if stride < layout.width * 4 || (stride & 3) != 0 ||
@@ -81,9 +104,13 @@ fn dri3_begin(buf: *DriBuffer) -> bool {
 }
 
 fn dri3_access(pm: *Pixmap) -> bool {
-    if pm.dma == null { return true }
+    return dri3_map(pm, false)
+}
+
+fn dri3_map(pm: *Pixmap, read_only: bool) -> bool {
+    if pm.dma == null { return pm.surface.pixels != null }
     let buf = pm.dma as *DriBuffer
-    if !dri3_begin(buf) { return false }
+    if !dri3_begin(buf, read_only) { return false }
     pm.surface.pixels = buf.pixels
     pm.surface.pitch = buf.pitch
     return true
@@ -102,7 +129,7 @@ fn dri3_end(buf: *DriBuffer) {
     buf.next = null
     buf.pixels = null
     if buf.pm != null { buf.pm.surface.pixels = null }
-    if buf.mapping != null { buf.failed = !dma_sync(buf.fd, true) }
+    if buf.mapping != null { buf.failed = !dma_sync(buf.fd, true, buf.read_only) }
     else {
         gbm_bo_unmap(buf.bo, buf.map_data)
         buf.map_data = null
@@ -136,6 +163,7 @@ fn dri3_destroy(s: *Server) {
     let state = s.dri3 as *DriState
     if state == null { return }
     dri3_finish(s)
+    dri3_disconnect(s, -1)
     s.dri3 = null
     transfer_close(&state.transfer)
     gbm_device_destroy(state.device)
@@ -222,7 +250,6 @@ fn dri3_adopt(state: *DriState, fd: i64, bo: *void, layout: *DriLayout) -> *DriB
         // stage reads and writes through a driver-managed transfer.
         if ptr > 0 { buf.mapping = ptr as *u8 }
     }
-    if !dri3_begin(buf) { dri3_drop(buf); return null }
     return buf
 }
 
@@ -238,7 +265,9 @@ fn dri3_create(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuff
     var layout = DriLayout { width: width, height: height, depth: depth, count: 1,
                              modifier: DRM_MOD_LINEAR }
     layout.strides[0] = gbm_bo_get_stride(bo)
-    return dri3_adopt(state, fd, bo, &layout)
+    let buf = dri3_adopt(state, fd, bo, &layout)
+    if buf != null && !dri3_begin(buf, false) { dri3_drop(buf); return null }
+    return buf
 }
 
 // The incoming descriptor stays with the caller. Import through GBM before
@@ -270,6 +299,7 @@ fn dri3_import(state: *DriState, fd: i64, layout: *DriLayout) -> *DriBuffer {
 // Use opposite corners and a non-aligned row to exercise both tiling and
 // the temporary pitch returned by gbm_bo_map. Preserve alpha at depth 32.
 fn dri3_roundtrip(state: *DriState, buf: *DriBuffer) -> bool {
+    if !dri3_begin(buf, false) { return false }
     let x = buf.layout.width as i64 - 1
     let y = buf.layout.height as i64 - 1
     var mask: u32 = 0xffffff
@@ -281,11 +311,12 @@ fn dri3_roundtrip(state: *DriState, buf: *DriBuffer) -> bool {
     let peer = dri3_import(state, buf.fd, &buf.layout)
     if peer == null { return false }
     defer dri3_drop(peer)
+    if !dri3_begin(peer, false) { return false }
     if (peer.pixels[0] & mask) != (0x425d13af & mask) ||
        (peer.pixels[y * peer.pitch + x] & mask) != (0x76123456 & mask) { return false }
     peer.pixels[(y - 1) * peer.pitch + 3] = 0xab654321
     dri3_end(peer)
-    if peer.failed || !dri3_begin(buf) { return false }
+    if peer.failed || !dri3_begin(buf, true) { return false }
     return (buf.pixels[(y - 1) * buf.pitch + 3] & mask) == (0xab654321 & mask) &&
            (buf.pixels[y * buf.pitch + x] & mask) == (0x76123456 & mask)
 }
@@ -368,6 +399,7 @@ fn dri3_init(s: *Server) -> bool {
         return false
     }
     dri3_discover(state)
+    state.timelines.available = timeline_probe(fd as i32)
     transfer_open(&state.transfer)
     return true
 }
@@ -452,8 +484,8 @@ fn dri3_from_buffers(s: *Server, c: *Client, q: []const u8, fd: i64) {
     if (layout.offsets[0] & 3) != 0 { dri3_error(c, 2, layout.offsets[0]); return }
     let buf = dri3_import(state, fd, &layout)
     if buf == null { dri3_error(c, 8, 0); return }
-    let pm = draw_allocate_pixmap(s, c, id, layout.width as i64, layout.height as i64,
-                                  layout.depth, buf.pixels)
+    let pm = draw_allocate_storage(s, c, id, layout.width as i64, layout.height as i64,
+                                   layout.depth, null, true)
     if pm == null { dri3_drop(buf); dri3_error(c, 11, 0); return }
     buf.pm = pm
     pm.dma = buf as *void
@@ -563,12 +595,33 @@ fn dri3_fence(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
+// The DRI3 1.4 text appendix numbers these requests 11 and 12. The
+// published X11 protocol header and the XCB wire ABI use 10 and 11.
+fn dri3_syncobj(s: *Server, c: *Client, q: []const u8) {
+    let state = s.dri3 as *DriState
+    let id = read32(q, 4, c.big)
+    if q[1] == 11 {
+        let obj = dri3_timeline(s, id)
+        if obj == null { dri3_error(c, 2, id); return }
+        timeline_retire(&state.timelines, obj)
+        return
+    }
+    let object = take_fd(c)
+    if object < 0 { dri3_error(c, 2, id); return }
+    defer os_close(object)
+    if !state.timelines.available { dri3_error(c, 1, 0); return }
+    if !valid_new_id(s, c, id) { dri3_error(c, 14, id); return }
+    if !dri3_drawable(s, c, read32(q, 8, c.big), false) { return }
+    let error = timeline_import(&state.timelines, state.fd as i32, id, c.slot, object as i32)
+    if error != 0 { dri3_error(c, error, id) }
+}
+
 fn dri3_dispatch(s: *Server, c: *Client, q: []const u8) {
     let op = q[1]
-    let sizes: [10]u8 = [12, 12, 24, 8, 16, 12, 12, 64, 8, 16]
-    if op >= 10 { dri3_error(c, 1, 0); return }
+    let sizes: [12]u8 = [12, 12, 24, 8, 16, 12, 12, 64, 8, 16, 12, 8]
+    if op >= 12 { dri3_error(c, 1, 0); return }
     var count: i64
-    if op == 2 || op == 4 { count = 1 }
+    if op == 2 || op == 4 || op == 10 { count = 1 }
     if op == 7 && q.len >= 13 { count = q[12] as i64 }
     let wrong_length = q.len != sizes[op] as i64
     if wrong_length || (op == 7 && (count < 1 || count > 4)) {
@@ -587,6 +640,7 @@ fn dri3_dispatch(s: *Server, c: *Client, q: []const u8) {
         0 => {
             var major: u32 = 1
             var minor: u32 = 3
+            if dri3_explicit_sync(s) { minor = 4 }
             let requested = read32(q, 8, c.big)
             if id == 0 { major = 0; minor = 0 }
             if id == 1 && requested < minor { minor = requested }
@@ -637,6 +691,7 @@ fn dri3_dispatch(s: *Server, c: *Client, q: []const u8) {
             // change the modifier preferences.
             if !dri3_drawable(s, c, id, true) { return }
         }
+        10, 11 => { dri3_syncobj(s, c, q) }
     }
 }
 

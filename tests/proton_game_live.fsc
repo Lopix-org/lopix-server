@@ -1,0 +1,397 @@
+// Offline Windows SDL2 game test, with a local fixture and no Steam client.
+// Supply the unmodified BrogueCE-v1.16-windows-x86_64.zip from
+// https://github.com/BrogueCE/BrogueCE/releases/tag/v1.16 and optionally the
+// root of an extracted proton-cachyos-native package. Neither is distributed
+// with Lopix. The game and its entire prefix live in a disposable directory.
+// Add --radv before the ZIP for DXVK D3D9 + AMD Vulkan on renderD128.
+import std.env
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display
+import clipboard_live as x
+
+extern "libcrypto.so.3" fn SHA256(bytes: *const u8, n: u64, digest: *u8) -> *u8
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32,
+    planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(img: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(img: *void) -> i32
+extern "libc.so.6" fn realpath(path: *const u8, resolved: *u8) -> *u8
+extern "libc.so.6" fn strstr(text: *const u8, part: *const u8) -> *const u8
+extern "libdrm.so.2" fn drmGetNodeTypeFromFd(fd: i32) -> i32
+
+var fixture: *const u8 = null
+var package_root: *const u8 = null
+var radv: bool
+
+fn game_launcher() -> *const u8 {
+    return "/usr/share/steam/compatibilitytools.d/proton-cachyos-native/proton"
+}
+
+fn game_write(path: *const u8, data: *const u8, n: i64) -> bool {
+    let fd = os_open(path, 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, data, n) == n
+}
+
+// The official release asset digest covers the executable and both SDL DLLs
+// as well as its data. Extract only the bytes actually verified in memory.
+fn game_archive(dest: *const u8) -> bool {
+    let fd = os_open(fixture, 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size != 1833189 { return false }
+    let bytes = heap_alloc(st.size)
+    if bytes == null { return false }
+    defer heap_free(bytes)
+    var digest: [32]u8
+    let hex = "0123456789abcdef"
+    let sha = "035bcc5f0ec591a6c1c187c404829e8dc52babc35502606a974009d81a80538b"
+    if os_read(fd, bytes, st.size) != st.size || SHA256(bytes, st.size as u64, &digest[0]) == null {
+        return false
+    }
+    for i in 0..32 {
+        if sha[2*i] != hex[digest[i] >> 4] || sha[2*i+1] != hex[digest[i] & 15] { return false }
+    }
+    return game_write(dest, bytes, st.size)
+}
+
+fn game_files(opts: *ProcOpts, home: *const u8, dir: *const u8, pw: *const u8, group: *const u8) -> bool {
+    var path: [160]u8
+    if fs_mkdir(home, 448) != 0 || fs_mkdir(dir, 448) != 0 ||
+       fs_mkdir(app_path(path[..], home, "/compatdata"), 448) != 0 ||
+       fs_mkdir(app_path(path[..], home, "/empty-client"), 448) != 0 ||
+       fs_mkdir(app_path(path[..], home, "/runtime"), 448) != 0 { return false }
+    let null_audio = "pcm.!default { type null }\n"
+    if !game_write(app_path(path[..], home, "/.asoundrc"), null_audio, str_len(null_audio)) { return false }
+    var account: StrBuf
+    var groups: StrBuf
+    strbuf_init(&account, 120)
+    strbuf_init(&groups, 64)
+    defer strbuf_free(&account)
+    defer strbuf_free(&groups)
+    strbuf_push_cstr(&account, "lopix:x:")
+    strbuf_push_i64(&account, @syscall(102))
+    strbuf_push_byte(&account, 58)
+    strbuf_push_i64(&account, @syscall(104))
+    strbuf_push_cstr(&account, ":Lopix:/home/lopix:/usr/bin/false\n")
+    strbuf_push_cstr(&groups, "lopix:x:")
+    strbuf_push_i64(&groups, @syscall(104))
+    strbuf_push_cstr(&groups, ":\n")
+    let user_line = strbuf_cstr(&account)
+    let group_line = strbuf_cstr(&groups)
+    if !game_write(pw, user_line, str_len(user_line)) || !game_write(group, group_line, str_len(group_line)) {
+        return false
+    }
+    let zip = app_path(path[..], opts.cwd, "/game.zip")
+    if !game_archive(zip) { return false }
+    let unpack: [7]*const u8 = ["bsdtar", "--no-same-owner", "--no-same-permissions", "-xf", zip, "-C", dir]
+    return app_command(opts, unpack[..])
+}
+
+fn game_saved(dir: *const u8) -> bool {
+    let stream = fs_dir_open(dir)
+    if stream == null { return false }
+    defer fs_dir_close(stream)
+    var entry: FsDirEntry
+    let suffix = " at depth 1.broguesave"
+    while fs_dir_next(stream, &entry) {
+        if entry.name_len <= str_len(suffix) || !str_equal(&entry.name[entry.name_len - str_len(suffix)], suffix) {
+            continue
+        }
+        var base: [180]u8
+        var path: [512]u8
+        var st: FsStat
+        let save = app_path(path[..], app_path(base[..], dir, "/"), &entry.name[0])
+        return fs_lstat(save, &st) == 0 && st.kind == FS_KIND_FILE && st.size > 0
+    }
+    return false
+}
+
+// The pinned Windows build centers a 768x480 game on the private 960x640
+// screen. Inspect the title artwork, status bars, welcome text and inventory
+// without depending on a specific random level, seed or animation frame.
+fn game_frame(display: *void, title: bool) -> bool {
+    let img = XGetImage(display, x.XDefaultRootWindow(display), 96, 80, 768, 480, 0xffffff, 2)
+    if img == null { return false }
+    defer XDestroyImage(img)
+    if title {
+        var lit: i64
+        for y in 180..456 by 8 {
+            for px in 80..560 by 8 {
+                let pixel = XGetPixel(img, px as i32, y as i32)
+                if (pixel & 0x808080) != 0 { lit += 1 }
+            }
+        }
+        return lit > 650
+    }
+    var status: i64
+    for y in 14..42 by 2 {
+        for px in 0..152 by 2 {
+            let pixel = XGetPixel(img, px as i32, y as i32)
+            if (pixel & 255) > ((pixel >> 16) & 255) + 40 { status += 1 }
+        }
+    }
+    if status < 480 { return false }
+    var header: i64
+    for y in 0..28 {
+        for px in 160..735 {
+            let pixel = XGetPixel(img, px as i32, y as i32)
+            if (pixel & 0x808080) == 0x808080 { header += 1 }
+        }
+    }
+    return header > 280
+}
+
+fn game_wait(display: *void, title: bool) -> bool {
+    for i in 0..60 {
+        if game_frame(display, title) { return true }
+        os_sleep_ms(50)
+    }
+    return false
+}
+
+// Inventory is drawn over the upper-right part of the map. The welcome
+// message stays dim after dismissal, so compare only the menu area.
+fn game_menu(display: *void) -> *void {
+    return XGetImage(display, x.XDefaultRootWindow(display), 576, 123, 272, 98, 0xffffff, 2)
+}
+
+fn game_inventory(display: *void, before: *void, open: bool) -> bool {
+    for i in 0..50 {
+        let image = game_menu(display)
+        if image == null { return false }
+        var bright: i64
+        var changed: i64
+        for y in 0..98 {
+            for px in 0..272 {
+                let was = (XGetPixel(before, px as i32, y as i32) & 0x808080) == 0x808080
+                let now = (XGetPixel(image, px as i32, y as i32) & 0x808080) == 0x808080
+                if now { bright += 1 }
+                if now != was { changed += 1 }
+            }
+        }
+        XDestroyImage(image)
+        if open && bright > 350 && changed > 400 { return true }
+        if !open && changed < 160 { return true }
+        os_sleep_ms(50)
+    }
+    return false
+}
+
+fn game_key(opts: *ProcOpts, name: *const u8) -> bool {
+    let args: [5]*const u8 = ["timeout", "3", "xdotool", "key", name]
+    return app_command(opts, args[..])
+}
+
+fn game_play(opts: *ProcOpts, display: *void) -> bool {
+    let focus: [13]*const u8 = ["timeout", "18", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", "--name", "^Brogue$", "windowfocus", "--sync", "%1"]
+    let title = app_command(opts, focus[..]) && game_wait(display, true)
+    test_expect(title, "Windows Brogue draws its title on the private Lopix root")
+    if !title { return false }
+    let started = game_key(opts, "n") && game_wait(display, false)
+    test_expect(started, "New Game displays the dungeon status bars and welcome text")
+    if !started { return false }
+    let before = game_menu(display)
+    if before == null { test_expect(false, "read upper dungeon before inventory"); return false }
+    defer XDestroyImage(before)
+    let opened = game_key(opts, "i") && game_inventory(display, before, true)
+    test_expect(opened, "inventory items appear over the dungeon")
+    if !opened { return false }
+    let resumed = game_key(opts, "Escape") && game_inventory(display, before, false)
+    test_expect(resumed, "Escape restores the dungeon view")
+    if !resumed || !game_key(opts, "Right") { return false }
+    os_sleep_ms(200)
+    return game_key(opts, "alt+F4")
+}
+
+// Mesa resolves the device's PCI ID through sysfs. Supply only this render
+// node and its read-only identification files. The rest of /sys stays empty.
+struct RadvPaths {
+    device: [4096]u8, render: [4096]u8, driver: [4096]u8, bus: [4096]u8,
+    slot: [4096]u8, attrs: [7][4096]u8,
+}
+
+fn game_graphics(args: []*const u8, paths: *RadvPaths) -> i64 {
+    let node = "/dev/dri/renderD128"
+    let fd = os_open(node, 0xa0002, 0)
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    if drmGetNodeTypeFromFd(fd as i32) != 2 { return 0 }
+    var actual: [4096]u8
+    let driver = "/sys/bus/pci/drivers/amdgpu"
+    if realpath("/sys/dev/char/226:128/device/driver", &actual[0]) == null ||
+       !str_equal(&actual[0], driver) { return 0 }
+    let device = realpath("/sys/dev/char/226:128/device", &paths.device[0])
+    if device == null || strstr(device, "/sys/devices/") != device { return 0 }
+    var start = str_len(device)
+    while start > 0 && device[start-1] != 47 { start -= 1 }
+    let render = app_path(paths.render[..], device, "/drm/renderD128")
+    let subsystem = app_path(paths.bus[..], device, "/subsystem")
+    let link = app_path(paths.driver[..], device, "/driver")
+    let slot = app_path(paths.slot[..], "/sys/bus/pci/devices/", device + start)
+    if render == null || subsystem == null || link == null || slot == null { return 0 }
+    let mounts: [23]*const u8 = [
+        "--dev-bind", node, node, "--ro-bind", render, render,
+        "--symlink", render, "/sys/dev/char/226:128", "--symlink", render, "/sys/class/drm/renderD128",
+        "--dir", driver, "--symlink", "/sys/bus/pci", subsystem, "--symlink", driver, link,
+        "--symlink", device, slot,
+    ]
+    var used: i64
+    for arg in mounts { args[used] = arg; used += 1 }
+    let names: [7]*const u8 = ["/uevent", "/vendor", "/device", "/subsystem_vendor",
+                               "/subsystem_device", "/revision", "/class"]
+    for i in 0..7 {
+        let attr = app_path(paths.attrs[i][..], device, names[i])
+        if attr == null { return 0 }
+        args[used] = "--ro-bind"
+        args[used+1] = attr
+        args[used+2] = attr
+        used += 3
+    }
+    return used
+}
+
+// Device enumeration alone does not establish the game used DXVK. Require
+// its own D3D9 swapchain as well as the independent server DMA assertion.
+fn game_dxvk(home: *const u8) -> bool {
+    var log: [160]u8
+    let fd = os_open(app_path(log[..], home, "/brogue_d3d9.log"), 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size < 1 || st.size > 1048576 { return false }
+    let data = heap_alloc(st.size + 1)
+    if data == null { return false }
+    defer heap_free(data)
+    if os_read(fd, data, st.size) != st.size { return false }
+    data[st.size] = 0
+    return strstr(data, "Game: brogue.exe") != null && strstr(data, "DXVK: v") != null &&
+           strstr(data, "D3D9:") != null && strstr(data, "RADV") != null &&
+           strstr(data, "Presenter: Actual swapchain properties") != null
+}
+
+fn game_live(opts: *ProcOpts, d: *void) {
+    var display: [32]u8
+    let n = env_get("DISPLAY", display[..])
+    if n < 2 || n >= 32 || display[0] != 58 { test_expect(false, "local display required"); return }
+    for i in 1..n {
+        if display[i] < 48 || display[i] > 57 { test_expect(false, "private display number"); return }
+    }
+    var socket: [64]u8
+    var user: [128]u8
+    var game: [128]u8
+    var pass: [128]u8
+    var groups: [128]u8
+    var cookie: [128]u8
+    let endpoint = app_path(socket[..], "/tmp/.X11-unix/X", &display[1])
+    let home = app_path(user[..], opts.cwd, "/home")
+    let dir = app_path(game[..], home, "/game")
+    let pw = app_path(pass[..], opts.cwd, "/passwd")
+    let group = app_path(groups[..], opts.cwd, "/group")
+    let auth = app_path(cookie[..], opts.cwd, "/authority")
+    let ready = game_files(opts, home, dir, pw, group)
+    test_expect(ready, "verify Brogue CE 1.16 x86-64 ZIP SHA-256 and extract a private copy")
+    if !ready { return }
+    var env: [16]ProcEnvPair = [
+        ProcEnvPair { key: "HOME", val: "/home/lopix" },
+        ProcEnvPair { key: "USER", val: "lopix" },
+        ProcEnvPair { key: "LOGNAME", val: "lopix" },
+        ProcEnvPair { key: "PATH", val: "/usr/bin:/bin" },
+        ProcEnvPair { key: "LANG", val: "C.UTF-8" },
+        ProcEnvPair { key: "DISPLAY", val: &display[0] },
+        ProcEnvPair { key: "XAUTHORITY", val: "/tmp/auth" },
+        ProcEnvPair { key: "WINEDLLOVERRIDES", val: "mscoree,mshtml,winemenubuilder.exe,winewayland.drv=d" },
+        ProcEnvPair { key: "WINEDEBUG", val: "-all" },
+        ProcEnvPair { key: "LIBGL_ALWAYS_SOFTWARE", val: "1" },
+        ProcEnvPair { key: "XDG_RUNTIME_DIR", val: "/home/lopix/runtime" },
+        ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: "unix:path=/dev/null" },
+        ProcEnvPair { key: "STEAM_COMPAT_DATA_PATH", val: "/home/lopix/compatdata" },
+        ProcEnvPair { key: "STEAM_COMPAT_CLIENT_INSTALL_PATH", val: "/home/lopix/empty-client" },
+        ProcEnvPair { key: "PROTON_USE_WINED3D", val: "1" },
+        ProcEnvPair { key: "SDL_AUDIODRIVER", val: "dummy" },
+    ]
+    if radv {
+        env[9] = ProcEnvPair { key: "VK_DRIVER_FILES", val: "/usr/share/vulkan/icd.d/radeon_icd.json" }
+        env[14] = ProcEnvPair { key: "DXVK_LOG_PATH", val: "/home/lopix" }
+    }
+    let child = ProcOpts { clear_env: true, env_overrides: env[..], stdin_mode: PROC_STDIO_NULL }
+    var args: [104]*const u8
+    var used: i64
+    let isolate: [6]*const u8 = [
+        "/usr/bin/bwrap", "--die-with-parent", "--unshare-net", "--unshare-user", "--unshare-pid", "--unshare-ipc",
+    ]
+    for arg in isolate { args[used] = arg; used += 1 }
+    var usr: [4096]u8
+    if package_root == null {
+        let bind: [3]*const u8 = ["--ro-bind", "/usr", "/usr"]
+        for arg in bind { args[used] = arg; used += 1 }
+    } else {
+        let package = app_path(usr[..], package_root, "/usr")
+        let overlay: [6]*const u8 = ["--overlay-src", "/usr", "--overlay-src", package, "--ro-overlay", "/usr"]
+        for arg in overlay { args[used] = arg; used += 1 }
+    }
+    let system: [24]*const u8 = [
+        "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
+        "--ro-bind", "/etc/fonts", "/etc/fonts", "--ro-bind", pw, "/etc/passwd", "--ro-bind", group, "/etc/group",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    ]
+    for arg in system { args[used] = arg; used += 1 }
+    var graphics: RadvPaths
+    if radv {
+        let count = game_graphics(args[used..], &graphics)
+        test_expect(count != 0, "AMD renderD128 and read-only PCI identification available")
+        if count == 0 { return }
+        used += count
+    }
+    let run: [19]*const u8 = [
+        "--ro-bind", endpoint, endpoint,
+        "--ro-bind", auth, "/tmp/auth", "--bind", home, "/home/lopix", "--chdir", "/home/lopix/game",
+        "--", "/usr/bin/timeout", "-k", "1", "45", game_launcher(), "run", "Z:\\home\\lopix\\game\\brogue.exe",
+    ]
+    for arg in run { args[used] = arg; used += 1 }
+    let process = proc_spawn(args[..used], &child)
+    test_expect(process != null, "start offline Proton launcher with Windows Brogue CE")
+    if process == null { return }
+    let played = game_play(opts, d)
+    var status: ProcStatus
+    var closed: bool
+    if played {
+        for i in 0..300 {
+            if proc_try_wait(process, &status) == 1 { closed = true; break }
+            os_sleep_ms(25)
+        }
+    }
+    if !closed { proc_kill(process) }
+    let waited = proc_wait(process, &status) == 0
+    test_expect(waited && closed && status.exited && status.exit_code == 0, "Alt+F4 exits Proton normally")
+    test_expect(game_saved(dir), "Brogue leaves a nonempty first-level save in its disposable directory")
+    if radv { test_expect(game_dxvk(home), "Brogue created a DXVK Direct3D 9 swapchain on RADV") }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var idx: i64 = 1
+    if argc > 1 && str_equal(argv[1], "--radv") { radv = true; idx += 1 }
+    if argc <= idx || argc > idx+2 || (argc == idx+2 && argv[idx+1][0] != 47) {
+        io_eprintln("Usage: build/test-proton_game_live [--radv] BrogueCE-v1.16-windows-x86_64.zip [absolute-Proton-package-root]")
+        return 2
+    }
+    fixture = argv[idx]
+    var root: *const u8 = ""
+    if argc == idx+2 { package_root = argv[idx+1]; root = argv[idx+1] }
+    var path: [4096]u8
+    let launcher = app_path(path[..], root, game_launcher())
+    if launcher == null || !fs_exists(launcher) || !fs_exists(fixture) {
+        io_eprintln("Missing proton-cachyos-native launcher or local Brogue CE ZIP.")
+        return 2
+    }
+    if radv { return with_dma_display(game_live) }
+    return with_display(true, game_live)
+}

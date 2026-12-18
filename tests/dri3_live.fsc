@@ -6,6 +6,7 @@ import std.os
 import std.io
 import std.testing
 import gbm
+import timeline
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
@@ -41,6 +42,7 @@ extern "libxcb.so.1" fn xcb_disconnect(c: *void)
 extern "libxcb.so.1" fn xcb_connection_has_error(c: *void) -> i32
 extern "libxcb.so.1" fn xcb_request_check(c: *void, cookie: u32) -> *void
 extern "libxcb.so.1" fn xcb_generate_id(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_poll_for_event(c: *void) -> *u8
 extern "libxcb.so.1" fn xcb_free_pixmap_checked(c: *void, pixmap: u32) -> u32
 extern "libxcb-dri3.so.0" fn xcb_dri3_query_version(c: *void, major: u32, minor: u32) -> u32
 extern "libxcb-dri3.so.0" fn xcb_dri3_query_version_reply(c: *void, cookie: u32, err: **void) -> *u32
@@ -71,6 +73,18 @@ extern "libxcb-dri3.so.0" fn xcb_dri3_buffers_from_pixmap_reply(c: *void, cookie
 extern "libxcb-dri3.so.0" fn xcb_dri3_buffers_from_pixmap_reply_fds(c: *void, reply: *DriLiveReply) -> *i32
 extern "libxcb-dri3.so.0" fn xcb_dri3_buffers_from_pixmap_strides(reply: *DriLiveReply) -> *u32
 extern "libxcb-dri3.so.0" fn xcb_dri3_buffers_from_pixmap_offsets(reply: *DriLiveReply) -> *u32
+extern "libxcb-dri3.so.0" fn xcb_dri3_import_syncobj_checked(c: *void, id: u32,
+    drawable: u32, fd: i32) -> u32
+extern "libxcb-dri3.so.0" fn xcb_dri3_free_syncobj_checked(c: *void, id: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_query_version_reply(c: *void, cookie: u32, err: **void) -> *u32
+extern "libxcb-present.so.0" fn xcb_present_query_capabilities(c: *void, target: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_query_capabilities_reply(c: *void, cookie: u32, err: **void) -> *u32
+extern "libxcb-present.so.0" fn xcb_present_select_input_checked(c: *void, eid: u32, window: u32, mask: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_pixmap_synced_checked(c: *void, window: u32, pm: u32,
+    serial: u32, valid: u32, update: u32, x: i16, y: i16, crtc: u32, acquire: u32,
+    release: u32, acquire_point: u64, release_point: u64, options: u32, target: u64,
+    divisor: u64, remainder: u64, count: u32, notices: *const u32) -> u32
 
 // XCB allocates replies with libc. Resolve its free separately from FicshScript's allocator.
 fn xcb_release_reply(p: *void) {
@@ -144,7 +158,106 @@ fn live_dri_present(d: *void, c: *void, root: u32, pm: u32) {
                 "XPresent displays client pixels before signaling xshmfence")
 }
 
-fn live_dri_import(d: *void, c: *void, root: u32, device: *void) {
+// Deliberate protocol errors expose the actual minor opcode that libxcb
+// transmitted. The DRI3 text appendix is off by one for the two new calls.
+fn live_dri_error(c: *void, cookie: u32, code: u8, minor: u16) -> bool {
+    let error = xcb_request_check(c, cookie) as *u8
+    if error == null { return false }
+    defer xcb_release_reply(error as *void)
+    return error[1] == code && (error as *u16)[4] == minor
+}
+
+fn live_sync_import(c: *void, root: u32, id: u32, device: i32, handle: u32) -> u32 {
+    var fd: i32
+    if drmSyncobjHandleToFD(device, handle, &fd) != 0 {
+        test_expect(false, "export DRM syncobj FD")
+        return 0
+    }
+    return xcb_dri3_import_syncobj_checked(c, id, root, fd)
+}
+
+fn live_sync_events(c: *void, event_id: u32) {
+    var completed: u32
+    var idle: bool
+    for i in 0..64 {
+        let event = xcb_poll_for_event(c)
+        if event == null { break }
+        if event[0] == 35 && (event as *u32)[3] == event_id {
+            let kind = (event as *u16)[4]
+            let serial = (event as *u32)[5]
+            if kind == 2 { idle = true }
+            if kind == 1 && event[10] == 0 && event[11] == 0 {
+                if serial == 302 { completed |= 1 }
+                if serial == 303 { completed |= 2 }
+            }
+        }
+        xcb_release_reply(event as *void)
+    }
+    test_expect(completed == 3 && !idle, "two copy completions and no idle event for PixmapSynced")
+}
+
+// Independent client synchronization uses libdrm directly and a render-node
+// FD obtained from DRI3.Open. Nothing here calls the server's wait helpers.
+fn live_dri_timeline(d: *void, c: *void, root: u32, pm: u32, bo: *void, device: i32) {
+    let dv = xcb_dri3_query_version_reply(c, xcb_dri3_query_version(c, 1, 4), null)
+    let pv = xcb_present_query_version_reply(c, xcb_present_query_version(c, 1, 4), null)
+    let caps = xcb_present_query_capabilities_reply(c, xcb_present_query_capabilities(c, root), null)
+    defer xcb_release_reply(dv as *void)
+    defer xcb_release_reply(pv as *void)
+    defer xcb_release_reply(caps as *void)
+    if dv == null || pv == null || caps == null { test_expect(false, "query timeline support"); return }
+    let enabled = (caps[2] & 16) != 0
+    test_expect((enabled && dv[3] == 4 && pv[3] == 4) ||
+                (!enabled && dv[3] == 3 && pv[3] == 2), "DRI3 and Present agree about explicit sync support")
+    if !enabled { io_println("Skipping timeline checks on legacy render node"); return }
+    var src: u32
+    var dst: u32
+    if drmSyncobjCreate(device, 0, &src) != 0 { test_expect(false, "create acquire timeline"); return }
+    defer drmSyncobjDestroy(device, src)
+    if drmSyncobjCreate(device, 0, &dst) != 0 { test_expect(false, "create release timeline"); return }
+    defer drmSyncobjDestroy(device, dst)
+    let acquire = xcb_generate_id(c)
+    let release = xcb_generate_id(c)
+    test_expect(live_dri_error(c, live_sync_import(c, 0, acquire, device, src), 9, 10),
+                "libxcb DRI3.ImportSyncobj uses minor 10 and validates the drawable")
+    test_expect(live_dri_error(c, xcb_dri3_free_syncobj_checked(c, acquire), 2, 11),
+                "libxcb DRI3.FreeSyncobj uses minor 11 and validates the name")
+    let imported = live_dri_checked(c, live_sync_import(c, root, acquire, device, src)) &&
+                   live_dri_checked(c, live_sync_import(c, pm, release, device, dst))
+    test_expect(imported, "import independent acquire and release timelines")
+    if !imported { return }
+    let w = XCreateSimpleWindow(d, root as u64, 20, 10, 53, 7, 0, 0, 0x113355)
+    defer XDestroyWindow(d, w)
+    XMapWindow(d, w)
+    XSync(d, 0)
+    let eid = xcb_generate_id(c)
+    test_expect(live_dri_checked(c, xcb_present_select_input_checked(c, eid, w as u32, 6)),
+                "subscribe to explicit present events")
+    var start = 0x100000014u64
+    var end = 0x200000019u64
+    let bad = xcb_present_pixmap_synced_checked(c, w as u32, pm, 301, 0, 0, 0, 0, 0,
+                 acquire, acquire, start, start, 3, 0, 0, 0, 0, null)
+    test_expect(live_dri_error(c, bad, 2, 5), "libxcb PixmapSynced uses minor 5 and enforces point order")
+    let extra: [2]u32 = [w as u32, 303]
+    let queued = xcb_present_pixmap_synced_checked(c, w as u32, pm, 302, 0, 0, 0, 0, 0,
+                 acquire, release, start, end, 3, 0, 0, 0, 1, &extra[0])
+    if !live_dri_checked(c, queued) { test_expect(false, "queue PixmapSynced"); return }
+    test_expect(live_dri_checked(c, xcb_dri3_free_syncobj_checked(c, acquire)) &&
+                live_dri_checked(c, xcb_dri3_free_syncobj_checked(c, release)),
+                "retire both XIDs while the acquire fence is unsubmitted")
+    test_expect(drmSyncobjTimelineWait(device, &dst, &end, 1, os_clock_ns() + 20000000, 2, null) != 0 &&
+                live_dri_get(d, w) == 0x113355, "blocked request leaves window unchanged and server responsive")
+    live_dri_pixel(bo, 0x786a29)
+    test_expect(drmSyncobjTimelineSignal(device, &src, &start, 1) == 0, "producer signals a 64-bit point")
+    test_expect(drmSyncobjTimelineWait(device, &dst, &end, 1, os_clock_ns() + 1000000000, 2, null) == 0,
+                "server signals release on the independent timeline")
+    test_expect(live_dri_get(d, w) == 0x786a29, "presented frame contains the final producer writes")
+    test_expect(live_dri_checked(c, xcb_present_select_input_checked(c, eid, w as u32, 0)),
+                "stop observing explicit presents")
+    live_sync_events(c, eid)
+}
+
+fn live_dri_import(d: *void, c: *void, root: u32, device: *void, render_fd: i32) {
     var modifier = DRM_MOD_LINEAR
     let bo = gbm_bo_create_with_modifiers2(device, 53, 7, DRM_XRGB8888, &modifier, 1, GBM_RENDERING)
     test_expect(bo != null, "GBM creates client-side linear XRGB buffer")
@@ -164,6 +277,7 @@ fn live_dri_import(d: *void, c: *void, root: u32, device: *void) {
     live_dri_set(d, pm as u64, 0x1a0984)
     test_expect(live_dri_pixel(bo, 0x12aa55) == 0x1a0984, "GBM client sees Xlib writes")
     live_dri_present(d, c, root, pm)
+    live_dri_timeline(d, c, root, pm, bo, render_fd)
 }
 
 fn live_dri_export(d: *void, c: *void, root: u32, device: *void) {
@@ -332,7 +446,7 @@ fn dri3_live(display: *const u8) {
     test_expect(device != null, "GBM accepts DRI3.Open fd")
     if device == null { return }
     defer gbm_device_destroy(device)
-    live_dri_import(d, c, root, device)
+    live_dri_import(d, c, root, device, fd)
     live_dri_export(d, c, root, device)
     live_dri_modifiers(d, c, root, device, 24)
     live_dri_modifiers(d, c, root, device, 32)

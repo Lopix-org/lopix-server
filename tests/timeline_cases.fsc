@@ -1,0 +1,204 @@
+// DRI3 and Present 1.4 resource lifetime and opposite-endian wire tests.
+// Only private timelines on the render node are used. No display is opened.
+import std.io
+import std.os
+import std.testing
+import gbm
+import timeline
+import model
+import draw
+import dri3
+import present
+import wire
+
+fn submit(s: *Server, c: *Client, protocol: u8, minor: u8, q: []u8) -> u8 {
+    q[0] = protocol
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.out_len = 0
+    c.request_error = false
+    c.seq += 1
+    let handled = handle_dri3(s, c, q) || handle_present(s, c, q)
+    if !handled { test_expect(false, "protocol handled"); return 255 }
+    if !c.request_error { return 0 }
+    test_expect(c.out_len == 32 && c.output[0] == 0 && c.output[10] == protocol &&
+                read16(c.output[..32], 8, c.big) == minor as u16, "error includes original request opcodes")
+    return c.output[1]
+}
+
+fn import_fd(s: *Server, c: *Client, id: u32, drawable: u32, object: i32) -> u8 {
+    var q: [12]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, drawable, c.big)
+    if object >= 0 {
+        c.received[0] = object as i64
+        c.received_count = 1
+    }
+    let result = submit(s, c, 143, 10, q[..])
+    test_expect(c.received_count == 0 && (object < 0 || @syscall(72, object, 1) == -9),
+                "consume syncobj descriptor on success and error")
+    return result
+}
+
+fn bind(s: *Server, c: *Client, id: u32, object: *Timeline) -> u8 {
+    var fd: i32
+    if drmSyncobjHandleToFD(object.fd, object.handle, &fd) != 0 { return 255 }
+    return import_fd(s, c, id, ROOT, fd)
+}
+
+fn free_name(s: *Server, c: *Client, id: u32) -> u8 {
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    return submit(s, c, 143, 11, q[..])
+}
+
+fn negotiate(s: *Server, c: *Client, enabled: bool) {
+    var q: [12]u8
+    write32(q[..], 4, 1, c.big)
+    write32(q[..], 8, 4, c.big)
+    var dri: u32 = 3
+    var present: u32 = 2
+    var caps: u32 = 3
+    if enabled { dri = 4; present = 4; caps = 19 }
+    test_expect(submit(s, c, 143, 0, q[..]) == 0 && read32(c.output[..32], 12, c.big) == dri,
+                "DRI3 negotiation matches timeline probe")
+    test_expect(submit(s, c, 144, 0, q[..]) == 0 && read32(c.output[..32], 12, c.big) == present,
+                "Present negotiation matches timeline probe")
+    write32(q[..], 8, 1, c.big)
+    test_expect(submit(s, c, 144, 0, q[..]) == 0 && read32(c.output[..32], 12, c.big) == 1,
+                "respect client version ceiling")
+    write32(q[..], 4, ROOT, c.big)
+    test_expect(submit(s, c, 144, 4, q[..8]) == 0 && read32(c.output[..32], 8, c.big) == caps,
+                "PresentCapabilitySyncobj tracks actual support")
+}
+
+fn set_points(q: []u8, big: bool, acquire: u32, release: u32, start: u64, end: u64) {
+    write32(q, 32, acquire, big)
+    write32(q, 36, release, big)
+    present_write64(q, 40, start, big)
+    present_write64(q, 48, end, big)
+}
+
+fn exercise(s: *Server, fd: i32, big: bool) {
+    let c = &s.clients[0]
+    let owner = &s.clients[1]
+    c.active = true
+    c.big = big
+    owner.active = true
+    owner.big = !big
+    let state = s.dri3 as *DriState
+    let queue = s.present as *PresentState
+    let a = c.base + 14
+    let b = owner.base + 15
+    var producer = Timeline { fd: fd }
+    var replacement = Timeline { fd: fd }
+    var consumer = Timeline { fd: fd }
+    if drmSyncobjCreate(fd, 0, &producer.handle) != 0 { test_expect(false, "acquire object"); return }
+    defer drmSyncobjDestroy(fd, producer.handle)
+    if drmSyncobjCreate(fd, 0, &replacement.handle) != 0 { test_expect(false, "second acquire object"); return }
+    defer drmSyncobjDestroy(fd, replacement.handle)
+    if drmSyncobjCreate(fd, 0, &consumer.handle) != 0 { test_expect(false, "release object"); return }
+    defer drmSyncobjDestroy(fd, consumer.handle)
+    state.timelines.available = false
+    negotiate(s, c, false)
+    test_expect(bind(s, c, a, &producer) == 1 && !dri3_has_id(s, a), "legacy node refuses timeline import")
+    state.timelines.available = true
+    negotiate(s, c, true)
+    test_expect(import_fd(s, c, a, ROOT, -1) == 2, "reject missing descriptor")
+    let file = @syscall(319, "lopix-no-syncobj", 3)
+    test_expect(file >= 0 && import_fd(s, c, a, ROOT, file as i32) == 2, "reject ordinary file")
+    test_expect(bind(s, c, a, &producer) == 0 && !valid_new_id(s, c, a), "reserve timeline XID")
+    test_expect(bind(s, c, a, &replacement) == 14, "duplicate syncobj XID")
+    let original = dri3_timeline(s, a)
+    if original == null { test_expect(false, "look up imported syncobj"); return }
+    let pm = draw_allocate_pixmap(s, c, c.base + 19, 4, 4, 24, null)
+    if pm == null { test_expect(false, "test pixmap"); return }
+    var q: [96]u8
+    write32(q[..], 4, ROOT, big)
+    write32(q[..], 8, pm.id, big)
+    write32(q[..], 12, 0x12345678, big)
+    write16(q[..], 24, 1, big)
+    write16(q[..], 26, 2, big)
+    write32(q[..], 56, 3, big)
+    write32(q[..], 88, ROOT, big)
+    write32(q[..], 92, 0x446688aa, big)
+    let start = 0x100000013u64
+    let end = 0x200000011u64
+    set_points(q[..], big, 0, a, start, end)
+    test_expect(submit(s, c, 144, 5, q[..]) == 2, "acquire is mandatory")
+    set_points(q[..], big, a, b, start, end)
+    test_expect(submit(s, c, 144, 5, q[..]) == 2, "unknown release object")
+    set_points(q[..], big, a, a, 0, end)
+    test_expect(submit(s, c, 144, 5, q[..]) == 2, "zero acquire point")
+    set_points(q[..], big, a, a, start, 0)
+    test_expect(submit(s, c, 144, 5, q[..]) == 2, "zero release point")
+    set_points(q[..], big, a, a, end, start)
+    test_expect(submit(s, c, 144, 5, q[..]) == 2, "same timeline release must come later")
+    set_points(q[..], big, a, a, start, end)
+    write32(q[..], 16, c.base + 20, big)
+    test_expect(submit(s, c, 144, 5, q[..]) == 148 && queue.count == 0 && original.refs == 1 &&
+                pm.refs == 1 && !timeline_ready(&producer, end), "bad region cannot retain or signal a timeline")
+    write32(q[..], 16, 0, big)
+    var listen: [16]u8
+    write32(listen[..], 4, owner.base + 30, !big)
+    write32(listen[..], 8, ROOT, !big)
+    write32(listen[..], 12, 6, !big)
+    test_expect(submit(s, owner, 144, 3, listen[..]) == 0, "listen for completion and idle")
+    let frames = s.frames
+    test_expect(submit(s, c, 144, 5, q[..]) == 0 && queue.count == 1 && original.refs == 3,
+                "queue with acquire and release on one timeline")
+    test_expect(free_name(s, c, a) == 0 && original.refs == 2 && valid_new_id(s, c, a),
+                "free only the syncobj name")
+    test_expect(free_name(s, c, a) == 2, "double free reports Value")
+    test_expect(bind(s, c, a, &replacement) == 0 && dri3_timeline(s, a) != original &&
+                timeline_signal(&replacement, start), "recycle XID onto a ready object")
+    test_expect(present_tick(s) == 2 && s.frames == frames && !timeline_ready(&producer, end),
+                "unsubmitted acquire stays pending despite XID reuse")
+    test_expect(timeline_signal(&producer, start - 1) && present_tick(s) == 2 && queue.count == 1,
+                "earlier timeline point does not unblock the job")
+    pm.surface.pixels[0] = 0x44ab17
+    test_expect(timeline_signal(&producer, start), "signal real acquire")
+    present_tick(s)
+    test_expect(queue.count == 0 && s.frames == frames + 1 && original.refs == 0 && pm.refs == 1 &&
+                timeline_ready(&producer, end) && !timeline_ready(&replacement, end),
+                "signal the retained object, never its replacement")
+    test_expect(s.windows[0].pixels != null && s.windows[0].pixels[2 * 20 + 1] == 0x44ab17,
+                "sample source at execution time")
+    test_expect(owner.out_len == 80 && read16(owner.output[..80], 8, !big) == 1 &&
+                read32(owner.output[..80], 20, !big) == 0x12345678 &&
+                read32(owner.output[..80], 60, !big) == 0x446688aa, "opposite-endian completion list without idle")
+    test_expect(bind(s, owner, b, &consumer) == 0, "second client owns release object")
+    set_points(q[..], big, a, b, start + 1, end)
+    test_expect(submit(s, c, 144, 5, q[..88]) == 0 && present_tick(s) == 2, "separate blocked timelines")
+    server_disconnect(s, owner.slot)
+    test_expect(!dri3_has_id(s, b) && queue.count == 1 && !timeline_ready(&consumer, end),
+                "closing owner drops name but preserves another client's job")
+    present_forget(s, -1, ROOT)
+    test_expect(queue.count == 0 && timeline_ready(&consumer, end) && s.frames == frames + 1 &&
+                !timeline_ready(&replacement, start + 1), "discard releases without waiting or reading")
+    c.close_mode = 2
+    server_disconnect(s, c.slot)
+    test_expect(dri3_has_id(s, a), "retained client owns the object until resource destruction")
+    destroy_retained(s, c.slot)
+    test_expect(state.timelines.named == 0 && !dri3_has_id(s, a), "release retained syncobj")
+    var leaked: bool
+    for i in 0..MAX_TIMELINES { if state.timelines.objects[i].refs != 0 { leaked = true } }
+    test_expect(!leaked, "all queued timeline references were released")
+}
+
+fn main() -> i64 {
+    let s = server_new(20, 16)
+    if s == null { return 1 }
+    defer server_free(s)
+    test_expect(!dri3_explicit_sync(s), "software display has no timeline capability")
+    let node = gbm_open_render_node()
+    if node < 0 { io_println("Skipping explicit sync without renderD128"); return test_finish() }
+    defer os_close(node)
+    if !dri3_init(s) || !dri3_explicit_sync(s) {
+        io_println("Skipping explicit sync on a render node without verified timeline support")
+        return test_finish()
+    }
+    exercise(s, node as i32, false)
+    exercise(s, node as i32, true)
+    return test_finish()
+}

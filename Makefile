@@ -21,10 +21,10 @@ check:
 clean:
 	rm -rf build
 
-UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases
+UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
-build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc
+build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
 
 build/test-%: tests/%.fsc $(SOURCES) Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
@@ -36,6 +36,24 @@ test: check $(UNIT_BINS)
 integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_live
 	timeout 30 build/test-live
 	timeout 30 build/test-layout_live
+
+# A private /dev keeps automatic render-node discovery out of software CI.
+# Export just the test executables into a writable, disposable build directory.
+SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearenv \
+	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \
+	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
+	--tmpfs /tmp --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+	--setenv LIBGL_ALWAYS_SOFTWARE 1 --tmpfs /work --dir /work/build \
+	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) --chdir /work --
+
+.PHONY: test-software applications-software
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live
+	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live; do \
+	    echo "$$binary"; $(SOFTWARE_SESSION) timeout 45 "$$binary"; done
+
+applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
+	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
+	    echo "$$client"; $(SOFTWARE_SESSION) timeout 75 build/test-$$client; done
 
 .PHONY: gpu
 gpu: $(BINARY) build/test-live
@@ -105,6 +123,14 @@ PROTON_ROOT ?=
 .PHONY: proton
 proton: $(BINARY) build/test-wine_live
 	timeout 75 build/test-wine_live --proton $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
+
+BROGUE_ZIP ?=
+.PHONY: proton-game proton-game-radv
+build/test-proton_game_live: tests/app_display.fsc tests/clipboard_live.fsc
+proton-game: $(BINARY) build/test-proton_game_live
+	timeout 75 build/test-proton_game_live "$(BROGUE_ZIP)" $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
+proton-game-radv: $(BINARY) build/test-proton_game_live
+	timeout 75 build/test-proton_game_live --radv "$(BROGUE_ZIP)" $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 
 STEAM_LIB32 ?= /usr/lib32
 .PHONY: steam-bootstrap

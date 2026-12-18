@@ -11,7 +11,7 @@ import colors
 const XI_OPCODE = 134u8
 const XI_BAD_DEVICE = 140u8
 const XI_FIRST_EVENT = 70u8
-const XI_MINOR = 0u16
+const XI_MINOR = 1u16
 const XI_MASTER_POINTER = 2u16
 const XI_MASTER_KEYBOARD = 3u16
 const XI_POINTER = 4u16
@@ -20,6 +20,9 @@ const XI_SLOTS = 6
 const XI_TOUCH_EVENTS = 0x001c0000u32
 const XI_TOUCH_OWNER = 0x00200000u32
 const XI_RAW_TOUCH = 0x01c00000u32
+const XI_SCROLL_H = 2u8
+const XI_SCROLL_V = 3u8
+const XI_EMULATED = 65536u32
 
 struct XiSelections {
     masks: [MAX_CLIENTS * XI_SLOTS]u32,
@@ -27,9 +30,10 @@ struct XiSelections {
 
 struct XiState {
     dx: i64, dy: i64,
-    labels: [INPUT_BUTTONS]u32, axes: [2]u32,
+    labels: [INPUT_BUTTONS]u32, axes: [4]u32,
+    scroll: [2]f64,
     pointer_type: u32, keyboard_type: u32, enabled: u32,
-    client_pointer: [MAX_CLIENTS]bool, negotiated: [MAX_CLIENTS]bool,
+    client_pointer: [MAX_CLIENTS]bool, minor: [MAX_CLIENTS]u16,
 }
 
 fn xi_init(s: *Server) -> bool {
@@ -37,6 +41,11 @@ fn xi_init(s: *Server) -> bool {
     if state == null { return false }
     state.axes[0] = atom_intern(s, "Rel X"[..], false)
     state.axes[1] = atom_intern(s, "Rel Y"[..], false)
+    state.axes[XI_SCROLL_H] = atom_intern(s, "Rel Horiz Scroll"[..], false)
+    state.axes[XI_SCROLL_V] = atom_intern(s, "Rel Vert Scroll"[..], false)
+    for i in 0..4 {
+        if state.axes[i] == 0 { heap_free(state as *u8); return false }
+    }
     state.pointer_type = atom_intern(s, "MOUSE"[..], false)
     state.keyboard_type = atom_intern(s, "KEYBOARD"[..], false)
     state.enabled = atom_intern(s, "Device Enabled"[..], false)
@@ -71,7 +80,7 @@ fn xi_disconnect(s: *Server, slot: i64) {
     if s.xi == null { return }
     let state = s.xi as *XiState
     state.client_pointer[slot] = false
-    state.negotiated[slot] = false
+    state.minor[slot] = 0
     for i in 0..MAX_WINDOWS {
         let selections = s.windows[i].meta.xi
         if selections == null { continue }
@@ -215,6 +224,7 @@ fn xi_modifiers(s: *Server, b: []u8, off: i64, big: bool) {
 fn xi_version(s: *Server, c: *Client, q: []const u8) {
     var b: [32]u8
     let state = s.xi as *XiState
+    var minor = XI_MINOR
     if q[1] == 1 {
         if q.len < 8 || q.len != 8 + pad4(read16(q, 4, c.big) as i64) {
             send_error(c, XI_OPCODE, 16, 0)
@@ -225,15 +235,17 @@ fn xi_version(s: *Server, c: *Client, q: []const u8) {
     } else {
         let requested = read16(q, 4, c.big)
         if requested < 2 { send_error(c, XI_OPCODE, 2, requested as u32); return }
-        state.negotiated[c.slot] = true
+        let requested_minor = read16(q, 6, c.big)
+        if requested == 2 && requested_minor < minor { minor = requested_minor }
+        state.minor[c.slot] = minor
         reply_header(c, b[..], 0, 0)
     }
     write16(b[..], 8, 2, c.big)
-    write16(b[..], 10, XI_MINOR, c.big)
+    write16(b[..], 10, minor, c.big)
     send_bytes(c, b[..])
 }
 
-fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool) -> i64 {
+fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> i64 {
     let state = s.xi as *XiState
     let name = xi_name(device)
     let len = str_len(name)
@@ -241,6 +253,8 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool) -> i64 {
     var role = XI_MASTER_POINTER
     var source = XI_POINTER
     var classes = 3u16
+    var axes = 2
+    if smooth { classes = 7; axes = 4 }
     if device == 2 || device == 5 { role = XI_MASTER_KEYBOARD }
     if key { source = XI_KEYBOARD; classes = 1 }
     write16(b, 0, device, big)
@@ -265,17 +279,29 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool) -> i64 {
     write32(b, off + 8, xi_buttons(s), false)
     for i in 0..INPUT_BUTTONS { write32(b, off + 12 + i * 4, state.labels[i], big) }
     off += 12 + 4 * INPUT_BUTTONS
-    for i in 0..2 {
+    for i in 0..axes {
         write16(b, off, 2, big)
         write16(b, off + 2, 11, big)
         write16(b, off + 4, source, big)
         write16(b, off + 6, i as u16, big)
         write32(b, off + 8, state.axes[i], big)
-        // No axis bounds for relative motion. FP3232 uses separate words.
-        write32(b, off + 12, 0xffffffff, big)
-        write32(b, off + 20, 0xffffffff, big)
-        write32(b, off + 36, 1000, big)
+        // Relative axes have no range. Publish the current scroll positions
+        // so newly connected clients can initialize their delta tracking.
+        if i < 2 { write32(b, off + 36, 1000, big) }
+        else { xi_axis(b, off + 28, state.scroll[i - 2], big) }
         off += 44
+    }
+    for i in 2..axes {
+        write16(b, off, 3, big)
+        write16(b, off + 2, 6, big)
+        write16(b, off + 4, source, big)
+        write16(b, off + 6, i as u16, big)
+        var direction = 1u16
+        if i == XI_SCROLL_H as i64 { direction = 2 }
+        write16(b, off + 8, direction, big)
+        write32(b, off + 12, 2, big) // preferred for legacy button emulation
+        xi_axis(b, off + 16, 1.0, big)
+        off += 24
     }
     return off
 }
@@ -286,9 +312,10 @@ fn xi_query_devices(s: *Server, c: *Client, q: []const u8) {
     var reply: [4096]u8
     var used = 32
     var count: u16
+    let smooth = (s.xi as *XiState).minor[c.slot] >= 1
     for i in 2..6 {
         if (id == 1 && i >= 4) || (id > 1 && i != id as i64) { continue }
-        used += xi_device_info(s, reply[used..], i as u16, c.big)
+        used += xi_device_info(s, reply[used..], i as u16, c.big, smooth)
         count += 1
     }
     reply_header(c, reply[..], 0, used - 32)
@@ -537,14 +564,43 @@ fn xi_event_header(c: *Client, b: []u8, kind: u8, device: u16, time: u32) {
 // FP3232 is a signed integral word followed by an unsigned fraction.
 // For example -0.25 has words (-1, 0xc0000000) in either client order.
 fn xi_axis(b: []u8, off: i64, value: f64, big: bool) {
-    let scaled = (value * 4294967296.0) as i64
+    var fixed = value * 4294967296.0
+    if fixed < 0.0 { fixed -= 0.5 } else { fixed += 0.5 }
+    let scaled = fixed as i64
     write32(b, off, (scaled as u64 >> 32) as u32, big)
     write32(b, off + 4, scaled as u32, big)
 }
 
-fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32) {
+// A smooth axis is relative at the input boundary. Device events carry the
+// running position and raw events carry this sample's unaccelerated delta.
+// No core MotionNotify accompanies a scroll-only change.
+fn xi_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
+    xi_raw(s, event, 0, 0, time, frozen)
+    if frozen { return }
+    let state = s.xi as *XiState
+    let axis = event.scroll_axis - 2
+    var next = state.scroll[axis] + event.scroll_delta
+    if next >= 2147483648.0 { next -= 4294967296.0 }
+    if next < -2147483648.0 { next += 4294967296.0 }
+    state.scroll[axis] = next
+    let p = pointer_window(s)
+    xi_deliver(s, p, p, 6, 0, time, event)
+}
+
+fn xi_legacy_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
+    let button = event.detail
+    if event.kind != 4 || button < 4 || button > 7 || event.emulated { return }
+    var scroll = DeviceEvent { kind: 6, scroll_axis: XI_SCROLL_V, scroll_delta: 1.0,
+                               emulated: true, raw_posted: event.raw_posted }
+    if button >= 6 { scroll.scroll_axis = XI_SCROLL_H }
+    if (button & 1) == 0 { scroll.scroll_delta = -1.0 }
+    xi_scroll(s, &scroll, time, frozen)
+}
+
+fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bool) {
     let root = &s.windows[0]
     if root.meta.xi == null { return }
+    let state = s.xi as *XiState
     let kind = event.kind
     var master = XI_MASTER_POINTER
     if kind <= 3 { master = XI_MASTER_KEYBOARD }
@@ -553,22 +609,32 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32) {
     let grab = input_owner(s, kind <= 3)
     for i in 0..MAX_CLIENTS {
         let c = &s.clients[i]
-        if !c.active || (grab >= 0 && grab != i) { continue }
+        if !c.active { continue }
+        let modern = state.minor[i] >= 1
+        if modern && event.raw_posted { continue }
+        if !modern && (frozen || event.scroll_axis != 0 || (grab >= 0 && grab != i)) { continue }
         for d in 0..2 {
             let id = master + (d * 2) as u16
             if (xi_mask(root, i, id) & mask) == 0 { continue }
             var b: [68]u8
             var len = 32
             if kind == 6 {
-                len = 68
                 write16(b[..], 22, 1, c.big)
-                b[32] = 3
-                if event.precise {
+                if event.scroll_axis != 0 {
+                    len = 52
+                    b[32] = 1u8 << event.scroll_axis
+                    xi_axis(b[..], 36, event.scroll_delta, c.big)
+                    xi_axis(b[..], 44, event.scroll_delta, c.big)
+                } else if event.precise {
+                    len = 68
+                    b[32] = 3
                     xi_axis(b[..], 36, event.dx, c.big)
                     xi_axis(b[..], 44, event.dy, c.big)
                     xi_axis(b[..], 52, event.raw_dx, c.big)
                     xi_axis(b[..], 60, event.raw_dy, c.big)
                 } else {
+                    len = 68
+                    b[32] = 3
                     write32(b[..], 36, x as u32, c.big)
                     write32(b[..], 44, y as u32, c.big)
                     write32(b[..], 52, x as u32, c.big)
@@ -577,12 +643,14 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32) {
             } else { write32(b[..], 16, event.detail as u32, c.big) }
             xi_event_header(c, b[..len], evtype, id, time)
             write16(b[..], 20, master + 2, c.big)
+            if modern && event.emulated { write32(b[..], 24, XI_EMULATED, c.big) }
             send_event(c, b[..len])
         }
     }
 }
 
-fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8, detail: u8, mode: u8, time: u32) {
+fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source: u16, kind: u8,
+             detail: u8, mode: u8, time: u32, event: *DeviceEvent) {
     // XI2 identifies repeat presses via XIKeyRepeat, without a fake release.
     if kind == 3 && (s.input as *InputState).repeating { return }
     var b: [104]u8
@@ -612,15 +680,22 @@ fn xi_packet(s: *Server, c: *Client, w: *Window, child: u32, device: u16, source
         write16(b[..], 48, 1, c.big)
         write16(b[..], 52, source, c.big)
         if kind == 2 && input_key_down(s, detail) { write32(b[..], 56, 65536, c.big) }
+        let state = s.xi as *XiState
+        if event != null && event.emulated && state.minor[c.slot] >= 1 { write32(b[..], 56, XI_EMULATED, c.big) }
         xi_modifiers(s, b[..], 60, c.big)
         write32(b[..], 80, xi_buttons(s), false)
         if kind == 6 {
-            let state = s.xi as *XiState
-            len = 104
             write16(b[..], 50, 1, c.big)
-            b[84] = 3
-            write32(b[..], 88, state.dx as u32, c.big)
-            write32(b[..], 96, state.dy as u32, c.big)
+            if event != null && event.scroll_axis != 0 {
+                len = 96
+                b[84] = 1u8 << event.scroll_axis
+                xi_axis(b[..], 88, state.scroll[event.scroll_axis - 2], c.big)
+            } else {
+                len = 104
+                b[84] = 3
+                write32(b[..], 88, state.dx as u32, c.big)
+                write32(b[..], 96, state.dy as u32, c.big)
+            }
         }
     }
     xi_event_header(c, b[..len], kind, device, time)
@@ -646,16 +721,18 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
             if g.window == w { mask |= g.xi_mask }
         }
         if (mask & (1u32 << kind)) != 0 {
-            xi_packet(s, c, w, child, master, master + 2, kind, detail, mode, time)
+            xi_packet(s, c, w, child, master, master + 2, kind, detail, mode, time, null)
         }
     }
 }
 
 // Send XI2 events before the core equivalents. Track master-event recipients
 // so selecting both on a window doesn't deliver duplicate button presses.
-fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32) -> u64 {
+fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32, event: *DeviceEvent) -> u64 {
     if s.xi == null { return 0 }
     let state = s.input as *InputState
+    let devices = s.xi as *XiState
+    let scroll = event != null && event.scroll_axis != 0
     let key = kind <= 3
     let owner = input_owner(s, key)
     let g = input_grab(state, key)
@@ -674,13 +751,14 @@ fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: 
             if at.meta.xi != null {
                 for i in 0..MAX_CLIENTS {
                     if (owner >= 0 && owner != i) || !s.clients[i].active { continue }
+                    if scroll && devices.minor[i] == 0 { continue }
                     let mask = xi_mask(at, i, device)
                     if (mask & bit) == 0 { continue }
                     if d == 1 && owner < 0 && kind == 4 && s.pointer_grab < 0 {
                         var implicit = DeviceGrab { window: at, implicit: true, owner_events: true, xi: true, xi_mask: mask }
                         input_start_grab(s, false, i, &implicit, time)
                     }
-                    xi_packet(s, &s.clients[i], at, input_child(at, p), device, source, kind, detail, 0, time)
+                    xi_packet(s, &s.clients[i], at, input_child(at, p), device, source, kind, detail, 0, time, event)
                     if d == 1 { delivered |= 1u64 << i }
                     matched = true
                 }
@@ -689,8 +767,8 @@ fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: 
             at = at.meta.parent
         }
     }
-    if owner >= 0 && g.xi && delivered == 0 && (g.xi_mask & bit) != 0 {
-        xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source, kind, detail, 0, time)
+    if owner >= 0 && g.xi && delivered == 0 && (g.xi_mask & bit) != 0 && (!scroll || devices.minor[owner] >= 1) {
+        xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source, kind, detail, 0, time, event)
         delivered |= 1u64 << owner
     }
     return delivered
