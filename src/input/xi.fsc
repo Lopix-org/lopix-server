@@ -47,7 +47,7 @@ struct XiSelections {
 struct XiState {
     dx: i64, dy: i64,
     labels: [INPUT_BUTTONS]u32, axes: [4]u32,
-    scroll: [2]f64,
+    scroll: [2]f64, source_scroll: [2]f64,
     pointer_type: u32, keyboard_type: u32, enabled: u32,
     client_pointer: [MAX_CLIENTS]bool, minor: [MAX_CLIENTS]u16,
     prop_heads: [XI_SLOTS]*XiProperty,
@@ -432,7 +432,11 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> 
         // Relative axes have no range. Publish the current scroll positions
         // so newly connected clients can initialize their delta tracking.
         if i < 2 { write32(b, off + 36, 1000, big) }
-        else { xi_axis(b, off + 28, state.scroll[i - 2], big) }
+        else {
+            var value = state.scroll[i - 2]
+            if device == XI_POINTER { value = state.source_scroll[i - 2] }
+            xi_axis(b, off + 28, value, big)
+        }
         off += 44
     }
     for i in 2..axes {
@@ -914,24 +918,70 @@ fn xi_axis(b: []u8, off: i64, value: f64, big: bool) {
 // A smooth axis is relative at the input boundary. Device events carry the
 // running position and raw events carry this sample's unaccelerated delta.
 // No core MotionNotify accompanies a scroll-only change.
-fn xi_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
-    xi_raw(s, event, 0, 0, time, frozen)
-    if frozen { return }
-    let state = s.xi as *XiState
-    let axis = event.scroll_axis - 2
-    var next = state.scroll[axis] + event.scroll_delta
+fn xi_scroll_wrap(value: f64, delta: f64) -> f64 {
+    var next = value + delta
     if next >= 2147483648.0 { next -= 4294967296.0 }
     if next < -2147483648.0 { next += 4294967296.0 }
-    state.scroll[axis] = next
+    return next
+}
+
+fn xi_scroll_pos(s: *Server, device: u16, axis: i64) -> f64 {
+    let state = s.xi as *XiState
+    if device == XI_POINTER { return state.source_scroll[axis] }
+    return state.scroll[axis]
+}
+
+fn xi_scroll_source_send(s: *Server, event: *DeviceEvent, time: u32, held: bool,
+                         sx: i64, sy: i64) {
+    let inputs = s.input as *InputState
+    if inputs.replay != null || inputs.suppress_source || event.source_sent { return }
+    var source_event = event[0]
+    source_event.source_x = sx
+    source_event.source_y = sy
+    source_event.source_pos = true
+    let p = window_at(s, sx, sy)
+    xi_deliver_source(s, p, p, 6, 0, time, &source_event, held)
+}
+
+fn xi_scroll_source_frozen(s: *Server, event: *DeviceEvent, time: u32) {
+    let devices = s.xi as *XiState
+    let inputs = s.input as *InputState
+    let axis = event.scroll_axis - 2
+    devices.source_scroll[axis] = xi_scroll_wrap(devices.source_scroll[axis], event.scroll_delta)
+    var sx = s.pointer_x as i64
+    var sy = s.pointer_y as i64
+    if inputs.held_pointer_live {
+        sx = inputs.held_x
+        sy = inputs.held_y
+    }
+    xi_scroll_source_send(s, event, time, true, sx, sy)
+}
+
+fn xi_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
+    xi_raw(s, event, 0, 0, time, frozen)
+    if frozen {
+        if !event.scroll_source_done { xi_scroll_source_frozen(s, event, time) }
+        return
+    }
+    let devices = s.xi as *XiState
+    if !event.scroll_source_done {
+        let axis = event.scroll_axis - 2
+        devices.source_scroll[axis] = xi_scroll_wrap(devices.source_scroll[axis], event.scroll_delta)
+        xi_scroll_source_send(s, event, time, false,
+            s.pointer_x as i64, s.pointer_y as i64)
+    }
+    let axis = event.scroll_axis - 2
+    devices.scroll[axis] = xi_scroll_wrap(devices.scroll[axis], event.scroll_delta)
     let p = pointer_window(s)
-    xi_deliver(s, p, p, 6, 0, time, event)
+    xi_deliver_master(s, p, p, 6, 0, time, event)
 }
 
 fn xi_legacy_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
     let button = event.detail
     if event.kind != 4 || button < 4 || button > 7 || event.emulated { return }
     var scroll = DeviceEvent { kind: 6, scroll_axis: XI_SCROLL_V, scroll_delta: 1.0,
-                               emulated: true, raw_posted: event.raw_posted }
+                               emulated: true, raw_posted: event.raw_posted,
+                               scroll_source_done: event.scroll_source_done }
     if button >= 6 { scroll.scroll_axis = XI_SCROLL_H }
     if (button & 1) == 0 { scroll.scroll_delta = -1.0 }
     xi_scroll(s, &scroll, time, frozen)
@@ -1062,12 +1112,13 @@ fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, 
                 // establishes the two cumulative wheel values, never X/Y.
                 len = voff + 4 + 16
                 b[voff] = (1u8 << XI_SCROLL_H) | (1u8 << XI_SCROLL_V)
-                xi_axis(b[..], voff + 4, state.scroll[0], c.big)
-                xi_axis(b[..], voff + 12, state.scroll[1], c.big)
+                xi_axis(b[..], voff + 4, xi_scroll_pos(s, device, 0), c.big)
+                xi_axis(b[..], voff + 12, xi_scroll_pos(s, device, 1), c.big)
             } else if event != null && event.scroll_axis != 0 {
                 len = voff + 4 + 8
                 b[voff] = 1u8 << event.scroll_axis
-                xi_axis(b[..], voff + 4, state.scroll[event.scroll_axis - 2], c.big)
+                xi_axis(b[..], voff + 4,
+                    xi_scroll_pos(s, device, event.scroll_axis as i64 - 2), c.big)
             } else {
                 len = voff + 4 + 16
                 b[voff] = 3
