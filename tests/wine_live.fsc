@@ -1,0 +1,208 @@
+// Run the optional Linux test with `make wine` from lopix-server.
+// Needs Wine with its built-in Notepad, bwrap with unprivileged namespaces,
+// xdotool, coreutils and a writable /tmp large enough for a fresh Wine prefix.
+// Wine has a private PID and network namespace, an empty profile, and access
+// only to the new X socket, test files and read-only system libraries.
+import std.mem
+import std.io
+import std.os
+import std.fmt
+import std.fs
+import std.env
+import std.process
+import std.testing
+
+extern "libc.so.6" fn mkdtemp(template: *u8) -> *u8
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+
+fn wine_path(dst: []u8, base: *const u8, leaf: *const u8) -> *const u8 {
+    let count = str_len(base)
+    mem_copy_bytes(dst.ptr, base, count)
+    mem_copy_bytes(dst.ptr + count, leaf, str_len(leaf) + 1)
+    return dst.ptr
+}
+
+fn wine_write(path: *const u8, data: *const u8) -> bool {
+    let fd = os_open(path, 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, data, str_len(data)) == str_len(data)
+}
+
+fn wine_matches(path: *const u8, expected: *const u8) -> bool {
+    let fd = os_open(path, 0x80000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var data: [128]u8
+    let count = os_read(fd, &data[0], 128)
+    return count == str_len(expected) && mem_cmp_bytes(&data[0], expected, count) == 0
+}
+
+fn wine_command(opts: *ProcOpts, args: []const *const u8) -> bool {
+    var status: ProcStatus
+    return proc_run(args, opts, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+fn wine_edit(opts: *ProcOpts, document: *const u8) -> bool {
+    let focus: [15]*const u8 = ["/usr/bin/timeout", "20", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", "--name", "lopix-note", "windowfocus", "--sync", "%1", "sleep", "0.25"]
+    if !wine_command(opts, focus[..]) { test_expect(false, "find Wine Notepad document window"); return false }
+    let resize: [14]*const u8 = ["/usr/bin/timeout", "4", "xdotool", "search", "--onlyvisible", "--limit",
+        "1", "--name", "lopix-note", "windowsize", "--sync", "%1", "727", "463"]
+    test_expect(wine_command(opts, resize[..]), "resize the Wine document window")
+    let select: [5]*const u8 = ["/usr/bin/timeout", "3", "xdotool", "key", "ctrl+a"]
+    let text = "lopix wine 1138"
+    let typing: [7]*const u8 = ["/usr/bin/timeout", "3", "xdotool", "type", "--delay", "24", text]
+    let save: [5]*const u8 = ["/usr/bin/timeout", "3", "xdotool", "key", "ctrl+s"]
+    let edited = wine_command(opts, select[..]) && wine_command(opts, typing[..]) && wine_command(opts, save[..])
+    test_expect(edited, "send Select All, keyboard input and Save via XTEST")
+    var saved: bool
+    for i in 0..150 {
+        if wine_matches(document, text) { saved = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(saved, "Notepad saved the exact replacement text")
+    let close: [5]*const u8 = ["/usr/bin/timeout", "3", "xdotool", "key", "alt+F4"]
+    return saved && wine_command(opts, close[..])
+}
+
+fn wine_notepad(profile: *const u8, display: *const u8, auth: *const u8, tool: *ProcOpts) {
+    var path_home: [128]u8
+    var path_run: [128]u8
+    var path_doc: [128]u8
+    var path_pw: [128]u8
+    var path_group: [128]u8
+    var path_sock: [128]u8
+    let home = wine_path(path_home[..], profile, "/home")
+    let run = wine_path(path_run[..], profile, "/run")
+    let doc = wine_path(path_doc[..], home, "/lopix-note.txt")
+    let passwd = wine_path(path_pw[..], profile, "/passwd")
+    let group = wine_path(path_group[..], profile, "/group")
+    let socket = wine_path(path_sock[..], "/tmp/.X11-unix/X", display + 1)
+    var user_line: StrBuf
+    var group_line: StrBuf
+    strbuf_init(&user_line, 96)
+    strbuf_init(&group_line, 64)
+    defer strbuf_free(&user_line)
+    defer strbuf_free(&group_line)
+    strbuf_push_cstr(&user_line, "lopix:x:")
+    strbuf_push_i64(&user_line, @syscall(102))
+    strbuf_push_byte(&user_line, 58)
+    strbuf_push_i64(&user_line, @syscall(104))
+    strbuf_push_cstr(&user_line, ":Lopix:/home/lopix:/usr/bin/false\n")
+    strbuf_push_cstr(&group_line, "lopix:x:")
+    strbuf_push_i64(&group_line, @syscall(104))
+    strbuf_push_cstr(&group_line, ":\n")
+    if fs_mkdir(home, 448) != 0 || fs_mkdir(run, 448) != 0 ||
+       !wine_write(doc, "initial text") || !wine_write(passwd, strbuf_cstr(&user_line)) ||
+       !wine_write(group, strbuf_cstr(&group_line)) {
+        test_expect(false, "create disposable Wine document and identity")
+        return
+    }
+    let env: [17]ProcEnvPair = [
+        ProcEnvPair { key: "HOME", val: "/home/lopix" },
+        ProcEnvPair { key: "USER", val: "lopix" },
+        ProcEnvPair { key: "LOGNAME", val: "lopix" },
+        ProcEnvPair { key: "PATH", val: "/usr/bin:/bin" },
+        ProcEnvPair { key: "LANG", val: "C.UTF-8" },
+        ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: "/tmp/auth" },
+        ProcEnvPair { key: "WINEPREFIX", val: "/home/lopix/prefix" },
+        ProcEnvPair { key: "WINEDLLOVERRIDES", val: "mscoree,mshtml,winemenubuilder.exe,winewayland.drv=d" },
+        ProcEnvPair { key: "WINEDEBUG", val: "-all" },
+        ProcEnvPair { key: "LIBGL_ALWAYS_SOFTWARE", val: "1" },
+        ProcEnvPair { key: "XDG_RUNTIME_DIR", val: "/run/user" },
+        ProcEnvPair { key: "XDG_CONFIG_HOME", val: "/home/lopix/.config" },
+        ProcEnvPair { key: "XDG_CACHE_HOME", val: "/home/lopix/.cache" },
+        ProcEnvPair { key: "XDG_DATA_HOME", val: "/home/lopix/.local/share" },
+        ProcEnvPair { key: "XDG_STATE_HOME", val: "/home/lopix/.local/state" },
+        ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: "unix:path=/dev/null" },
+    ]
+    let opts = ProcOpts { clear_env: true, env_overrides: env[..], stdin_mode: PROC_STDIO_NULL }
+    let argv: [55]*const u8 = [
+        "/usr/bin/bwrap", "--die-with-parent", "--unshare-net", "--unshare-user", "--unshare-pid", "--unshare-ipc",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/bin", "/bin", "--ro-bind", "/etc/fonts", "/etc/fonts",
+        "--ro-bind", passwd, "/etc/passwd", "--ro-bind", group, "/etc/group",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--ro-bind", socket, socket, "--ro-bind", auth, "/tmp/auth",
+        "--bind", home, "/home/lopix", "--bind", run, "/run/user", "--chdir", "/home/lopix",
+        "--", "/usr/bin/timeout", "-k", "1", "35", "/usr/bin/wine", "notepad", "Z:\\home\\lopix\\lopix-note.txt",
+    ]
+    let app = proc_spawn(argv[..], &opts)
+    test_expect(app != null, "launch Wine in a private filesystem, process and network namespace")
+    if app == null { return }
+    let closed = wine_edit(tool, doc)
+    var status: ProcStatus
+    if closed {
+        for i in 0..250 {
+            if proc_try_wait(app, &status) != 0 { break }
+            os_sleep_ms(20)
+        }
+    }
+    if proc_try_wait(app, &status) == 0 { proc_kill(app) }
+    test_expect(proc_wait(app, &status) == 0 && closed && status.exited && status.exit_code == 0,
+        "Alt+F4 closes Wine Notepad normally")
+}
+
+fn wine_run(profile: *const u8) {
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 15000 + @syscall(39) % 30000)
+    let display = strbuf_cstr(&name)
+    var path: [128]u8
+    let auth = wine_path(path[..], profile, "/authority")
+    let env: [5]ProcEnvPair = [
+        ProcEnvPair { key: "PATH", val: "/usr/bin:/bin" },
+        ProcEnvPair { key: "LANG", val: "C.UTF-8" },
+        ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: auth },
+        ProcEnvPair { key: "HOME", val: profile },
+    ]
+    var opts = ProcOpts { clear_env: true, env_overrides: env[..], stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE }
+    let args: [10]*const u8 = ["build/lopix-server", display, "--headless", "--software",
+        "--width", "1200", "--height", "850", "--auth-out", auth]
+    let server = proc_spawn(args[..], &opts)
+    test_expect(server != null, "start isolated software Lopix server")
+    if server == null { return }
+    var byte: u8
+    var ready: bool
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    test_expect(ready && fs_exists(auth), "new Lopix authority and socket ready")
+    if ready && fs_exists(auth) {
+        env_set("HOME", profile)
+        env_set("XAUTHORITY", auth)
+        let d = XOpenDisplay(display)
+        let valid = d != null && str_equal(XServerVendor(d), "Lopix")
+        test_expect(valid, "private server verified before XTEST input")
+        if valid {
+            opts.stdout_mode = PROC_STDIO_NULL
+            wine_notepad(profile, display, auth, &opts)
+        }
+        if d != null { XCloseDisplay(d) }
+    }
+    @syscall(62, proc_pid(server), 15)
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 &&
+        !fs_exists(auth), "clean Lopix shutdown removes authority")
+}
+
+fn main() -> i64 {
+    var path: [64]u8
+    let template = "/tmp/lopix-wine-XXXXXX"
+    mem_copy_bytes(&path[0], template, str_len(template) + 1)
+    let profile = mkdtemp(&path[0])
+    if profile == null { io_eprintln("Cannot create isolated Wine test directory"); return 1 }
+    wine_run(profile)
+    let remove: [4]*const u8 = ["/usr/bin/rm", "-rf", "--", profile]
+    var opts = ProcOpts { clear_env: true }
+    test_expect(wine_command(&opts, remove[..]) && !fs_exists(profile), "remove only the disposable Wine profile")
+    return test_finish()
+}

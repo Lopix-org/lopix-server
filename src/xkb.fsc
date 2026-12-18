@@ -1,10 +1,11 @@
-// X Keyboard Extension, single-group US keyboard profile. Reuse the core key
+// X Keyboard Extension, single-group keyboard profile. Reuse the core key
 // table so that remapped keys have the same symbols on both interfaces.
 import std.mem
 import model
 import wire
 import input
 import properties
+import layout
 
 const XKB_OP: u8 = 137
 const XKB_EVENT: u8 = 67
@@ -43,18 +44,49 @@ fn key_type(b: []u8, pos: i64, index: i64) -> i64 {
     return next
 }
 
+fn xkb_compiled_type(b: []u8, pos: i64, entry: *LayoutType) -> i64 {
+    b[pos] = entry.mask
+    b[pos + 1] = entry.mask
+    b[pos + 4] = entry.width
+    b[pos + 5] = entry.count
+    if entry.preserved { b[pos + 6] = 1 }
+    var next = pos + 8
+    for i in 0..(entry.count as i64) {
+        b[next] = 1
+        b[next + 1] = entry.mods[i]
+        b[next + 2] = entry.levels[i]
+        b[next + 3] = entry.mods[i]
+        next += 8
+    }
+    if entry.preserved {
+        for i in 0..(entry.count as i64) {
+            b[next] = entry.preserve[i]
+            b[next + 1] = entry.preserve[i]
+            next += 4
+        }
+    }
+    return next
+}
+
+fn xkb_type_count(state: *InputState) -> i64 {
+    if state.profile.count > 0 { return state.profile.count }
+    return 4
+}
+
 fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
     let state = s.input as *InputState
     let full = read16(q, 6, c.big)
     let partial = read16(q, 8, c.big)
     let parts = full | partial
     if (full & partial) != 0 || parts > 255 { send_error(c, XKB_OP, 2, parts as u32); return }
-    // A client can map all 248 keycodes to modifiers with two symbol levels.
-    var b: [12288]u8
+    // At most 32 types with 31 entries each, 248 rows of 8 symbols,
+    // and one action per symbol even if every key is a modifier.
+    var b: [40960]u8
     b[10] = 8
     b[11] = 255
     write16(b[..], 12, parts, c.big)
-    b[16] = 4
+    let ntypes = xkb_type_count(state)
+    b[16] = ntypes as u8
     // Index the selectors by section, in the order required on the wire.
     let masks: [7]u16 = [1, 2, 16, 32, 8, 4, 128]
     let src: [7]i64 = [10, 12, 14, 16, 20, 22, 24]
@@ -75,7 +107,7 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
         if (parts & masks[section]) == 0 { continue }
         var first: i64 = 8
         var end: i64 = 256
-        if section == 0 { first = 0; end = 4 }
+        if section == 0 { first = 0; end = ntypes }
         var count = end - first
         if (partial & masks[section]) != 0 {
             let start = q[src[section]] as i64
@@ -89,7 +121,12 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
         b[dst[section]] = first as u8
         b[count_at[section]] = count as u8
         match section {
-            0 => { for i in first..(first + count) { pos = key_type(b[..], pos, i) } }
+            0 => {
+                for i in first..(first + count) {
+                    if i < 4 { pos = key_type(b[..], pos, i) }
+                    else { pos = xkb_compiled_type(b[..], pos, &state.profile.types[i]) }
+                }
+            }
             1 => {
                 var total: u16
                 for code in first..(first + count) {
@@ -102,6 +139,10 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                         b[pos] = 1
                         if symbol >= 97 && symbol <= 122 { b[pos] = 2 }
                         if symbol >= 0xff80 && symbol <= 0xffbd { b[pos] = 3 }
+                    }
+                    if state.profile.width[code] != 0 {
+                        width = state.profile.width[code] as i64
+                        b[pos] = state.profile.key_type[code]
                     }
                     if width > 0 { b[pos + 4] = 1 }
                     b[pos + 5] = width as u8
@@ -124,6 +165,7 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                     if mods == 0 || state.symbols[code * INPUT_KEYSYMS] == 0 { continue }
                     var levels = 1
                     if state.symbols[code * INPUT_KEYSYMS + 1] != 0 { levels = 2 }
+                    if state.profile.width[code] != 0 { levels = state.profile.width[code] as i64 }
                     b[counts + code - first] = levels as u8
                     for level in 0..levels {
                         b[pos] = 1 // SetMods
@@ -140,10 +182,13 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
                 // Actions are explicit. Clients must not replace them with
                 // defaults inferred from a keysym compatibility map.
                 for code in first..(first + count) {
-                    if key_modifier(state, code) == 0 || state.symbols[code * INPUT_KEYSYMS] == 0 { continue }
+                    var flags: u8
+                    if state.profile.key_type[code] >= 4 { flags |= 1 }
+                    if key_modifier(state, code) != 0 && state.symbols[code * INPUT_KEYSYMS] != 0 { flags |= 16 }
+                    if flags == 0 { continue }
                     b[30] += 1
                     b[pos] = code as u8
-                    b[pos + 1] = 16
+                    b[pos + 1] = flags
                     pos += 2
                 }
                 pos = pad4(pos)
@@ -223,11 +268,13 @@ fn xkb_key_name(b: []u8, code: i64) {
 
 fn xkb_names(s: *Server, c: *Client, q: []const u8) {
     let which = read32(q, 8, c.big) & 0x3fff
-    var b: [1280]u8
+    let state = s.input as *InputState
+    let ntypes = xkb_type_count(state)
+    var b: [3072]u8
     write32(b[..], 8, which, c.big)
     b[12] = 8
     b[13] = 255
-    b[14] = 4
+    b[14] = ntypes as u8
     var pos: i64 = 32
     let names: [10]*const u8 = ["evdev", "pc105", "pc+us", "pc+us", "complete",
         "complete", "ONE_LEVEL", "TWO_LEVEL", "ALPHABETIC", "KEYPAD"]
@@ -235,7 +282,19 @@ fn xkb_names(s: *Server, c: *Client, q: []const u8) {
         var bit = i
         if bit > 6 { bit = 6 }
         if (which & (1u32 << bit)) != 0 {
-            write32(b[..], pos, name_atom(s, names[i]), c.big)
+            var atom = name_atom(s, names[i])
+            if (i == 2 || i == 3) && state.profile.count > 0 { atom = state.profile.symbols_name }
+            write32(b[..], pos, atom, c.big)
+            pos += 4
+        }
+    }
+    if (which & 64) != 0 {
+        var typename: [9]u8
+        mem_copy_bytes(&typename[0], "LOPIX_", 6)
+        for i in 4..ntypes {
+            typename[6] = (48 + i / 10) as u8
+            typename[7] = (48 + i % 10) as u8
+            write32(b[..], pos, name_atom(s, &typename[0]), c.big)
             pos += 4
         }
     }
@@ -244,13 +303,25 @@ fn xkb_names(s: *Server, c: *Client, q: []const u8) {
         b[pos + 1] = 2
         b[pos + 2] = 2
         b[pos + 3] = 2
-        pos += 4
-        write16(b[..], 26, 7, c.big)
+        var total: u16 = 7
+        for i in 4..ntypes {
+            b[pos + i] = state.profile.types[i].width
+            total += state.profile.types[i].width as u16
+        }
+        pos += pad4(ntypes)
+        write16(b[..], 26, total, c.big)
         for i in 0..7 {
             var name = "Base"
             if i == 2 || i == 4 || i == 6 { name = "Shift" }
             write32(b[..], pos, name_atom(s, name), c.big)
             pos += 4
+        }
+        let level_names: [8]*const u8 = ["Base", "Shift", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8"]
+        for i in 4..ntypes {
+            for j in 0..(state.profile.types[i].width as i64) {
+                write32(b[..], pos, name_atom(s, level_names[j]), c.big)
+                pos += 4
+            }
         }
     }
     if (which & 256) != 0 {
@@ -269,7 +340,9 @@ fn xkb_names(s: *Server, c: *Client, q: []const u8) {
     }
     if (which & 4096) != 0 {
         b[15] = 1
-        write32(b[..], pos, name_atom(s, "English (US)"), c.big)
+        var group = state.profile.group_name
+        if group == 0 { group = name_atom(s, "English (US)") }
+        write32(b[..], pos, group, c.big)
         pos += 4
     }
     if (which & 512) != 0 {

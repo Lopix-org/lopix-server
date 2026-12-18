@@ -1,0 +1,147 @@
+// Private X11 display, disposable profile and session bus for application tests.
+import std.io
+import std.fmt
+import std.fs
+import std.mem
+import std.os
+import std.env
+import std.process
+import std.testing
+import clipboard_live as clip
+
+extern "libc.so.6" fn mkdtemp(template: *u8) -> *u8
+
+fn app_command(opts: *ProcOpts, args: []const *const u8) -> bool {
+    var status: ProcStatus
+    return proc_run(args, opts, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+fn app_path(dst: []u8, profile: *const u8, suffix: *const u8) -> *u8 {
+    let n = str_len(profile)
+    if n + str_len(suffix) + 1 > dst.len { return null }
+    mem_copy_bytes(dst.ptr, profile, n)
+    mem_copy_bytes(dst.ptr + n, suffix, str_len(suffix) + 1)
+    return dst.ptr
+}
+
+// No shared service directories or desktop portal activation. The sockets
+// are reachable only from the private temporary directory.
+fn app_bus(profile: *const u8) -> bool {
+    var path: [128]u8
+    let fd = os_open(app_path(path[..], profile, "/session.conf"), 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var xml: StrBuf
+    strbuf_init(&xml, 384)
+    defer strbuf_free(&xml)
+    strbuf_push_cstr(&xml, "<busconfig><type>session</type><listen>unix:dir=")
+    strbuf_push_cstr(&xml, profile)
+    strbuf_push_cstr(&xml, "</listen><auth>EXTERNAL</auth><policy context='default'>")
+    strbuf_push_cstr(&xml, "<allow send_destination='*'/><allow receive_sender='*'/><allow own='*'/>")
+    strbuf_push_cstr(&xml, "</policy></busconfig>")
+    let config = strbuf_cstr(&xml)
+    let len = str_len(config)
+    return os_write(fd, config, len) == len
+}
+
+fn app_session(profile: *const u8, software: bool, exercise: fn(*ProcOpts, *void)) {
+    if !app_bus(profile) { test_expect(false, "create private D-Bus configuration"); return }
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 15000 + @syscall(39) % 30000)
+    let display = strbuf_cstr(&name)
+    var auth: [128]u8
+    var config: [128]u8
+    var cache: [128]u8
+    var data: [128]u8
+    var state: [128]u8
+    let path = app_path(auth[..], profile, "/authority")
+    let settings: [25]ProcEnvPair = [
+        ProcEnvPair { key: "PATH", val: "/usr/bin:/bin" },
+        ProcEnvPair { key: "LANG", val: "C.UTF-8" },
+        ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: path },
+        ProcEnvPair { key: "HOME", val: profile },
+        ProcEnvPair { key: "TMPDIR", val: profile },
+        ProcEnvPair { key: "XDG_RUNTIME_DIR", val: profile },
+        ProcEnvPair { key: "XDG_CONFIG_HOME", val: app_path(config[..], profile, "/config") },
+        ProcEnvPair { key: "XDG_CACHE_HOME", val: app_path(cache[..], profile, "/cache") },
+        ProcEnvPair { key: "XDG_DATA_HOME", val: app_path(data[..], profile, "/data") },
+        ProcEnvPair { key: "XDG_STATE_HOME", val: app_path(state[..], profile, "/state") },
+        ProcEnvPair { key: "DBUS_SYSTEM_BUS_ADDRESS", val: "unix:path=/dev/null" },
+        ProcEnvPair { key: "GDK_BACKEND", val: "x11" },
+        ProcEnvPair { key: "GTK_A11Y", val: "none" },
+        ProcEnvPair { key: "GSETTINGS_BACKEND", val: "memory" },
+        ProcEnvPair { key: "GIO_USE_VFS", val: "local" },
+        ProcEnvPair { key: "QT_QPA_PLATFORM", val: "xcb" },
+        ProcEnvPair { key: "QT_QUICK_BACKEND", val: "software" },
+        ProcEnvPair { key: "QT_XCB_GL_INTEGRATION", val: "none" },
+        ProcEnvPair { key: "QT_ACCESSIBILITY", val: "0" },
+        ProcEnvPair { key: "MOZ_ENABLE_WAYLAND", val: "0" },
+        ProcEnvPair { key: "MOZ_CRASHREPORTER_DISABLE", val: "1" },
+        ProcEnvPair { key: "GDK_DISABLE", val: "gl,vulkan" },
+        ProcEnvPair { key: "LIBGL_ALWAYS_SOFTWARE", val: "1" },
+        ProcEnvPair { key: "GSK_RENDERER", val: "cairo" },
+    ]
+    var count: i64 = 22
+    var flag: *const u8 = "--stats"
+    if software { count = 25; flag = "--software" }
+    var opts = ProcOpts { clear_env: true, env_overrides: settings[..count],
+                          stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE }
+    let args: [10]*const u8 = ["build/lopix-server", display, "--headless", flag,
+        "--width", "960", "--height", "640", "--auth-out", path]
+    let server = proc_spawn(args[..], &opts)
+    test_expect(server != null, "start isolated headless Lopix server")
+    if server == null { return }
+    var ready: bool
+    var byte: u8
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    test_expect(ready && fs_exists(path), "fresh Xauthority and display ready")
+    if ready && fs_exists(path) {
+        env_set("HOME", profile)
+        env_set("XAUTHORITY", path)
+        env_set("DISPLAY", display)
+        let d = clip.XOpenDisplay(display)
+        let valid = d != null && str_equal(clip.XServerVendor(d), "Lopix")
+        test_expect(valid, "verify server identity before sending any input")
+        if valid {
+            opts.cwd = profile
+            opts.stdout_mode = PROC_STDIO_NULL
+            exercise(&opts, d)
+        }
+        if d != null { clip.XCloseDisplay(d) }
+    }
+    @syscall(62, proc_pid(server), 15)
+    if !software {
+        var report: [160]u8
+        var n: i64
+        while n < 159 {
+            if proc_read_stdout(server, &report[n], 1) != 1 { break }
+            n += 1
+            if report[n-1] == 10 { break }
+        }
+        io_print(&report[0])
+    }
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 &&
+                !fs_exists(path), "clean shutdown removes authority file")
+}
+
+fn with_display(software: bool, exercise: fn(*ProcOpts, *void)) -> i64 {
+    var path: [64]u8
+    let template = "/tmp/lopix-app-XXXXXX"
+    mem_copy_bytes(&path[0], template, str_len(template) + 1)
+    let profile = mkdtemp(&path[0])
+    if profile == null { io_eprintln("Cannot create private application profile"); return 1 }
+    app_session(profile, software, exercise)
+    // Remove only the directory atomically created by mkdtemp above.
+    let remove: [4]*const u8 = ["/usr/bin/rm", "-rf", "--", profile]
+    var opts = ProcOpts { clear_env: true }
+    test_expect(app_command(&opts, remove[..]) && !fs_exists(profile), "remove temporary profile")
+    return test_finish()
+}

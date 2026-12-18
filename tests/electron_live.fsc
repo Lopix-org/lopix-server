@@ -1,0 +1,194 @@
+// Optional Code OSS / Electron test. Exercise an installed, sandboxed editor
+// through its X11 window and verify the bytes saved to a disposable document.
+import std.fmt
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display
+import clipboard_live as clip
+
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, symbol: u64) -> u8
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, window: u64, x: i32, y: i32, width: u32,
+    height: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, key: u32, down: i32, delay: u64) -> i32
+
+fn editor_write(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0x800c1, 384) // private, create exclusively
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let n = str_len(text)
+    return os_write(fd, text, n) == n
+}
+
+fn editor_saved(path: *const u8, expected: *const u8) -> bool {
+    let fd = os_open(path, 0xa0000, 0) // CLOEXEC | NOFOLLOW
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var data: [96]u8
+    let n = os_read(fd, &data[0], 96)
+    return n == str_len(expected) && mem_cmp_bytes(&data[0], expected, n) == 0
+}
+
+fn editor_settings(home: *const u8) -> bool {
+    var path: [160]u8
+    if fs_mkdir_p(app_path(path[..], home, "/user/User"), 448) != 0 { return false }
+    // Start in the named document with a predictable plain-text editor.
+    let settings = "{\"workbench.startupEditor\":\"none\",\"telemetry.telemetryLevel\":\"off\",\"update.mode\":\"none\",\"workbench.enableExperiments\":false,\"workbench.tips.enabled\":false,\"editor.accessibilitySupport\":\"off\",\"editor.inlineSuggest.enabled\":false,\"editor.quickSuggestions\":false,\"git.enabled\":false,\"files.insertFinalNewline\":false,\"window.restoreWindows\":\"none\"}"
+    return editor_write(app_path(path[..], home, "/user/User/settings.json"), settings)
+}
+
+fn editor_focus(opts: *ProcOpts, title: *const u8) -> bool {
+    let args: [13]*const u8 = ["timeout", "18", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", "--name", title, "windowfocus", "--sync", "%1"]
+    return app_command(opts, args[..])
+}
+
+// The shell can set a window title before the renderer paints. Look for
+// a populated viewport without assuming a particular Code theme or font.
+fn editor_frame(d: *void) -> bool {
+    let width = XDisplayWidth(d, 0)
+    let height = XDisplayHeight(d, 0)
+    let image = XGetImage(d, clip.XDefaultRootWindow(d), 0, 0, width as u32, height as u32, 0xffffff, 2)
+    if image == null { return false }
+    defer XDestroyImage(image)
+    var colors: [6]u64
+    var count: i64
+    for y in 0..(height as i64) by 9 {
+        for x in 0..(width as i64) by 11 {
+            let rgb = XGetPixel(image, x as i32, y as i32) & 0xffffff
+            if rgb == 0 { continue }
+            var seen: bool
+            for i in 0..count { if rgb == colors[i] { seen = true; break } }
+            if !seen {
+                colors[count] = rgb
+                count += 1
+                if count == 6 { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Send the entire keystroke sequence through the observer connection. This
+// avoids leaving a partial edit if a separate input process times out while
+// a slow DMA-BUF readback is in progress.
+fn editor_key(d: *void, symbol: u8, ctrl: bool) -> bool {
+    let key = XKeysymToKeycode(d, symbol as u64) as u32
+    let control = XKeysymToKeycode(d, 0xffe3) as u32
+    if key == 0 || control == 0 { return false }
+    if ctrl { XTestFakeKeyEvent(d, control, 1, 0) }
+    let down = XTestFakeKeyEvent(d, key, 1, 0)
+    let up = XTestFakeKeyEvent(d, key, 0, 0)
+    if ctrl { XTestFakeKeyEvent(d, control, 0, 0) }
+    return down != 0 && up != 0
+}
+
+fn editor_edit(d: *void, path: *const u8, expected: *const u8) -> bool {
+    for attempt in 0..3 {
+        if !editor_key(d, 97, true) { return false } // Ctrl+A
+        for i in 0..str_len(expected) {
+            if !editor_key(d, expected[i], false) { return false }
+        }
+        if !editor_key(d, 115, true) { return false } // Ctrl+S
+        clip.XSync(d, 0)
+        for i in 0..140 {
+            if editor_saved(path, expected) { return true }
+            os_sleep_ms(25)
+        }
+    }
+    return false
+}
+
+// Keep the CLI running until the editor closes. The PID namespace has its own
+// procfs and ties all editor and bus processes to the unshare launcher. Network
+// isolation leaves only the private X11 filesystem socket and session bus.
+fn editor_launch(opts: *ProcOpts, d: *void, path: *const u8, title: *const u8, expected: *const u8) {
+    var user: [128]u8
+    var extensions: [128]u8
+    let args: [28]*const u8 = [
+        "/usr/bin/unshare", "--user", "--map-current-user", "--net", "--pid",
+        "--fork", "--mount-proc", "--kill-child=SIGKILL", "--",
+        "dbus-run-session", "--config-file=session.conf", "--",
+        "env", "SHELL=/bin/bash", "ELECTRON_OZONE_PLATFORM_HINT=x11", "NO_AT_BRIDGE=1",
+        "/usr/bin/code", "--user-data-dir", app_path(user[..], opts.cwd, "/user"),
+        "--extensions-dir", app_path(extensions[..], opts.cwd, "/extensions"),
+        "--new-window", "--wait", "--disable-extensions", "--password-store=basic",
+        "--ozone-platform=x11", "--locale=en-US", path,
+    ]
+    let child = proc_spawn(args[..], opts)
+    test_expect(child != null, "launch Code OSS in isolated Linux namespaces")
+    if child == null { return }
+    let focused = editor_focus(opts, title)
+    test_expect(focused, "focus the unique Code editor window")
+    var saved: bool
+    if focused {
+        var visible: bool
+        for i in 0..15 {
+            os_sleep_ms(120)
+            if editor_frame(d) { visible = true; break }
+        }
+        test_expect(visible, "Electron paints visible content on the private display")
+        saved = editor_edit(d, path, expected)
+    }
+    test_expect(saved, "Code saves exactly the typed token to the private document")
+    var status: ProcStatus
+    var exited: bool
+    if saved {
+        editor_key(d, 113, true) // Ctrl+Q
+        clip.XSync(d, 0)
+        for i in 0..250 {
+            if proc_try_wait(child, &status) == 1 { exited = true; break }
+            os_sleep_ms(40)
+        }
+    }
+    if !exited { proc_kill(child) }
+    let waited = proc_wait(child, &status) == 0
+    test_expect(waited && exited && status.exited && status.exit_code == 0, "Code closes normally")
+    test_expect(saved && editor_saved(path, expected), "saved content survives application exit")
+}
+
+fn editor_live(opts: *ProcOpts, display: *void) {
+    if !editor_settings(opts.cwd) { test_expect(false, "create private editor settings"); return }
+    var cwd: [4096]u8
+    var folder: [4096]u8
+    if fs_cwd(cwd[..]) < 0 ||
+       app_path(folder[..], &cwd[0], "/build/electron-doc-XXXXXX") == null {
+        test_expect(false, "locate project build directory")
+        return
+    }
+    let dir = mkdtemp(&folder[0])
+    if dir == null { test_expect(false, "make private document directory"); return }
+    var title: StrBuf
+    var text: StrBuf
+    strbuf_init(&title, 48)
+    strbuf_init(&text, 48)
+    defer strbuf_free(&title)
+    defer strbuf_free(&text)
+    strbuf_push_cstr(&title, "LopixProbe")
+    strbuf_push_i64(&title, @syscall(39))
+    strbuf_push_cstr(&text, "lopix")
+    strbuf_push_i64(&text, @syscall(39))
+    var file: StrBuf
+    strbuf_init(&file, 128)
+    defer strbuf_free(&file)
+    strbuf_push_cstr(&file, dir)
+    strbuf_push_byte(&file, 47)
+    strbuf_push_cstr(&file, strbuf_cstr(&title))
+    strbuf_push_cstr(&file, ".txt")
+    let path = strbuf_cstr(&file)
+    if editor_write(path, "seed") {
+        editor_launch(opts, display, path, strbuf_cstr(&title), strbuf_cstr(&text))
+        fs_unlink(path)
+    } else { test_expect(false, "create disposable text document") }
+    test_expect(fs_rmdir(dir) == 0, "remove document directory")
+}
+
+fn main() -> i64 {
+    return with_display(false, editor_live)
+}

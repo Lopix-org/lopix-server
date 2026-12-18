@@ -1,0 +1,223 @@
+// Keyboard requests and StateNotify events use the recipient's byte order.
+// An independent client issues control requests while the observer types.
+import std.testing
+import std.mem
+import model
+import input
+import xkb
+import wire
+
+fn send_xkb(s: *Server, c: *Client, q: []u8, minor: u8) {
+    q[0] = 137
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    if minor == 0 { write16(q, 4, 1, c.big) }
+    else { write16(q, 4, 256, c.big) }
+    c.seq += 1
+    c.minor = minor as u16
+    c.out_len = 0
+    xkb_request(s, c, q)
+}
+
+fn kb16(c: *Client, off: i64) -> u16 {
+    if c.out_len < off + 2 { return 0xffff }
+    return read16(c.output[0..c.out_len], off, c.big)
+}
+
+fn kb32(c: *Client, off: i64) -> u32 {
+    if c.out_len < off + 4 { return 0xffffffff }
+    return read32(c.output[0..c.out_len], off, c.big)
+}
+
+fn kb_error(c: *Client, minor: u16, code: u8) -> bool {
+    return c.out_len == 32 && c.output[0] == 0 && c.output[1] == code && c.output[10] == 137 && kb16(c, 8) == minor
+}
+
+fn kb_key(s: *Server, code: u8, pressed: bool) {
+    var event = DeviceEvent { kind: 3, detail: code }
+    if pressed { event.kind = 2 }
+    input_inject(s, &event)
+}
+
+fn kb_names_and_map(s: *Server, c: *Client) {
+    var q: [28]u8
+    send_xkb(s, c, q[..8], 0)
+    test_expect(c.out_len == 32 && c.output[1] == 1 && c.xkb && kb16(c, 8) == 1, "UseExtension 1.0")
+    write32(q[..], 8, 512, c.big)
+    send_xkb(s, c, q[..12], 17)
+    test_expect(c.out_len == 1024 && c.output[18] == 8 && c.output[19] == 248 &&
+        mem_cmp_bytes(c.output + 152, "AC01", 4) == 0 && mem_cmp_bytes(c.output + 144, "RTRN", 4) == 0,
+        "GetNames carries canonical four-byte evdev names")
+    write32(q[..], 8, 0, c.big)
+    write16(q[..], 8, 2, c.big)
+    q[12] = 38
+    q[13] = 1
+    send_xkb(s, c, q[..], 8)
+    test_expect(c.out_len == 56 && kb16(c, 12) == 2 && c.output[17] == 38 && kb16(c, 18) == 2 &&
+        c.output[40] == 2 && c.output[45] == 2 && kb32(c, 48) == 97 && kb32(c, 52) == 65, "partial alphabetic key mapping")
+    q[12] = 255
+    q[13] = 2
+    send_xkb(s, c, q[..], 8)
+    test_expect(kb_error(c, 8, 2), "partial map cannot exceed keyboard range")
+    write16(q[..], 6, 2, c.big)
+    send_xkb(s, c, q[..], 8)
+    test_expect(kb_error(c, 8, 2), "overlapping full and partial sections rejected")
+    write16(q[..], 6, 0, c.big)
+    write16(q[..], 8, 16, c.big)
+    q[14] = 66
+    q[15] = 1
+    send_xkb(s, c, q[..], 8)
+    test_expect(c.out_len == 52 && kb16(c, 22) == 1 && c.output[40] == 1 && c.output[44] == 3 &&
+        c.output[46] == 2, "Caps Lock has an explicit LockMods action")
+    write16(q[..], 6, 255, c.big)
+    write16(q[..], 8, 0, c.big)
+    send_xkb(s, c, q[..], 8)
+    test_expect(c.out_len > 2048 && c.out_len == 32 + 4 * kb32(c, 4) as i64 &&
+        c.output[30] > 0 && c.output[33] > 0 && c.output[36] > 0 && kb16(c, 38) == 15,
+        "complete map includes explicit, modifier and virtual sections")
+}
+
+fn kb_state_changes(s: *Server, c: *Client, observer: *Client) {
+    var select: [36]u8
+    write16(select[..], 6, 28, observer.big)
+    write16(select[..], 10, 28, observer.big)
+    send_xkb(s, observer, select[..16], 1)
+    test_expect(observer.out_len == 0 && observer.xkb_state == 0x3fff && observer.xkb_indicators == 0xffffffff,
+        "subscribe to state, controls and indicators")
+    kb_key(s, 50, true)
+    test_expect(observer.out_len == 32 && observer.output[0] == 67 && observer.output[1] == 2 && observer.output[9] == 1 &&
+        observer.output[10] == 1 && kb16(observer, 26) == 0x1f03 && observer.output[28] == 50 && observer.output[29] == 2,
+        "StateNotify identifies both base and effective Shift changes")
+    observer.out_len = 0
+    kb_key(s, 62, true)
+    kb_key(s, 50, false)
+    test_expect(observer.out_len == 0 && s.base_mods == 1, "both Shift keys contribute to one modifier")
+    kb_key(s, 62, false)
+    test_expect(observer.out_len == 32 && s.input_state == 0 && observer.output[29] == 3, "last Shift release clears base state")
+    observer.out_len = 0
+    kb_key(s, 66, true)
+    test_expect(observer.out_len == 64 && observer.output[10] == 2 && observer.output[12] == 2 &&
+        observer.output[33] == 4 && kb32(observer, 44) == 1 && kb32(observer, 48) == 1,
+        "Caps Lock press sets base, locked, and indicator state")
+    kb_key(s, 66, true)
+    test_expect(observer.out_len == 64 && s.locked_mods == 2, "duplicate presses cannot toggle a lock")
+    observer.out_len = 0
+    kb_key(s, 66, false)
+    test_expect(observer.out_len == 32 && kb16(observer, 26) == 2 && s.locked_mods == 2 && s.base_mods == 0,
+        "first release preserves Caps Lock")
+    kb_key(s, 66, true)
+    test_expect(s.locked_mods == 2 && s.input_state == 2, "second lock remains set until release")
+    kb_key(s, 66, false)
+    test_expect(s.input_state == 0 && s.locked_mods == 0, "second release unlocks")
+    observer.out_len = 0
+    var q: [16]u8
+    q[6] = 16
+    q[7] = 16
+    q[10] = 1
+    q[11] = 1
+    q[13] = 1
+    write16(q[..], 14, 0xffff, c.big)
+    send_xkb(s, c, q[..], 5)
+    test_expect(c.out_len == 0 && observer.out_len == 64 && observer.output[9] == 17 && observer.output[11] == 1 &&
+        observer.output[12] == 16 && kb16(observer, 16) == 0xffff && observer.output[30] == 137 && observer.output[31] == 5,
+        "LatchLockState emits request origin and signed latched group")
+    send_xkb(s, c, q[..8], 4)
+    test_expect(c.out_len == 32 && c.output[8] == 17 && c.output[10] == 1 &&
+        kb16(c, 16) == 0xffff && c.output[21] == 17, "GetState matches the notification")
+    send_xkb(s, c, q[..8], 12)
+    test_expect(kb32(c, 8) == 2, "Num Lock illuminates its indicator")
+    q[7] = 1
+    send_xkb(s, c, q[..], 5)
+    test_expect(kb_error(c, 5, 8) && s.input_state == 17, "unaffected lock bits reject the entire request")
+    kb_key(s, 37, true)
+    kb_key(s, 37, false)
+    test_expect(s.latched_mods == 1, "modifier keys preserve pending latches")
+    s.windows[0].masks[c.slot] = 3
+    c.out_len = 0
+    kb_key(s, 38, true)
+    kb_key(s, 38, false)
+    test_expect(c.out_len == 64 && kb16(c, 28) == 17 && kb16(c, 60) == 16 &&
+        s.latched_mods == 0 && s.locked_mods == 16, "key press uses and consumes latch before key release")
+    s.windows[0].masks[c.slot] = 0
+    q[7] = 0
+    q[11] = 0
+    q[13] = 0
+    send_xkb(s, c, q[..], 5)
+    observer.out_len = 0
+    var button = DeviceEvent { kind: 4, detail: 3 }
+    input_inject(s, &button)
+    test_expect(observer.out_len == 32 && kb16(observer, 24) == 1024 && kb16(observer, 26) == 0x2000 &&
+        observer.output[28] == 3 && observer.output[29] == 4, "pointer buttons are part of XKB state")
+    button.kind = 5
+    input_inject(s, &button)
+    write16(select[..], 10, 0, observer.big)
+    write16(select[..], 16, 0x3fff, observer.big)
+    write16(select[..], 18, 8, observer.big)
+    write32(select[..], 20, 0xffffffff, observer.big)
+    write32(select[..], 24, 1, observer.big)
+    write32(select[..], 28, 0xffffffff, observer.big)
+    write32(select[..], 32, 2, observer.big)
+    send_xkb(s, observer, select[..], 1)
+    kb_key(s, 50, true)
+    kb_key(s, 50, false)
+    test_expect(observer.out_len == 0 && observer.xkb_state == 8 && observer.xkb_controls == 1 &&
+        observer.xkb_indicators == 2, "selective event masks exclude base-only transitions")
+    send_xkb(s, observer, select[..32], 1)
+    test_expect(kb_error(observer, 1, 16) && observer.xkb_state == 8, "truncated selection leaves subscriptions intact")
+}
+
+fn kb_control_cases(s: *Server, c: *Client, observer: *Client) {
+    observer.out_len = 0
+    var q: [100]u8
+    write32(q[..], 32, 1, c.big)
+    write16(q[..], 36, 410, c.big)
+    write16(q[..], 38, 26, c.big)
+    send_xkb(s, c, q[..], 7)
+    test_expect(c.out_len == 0 && observer.out_len == 32 && observer.output[1] == 3 && kb32(observer, 12) == 1 &&
+        observer.output[26] == 137 && observer.output[27] == 7, "XKB repeat setting emits ControlsNotify")
+    send_xkb(s, c, q[..8], 6)
+    test_expect(c.out_len == 92 && kb16(c, 20) == 410 && kb16(c, 22) == 26 && kb32(c, 56) == 1 &&
+        (c.output[64] & 64) != 0 && (c.output[66] & 4) == 0, "GetControls exposes rates and per-key bitmap")
+    write16(q[..], 38, 0, c.big)
+    send_xkb(s, c, q[..], 7)
+    test_expect(kb_error(c, 7, 2), "zero repeat interval rejected")
+    send_xkb(s, c, q[..8], 6)
+    test_expect(kb16(c, 22) == 26, "invalid repeat update is atomic")
+    write16(q[..], 36, 0, c.big)
+    write32(q[..], 24, 1, c.big)
+    write32(q[..], 32, 0xc0000000, c.big)
+    q[72] = 64
+    send_xkb(s, c, q[..], 7)
+    var core: [12]u8
+    core[0] = 103
+    handle_input(s, c, core[..4])
+    test_expect(c.out_len == 52 && c.output[1] == 0 && c.output[24] == 64 && c.output[25] == 0,
+        "core keyboard controls reflect XKB enabled and per-key changes")
+    core[0] = 102
+    write32(core[..], 4, 128, c.big)
+    write32(core[..], 8, 1, c.big)
+    handle_input(s, c, core[..])
+    send_xkb(s, c, q[..8], 6)
+    test_expect(kb32(c, 56) == 1 && observer.out_len == 32, "core changes visible to XKB and respect event detail filtering")
+}
+
+fn kb_cases(big: bool) -> i64 {
+    let s = server_new(320, 240)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let observer = &s.clients[1]
+    c.active = true
+    observer.active = true
+    c.big = big
+    observer.big = !big
+    kb_names_and_map(s, c)
+    kb_state_changes(s, c, observer)
+    kb_control_cases(s, c, observer)
+    return 0
+}
+
+fn main() -> i64 {
+    if kb_cases(false) != 0 || kb_cases(true) != 0 { return 1 }
+    return test_finish()
+}

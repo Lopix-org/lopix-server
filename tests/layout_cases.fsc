@@ -1,0 +1,144 @@
+import std.mem
+import std.testing
+import model
+import wire
+import input
+import xkb
+import layout
+
+fn name_cases() {
+    var name: LayoutName
+    let invalid: [15]*const u8 = [
+        "", "/tmp/map", "../de", "de/fr", "de,fr", "pc+de", "us()", "us(intl",
+        "us(intl)junk", "us(intl)+de", "(intl)", "fr(-../map)", "us (intl)", "de:2", "us((intl))",
+    ]
+    for spec in invalid { test_expect(!layout_parse(spec, &name), "reject paths, groups, options and malformed syntax") }
+    test_expect(layout_parse("de", &name) && str_equal(&name.base[0], "de") && name.variant[0] == 0, "parse a plain layout")
+    test_expect(layout_parse("us(altgr-intl)", &name) && str_equal(&name.base[0], "us") &&
+        str_equal(&name.variant[0], "altgr-intl"), "parse a standard XKB variant")
+}
+
+fn keymap_part(s: *Server, c: *Client, part: u16, start: u8) {
+    var q: [28]u8
+    q[0] = 137
+    q[1] = 8
+    write16(q[..], 2, 7, c.big)
+    write16(q[..], 4, 256, c.big)
+    write16(q[..], 8, part, c.big)
+    var off = 10
+    if part == 2 { off = 12 }
+    if part == 16 { off = 14 }
+    q[off] = start
+    q[off + 1] = 1
+    c.out_len = 0
+    xkb_request(s, c, q[..])
+}
+
+fn core_row(s: *Server, c: *Client, code: u8) {
+    var q: [8]u8
+    q[0] = 101
+    write16(q[..], 2, 2, c.big)
+    q[4] = code
+    q[5] = 1
+    c.out_len = 0
+    handle_input(s, c, q[..])
+}
+
+fn layout_word(c: *Client, off: i64) -> u32 {
+    if c.out_len < off + 4 { return 0xffffffff }
+    return read32(c.output[0..c.out_len], off, c.big)
+}
+
+// Independently resolve a partial XKB GetMap key type from its wire entries.
+fn wire_level(c: *Client, modifiers: u8) -> u8 {
+    if c.out_len < 48 || c.output[0] != 1 || c.output[15] != 1 { return 0xff }
+    let mods = modifiers & c.output[40]
+    let count = c.output[45] as i64
+    var end = 48 + 8 * count
+    if c.output[46] != 0 { end += 4 * count }
+    if end != c.out_len { return 0xff }
+    for i in 0..count {
+        let pos = 48 + 8 * i
+        if c.output[pos] != 0 && c.output[pos + 1] == mods { return c.output[pos + 2] }
+    }
+    return 0
+}
+
+fn layout_case(big: bool, spec: *const u8, first: u32, second: u32, third: u32) -> i64 {
+    let s = server_new(640, 480)
+    if s == null { return 1 }
+    defer server_free(s)
+    let state = s.input as *InputState
+    let ok = layout_apply(s, spec)
+    test_expect(ok, "compile named system layout")
+    if !ok { return 1 }
+    test_expect(state.profile.count > 4 && state.profile.count <= 32 && state.per_code >= 6, "bounded multi-level profile")
+    let c = &s.clients[0]
+    c.active = true
+    c.big = big
+    test_expect(!layout_apply(s, "de"), "changes after clients connect rejected")
+    core_row(s, c, 24)
+    test_expect(c.out_len == 32 + 4 * c.output[1] as i64 && layout_word(c, 32) == first &&
+        layout_word(c, 36) == second && layout_word(c, 40) == first && layout_word(c, 44) == second &&
+        layout_word(c, 48) == third, "core keymap reserves second group columns ahead of level three")
+    keymap_part(s, c, 2, 24)
+    test_expect(c.out_len >= 64 && c.output[44] == 1 && c.output[45] >= 4 && layout_word(c, 48) == first &&
+        layout_word(c, 52) == second && layout_word(c, 56) == third, "XKB sends a single group with actual symbol levels")
+    let kind = c.output[40]
+    keymap_part(s, c, 1, kind)
+    test_expect(kind >= 4 && wire_level(c, 0) == 0 && wire_level(c, 1) == 1 &&
+        wire_level(c, 128) == 2 && wire_level(c, 129) == 3, "type selects base, Shift, AltGr and Shift+AltGr levels")
+    keymap_part(s, c, 16, 108)
+    test_expect(c.out_len >= 52 && c.output[44] == 1 && c.output[46] == 128 &&
+        key_modifier(state, 108) == 128, "right Alt maps to Mod5 with matching SetMods action")
+    var event = DeviceEvent { kind: 2, detail: 108 }
+    input_inject(s, &event)
+    test_expect(s.base_mods == 128 && s.input_state == 128, "AltGr press changes logical keyboard state")
+    event.kind = 3
+    input_inject(s, &event)
+    test_expect(s.input_state == 0, "AltGr release clears Mod5")
+    var remap: [16]u8
+    remap[0] = 100
+    remap[1] = 1
+    remap[4] = 24
+    remap[5] = 2
+    write32(remap[..], 8, 120, c.big)
+    write32(remap[..], 12, 88, c.big)
+    handle_input(s, c, remap[..])
+    keymap_part(s, c, 2, 24)
+    test_expect(c.out_len == 56 && c.output[40] == 2 && c.output[45] == 2 && layout_word(c, 48) == 120,
+        "a later core remap invalidates only the replaced compiled row")
+    core_row(s, c, 24)
+    test_expect(layout_word(c, 32) == 120 && layout_word(c, 40) == 0 && layout_word(c, 48) == 0,
+        "core remap retains its exact requested columns")
+    server_disconnect(s, c.slot)
+    s.layout_name = spec
+    s.reset_pending = true
+    test_expect(reset_session(s), "keyboard profile survives a generation reset")
+    core_row(s, c, 24)
+    test_expect(layout_word(c, 32) == first && layout_word(c, 48) == third, "reset restores configured symbols")
+    return 0
+}
+
+fn layout_failures() -> i64 {
+    let s = server_new(640, 480)
+    if s == null { return 1 }
+    defer server_free(s)
+    let state = s.input as *InputState
+    test_expect(!layout_apply(s, "mysterylayout") && !layout_apply(s, "de(missing_variant)"),
+        "missing system layout or variant is an error")
+    test_expect(layout_apply(s, "us") && state.per_code == 2 && state.profile.count == 0 &&
+        state.symbols[24 * INPUT_KEYSYMS] == 113, "failed compilation leaves built-in US profile intact")
+    return 0
+}
+
+fn main() -> i64 {
+    name_cases()
+    if layout_failures() != 0 { return 1 }
+    for i in 0..2 {
+        if layout_case(i == 1, "de", 113, 81, 64) != 0 { return 1 }
+        if layout_case(i == 1, "fr", 97, 65, 230) != 0 { return 1 }
+        if layout_case(i == 1, "us-intl", 113, 81, 228) != 0 { return 1 }
+    }
+    return test_finish()
+}

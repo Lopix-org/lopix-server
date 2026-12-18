@@ -1,0 +1,139 @@
+// Optional GTK4 ↔ Qt6 interoperability test. The test creates its own Lopix
+// display, profile and temporary session buses. No caller desktop is required.
+import std.io
+import std.fmt
+import std.fs
+import std.mem
+import std.os
+import std.env
+import std.process
+import std.testing
+import clipboard_live as clip
+import app_display
+fn toolkit_focus(opts: *ProcOpts, gtk: bool) -> bool {
+    var by: *const u8 = "--class"
+    var app: *const u8 = "qdbusviewer"
+    if gtk { by = "--name"; app = "^LopixToolkitClipboard$" }
+    let args: [13]*const u8 = ["timeout", "5", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", by, app, "windowfocus", "--sync", "%1"]
+    let ok = app_command(opts, args[..])
+    if gtk { test_expect(ok, "focus the GTK entry dialog") }
+    else { test_expect(ok, "focus Qt D-Bus Viewer") }
+    if ok { os_sleep_ms(100) }
+    return ok
+}
+
+fn toolkit_key(opts: *ProcOpts, chord: *const u8) -> bool {
+    let args: [7]*const u8 = ["timeout", "2", "xdotool", "key", "--delay", "25", chord]
+    return app_command(opts, args[..])
+}
+
+fn toolkit_type(opts: *ProcOpts, text: *const u8) -> bool {
+    let args: [7]*const u8 = ["timeout", "2", "xdotool", "type", "--delay", "15", text]
+    return app_command(opts, args[..])
+}
+
+// Observe the real selection owner and its UTF8_STRING conversion before
+// asking the next application to paste, avoiding a race with asynchronous copy.
+fn toolkit_selection(d: *void, w: u64, previous: u64, expected: *const u8) -> u64 {
+    let selection = clip.XInternAtom(d, "CLIPBOARD", 0)
+    let target = clip.XInternAtom(d, "UTF8_STRING", 0)
+    let prop = clip.XInternAtom(d, "_LOPIX_TOOLKIT_OBSERVER", 0)
+    var owner: u64
+    for i in 0..150 {
+        owner = clip.XGetSelectionOwner(d, selection)
+        if owner != 0 && owner != previous { break }
+        os_sleep_ms(10)
+    }
+    if owner == 0 || owner == previous { return 0 }
+    clip.XConvertSelection(d, selection, target, prop, w, 0)
+    clip.XSync(d, 0)
+    var event: [24]u64
+    for i in 0..150 {
+        if clip.XCheckTypedEvent(d, 31, &event[0]) != 0 { break }
+        os_sleep_ms(10)
+    }
+    let reply = &event[0] as *clip.ClipReply
+    if reply.kind != 31 || reply.property != prop || reply.requestor != w { return 0 }
+    var actual: u64
+    var format: i32
+    var n: u64
+    var remaining: u64
+    var data: *u8
+    let rc = clip.XGetWindowProperty(d, w, prop, 0, 256, 1, target, &actual, &format, &n, &remaining, &data)
+    if data == null { return 0 }
+    defer clip.XFree(data as *void)
+    if rc != 0 || actual != target || format != 8 || remaining != 0 || n != str_len(expected) as u64 ||
+       mem_cmp_bytes(expected, data, n as i64) != 0 { return 0 }
+    return owner
+}
+
+fn toolkit_transfer(opts: *ProcOpts, display: *void, seed: *const u8, expected: *StrBuf) -> bool {
+    let observer = clip.clip_window(display)
+    var suffix: StrBuf
+    strbuf_init(&suffix, 32)
+    defer strbuf_free(&suffix)
+    strbuf_push_cstr(&suffix, "gtk")
+    strbuf_push_i64(&suffix, @syscall(39))
+    strbuf_push_cstr(expected, seed)
+    strbuf_push_cstr(expected, strbuf_cstr(&suffix))
+    if !toolkit_focus(opts, true) || !toolkit_key(opts, "End") ||
+       !toolkit_type(opts, strbuf_cstr(&suffix)) || !toolkit_key(opts, "ctrl+a") ||
+       !toolkit_key(opts, "ctrl+c") { return false }
+    let owner = toolkit_selection(display, observer, 0, strbuf_cstr(expected))
+    test_expect(owner != 0, "GTK copies the Unicode entry and typed token")
+    if owner == 0 { return false }
+
+    // Qt's editable filter accepts text without opening a document or
+    // activating any D-Bus service. Its session bus belongs to this test.
+    if !toolkit_focus(opts, false) || !toolkit_key(opts, "ctrl+f") ||
+       !toolkit_key(opts, "ctrl+a") || !toolkit_key(opts, "ctrl+v") { return false }
+    os_sleep_ms(100)
+    if !toolkit_key(opts, "End") || !toolkit_type(opts, "qt6") ||
+       !toolkit_key(opts, "ctrl+a") || !toolkit_key(opts, "ctrl+c") { return false }
+    strbuf_push_cstr(expected, "qt6")
+    let copied = toolkit_selection(display, observer, owner, strbuf_cstr(expected))
+    test_expect(copied != 0, "Qt pastes GTK text and becomes owner after editing")
+    if copied == 0 || !toolkit_focus(opts, true) || !toolkit_key(opts, "ctrl+a") ||
+       !toolkit_key(opts, "ctrl+v") { return false }
+    os_sleep_ms(120)
+    return toolkit_key(opts, "Return")
+}
+
+fn toolkit_apps(opts: *ProcOpts, display: *void) {
+    let seed = "Lopix café 茶 🚊"
+    let qt_cmd: [8]*const u8 = ["timeout", "-k", "1", "18", "dbus-run-session",
+        "--config-file=session.conf", "--", "qdbusviewer6"]
+    let gtk_cmd: [14]*const u8 = ["timeout", "-k", "1", "18", "dbus-run-session", "--config-file=session.conf", "--",
+        "zenity", "--entry", "--title=LopixToolkitClipboard", "--text",
+        "Clipboard transfer", "--entry-text", seed]
+    let qt = proc_spawn(qt_cmd[..], opts)
+    test_expect(qt != null, "start Qt D-Bus Viewer on a private bus")
+    if qt == null { return }
+    var capture = opts[0]
+    capture.stdout_mode = PROC_STDIO_PIPE
+    let gtk = proc_spawn(gtk_cmd[..], &capture)
+    test_expect(gtk != null, "start GTK Zenity on a private bus")
+    var status: ProcStatus
+    if gtk != null {
+        var expected: StrBuf
+        strbuf_init(&expected, 120)
+        let ok = toolkit_transfer(opts, display, seed, &expected)
+        test_expect(ok, "paste the Qt selection back into GTK and accept")
+        if !ok && toolkit_focus(opts, true) { toolkit_key(opts, "Escape") }
+        var line: [256]u8
+        let bytes = proc_read_stdout(gtk, &line[0], 256)
+        let len = str_len(strbuf_cstr(&expected))
+        test_expect(bytes == len + 1 && line[len] == 10 &&
+                    mem_cmp_bytes(&line[0], strbuf_cstr(&expected), len) == 0,
+                    "Zenity returns the exact round-tripped UTF-8 text")
+        test_expect(proc_wait(gtk, &status) == 0 && status.exited && status.exit_code == 0,
+                    "GTK dialog exits normally")
+        strbuf_free(&expected)
+    }
+    if toolkit_focus(opts, false) { toolkit_key(opts, "ctrl+q") }
+    test_expect(proc_wait(qt, &status) == 0 && status.exited && status.exit_code == 0,
+                "Qt viewer exits normally")
+}
+
+fn main() -> i64 { return with_display(true, toolkit_apps) }

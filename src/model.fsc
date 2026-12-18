@@ -5,6 +5,7 @@ import std.io
 import std.os
 import wire
 import saver
+import layout
 import windows
 import properties
 import draw
@@ -34,6 +35,8 @@ const MAX_OUTPUT = 33554432
 struct Client {
     trace: bool, request_error: bool, sync_wait: bool, active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
     fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
+    vidmode_major: u16,
+    close_mode: u8, retained: bool,
     xkb: bool, xkb_flags: u32, xkb_map: u16, xkb_state: u16, xkb_controls: u32, xkb_indicators: u32,
     next_xid: u32,
     input: *u8, in_len: i64, in_cap: i64, start: i64,
@@ -56,8 +59,9 @@ struct Server {
     focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
     grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
     base_mods: u8, latched_mods: u8, locked_mods: u8,
-    saver: Saver, native_path: *const u8, preferred: bool, native_flips: i64,
+    saver: Saver, native_path: *const u8, preferred: bool, native_flips: i64, seat_pauses: i64, output_losses: i64,
     frames: i64, dma_frames: i64,
+    reset_pending: bool, keep_session: bool, layout_name: *const u8,
     trace: bool, nested: bool, repaint: bool, focus_time: u32, input_state: u16, keys: [32]u8,
     glyphs: [32768]u8, glyphs_ready: bool,
     composite: *void, sync_state: *void,
@@ -176,42 +180,101 @@ fn reset_client(c: *Client, slot: i64) {
     c[0] = Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: (slot + 1) as u32 << 21 }
 }
 
+// The XID prefix stays reserved for a retained client until its resources
+// are destroyed. File descriptors and subscriptions always die on close.
+fn drop_resources(s: *Server, slot: i64) {
+    glx_disconnect(s, slot)
+    windows_disconnect(s, slot)
+    render_disconnect(s, slot)
+    shm_disconnect(s, slot)
+    draw_disconnect(s, slot)
+    for i in 0..4096 {
+        let it = &s.items[i]
+        if it.owner != slot || it.id == 0 { continue }
+        if it.kind == 78 { free_colormap(s, it.id) }
+        if it.kind == 93 && it.cursor_bits != null { heap_free(it.cursor_bits); it.cursor_bits = null }
+        if it.id == s.installed_map { s.installed_map = 0 }
+        it.id = 0
+    }
+}
+
+fn destroy_retained(s: *Server, slot: i64) {
+    let c = &s.clients[slot]
+    if !c.retained { return }
+    c.retained = false
+    c.close_mode = 0
+    regions_disconnect(s, slot)
+    sync_disconnect(s, slot)
+    composite_disconnect(s, slot)
+    drop_resources(s, slot)
+    s.repaint = true
+}
+
 fn server_disconnect(s: *Server, slot: i64) {
     let c = &s.clients[slot]
+    let mode = c.close_mode
     if c.active {
         s.repaint = true
         c.active = false
+        c.retained = mode != 0
         if s.grab == slot { s.grab = -1 }
         input_disconnect(s, slot)
         properties_disconnect(s, slot)
         xi_disconnect(s, slot)
         regions_disconnect(s, slot)
         present_forget(s, slot, 0)
-        glx_disconnect(s, slot)
         sync_disconnect(s, slot)
         composite_disconnect(s, slot)
-        for i in 0..MAX_WINDOWS { s.windows[i].randr_masks[slot] = 0 }
-        windows_disconnect(s, slot)
-        render_disconnect(s, slot)
-        shm_disconnect(s, slot)
-        draw_disconnect(s, slot)
-        for i in 0..4096 {
-            if s.items[i].owner == slot {
-                let it = &s.items[i]
-                if it.kind == 78 && it.id != 0 { free_colormap(s, it.id) }
-                if it.kind == 93 && it.cursor_bits != null { heap_free(it.cursor_bits); it.cursor_bits = null }
-                if it.id == s.installed_map { s.installed_map = 0 }
-                it.id = 0
+        for i in 0..MAX_WINDOWS {
+            s.windows[i].randr_masks[slot] = 0
+            s.windows[i].masks[slot] = 0
+        }
+        if !c.retained {
+            drop_resources(s, slot)
+            if !s.keep_session {
+                s.reset_pending = true
+                for i in 0..MAX_CLIENTS {
+                    if s.clients[i].active { s.reset_pending = false; break }
+                }
             }
         }
     }
     if c.fd >= 0 { os_close(c.fd) }
     reset_client(c, slot)
+    c.close_mode = mode
+    c.retained = mode != 0
 }
 
-fn server_new(width: u16, height: u16) -> *Server {
-    let s = heap_alloc_zeroed(sizeof(Server)) as *Server
-    if s == null { return null }
+fn close_down_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if op == 112 {
+        if q.len != 4 { send_error(c, op, 16, 0); return }
+        if q[1] > 2 { send_error(c, op, 2, q[1] as u32); return }
+        c.close_mode = q[1]
+        return
+    }
+    if q.len != 8 { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    if id == 0 {
+        for i in 0..MAX_CLIENTS {
+            if s.clients[i].close_mode == 2 { destroy_retained(s, i) }
+        }
+        return
+    }
+    let slot = (id >> 21) as i64 - 1
+    if slot < 0 || slot >= MAX_CLIENTS { send_error(c, op, 2, id); return }
+    let owner = &s.clients[slot]
+    if (!owner.active && !owner.retained) || valid_new_id(s, owner, id) {
+        send_error(c, op, 2, id)
+        return
+    }
+    // Never release the requesting client's request arena during dispatch.
+    if owner == c { c.failed = true }
+    else if owner.retained { destroy_retained(s, slot) }
+    else { server_disconnect(s, slot) }
+}
+
+fn start_session(s: *Server, width: u16, height: u16) -> bool {
     s.grab = -1
     s.pointer_grab = -1
     s.keyboard_grab = -1
@@ -219,7 +282,6 @@ fn server_new(width: u16, height: u16) -> *Server {
     s.saver = Saver { blank: 1, exposures: 1, last_input: os_clock_ns() }
     s.pointer_x = (width / 2) as i16
     s.pointer_y = (height / 2) as i16
-    for i in 0..MAX_CLIENTS { reset_client(&s.clients[i], i) }
     let root = &s.windows[0]
     root.id = ROOT
     root.owner = -1
@@ -231,16 +293,13 @@ fn server_new(width: u16, height: u16) -> *Server {
     root.mapped = true
     root.meta.win_gravity = 1
     root.meta.planes = 0xffffffff
-    if !properties_init(s) { heap_free(s as *u8); return null }
-    if !draw_init(s) { properties_destroy(s); heap_free(s as *u8); return null }
-    if !input_init(s) { draw_destroy(s); properties_destroy(s); heap_free(s as *u8); return null }
-    if !render_init(s) || !shm_init(s) || !xi_init(s) || !regions_init(s) ||
-        !sync_init(s) || !composite_init(s) || !present_init(s) || !glx_init(s) { server_free(s); return null }
-    return s
+    return properties_init(s) && draw_init(s) && input_init(s) && render_init(s) &&
+        shm_init(s) && xi_init(s) && regions_init(s) && sync_init(s) &&
+        composite_init(s) && present_init(s) && glx_init(s)
 }
 
-fn server_free(@consume s: *Server) {
-    for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+fn end_session(s: *Server) {
+    for i in 0..MAX_CLIENTS { destroy_retained(s, i) }
     present_destroy(s)
     glx_destroy(s)
     sync_destroy(s)
@@ -251,9 +310,7 @@ fn server_free(@consume s: *Server) {
     render_destroy(s)
     shm_destroy(s)
     draw_destroy(s)
-    dri3_destroy(s)
     properties_destroy(s)
-    heap_free(s as *u8)
 }
 
 fn new_item(s: *Server, c: *Client, id: u32, kind: u8, value: u32) -> bool {
@@ -289,4 +346,43 @@ fn send_fd(c: *Client, fd: i64) {
     c.offsets[n] = c.out_len
     c.outgoing[n] = fd
     c.outgoing_count += 1
+}
+
+// Reset the protocol generation in place. Keep the display backend, cookie,
+// transport, connections awaiting setup and accumulated frame statistics.
+fn reset_session(s: *Server) -> bool {
+    if !s.reset_pending { return true }
+    s.reset_pending = false
+    for i in 0..MAX_CLIENTS { if s.clients[i].active { return true } }
+    let width = s.windows[0].width
+    let height = s.windows[0].height
+    end_session(s)
+    mem_set_bytes(&s.windows[0] as *u8, 0, MAX_WINDOWS * sizeof(Window))
+    mem_set_bytes(&s.items[0] as *u8, 0, 4096 * sizeof(Item))
+    mem_set_bytes(&s.monitor as *u8, 0, sizeof(MonState))
+    mem_set_bytes(&s.keys[0], 0, 32)
+    s.revert = 0
+    s.focus_time = 0
+    s.base_mods = 0
+    s.latched_mods = 0
+    s.locked_mods = 0
+    s.input_state = 0
+    s.installed_map = 0
+    s.repaint = true
+    return start_session(s, width, height) && (s.layout_name == null || layout_apply(s, s.layout_name))
+}
+
+fn server_new(width: u16, height: u16) -> *Server {
+    let s = heap_alloc_zeroed(sizeof(Server)) as *Server
+    if s == null { return null }
+    for i in 0..MAX_CLIENTS { reset_client(&s.clients[i], i) }
+    if !start_session(s, width, height) { server_free(s); return null }
+    return s
+}
+
+fn server_free(@consume s: *Server) {
+    for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    end_session(s)
+    dri3_destroy(s)
+    heap_free(s as *u8)
 }
