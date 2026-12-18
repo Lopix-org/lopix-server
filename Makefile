@@ -23,7 +23,7 @@ check:
 clean:
 	rm -rf build
 
-UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases transport_cases
+UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases transport_cases first_frame_cases
 UNIT_NAMES += paint_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
@@ -115,9 +115,10 @@ latency: $(BINARY) build/test-latency_live
 	    $(SOFTWARE_SESSION) timeout 120 build/test-latency_live --refresh "$$hz"; \
 	done
 
-.PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
+.PHONY: raster raster-arcs perf editors gtk-editor qt-editor resize-sync multilingual
 build/test-raster_live: tests/arc_compare.fsc
 build/test-raster_live build/test-gtk_workflow_live build/test-qt_workflow_live: tests/app_display.fsc tests/clipboard_live.fsc
+build/test-resize_sync_live: tests/app_display.fsc tests/clipboard_live.fsc tests/sync_live.fsc tests/wm_live.fsc
 raster: $(BINARY) build/test-raster_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-raster_live
 
@@ -127,14 +128,16 @@ raster-arcs: $(BINARY) build/test-raster_live
 perf: $(BINARY) build/test-perf_live
 	$(SOFTWARE_SESSION) timeout 75 build/test-perf_live
 
-editors: gtk-editor qt-editor multilingual
+editors: gtk-editor qt-editor resize-sync multilingual
 gtk-editor: $(BINARY) build/test-gtk_workflow_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-gtk_workflow_live
 
 FEATHERPAD_ROOT ?=
-qt-editor multilingual: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
+qt-editor resize-sync multilingual: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
 qt-editor: $(BINARY) build/test-qt_workflow_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-qt_workflow_live $(if $(FEATHERPAD_ROOT),/featherpad)
+resize-sync: $(BINARY) build/test-resize_sync_live
+	$(SOFTWARE_SESSION) timeout 60 build/test-resize_sync_live $(if $(FEATHERPAD_ROOT),/featherpad)
 
 build/test-multilingual_live: tests/app_display.fsc tests/clipboard_live.fsc
 multilingual: $(BINARY) build/test-multilingual_live
