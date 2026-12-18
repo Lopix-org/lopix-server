@@ -8,6 +8,7 @@ import xkb
 import layout
 import xi
 import wire
+import properties
 
 fn send_xkb(s: *Server, c: *Client, q: []u8, minor: u8) {
     q[0] = 137
@@ -219,6 +220,231 @@ fn kb_cases(big: bool) -> i64 {
     return 0
 }
 
+fn kbd_put(q: []u8, pos: *i64, text: *const u8) {
+    let n = str_len(text)
+    q[pos[0]] = n as u8
+    pos[0] += 1
+    if n > 0 { mem_copy_bytes(q.ptr + pos[0], text, n) }
+    pos[0] += n
+}
+
+fn kbd_by_name(s: *Server, c: *Client, q: []u8, need: u16, want: u16, load: u8,
+               keymap: *const u8, keycodes: *const u8, types: *const u8, compat: *const u8,
+               symbols: *const u8, geometry: *const u8) -> i64 {
+    q[0] = 137
+    q[1] = 23
+    write16(q[..], 4, 256, c.big)
+    write16(q[..], 6, need, c.big)
+    write16(q[..], 8, want, c.big)
+    q[10] = load
+    q[11] = 0
+    var pos: i64 = 12
+    kbd_put(q, &pos, keymap)
+    kbd_put(q, &pos, keycodes)
+    kbd_put(q, &pos, types)
+    kbd_put(q, &pos, compat)
+    kbd_put(q, &pos, symbols)
+    kbd_put(q, &pos, geometry)
+    let total = pad4(pos)
+    write16(q[..], 2, (total / 4) as u16, c.big)
+    c.seq += 1
+    c.minor = 23
+    c.out_len = 0
+    xkb_request(s, c, q[..total])
+    return total
+}
+
+fn kbd_property_matches(s: *Server, c: *Client, layouts: *const u8, variants: *const u8) -> bool {
+    let id = atom_intern(s, "_XKB_RULES_NAMES"[..], false)
+    var gp: [24]u8
+    gp[0] = 20
+    write32(gp[..], 4, ROOT, c.big)
+    write32(gp[..], 8, id, c.big)
+    write32(gp[..], 12, 0, c.big)
+    write32(gp[..], 16, 0, c.big)
+    write32(gp[..], 20, 64, c.big)
+    write16(gp[..], 2, 6, c.big)
+    c.out_len = 0
+    handle_property(s, c, gp[..])
+    if c.out_len < 32 || c.output[1] != 8 { return false }
+    let bytes = read32(c.output[0..c.out_len], 16, c.big) as i64
+    if c.out_len != 32 + pad4(bytes) { return false }
+    var expect: [272]u8
+    let fields: [5]*const u8 = ["evdev", "pc105", layouts, variants, ""]
+    var pos: i64
+    for field in fields {
+        let n = str_len(field) + 1
+        if pos + n > 272 { return false }
+        mem_copy_bytes(&expect[pos], field, n)
+        pos += n
+    }
+    return bytes == pos && mem_cmp_bytes(c.output + 32, &expect[0], pos) == 0
+}
+
+fn kbd_reply_sections(s: *Server, c: *Client, event_bytes: i64, found: u16, offsets: *i64, count: *i64) -> bool {
+    if c.out_len < event_bytes + 32 { return false }
+    let b = c.output[0..c.out_len]
+    let off = event_bytes
+    if b[off] != 1 || b[off + 1] != 3 || b[off + 8] != 8 || b[off + 9] != 255 || b[off + 10] != 1 {
+        return false
+    }
+    if read16(b, off + 12, c.big) != found || read16(b, off + 14, c.big) != found { return false }
+    let words = read32(b, off + 4, c.big) as i64
+    if c.out_len != off + 32 + words * 4 { return false }
+    var p = off + 32
+    var n: i64
+    while p < c.out_len {
+        if p + 32 > c.out_len || b[p] != 1 || b[p + 1] != 3 { return false }
+        let sl = read32(b, p + 4, c.big) as i64
+        let total = 32 + sl * 4
+        if total < 32 || p + total > c.out_len { return false }
+        if n < 8 { offsets[n] = p }
+        n += 1
+        p += total
+    }
+    count[0] = n
+    return p == c.out_len
+}
+
+fn kb_by_name_cases(big: bool) -> i64 {
+    let s = server_new(320, 240)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let observer = &s.clients[1]
+    c.active = true
+    observer.active = true
+    c.big = big
+    observer.big = !big
+    let state = s.input as *InputState
+
+    var select: [16]u8
+    write16(select[..], 6, 66, observer.big)
+    write16(select[..], 10, 66, observer.big)
+    write16(select[..], 12, 0xffff, observer.big)
+    write16(select[..], 14, 0xffff, observer.big)
+    send_xkb(s, observer, select[..], 1)
+    test_expect(observer.out_len == 0 && observer.xkb_map == 0xffff &&
+        ((observer.xkb_flags >> 16) & 0x3fff) == 0x3fff,
+        "SelectEvents records Map and Names notification interest")
+
+    var q: [640]u8
+    observer.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(qwerty)", "complete",
+        "complete", "pc+us+ru:2+inet(evdev)", "pc(pc105)")
+    test_expect(c.out_len >= 64 && c.output[0] == 34 && c.output[4] == 1 &&
+        c.output[5] == 8 && c.output[6] == 248, "map load sends core MappingNotify")
+    var offsets: [8]i64
+    var count: i64
+    test_expect(kbd_reply_sections(s, c, 32, 0xbf, &offsets[0], &count) && count == 4,
+        "GetKbdByName reply carries four complete sections")
+    let out = c.output[0..c.out_len]
+    let map_off = offsets[0]
+    let compat_off = offsets[1]
+    let ind_off = offsets[2]
+    let names_off = offsets[3]
+    test_expect(read16(out, map_off + 12, c.big) == 0xff && out[map_off + 10] == 8 &&
+        out[map_off + 11] == 255 && out[map_off + 16] == xkb_type_count(state) as u8,
+        "embedded GetMap reports measures in the client byte order")
+    test_expect(read16(out, compat_off + 12, c.big) == 1 && read16(out, compat_off + 14, c.big) == 1 &&
+        out[ind_off + 16] == 32 && read32(out, ind_off + 8, c.big) == 0xffffffff,
+        "embedded compat and indicator maps are complete")
+    test_expect(read32(out, names_off + 8, c.big) == 0x3fff && out[names_off + 15] == 3 &&
+        out[names_off + 19] == 248 && out[names_off + 14] == xkb_type_count(state) as u8,
+        "embedded GetNames reflects the two loaded groups")
+    let ob = observer.output[0..observer.out_len]
+    test_expect(observer.out_len == 96 && ob[0] == 34 &&
+        ob[32] == 67 && ob[33] == 1 &&
+        read16(ob, 42, observer.big) == 0xff &&
+        ob[64] == 67 && ob[65] == 6 &&
+        read16(ob, 74, observer.big) == 0x3fff &&
+        ob[83] == 3,
+        "map and names notifications describe the full change")
+    test_expect(layout_groups(&state.profile) == 2 && state.symbols[24 * INPUT_KEYSYMS] == 113 &&
+        atom_intern(s, "pc+us+ru:2+inet(evdev)"[..], true) == state.profile.symbols_name,
+        "loaded profile holds both layout groups and decoded symbols")
+    test_expect(kbd_property_matches(s, c, "us,ru", ""), "live load publishes _XKB_RULES_NAMES")
+
+    kb_key(s, 66, true)
+    kb_key(s, 66, false)
+    kb_key(s, 50, true)
+    test_expect(s.locked_mods == 2 && s.base_mods == 1, "locked and held modifiers before reload")
+    observer.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(qwertz)", "complete",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kbd_reply_sections(s, c, 32, 0xbf, &offsets[0], &count) && count == 4,
+        "second map load succeeds on the same server")
+    test_expect(layout_groups(&state.profile) == 1 &&
+        state.symbols[29 * INPUT_KEYSYMS] == 122 && state.symbols[52 * INPUT_KEYSYMS] == 121,
+        "German QWERTZ key decoding replaces the prior map")
+    test_expect(s.base_mods == 1 && s.locked_mods == 2 && s.input_state == 3,
+        "held Shift and locked Caps Lock survive the map change")
+    kb_key(s, 50, false)
+    test_expect(s.base_mods == 0 && s.locked_mods == 2, "released held key clears only its own modifier")
+    kb_key(s, 66, true)
+    kb_key(s, 66, false)
+    test_expect(s.locked_mods == 0, "Caps Lock toggles on the new map")
+    test_expect(kbd_property_matches(s, c, "de", ""), "German load updates _XKB_RULES_NAMES")
+
+    let bad_symbols: [10]*const u8 = [
+        "pc+us+inet(evdev)+ctrl(nocaps)", "pc+us+../de+inet(evdev)",
+        "pc+mysterylayout+inet(evdev)", "pc+de(missing_variant)+inet(evdev)",
+        "pc+us+ru+de+fr+es+inet(evdev)", "pc+us:2+inet(evdev)", "us+inet(evdev)", "pc+us+inet(evdev)+compose(ralt)",
+        "pc+us+ctrl(nocaps)+inet(evdev)", "pc+us+altwin(meta_win)+inet(evdev)",
+    ]
+    for spec in bad_symbols {
+        c.out_len = 0
+        kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(qwertz)", "complete",
+            "complete", spec, "pc(pc105)")
+        test_expect(kb_error(c, 23, 8) && layout_groups(&state.profile) == 1 &&
+            state.symbols[29 * INPUT_KEYSYMS] == 122,
+            "unsupported symbols expression rejects the whole load atomically")
+    }
+    c.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(unknown)", "complete",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kb_error(c, 23, 8) && state.symbols[29 * INPUT_KEYSYMS] == 122,
+        "unsupported keycodes component is rejected")
+    c.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(qwertz)", "custom",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kb_error(c, 23, 8), "unsupported types component is rejected")
+    c.out_len = 0
+    kbd_by_name(s, c, q[..], 0x40, 0x40, 1, "", "evdev+aliases(qwertz)", "complete",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kb_error(c, 23, 8), "geometry cannot be a required component")
+    c.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 0, "", "evdev+aliases(qwertz)", "complete",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kb_error(c, 23, 8), "query-only load is rejected rather than ignored")
+    c.out_len = 0
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "evdev", "evdev+aliases(qwertz)", "complete",
+        "complete", "pc+de+inet(evdev)", "pc(pc105)")
+    test_expect(kb_error(c, 23, 8), "named keymap component is unsupported")
+    var short: [14]u8
+    short[0] = 137
+    short[1] = 23
+    write16(short[..], 2, 3, c.big)
+    write16(short[..], 4, 256, c.big)
+    write16(short[..], 6, 0xbf, c.big)
+    short[10] = 1
+    short[12] = 40
+    c.seq += 1
+    c.minor = 23
+    c.out_len = 0
+    xkb_request(s, c, short[..])
+    test_expect(kb_error(c, 23, 16), "truncated component strings fail length validation")
+    test_expect(layout_groups(&state.profile) == 1 && state.symbols[29 * INPUT_KEYSYMS] == 122 &&
+        kbd_property_matches(s, c, "de", ""), "failed requests leave the prior German map intact")
+
+    kbd_by_name(s, c, q[..], 0xbf, 0xff, 1, "", "evdev+aliases(qwerty)", "complete",
+        "complete", "pc+us+ru(phonetic):2+inet(evdev)", "pc(pc105)")
+    test_expect(kbd_reply_sections(s, c, 32, 0xbf, &offsets[0], &count) &&
+        layout_groups(&state.profile) == 2, "variant layouts load with two groups")
+    test_expect(kbd_property_matches(s, c, "us,ru", ",phonetic"), "variant load restores the layout list")
+    return 0
+}
+
 fn group_state_cases(big: bool) -> i64 {
     let s = server_new(320, 240)
     if s == null { return 1 }
@@ -312,6 +538,7 @@ fn group_state_cases(big: bool) -> i64 {
 
 fn main() -> i64 {
     if kb_cases(false) != 0 || kb_cases(true) != 0 { return 1 }
+    if kb_by_name_cases(false) != 0 || kb_by_name_cases(true) != 0 { return 1 }
     if group_state_cases(false) != 0 || group_state_cases(true) != 0 { return 1 }
     return test_finish()
 }
