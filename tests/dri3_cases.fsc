@@ -66,10 +66,26 @@ fn dri_open(s: *Server, c: *Client, peer: *Client) -> i64 {
     q[9] = 16
     test_expect(dri_failure(c, dri_request(s, c, 6, q[..12]), 8), "unsupported depth/bpp")
     q[9] = 32
-    let mods = dri_request(s, c, 6, q[..12])
-    test_expect(mods.len == 48 && read32(mods, 4, c.big) == 4 && read32(mods, 8, c.big) == 1 &&
-                read32(mods, 12, c.big) == 1, "one window and one screen modifier")
-    for i in 32..48 { test_expect(mods[i] == 0, "linear modifier only") }
+    let depths: [2]u8 = [24, 32]
+    for depth in depths {
+        q[8] = depth
+        let mods = dri_request(s, c, 6, q[..12])
+        let list = dri3_modifiers(s.dri3 as *DriState, depth)
+        test_expect(list.count >= 1 && mods.len == 40 + 8 * list.count &&
+                    read32(mods, 4, c.big) as i64 == 2 + 2 * list.count &&
+                    read32(mods, 8, c.big) == 1 && read32(mods, 12, c.big) as i64 == list.count,
+                    "one preferred window modifier and all validated screen modifiers")
+        test_expect(dri3_read_modifier(mods, 32, c.big) == DRM_MOD_LINEAR &&
+                    dri3_read_modifier(mods, 40, c.big) == DRM_MOD_LINEAR, "linear stays preferred")
+        for i in 0..list.count {
+            let modifier = dri3_read_modifier(mods, 40 + 8 * i, c.big)
+            test_expect(modifier == list.ids[i] && modifier != DRM_MOD_INVALID &&
+                        list.planes[i] >= 1 && list.planes[i] <= 4, "screen lists validated layouts")
+            var unique = true
+            for j in 0..i { if modifier == list.ids[j] { unique = false } }
+            test_expect(unique, "unique screen modifiers")
+        }
+    }
     write32(q[..], 8, 0, c.big)
     let r = dri_request(s, c, 1, q[..12])
     test_expect(r.len == 32 && r[1] == 1 && read16(r, 2, c.big) == c.seq, "open render device")
@@ -102,6 +118,12 @@ fn dri_free(s: *Server, c: *Client, id: u32) {
 
 fn dri_reject(s: *Server, c: *Client, q: []u8, fd: i64) {
     test_expect(dri_failure(c, dri_request(s, c, 7, q), 8), "missing buffer descriptor")
+    q[12] = 0
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 2), "zero planes")
+    q[12] = 5
+    for i in 0..5 { dri_give(c, fd) }
+    test_expect(dri_failure(c, dri_request(s, c, 7, q), 2) && c.received_count == 0,
+                "overlong plane group consumed")
     q[12] = 2
     dri_give(c, fd)
     dri_give(c, fd)
@@ -131,6 +153,58 @@ fn dri_reject(s: *Server, c: *Client, q: []u8, fd: i64) {
                 "plain file cannot back a DRI3 pixmap")
 }
 
+fn dri_offset_case(s: *Server, c: *Client, peer: *Client, dev: *void) {
+    // Expose only the final five rows. Pixel (3,4) in X11 addresses (3,5)
+    // in the client allocation, with the preceding row left untouched.
+    var mod = DRM_MOD_LINEAR
+    let bo = gbm_bo_create_with_modifiers2(dev, 1024, 6, DRM_XRGB8888, &mod, 1, GBM_RENDERING)
+    if bo == null { test_expect(false, "linear offset allocation"); return }
+    defer gbm_bo_destroy(bo)
+    let stride = gbm_bo_get_stride(bo)
+    let fd = gbm_bo_get_fd(bo) as i64
+    if fd < 0 { test_expect(false, "export offset storage"); return }
+    defer os_close(fd)
+    let check = gbm_import_linear(dev, fd, 1024, 5, DRM_XRGB8888, stride, stride, mod)
+    if check == null { io_println("Skipping nonzero offset unsupported by GBM"); return }
+    let supported = gbm_bo_get_offset(check, 0) == stride
+    gbm_bo_destroy(check)
+    if !supported { io_println("Skipping nonzero offset ignored by GBM"); return }
+    var pitch: u32
+    var data: *void
+    let src = gbm_bo_map(bo, 0, 0, 1024, 6, 3, &pitch, &data)
+    if src == null { test_expect(false, "map offset allocation"); return }
+    ((src + 4 * pitch as i64) as *u32)[3] = 0x334455
+    ((src + 5 * pitch as i64) as *u32)[3] = 0x778899
+    gbm_bo_unmap(bo, data)
+    var q: [64]u8
+    let id = c.base + 5
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    q[12] = 1
+    write16(q[..], 16, 1024, c.big)
+    write16(q[..], 18, 5, c.big)
+    write32(q[..], 20, stride, c.big)
+    write32(q[..], 24, stride, c.big)
+    q[52] = 24
+    q[53] = 32
+    dri_give(c, fd)
+    if dri_request(s, c, 7, q[..]).len != 0 { test_expect(false, "linear offset import"); return }
+    defer dri_free(s, c, id)
+    dri_draw(s, id, 0x778899, 0xaaccee)
+    test_expect(dri_failure(c, dri_request(s, c, 3, q[..8]), 8), "legacy offset export rejected")
+    let r = dri_request(s, c, 8, q[..8])
+    test_expect(r.len == 40 && read32(r, 32, c.big) == stride && read32(r, 36, c.big) == stride,
+                "explicit export preserves offset")
+    let copy = dri_receive(c, peer)
+    if copy >= 0 { os_close(copy) }
+    data = null
+    let dst = gbm_bo_map(bo, 0, 0, 1024, 6, 1, &pitch, &data)
+    if dst == null { test_expect(false, "read offset allocation"); return }
+    test_expect(((dst + 4 * pitch as i64) as *u32)[3] == 0x334455 &&
+                ((dst + 5 * pitch as i64) as *u32)[3] == 0xaaccee, "honor byte offset on writes")
+    gbm_bo_unmap(bo, data)
+}
+
 fn dri_draw(s: *Server, id: u32, before: u32, after: u32) {
     var surface: Surface
     let ok = draw_surface(s, id, &surface) == 0
@@ -145,10 +219,19 @@ fn dri_draw(s: *Server, id: u32, before: u32, after: u32) {
     dri3_finish(s)
 }
 
-fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) {
+fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool, implicit: bool) {
     var linear = DRM_MOD_LINEAR
-    let bo = gbm_bo_create_with_modifiers2(dev, 9, 5, DRM_XRGB8888, &linear, 1, GBM_RENDERING)
-    test_expect(bo != null, "allocate independent linear GBM client buffer")
+    var bo: *void
+    var width: u16 = 9
+    var height: u16 = 5
+    if implicit {
+        width = 257
+        height = 129
+        bo = gbm_bo_create(dev, width as u32, height as u32, DRM_XRGB8888, GBM_RENDERING)
+    } else {
+        bo = gbm_bo_create_with_modifiers2(dev, 9, 5, DRM_XRGB8888, &linear, 1, GBM_RENDERING)
+    }
+    test_expect(bo != null, "allocate independent GBM client buffer")
     if bo == null { return }
     defer gbm_bo_destroy(bo)
     let fd = gbm_bo_get_fd(bo) as i64
@@ -159,8 +242,8 @@ fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) 
     var q: [64]u8
     write32(q[..], 4, id, c.big)
     write32(q[..], 8, ROOT, c.big)
-    write16(q[..], 16, 9, c.big)
-    write16(q[..], 18, 5, c.big)
+    write16(q[..], 16, width, c.big)
+    write16(q[..], 18, height, c.big)
     var n: i64 = 24
     var minor: u8 = 2
     if explicit {
@@ -170,7 +253,8 @@ fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) 
         write32(q[..], 20, stride, c.big)
         q[52] = 24
         q[53] = 32
-        dri_reject(s, c, q[..], fd)
+        if implicit { dri3_write_modifier(q[..], 56, DRM_MOD_INVALID, c.big) }
+        else { dri_reject(s, c, q[..], fd) }
     } else {
         write32(q[..], 12, dma_size(fd) as u32, c.big)
         write16(q[..], 20, stride as u16, c.big)
@@ -191,7 +275,7 @@ fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) 
     dri_draw(s, id, 0x00deaf42, 0x00010203)
     let r = dri_request(s, c, 3, q[..8])
     test_expect(r.len == 32 && r[1] == 1 && read32(r, 8, c.big) == dma_size(fd) as u32 &&
-                read16(r, 12, c.big) == 9 && read16(r, 14, c.big) == 5 &&
+                read16(r, 12, c.big) == width && read16(r, 14, c.big) == height &&
                 read16(r, 16, c.big) == stride as u16 && r[18] == 24 && r[19] == 32,
                 "legacy export metadata")
     let duplicate = dri_receive(c, peer)
@@ -204,6 +288,89 @@ fn dri_share(s: *Server, c: *Client, peer: *Client, dev: *void, explicit: bool) 
     pixmap_drop(s, pm)
     test_expect(pm.dma == null && (s.dri3 as *DriState).active == null,
                 "last reference releases active mapping")
+}
+
+fn dri_tiled_case(s: *Server, c: *Client, peer: *Client, dev: *void, depth: u8, modifier: u64) {
+    let format = dri3_format(depth)
+    var mod = modifier
+    let bo = gbm_bo_create_with_modifiers2(dev, 257, 129, format, &mod, 1, GBM_RENDERING)
+    test_expect(bo != null, "client allocates advertised modifier")
+    if bo == null { return }
+    defer gbm_bo_destroy(bo)
+    let count = gbm_bo_get_plane_count(bo) as i64
+    if count < 1 || count > 4 { test_expect(false, "representable plane count"); return }
+    let fd = gbm_bo_get_fd_for_plane(bo, 0) as i64
+    if fd < 0 { test_expect(false, "export tiled image"); return }
+    defer os_close(fd)
+    var q: [64]u8
+    let id = c.base + 6
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    q[12] = count as u8
+    write16(q[..], 16, 257, c.big)
+    write16(q[..], 18, 129, c.big)
+    for i in 0..count {
+        write32(q[..], 20 + 8 * i, gbm_bo_get_stride_for_plane(bo, i as i32), c.big)
+        write32(q[..], 24 + 8 * i, gbm_bo_get_offset(bo, i as i32), c.big)
+    }
+    q[52] = depth
+    q[53] = 32
+    dri3_write_modifier(q[..], 56, modifier, c.big)
+    // An aligned but non-canonical offset must be caught before GBM import.
+    let last = 24 + 8 * (count - 1)
+    let offset = read32(q[..], last, c.big)
+    write32(q[..], last, offset + 4, c.big)
+    for i in 0..count { dri_give(c, fd) }
+    test_expect(dri_failure(c, dri_request(s, c, 7, q[..]), 8) && c.received_count == 0 &&
+                pixmap_lookup(s, id) == null, "reject forged tiling offset")
+    write32(q[..], last, offset, c.big)
+    if count > 1 {
+        for i in 0..(count - 1) { dri_give(c, fd) }
+        test_expect(dri_failure(c, dri_request(s, c, 7, q[..]), 8) && c.received_count == 0,
+                    "release incomplete plane group")
+        let different = gbm_bo_create_with_modifiers2(dev, 257, 129, format, &mod, 1, GBM_RENDERING)
+        if different == null { test_expect(false, "second tiled object"); return }
+        let other = gbm_bo_get_fd_for_plane(different, 1) as i64
+        gbm_bo_destroy(different)
+        if other < 0 { test_expect(false, "second plane descriptor"); return }
+        for i in 0..(count - 1) { dri_give(c, fd) }
+        dri_give(c, other)
+        os_close(other)
+        test_expect(dri_failure(c, dri_request(s, c, 7, q[..]), 8) && c.received_count == 0,
+                    "reject unrelated storage of the same size")
+    }
+    var before: u32 = 0x123456
+    var after: u32 = 0xab5dc1
+    if depth == 32 { before |= 0x92000000; after |= 0xb1000000 }
+    dri_pixel(bo, true, before)
+    for i in 0..count { dri_give(c, fd) }
+    let reply = dri_request(s, c, 7, q[..])
+    test_expect(reply.len == 0 && c.received_count == 0 &&
+                (s.dri3 as *DriState).used == dma_size(fd), "charge a shared DMA-BUF only once")
+    if reply.len != 0 { return }
+    defer dri_free(s, c, id)
+    dri_draw(s, id, before, after)
+    test_expect(dri_pixel(bo, false, 0) == after, "GBM reads server writes in tiled storage")
+    test_expect(dri_failure(c, dri_request(s, c, 3, q[..8]), 8) && c.outgoing_count == 0,
+                "legacy export cannot describe explicit tiling")
+    let r = dri_request(s, c, 8, q[..8])
+    test_expect(r.len == 32 + 8 * count && r[1] as i64 == count && c.outgoing_count == count &&
+                dri3_read_modifier(r, 16, c.big) == modifier, "tiled export metadata")
+    var packet: [64]u8
+    if c.outgoing_count != count || send_packet(c) != r.len ||
+       receive_packet(peer, &packet[0], 64) != r.len {
+        test_expect(false, "all descriptors travel with one reply")
+        return
+    }
+    test_expect(peer.received_count == count && c.outgoing_count == 0, "all descriptors delivered")
+    for i in 0..count {
+        let copy = take_fd(peer)
+        test_expect(dma_same_storage(fd, copy) && @syscall(72, copy, 1) == 1 &&
+                    read32(r, 32 + 4 * i, c.big) == gbm_bo_get_stride_for_plane(bo, i as i32) &&
+                    read32(r, 32 + 4 * (count + i), c.big) == gbm_bo_get_offset(bo, i as i32),
+                    "plane stride, offset and close-on-exec descriptor agree")
+        if copy >= 0 { os_close(copy) }
+    }
 }
 
 fn dri_promote_case(s: *Server, c: *Client, peer: *Client, dev: *void) {
@@ -273,8 +440,16 @@ fn dri_run(s: *Server, c: *Client, peer: *Client) {
     test_expect(dev != null, "make GBM device with returned render node")
     if dev == null { return }
     defer gbm_device_destroy(dev)
-    dri_share(s, c, peer, dev, false)
-    dri_share(s, c, peer, dev, true)
+    dri_share(s, c, peer, dev, false, false)
+    dri_share(s, c, peer, dev, true, false)
+    dri_share(s, c, peer, dev, false, true)
+    dri_share(s, c, peer, dev, true, true)
+    dri_offset_case(s, c, peer, dev)
+    let depths: [2]u8 = [24, 32]
+    for depth in depths {
+        let list = dri3_modifiers(s.dri3 as *DriState, depth)
+        for i in 1..list.count { dri_tiled_case(s, c, peer, dev, depth, list.ids[i]) }
+    }
     dri_promote_case(s, c, peer, dev)
     dri_fence_case(s, c, peer)
     var short: [4]u8
@@ -285,7 +460,37 @@ fn dri_run(s: *Server, c: *Client, peer: *Client) {
                 "balanced memory and mapping accounting")
 }
 
+// Keep the wire-size and overflow checks active on machines without a GPU.
+fn dri_layout_cases() {
+    var layout = DriLayout { width: 11, height: 4, depth: 24, count: 1, modifier: DRM_MOD_LINEAR }
+    layout.strides[0] = 64
+    layout.offsets[0] = 128
+    test_expect(dri3_fits(&layout, 364) && !dri3_fits(&layout, 363), "last visible byte of padded image")
+    layout.count = 2
+    test_expect(!dri3_fits(&layout, 4096), "linear images have exactly one plane")
+    layout.modifier = 0x020000002086bb04
+    layout.strides[1] = 64
+    layout.offsets[1] = 4096
+    test_expect(!dri3_fits(&layout, 4096), "auxiliary storage starts outside the buffer")
+    layout.offsets[1] = 512
+    test_expect(dri3_fits(&layout, 4096), "auxiliary byte range passes preliminary checks")
+    layout.count = 5
+    test_expect(!dri3_fits(&layout, 4096), "plane count fits the protocol and GBM arrays")
+    layout.count = 1
+    layout.modifier = DRM_MOD_INVALID
+    test_expect(!dri3_fits(&layout, 4096), "implicit import cannot silently drop an offset")
+    layout.offsets[0] = 0
+    layout.strides[0] = 0x10000000
+    layout.height = 65535
+    test_expect(!dri3_fits(&layout, DRI3_LIMIT), "compute required bytes without 32-bit wrap")
+    test_expect(!gbm_has_modifier_query(null) &&
+                !gbm_has_modifier_query("EGL_EXT_image_dma_buf_import_modifiers_more") &&
+                gbm_has_modifier_query("EGL_A EGL_EXT_image_dma_buf_import_modifiers EGL_B"),
+                "optional EGL modifier enumeration needs the exact extension")
+}
+
 fn main() -> i64 {
+    dri_layout_cases()
     let s = server_new(16, 16)
     if s == null { return 1 }
     defer server_free(s)

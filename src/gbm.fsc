@@ -1,4 +1,7 @@
 // Linux x86-64 render-node ABI. This module never opens a DRM primary node.
+import std.dynlib
+import std.mem
+
 const GBM_RENDERING: u32 = 4
 const GBM_LINEAR: u32 = 16
 const GBM_IMPORT_FD: u32 = 0x5503
@@ -16,6 +19,8 @@ struct GbmImportModifier {
 }
 extern "libgbm.so.1" fn gbm_create_device(fd: i32) -> *void
 extern "libgbm.so.1" fn gbm_device_destroy(device: *void)
+extern "libgbm.so.1" fn gbm_device_get_format_modifier_plane_count(device: *void,
+    format: u32, modifier: u64) -> i32
 extern "libgbm.so.1" fn gbm_bo_create(device: *void, width: u32, height: u32,
     format: u32, flags: u32) -> *void
 extern "libgbm.so.1" fn gbm_bo_destroy(bo: *void)
@@ -23,6 +28,9 @@ extern "libgbm.so.1" fn gbm_bo_get_fd(bo: *void) -> i32
 extern "libgbm.so.1" fn gbm_bo_get_stride(bo: *void) -> u32
 extern "libgbm.so.1" fn gbm_bo_get_modifier(bo: *void) -> u64
 extern "libgbm.so.1" fn gbm_bo_get_plane_count(bo: *void) -> i32
+extern "libgbm.so.1" fn gbm_bo_get_stride_for_plane(bo: *void, plane: i32) -> u32
+extern "libgbm.so.1" fn gbm_bo_get_offset(bo: *void, plane: i32) -> u32
+extern "libgbm.so.1" fn gbm_bo_get_fd_for_plane(bo: *void, plane: i32) -> i32
 extern "libgbm.so.1" fn gbm_bo_import(device: *void, kind: u32, data: *void, flags: u32) -> *void
 extern "libgbm.so.1" fn gbm_bo_map(bo: *void, x: u32, y: u32, width: u32, height: u32,
     flags: u32, stride: *u32, map: **void) -> *u8
@@ -36,6 +44,15 @@ fn dma_size(fd: i64) -> i64 {
     let bytes = @syscall(8, fd, 0, 2)
     if bytes < 0 || @syscall(8, fd, 0, 0) != 0 { return -1 }
     return bytes
+}
+
+// Different SCM_RIGHTS descriptors can refer to the same DMA-BUF. Check
+// st_dev and st_ino while both are open. Equal lengths alone do not suffice.
+fn dma_same_storage(first: i64, second: i64) -> bool {
+    var a: [18]u64
+    var b: [18]u64
+    return @syscall(5, first, &a[0]) == 0 && @syscall(5, second, &b[0]) == 0 &&
+           a[0] == b[0] && a[1] == b[1] && a[1] != 0
 }
 
 struct DmaPoll { fd: i32, events: i16, ready: i16 }
@@ -74,3 +91,52 @@ fn gbm_import_linear(device: *void, fd: i64, width: u32, height: u32, format: u3
 }
 extern "libgbm.so.1" fn gbm_bo_create_with_modifiers2(device: *void, width: u32,
     height: u32, format: u32, modifiers: *const u64, count: u32, flags: u32) -> *void
+
+// GBM can validate a modifier but cannot enumerate them. An optional EGL
+// display on the same render node supplies candidates for the GBM probes.
+// Never fall back to an implicit EGL platform or the user's display.
+struct GbmCandidates {
+    modifiers: [32]u64, external_only: [32]u32, count: i32,
+}
+
+fn gbm_has_modifier_query(extensions: *const u8) -> bool {
+    if extensions == null { return false }
+    let required = "EGL_EXT_image_dma_buf_import_modifiers"
+    let length = str_len(required)
+    var i: i64
+    while extensions[i] != 0 {
+        let start = i
+        while extensions[i] != 0 && extensions[i] != 32 { i += 1 }
+        if i - start == length && mem_cmp_bytes(extensions + start, required, length) == 0 { return true }
+        if extensions[i] == 32 { i += 1 }
+    }
+    return false
+}
+
+fn gbm_candidates(device: *void, rgb: *GbmCandidates, argb: *GbmCandidates) {
+    let lib = dynlib_open_pinned("libEGL.so.1", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return }
+    defer dynlib_close_pinned(lib)
+    let names: [5]*const u8 = ["eglGetPlatformDisplay", "eglInitialize", "eglTerminate",
+                               "eglGetProcAddress", "eglQueryString"]
+    for name in names { if dynlib_sym(lib, name) == null { return } }
+    let platform = dynlib_sym(lib, names[0]) as extern fn(u32, *void, *const i64) -> *void
+    let initialize = dynlib_sym(lib, names[1]) as extern fn(*void, *i32, *i32) -> u32
+    let terminate = dynlib_sym(lib, names[2]) as extern fn(*void) -> u32
+    let resolve = dynlib_sym(lib, names[3]) as extern fn(*const u8) -> *void
+    let query_string = dynlib_sym(lib, names[4]) as extern fn(*void, i32) -> *const u8
+    let display = platform(0x31d7, device, null) // EGL_PLATFORM_GBM_KHR
+    if display == null || initialize(display, null, null) == 0 { return }
+    defer terminate(display)
+    if !gbm_has_modifier_query(query_string(display, 0x3055)) { return } // EGL_EXTENSIONS
+    let address = resolve("eglQueryDmaBufModifiersEXT")
+    if address == null { return }
+    let query = address as extern fn(*void, i32, i32, *u64, *u32, *i32) -> u32
+    let formats: [2]u32 = [DRM_XRGB8888, DRM_ARGB8888]
+    let lists: [2]*GbmCandidates = [rgb, argb]
+    for i in 0..2 {
+        let list = lists[i]
+        if query(display, formats[i] as i32, 32, &list.modifiers[0], &list.external_only[0],
+                 &list.count) == 0 || list.count < 0 || list.count > 32 { list.count = 0 }
+    }
+}
