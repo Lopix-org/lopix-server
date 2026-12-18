@@ -1,0 +1,495 @@
+import std.dynlib
+
+const SCROLL_SOURCES = 16
+const SCROLL_CLASSES = 4
+const SCROLL_EMULATED = 65536u32
+const SCROLL_NO_EMULATION = 1
+const SCROLL_H = 2u8
+const SCROLL_V = 3u8
+const SCROLL_MAX_DEVICES = 128
+const SCROLL_MAX_CLASSES = 64
+const SCROLL_VALUE_LIMIT = 1000000000.0
+const SCROLL_INCREMENT_LIMIT = 1000000.0
+const SCROLL_DELTA_LIMIT = 1000000.0
+const SCROLL_STEP_LIMIT = 32.0
+
+struct HostScrollClassInfo { kind: i32, source: i32, number: i32, direction: i32, increment: f64, flags: i32 }
+struct HostScrollAxisInfo {
+    kind: i32, source: i32, number: i32, label: u64, min: f64, max: f64,
+    value: f64, resolution: i32, mode: i32,
+}
+struct HostScrollClassRef { kind: i32, source: i32 }
+struct HostScrollDevice {
+    id: i32, name: *const u8, role: i32, attachment: i32, enabled: i32,
+    class_count: i32, classes: **HostScrollClassRef,
+}
+struct HostScrollMask { device: i32, bytes: i32, bits: *u8 }
+
+struct HostScrollClass {
+    number: i32, axis: u8, flags: i32, seen: bool,
+    increment: f64, value: f64, valid: bool, carry: f64,
+}
+struct HostScrollSource {
+    id: i32, seen: bool, count: i64, classes: [SCROLL_CLASSES]HostScrollClass,
+}
+struct HostScrollOut {
+    h_delta: f64, v_delta: f64, h_valid: bool, v_valid: bool,
+    h_steps: i64, v_steps: i64,
+}
+struct HostScroll {
+    lib: *void, dpy: *void, window: u64, opcode: i32, enabled: bool,
+    rebase_pending: bool,
+    sources: [SCROLL_SOURCES]HostScrollSource, source_count: i32,
+    query_version: extern fn(*void, *i32, *i32) -> i32,
+    query_device: extern fn(*void, i32, *i32) -> *HostScrollDevice,
+    free_device: extern fn(*HostScrollDevice),
+    select: extern fn(*void, u64, *HostScrollMask, i32) -> i32,
+    get_data: extern fn(*void, *void) -> i32,
+    free_data: extern fn(*void, *void),
+}
+
+fn host_scroll_init(sc: *HostScroll) {
+    sc[0] = HostScroll {}
+}
+
+fn host_scroll_clear(sc: *HostScroll) {
+    for i in 0..SCROLL_SOURCES { sc.sources[i] = HostScrollSource {} }
+    sc.source_count = 0
+}
+
+fn host_scroll_find(sc: *HostScroll, id: i32) -> *HostScrollSource {
+    if id <= 0 || sc.source_count <= 0 { return null }
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        if sc.sources[i].id == id { return &sc.sources[i] }
+    }
+    return null
+}
+
+fn host_scroll_source(sc: *HostScroll, id: i32) -> *HostScrollSource {
+    let found = host_scroll_find(sc, id)
+    if found != null { return found }
+    if id <= 0 || sc.source_count < 0 { return null }
+    var index: i64 = -1
+    if sc.source_count < SCROLL_SOURCES as i32 {
+        index = sc.source_count as i64
+        sc.source_count += 1
+    } else {
+        for i in 0..SCROLL_SOURCES {
+            if i >= sc.source_count as i64 { break }
+            if !sc.sources[i].seen {
+                index = i
+                break
+            }
+        }
+        if index < 0 { return null }
+    }
+    sc.sources[index] = HostScrollSource { id: id, seen: true }
+    return &sc.sources[index]
+}
+
+fn host_scroll_class_index(src: *HostScrollSource, number: i32, axis: u8) -> i64 {
+    for i in 0..SCROLL_CLASSES {
+        if i >= src.count { break }
+        if src.classes[i].number == number && src.classes[i].axis == axis { return i }
+    }
+    return -1
+}
+
+fn host_scroll_add(sc: *HostScroll, source_id: i32, number: i32, axis: u8,
+                   increment: f64, flags: i32) -> bool {
+    if sc == null || source_id <= 0 || number < 0 || number >= 256 ||
+        (axis != SCROLL_H && axis != SCROLL_V) { return false }
+    var inc = increment
+    if !(inc >= -SCROLL_INCREMENT_LIMIT && inc <= SCROLL_INCREMENT_LIMIT) ||
+        (inc > -0.000000001 && inc < 0.000000001) { inc = 1.0 }
+    let src = host_scroll_source(sc, source_id)
+    if src == null { return false }
+    src.seen = true
+    var index = host_scroll_class_index(src, number, axis)
+    if index < 0 {
+        if src.count < 0 || src.count > SCROLL_CLASSES as i64 { return false }
+        if src.count < SCROLL_CLASSES as i64 {
+            index = src.count
+            src.count += 1
+        } else {
+            for i in 0..SCROLL_CLASSES {
+                if !src.classes[i].seen {
+                    index = i
+                    break
+                }
+            }
+            if index < 0 { return false }
+        }
+        src.classes[index] = HostScrollClass {
+            number: number, axis: axis, flags: flags, seen: true,
+            increment: inc, value: 0.0, valid: false, carry: 0.0,
+        }
+    } else {
+        let item = &src.classes[index]
+        item.increment = inc
+        item.flags = flags
+        item.seen = true
+    }
+    return true
+}
+
+fn host_scroll_baseline(sc: *HostScroll, source_id: i32, number: i32, axis: u8, value: f64) -> bool {
+    if !(value >= -SCROLL_VALUE_LIMIT && value <= SCROLL_VALUE_LIMIT) { return false }
+    let src = host_scroll_find(sc, source_id)
+    if src == null { return false }
+    let index = host_scroll_class_index(src, number, axis)
+    if index < 0 { return false }
+    let item = &src.classes[index]
+    item.value = value
+    item.valid = true
+    return true
+}
+
+fn host_scroll_invalidate(sc: *HostScroll) {
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        let src = &sc.sources[i]
+        src.seen = false
+        for j in 0..SCROLL_CLASSES {
+            if j >= src.count { break }
+            src.classes[j].valid = false
+            src.classes[j].seen = false
+            src.classes[j].carry = 0.0
+        }
+    }
+}
+
+fn host_scroll_has_scroll(sc: *HostScroll) -> bool {
+    if sc.source_count <= 0 { return false }
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        if sc.sources[i].count > 0 { return true }
+    }
+    return false
+}
+
+fn host_scroll_fallback(sc: *HostScroll) -> bool {
+    return !host_scroll_has_scroll(sc)
+}
+
+fn host_scroll_has_xy(bits: *const u8, bytes: i32) -> bool {
+    if bits == null || bytes <= 0 { return true }
+    return (bits[0] & 3u8) != 0
+}
+
+fn host_scroll_compact(sc: *HostScroll) {
+    var write: i64
+    for read in 0..SCROLL_SOURCES {
+        if read >= sc.source_count as i64 { break }
+        let src = &sc.sources[read]
+        var count: i64
+        for i in 0..SCROLL_CLASSES {
+            if i >= src.count { break }
+            if !src.classes[i].seen { continue }
+            if count != i { src.classes[count] = src.classes[i] }
+            count += 1
+        }
+        src.count = count
+        if count > 0 {
+            if write != read { sc.sources[write] = sc.sources[read] }
+            write += 1
+        }
+    }
+    for i in write..SCROLL_SOURCES { sc.sources[i] = HostScrollSource {} }
+    sc.source_count = write as i32
+}
+
+fn host_scroll_parse(sc: *HostScroll, devices: *HostScrollDevice, total: i64) -> bool {
+    if sc == null { return false }
+    if devices == null || total <= 0 {
+        host_scroll_clear(sc)
+        return false
+    }
+    host_scroll_invalidate(sc)
+    var limit = total
+    if limit > SCROLL_MAX_DEVICES { limit = SCROLL_MAX_DEVICES }
+    for i in 0..limit {
+        let dev = &devices[i]
+        if dev.class_count <= 0 || dev.classes == null { continue }
+        var classes = dev.class_count as i64
+        if classes > SCROLL_MAX_CLASSES { classes = SCROLL_MAX_CLASSES }
+        for j in 0..classes {
+            let item = dev.classes[j]
+            if item == null || item.kind != 3 { continue }
+            let scroll = item as *HostScrollClassInfo
+            if scroll.number < 0 || scroll.number >= 256 { continue }
+            var axis = 0u8
+            if scroll.direction == 1 { axis = SCROLL_V }
+            else if scroll.direction == 2 { axis = SCROLL_H }
+            else { continue }
+            var source_id = dev.id
+            if scroll.source != 0 { source_id = scroll.source }
+            host_scroll_add(sc, source_id, scroll.number, axis, scroll.increment, scroll.flags)
+        }
+    }
+    for i in 0..limit {
+        let dev = &devices[i]
+        if dev.class_count <= 0 || dev.classes == null { continue }
+        var classes = dev.class_count as i64
+        if classes > SCROLL_MAX_CLASSES { classes = SCROLL_MAX_CLASSES }
+        for j in 0..classes {
+            let item = dev.classes[j]
+            if item == null || item.kind != 2 { continue }
+            let axis = item as *HostScrollAxisInfo
+            var source_id = dev.id
+            if axis.source != 0 { source_id = axis.source }
+            let src = host_scroll_find(sc, source_id)
+            if src == null { continue }
+            let value = axis.value
+            if !(value >= -SCROLL_VALUE_LIMIT && value <= SCROLL_VALUE_LIMIT) { continue }
+            for ci in 0..SCROLL_CLASSES {
+                if ci >= src.count { break }
+                let entry = src.classes[ci]
+                if !entry.seen || entry.number != axis.number { continue }
+                host_scroll_baseline(sc, source_id, entry.number, entry.axis, value)
+            }
+        }
+    }
+    host_scroll_compact(sc)
+    return !host_scroll_fallback(sc)
+}
+
+fn host_scroll_refresh(sc: *HostScroll) -> bool {
+    if sc.query_device == null || sc.free_device == null || sc.dpy == null { return false }
+    var count: i32
+    let devices = sc.query_device(sc.dpy, 0, &count)
+    if devices == null {
+        host_scroll_clear(sc)
+        return false
+    }
+    if count <= 0 {
+        sc.free_device(devices)
+        host_scroll_clear(sc)
+        return !host_scroll_fallback(sc)
+    }
+    host_scroll_parse(sc, devices, count as i64)
+    sc.free_device(devices)
+    return !host_scroll_fallback(sc)
+}
+
+fn host_scroll_enter(sc: *HostScroll) {
+    sc.rebase_pending = true
+}
+
+fn host_scroll_leave(sc: *HostScroll) {
+    sc.rebase_pending = false
+}
+
+fn host_scroll_baseline_mask(src: *HostScrollSource, bits: *const u8, bytes: i32) -> bool {
+    if bits == null || bytes <= 0 || host_scroll_has_xy(bits, bytes) { return false }
+    var limit = bytes as i64
+    if limit > 64 { limit = 64 }
+    var has_h: bool
+    var has_v: bool
+    var matched: bool
+    for byte in 0..limit {
+        let mask = bits[byte] as u32
+        if mask == 0 { continue }
+        for bit in 0..8 {
+            if (mask & (1u32 << bit)) == 0 { continue }
+            let number = (byte * 8 + bit) as i32
+            var found: bool
+            for ci in 0..SCROLL_CLASSES {
+                if ci >= src.count { break }
+                let item = &src.classes[ci]
+                if item.number != number { continue }
+                found = true
+                matched = true
+                if item.axis == SCROLL_H { has_h = true }
+                else if item.axis == SCROLL_V { has_v = true }
+            }
+            if !found { return false }
+        }
+    }
+    return matched && has_h && has_v
+}
+
+fn host_scroll_rebase(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i32,
+                      values: *const f64) -> bool {
+    if sc == null || !sc.rebase_pending || bits == null || values == null || bytes <= 0 { return false }
+    let src = host_scroll_find(sc, source_id)
+    if src == null || !host_scroll_baseline_mask(src, bits, bytes) { return false }
+    var limit = bytes as i64
+    if limit > 64 { limit = 64 }
+    var index: i64
+    for byte in 0..limit {
+        let mask = bits[byte] as u32
+        if mask == 0 { continue }
+        for bit in 0..8 {
+            if (mask & (1u32 << bit)) == 0 { continue }
+            let value = values[index]
+            index += 1
+            if !(value >= -SCROLL_VALUE_LIMIT && value <= SCROLL_VALUE_LIMIT) { continue }
+            let number = (byte * 8 + bit) as i32
+            for ci in 0..SCROLL_CLASSES {
+                if ci >= src.count { break }
+                let item = &src.classes[ci]
+                if item.number != number { continue }
+                host_scroll_baseline(sc, source_id, item.number, item.axis, value)
+                item.carry = 0.0
+            }
+        }
+    }
+    sc.rebase_pending = false
+    return true
+}
+
+fn host_scroll_accumulate(carry: *f64, delta: f64) -> i64 {
+    if !(delta >= -SCROLL_DELTA_LIMIT && delta <= SCROLL_DELTA_LIMIT) || delta == 0.0 { return 0 }
+    var step = delta
+    if step > SCROLL_STEP_LIMIT { step = SCROLL_STEP_LIMIT }
+    if step < -SCROLL_STEP_LIMIT { step = -SCROLL_STEP_LIMIT }
+    var total = carry[0] + step
+    if total > SCROLL_STEP_LIMIT + 1.0 { total = SCROLL_STEP_LIMIT + 1.0 }
+    if total < -(SCROLL_STEP_LIMIT + 1.0) { total = -(SCROLL_STEP_LIMIT + 1.0) }
+    var count = (total + 0.000000001) as i64
+    if total < 0.0 { count = (total - 0.000000001) as i64 }
+    var rest = total - count as f64
+    if rest >= 1.0 {
+        count += 1
+        rest -= 1.0
+    }
+    if rest <= -1.0 {
+        count -= 1
+        rest += 1.0
+    }
+    carry[0] = rest
+    return count
+}
+
+fn host_scroll_button(axis: u8, positive: bool) -> u8 {
+    if axis == SCROLL_H {
+        if positive { return 7 }
+        return 6
+    }
+    if positive { return 5 }
+    return 4
+}
+
+fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i32,
+                      values: *const f64, flags: u32, out: *HostScrollOut) -> bool {
+    out[0] = HostScrollOut {}
+    if sc == null || bits == null || values == null || bytes <= 0 {
+        if sc != null { sc.rebase_pending = false }
+        return false
+    }
+    let src = host_scroll_find(sc, source_id)
+    if src == null {
+        sc.rebase_pending = false
+        return false
+    }
+    if host_scroll_rebase(sc, source_id, bits, bytes, values) { return true }
+    sc.rebase_pending = false
+    var limit = bytes as i64
+    if limit > 64 { limit = 64 }
+    var index: i64
+    var matched: bool
+    for byte in 0..limit {
+        let mask = bits[byte] as u32
+        if mask == 0 { continue }
+        for bit in 0..8 {
+            if (mask & (1u32 << bit)) == 0 { continue }
+            let number = (byte * 8 + bit) as i32
+            let value = values[index]
+            index += 1
+            if !(value >= -SCROLL_VALUE_LIMIT && value <= SCROLL_VALUE_LIMIT) { continue }
+            for ci in 0..SCROLL_CLASSES {
+                if ci >= src.count { break }
+                let item = &src.classes[ci]
+                if item.number != number { continue }
+                matched = true
+                if item.valid && (flags & SCROLL_EMULATED) == 0 {
+                    let raw = value - item.value
+                    if raw != 0.0 {
+                        var delta = raw
+                        if item.increment > 0.000000001 || item.increment < -0.000000001 {
+                            delta = raw / item.increment
+                        }
+                        if delta >= -SCROLL_DELTA_LIMIT && delta <= SCROLL_DELTA_LIMIT && delta != 0.0 {
+                            if item.axis == SCROLL_H {
+                                out.h_delta += delta
+                                out.h_valid = true
+                                if (item.flags & SCROLL_NO_EMULATION) != 0 {
+                                    out.h_steps += host_scroll_accumulate(&item.carry, delta)
+                                }
+                            } else if item.axis == SCROLL_V {
+                                out.v_delta += delta
+                                out.v_valid = true
+                                if (item.flags & SCROLL_NO_EMULATION) != 0 {
+                                    out.v_steps += host_scroll_accumulate(&item.carry, delta)
+                                }
+                            }
+                        }
+                    }
+                }
+                host_scroll_baseline(sc, source_id, item.number, item.axis, value)
+            }
+        }
+    }
+    return matched
+}
+
+fn host_scroll_open(sc: *HostScroll, dpy: *void, window: u64, root: u64, opcode: i32,
+                    get_data: extern fn(*void, *void) -> i32,
+                    free_data: extern fn(*void, *void)) -> bool {
+    host_scroll_init(sc)
+    if dpy == null || window == 0 || opcode <= 0 { return false }
+    let lib = dynlib_open_pinned("libXi.so.6", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return false }
+    let version = dynlib_sym(lib, "XIQueryVersion") as extern fn(*void, *i32, *i32) -> i32
+    let device = dynlib_sym(lib, "XIQueryDevice") as extern fn(*void, i32, *i32) -> *HostScrollDevice
+    let free_device = dynlib_sym(lib, "XIFreeDeviceInfo") as extern fn(*HostScrollDevice)
+    let select = dynlib_sym(lib, "XISelectEvents") as extern fn(*void, u64, *HostScrollMask, i32) -> i32
+    if version == null || device == null || free_device == null || select == null {
+        sc[0] = HostScroll {}
+        sc.lib = lib
+        return false
+    }
+    var major = 2i32
+    var minor = 1i32
+    if version(dpy, &major, &minor) != 0 || major != 2 || minor < 1 {
+        sc[0] = HostScroll {}
+        sc.lib = lib
+        return false
+    }
+    sc.lib = lib
+    sc.dpy = dpy
+    sc.window = window
+    sc.opcode = opcode
+    sc.query_version = version
+    sc.query_device = device
+    sc.free_device = free_device
+    sc.select = select
+    sc.get_data = get_data
+    sc.free_data = free_data
+    if !host_scroll_refresh(sc) || host_scroll_fallback(sc) {
+        sc[0] = HostScroll {}
+        sc.lib = lib
+        return false
+    }
+    var bits: [4]u8 = [0xf2u8, 0x01u8, 0, 0]
+    var mask = HostScrollMask { device: 1, bytes: 4, bits: &bits[0] }
+    if select(dpy, window, &mask, 1) != 0 {
+        sc[0] = HostScroll {}
+        sc.lib = lib
+        return false
+    }
+    if root != 0 {
+        var hierarchy: [4]u8 = [0, 0x08u8, 0, 0]
+        var hierarchy_mask = HostScrollMask { device: 0, bytes: 4, bits: &hierarchy[0] }
+        select(dpy, root, &hierarchy_mask, 1)
+    }
+    sc.enabled = true
+    return true
+}
+
+fn host_scroll_close(sc: *HostScroll) {
+    if sc.lib != null { dynlib_close_pinned(sc.lib) }
+    sc[0] = HostScroll {}
+}

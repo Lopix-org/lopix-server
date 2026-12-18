@@ -8,6 +8,7 @@ import scanout
 import input
 import regions
 import modes
+import nested_scroll
 
 // Public prefixes of the LP64 XImage and XKeyEvent ABI. XMotionEvent and
 // XButtonEvent have the same common prefix up through state.
@@ -23,13 +24,42 @@ struct HostKey {
     state: u32, detail: u32,
 }
 
+struct HostCookie {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, cookie: u32, data: *void,
+}
+
+struct HostButtonState { bytes: i32, bits: *u8 }
+struct HostAxisState { bytes: i32, bits: *u8, values: *f64 }
+struct HostDeviceEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64, device: i32, source: i32, detail: i32,
+    root: u64, target: u64, child: u64, root_x: f64, root_y: f64,
+    x: f64, y: f64, flags: i32, buttons: HostButtonState, axes: HostAxisState,
+}
+struct HostEnterEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64, device: i32, source: i32, detail: i32,
+    root: u64, target: u64, child: u64, root_x: f64, root_y: f64,
+    x: f64, y: f64,
+}
+
+const HOST_XI_EMULATED = 65536u32
+const HOST_XI_DEVICE_CHANGED = 1
+const HOST_XI_BUTTON_PRESS = 4
+const HOST_XI_BUTTON_RELEASE = 5
+const HOST_XI_MOTION = 6
+const HOST_XI_ENTER = 7
+const HOST_XI_LEAVE = 8
+const HOST_XI_HIERARCHY_CHANGED = 11
+
 struct HostDisplay {
     lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
     previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
     frame_width: u16, frame_height: u16, painted: ScanRect,
-    cursor: ScanCursor, inside: bool,
+    cursor: ScanCursor, inside: bool, lopix_host: bool,
     close_atom: u64, protocols: u64, fd: i64, last_frame_us: u64,
-    width: u32, height: u32,
+    width: u32, height: u32, scroll: HostScroll,
     hints: extern fn(*void, u64, *i32),
     resize: extern fn(*void, u64, u32, u32) -> i32,
     pending: extern fn(*void) -> i32,
@@ -52,6 +82,7 @@ fn host_close(host: *HostDisplay) {
         let close = dynlib_sym(host.lib, "XCloseDisplay") as extern fn(*void) -> i32
         close(host.dpy)
     }
+    host_scroll_close(&host.scroll)
     dynlib_close_pinned(host.lib)
     host[0] = HostDisplay {}
 }
@@ -79,18 +110,21 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     let lib = dynlib_open_pinned("libX11.so.6", DYNLIB_NOW | DYNLIB_LOCAL)
     if lib == null { return false }
     h.lib = lib
-    let symbols: [26]*const u8 = [
+    let symbols: [27]*const u8 = [
         "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XDefaultVisual", "XDefaultDepth",
         "XDefaultRootWindow", "XDefaultGC", "XCreateSimpleWindow", "XCreateImage", "XDestroyImage",
         "XStoreName", "XSelectInput", "XMapWindow", "XConnectionNumber", "XPending", "XNextEvent",
         "XFlush", "XPutImage", "XInternAtom", "XSetWMProtocols", "XSetWMNormalHints",
         "XCreateBitmapFromData", "XCreatePixmapCursor", "XDefineCursor", "XFreePixmap", "XResizeWindow",
+        "XServerVendor",
     ]
     for symbol in symbols { if dynlib_sym(lib, symbol) == null { return false } }
     let open = dynlib_sym(lib, "XOpenDisplay") as extern fn(*const u8) -> *void
     let d = open(null)
     if d == null { return false }
     h.dpy = d
+    let server_vendor = dynlib_sym(lib, "XServerVendor") as extern fn(*void) -> *const u8
+    h.lopix_host = str_equal(server_vendor(d), "Lopix")
     let default_screen = dynlib_sym(lib, "XDefaultScreen") as extern fn(*void) -> i32
     let default_depth = dynlib_sym(lib, "XDefaultDepth") as extern fn(*void, i32) -> i32
     let visual = dynlib_sym(lib, "XDefaultVisual") as extern fn(*void, i32) -> *void
@@ -128,7 +162,8 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     if count <= 16 * 1024 * 1024 { h.previous = heap_alloc_zeroed(count * 4) as *u32 }
     h.gc = default_gc(d, screen)
     h.fd = connection(d) as i64
-    h.window = create(d, root(d), 0, 0, width, height, 0, 0, 0)
+    let root_window = root(d)
+    h.window = create(d, root_window, 0, 0, width, height, 0, 0, 0)
     if h.window == 0 { return false }
     // Only this window uses the transparent host cursor. The child server
     // paints its own cursor with the same rules as a physical seat.
@@ -149,10 +184,147 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     h.protocols = atom(d, "WM_PROTOCOLS", 0)
     h.close_atom = atom(d, "WM_DELETE_WINDOW", 0)
     set_protocols(d, h.window, &h.close_atom, 1)
-    select(d, h.window, 0x22807f)
+    let query_extension_sym = dynlib_sym(lib, "XQueryExtension")
+    let get_data_sym = dynlib_sym(lib, "XGetEventData")
+    let free_data_sym = dynlib_sym(lib, "XFreeEventData")
+    var xi_enabled: bool
+    if query_extension_sym != null && get_data_sym != null && free_data_sym != null {
+        let query_extension = query_extension_sym as extern fn(*void, *const u8, *i32, *i32, *i32) -> i32
+        let get_data = get_data_sym as extern fn(*void, *void) -> i32
+        let free_data = free_data_sym as extern fn(*void, *void)
+        var xi_opcode: i32
+        var xi_event: i32
+        var xi_error: i32
+        if query_extension(d, "XInputExtension", &xi_opcode, &xi_event, &xi_error) != 0 {
+            xi_enabled = host_scroll_open(&h.scroll, d, h.window, root_window, xi_opcode, get_data, free_data)
+        }
+    }
+    if xi_enabled { select(d, h.window, 0x228003) }
+    else { select(d, h.window, 0x22807f) }
     map(d, h.window)
     h.flush(d)
     s.repaint = true
+    return true
+}
+
+fn host_round(value: f64) -> i64 {
+    if value >= 0.0 { return (value + 0.5) as i64 }
+    return (value - 0.5) as i64
+}
+
+fn host_move(s: *Server, h: *HostDisplay, x: f64, y: f64) {
+    if !(x >= -1000000.0 && x <= 1000000.0) || !(y >= -1000000.0 && y <= 1000000.0) { return }
+    var move = DeviceEvent { kind: 6, x: host_round(x) + s.monitor.list.x as i64,
+        y: host_round(y) + s.monitor.list.y as i64 }
+    input_inject(s, &move)
+    regions_cursor_changed(s)
+}
+
+fn host_button(s: *Server, press: bool, detail: u8, emulated: bool) {
+    var event = DeviceEvent { kind: 4, detail: detail, emulated: emulated }
+    if !press { event.kind = 5 }
+    input_inject(s, &event)
+}
+
+fn host_scroll_emit_button(s: *Server, axis: u8, steps: i64) {
+    if steps == 0 { return }
+    let detail = host_scroll_button(axis, steps > 0)
+    var count = steps
+    if count < 0 { count = -count }
+    for i in 0..count {
+        host_button(s, true, detail, true)
+        host_button(s, false, detail, true)
+    }
+}
+
+fn host_scroll_events(s: *Server, out: *HostScrollOut) {
+    if out.h_valid {
+        var event = DeviceEvent { kind: 6, scroll_axis: 2, scroll_delta: out.h_delta }
+        input_inject(s, &event)
+        host_scroll_emit_button(s, 2u8, out.h_steps)
+    }
+    if out.v_valid {
+        var event = DeviceEvent { kind: 6, scroll_axis: 3, scroll_delta: out.v_delta }
+        input_inject(s, &event)
+        host_scroll_emit_button(s, 3u8, out.v_steps)
+    }
+}
+
+fn host_same_position(s: *Server, x: f64, y: f64) -> bool {
+    if !(x >= -1000000.0 && x <= 1000000.0) || !(y >= -1000000.0 && y <= 1000000.0) { return false }
+    return host_round(x) + s.monitor.list.x as i64 == s.pointer_x as i64 &&
+        host_round(y) + s.monitor.list.y as i64 == s.pointer_y as i64
+}
+
+fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
+    if cookie.opcode != h.scroll.opcode { return true }
+    if h.scroll.get_data == null || h.scroll.free_data == null { return true }
+    if h.scroll.get_data(h.dpy, cookie as *void) == 0 { return true }
+    let evtype = cookie.event
+    let payload = cookie.data
+    var refresh: bool
+    var moved: bool
+    var move_x: f64
+    var move_y: f64
+    var has_button: bool
+    var button_press: bool
+    var button_detail: u8
+    var button_emulated: bool
+    var out = HostScrollOut {}
+    if payload != null {
+        if evtype == HOST_XI_DEVICE_CHANGED || evtype == HOST_XI_HIERARCHY_CHANGED {
+            refresh = true
+        } else if evtype == HOST_XI_ENTER {
+            let ev = payload as *HostEnterEvent
+            h.inside = true
+            moved = true
+            move_x = ev.x
+            move_y = ev.y
+            if h.lopix_host && h.scroll.enabled { host_scroll_enter(&h.scroll) }
+            else { host_scroll_leave(&h.scroll) }
+        } else if evtype == HOST_XI_LEAVE {
+            h.inside = false
+            host_scroll_leave(&h.scroll)
+        } else if evtype == HOST_XI_BUTTON_PRESS || evtype == HOST_XI_BUTTON_RELEASE {
+            let ev = payload as *HostDeviceEvent
+            let was_inside = h.inside
+            h.inside = true
+            if !host_same_position(s, ev.x, ev.y) {
+                moved = true
+                move_x = ev.x
+                move_y = ev.y
+            } else if !was_inside {
+                regions_cursor_changed(s)
+            }
+            if ev.detail >= 1 && ev.detail <= 255 {
+                has_button = true
+                button_press = evtype == HOST_XI_BUTTON_PRESS
+                button_detail = ev.detail as u8
+                button_emulated = (ev.flags as u32 & HOST_XI_EMULATED) != 0
+            }
+        } else if evtype == HOST_XI_MOTION {
+            let ev = payload as *HostDeviceEvent
+            h.inside = true
+            var source_id = ev.device
+            if ev.source != 0 { source_id = ev.source }
+            let bytes = ev.axes.bytes
+            let bits = ev.axes.bits
+            let values = ev.axes.values
+            if bytes > 0 && bits != null && values != null {
+                host_scroll_sample(&h.scroll, source_id, bits, bytes, values, ev.flags as u32, &out)
+            }
+            if host_scroll_has_xy(bits, bytes) {
+                moved = true
+                move_x = ev.x
+                move_y = ev.y
+            }
+        }
+    }
+    h.scroll.free_data(h.dpy, cookie as *void)
+    if refresh { host_scroll_refresh(&h.scroll) }
+    if moved { host_move(s, h, move_x, move_y) }
+    if out.h_valid || out.v_valid { host_scroll_events(s, &out) }
+    if has_button { host_button(s, button_press, button_detail, button_emulated) }
     return true
 }
 
@@ -171,6 +343,10 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
                 var up = DeviceEvent { kind: 3, detail: code as u8 }
                 input_inject(s, &up)
             }
+        }
+        if kind == 35 {
+            if !host_xi_event(s, h, (&data[0]) as *HostCookie) { return false }
+            continue
         }
         if kind == 8 { h.inside = false; continue }
         if kind < 2 || kind > 7 { continue }
