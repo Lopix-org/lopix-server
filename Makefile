@@ -187,6 +187,17 @@ VIRGL_SWAPS ?= 40
 VIRGL_TIMEOUT ?= 120
 VIRGL_GAME ?= 0
 VIRGL_VULKAN ?= 0
+VIRGL_APP ?= none
+VIRGL_APP_DMA ?= 0
+ifneq ($(VIRGL_APP_DMA),0)
+ifneq ($(VIRGL_APP_DMA),1)
+$(error VIRGL_APP_DMA must be 0 or 1)
+endif
+ifeq ($(VIRGL_APP),none)
+$(error VIRGL_APP_DMA=1 requires VIRGL_APP=chromium, firefox or code)
+endif
+endif
+VIRGL_RAM = 1792M
 VENUS_ROOT ?= $(if $(wildcard build/venus/usr/lib/libvulkan_virtio.so),$(CURDIR)/build/venus)
 VIRGL_LIBS = /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/lib/dri/virtio_gpu_dri.so
 ifeq ($(VIRGL_VULKAN),1)
@@ -195,7 +206,7 @@ ifneq ($(VKMS_TOOLS),)
 virgl: private VM_USR = --overlay-src /usr --overlay-src "$(VKMS_TOOLS)/usr" --ro-overlay /usr
 endif
 VENUS_HOST = --dev-bind /dev/udmabuf /dev/udmabuf --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/lvp_icd.json
-VENUS_MEMORY = -object memory-backend-memfd,id=mem,size=1792M,share=on -machine memory-backend=mem
+VENUS_MEMORY = -object memory-backend-memfd,id=mem,size=$(VIRGL_RAM),share=on -machine memory-backend=mem
 VENUS_GPU = ,blob=on,hostmem=512M,venus=on
 VENUS_LIBS = $(VENUS_ROOT)/usr/lib/libvulkan_virtio.so /usr/lib/libvulkan.so.1
 VIRGL_LIBS += $(VENUS_LIBS) /usr/bin/vkcube /usr/bin/timeout
@@ -205,6 +216,28 @@ VIRGL_GAME_LIBS = /usr/lib/libSDL2-2.0.so.0 /usr/lib/libSDL3.so.0 /usr/lib/libXc
 	/usr/lib/libXrandr.so.2 /usr/lib/libXss.so.1 /usr/lib/libXinerama.so.1 $(BLOBBY_ROOT)/usr/lib/libphysfs.so.1
 VIRGL_LIBS += $(VIRGL_GAME_LIBS) build/test-native_game_live
 virgl: build/test-native_game_live
+endif
+ifneq ($(VIRGL_APP),none)
+VIRGL_RAM = 4096M
+VIRGL_APP_TEST = build/test-browser_live
+VIRGL_APP_TOOLS = $(addprefix /usr/bin/,timeout unshare dbus-run-session dbus-daemon xdotool)
+VIRGL_APP_LIBS = $(addprefix /usr/lib/,libgtk-3.so.0 libxkbcommon-x11.so.0 libsoftokn3.so libfreeblpriv3.so \
+	libnssckbi.so libEGL.so.1 libGLESv2.so.2 libGL.so.1 libgbm.so.1 libXss.so.1 libXtst.so.6 libasound.so.2)
+ifeq ($(VIRGL_APP),chromium)
+VIRGL_APP_EXTRA = /usr/lib/chromium/chromium /usr/lib/chromium/libEGL.so /usr/lib/chromium/libGLESv2.so
+else ifeq ($(VIRGL_APP),firefox)
+VIRGL_APP_EXTRA = /usr/lib/firefox/firefox /usr/lib/firefox/libxul.so /usr/lib/firefox/libmozgtk.so /usr/lib/firefox/libmozavcodec.so
+else ifeq ($(VIRGL_APP),code)
+VIRGL_RAM = 6144M
+VIRGL_APP_TEST = build/test-electron_live
+VIRGL_APP_TOOLS += /usr/bin/bash /usr/bin/rg /usr/bin/env
+VIRGL_APP_LIBS += /usr/lib/libsecret-1.so.0 /usr/lib/libxkbfile.so.1
+VIRGL_APP_EXTRA = /usr/lib/electron42/electron /usr/lib/electron42/libEGL.so /usr/lib/electron42/libGLESv2.so
+else
+$(error VIRGL_APP must be none, chromium, firefox or code)
+endif
+VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_APP_TEST)
+virgl: $(VIRGL_APP_TEST)
 endif
 virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT)
 virgl: $(BINARY) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
@@ -228,17 +261,52 @@ ifeq ($(VIRGL_GAME),1)
 	cp -r $(BLOBBY_ROOT)/usr/share/blobby $(VKMS_ROOT)/usr/share/
 	cp -L $(VIRGL_GAME_LIBS) $(VKMS_ROOT)/usr/lib/
 endif
+ifneq ($(VIRGL_APP),none)
+	mkdir -p $(addprefix $(VKMS_ROOT)/,home/lopix usr/bin usr/lib/locale usr/share/X11 usr/share/fonts usr/share/glib-2.0/schemas etc/fonts)
+	chmod 1777 $(VKMS_ROOT)/tmp
+	chmod 700 $(VKMS_ROOT)/home/lopix
+	printf 'root:x:0:0:root:/root:/bin/false\nlopix:x:1000:1000:Lopix:/home/lopix:/bin/false\n' > $(VKMS_ROOT)/etc/passwd
+	printf 'root:x:0:\nlopix:x:1000:\n' > $(VKMS_ROOT)/etc/group
+	cp $(VIRGL_APP_TOOLS) $(VKMS_ROOT)/usr/bin/
+	cp -L $(VIRGL_APP_LIBS) /usr/lib/libpci.so.3 $(VKMS_ROOT)/usr/lib/
+	cp -rL /usr/lib/locale/C.utf8 $(VKMS_ROOT)/usr/lib/locale/
+	cp -rL /etc/fonts/fonts.conf /etc/fonts/conf.d $(VKMS_ROOT)/etc/fonts/
+	cp /usr/share/fonts/TTF/DejaVu*.ttf $(VKMS_ROOT)/usr/share/fonts/
+	mkdir -p $(VKMS_ROOT)/usr/share/hwdata
+	cp /usr/share/hwdata/pci.ids $(VKMS_ROOT)/usr/share/hwdata/
+	cp -rL /usr/share/X11/xkb /usr/share/X11/locale $(VKMS_ROOT)/usr/share/X11/
+	cp /usr/share/glib-2.0/schemas/gschemas.compiled $(VKMS_ROOT)/usr/share/glib-2.0/schemas/
+	cp -a /usr/lib/$(VIRGL_APP) $(VKMS_ROOT)/usr/lib/
+ifeq ($(VIRGL_APP),code)
+	cp -a /usr/lib/electron42 $(VKMS_ROOT)/usr/lib/
+	cp -L /usr/bin/code $(VKMS_ROOT)/usr/bin/
+	ln -s ../usr/bin/bash $(VKMS_ROOT)/bin/bash
+	ln -s bash $(VKMS_ROOT)/bin/sh
+else
+	ln -s ../lib/$(VIRGL_APP)/$(VIRGL_APP) $(VKMS_ROOT)/usr/bin/$(VIRGL_APP)
+endif
+	cp $(VIRGL_APP_TEST) $(VKMS_ROOT)/bin/test-app
+ifeq ($(VIRGL_APP_DMA),1)
+	touch $(VKMS_ROOT)/check-guest-app-dma
+endif
+endif
 	printf '%s' "$(VIRGL_SWAPS)" > $(VKMS_ROOT)/swap-count
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/virtio/virtio_dma_buf.ko.zst > $(VKMS_ROOT)/virtio_dma_buf.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.zst > $(VKMS_ROOT)/virtio-gpu.ko
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	$(VIRGL_RUN) glxinfo -B > build/virgl/renderer.log
 	grep 'OpenGL renderer string: llvmpipe' build/virgl/renderer.log
-	$(VIRGL_RUN) /monitor $(VIRGL_GAME) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) $(VM_QEMU) -smp 2 -m 1792M \
+	$(VIRGL_RUN) /monitor $(VIRGL_GAME) $(VIRGL_APP) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) $(VM_QEMU) -smp 2 -m $(VIRGL_RAM) \
 	  $(VENUS_MEMORY) -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768$(VENUS_GPU) \
 	  > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
+ifneq ($(VIRGL_APP),none)
+	grep -q '^LOPIX_VIRGL_APP_PASS $(VIRGL_APP)' build/virgl/console.log
+endif
+ifeq ($(VIRGL_APP_DMA),1)
+	grep -q '^LOPIX_VIRGL_APP_DMA_PASS' build/virgl/console.log
+endif
 ifeq ($(VIRGL_GAME),1)
 	grep -q '^LOPIX_VIRGL_GAME_PASS' build/virgl/console.log
 endif
@@ -247,12 +315,23 @@ ifeq ($(VIRGL_VULKAN),1)
 	test "$$(grep -c 'Selected GPU .*Virtio-GPU Venus (llvmpipe' build/virgl/console.log)" -eq 2
 endif
 
-.PHONY: qualify-virtual
+.PHONY: qualify-virtual qualify-virtual-apps
 qualify-virtual:
 	$(MAKE) vkms VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1
 	$(MAKE) virgl VIRGL_GAME=1 VIRGL_VULKAN=1
 
+# Serialize the guests. Each gets its own clean profile, VM and server.
+qualify-virtual-apps:
+	@set -e; for app in chromium firefox code; do \
+	  for dma in 0 1; do \
+	    echo "Testing $$app VIRGL_APP_DMA=$$dma"; \
+	    $(MAKE) virgl VIRGL_APP=$$app VIRGL_APP_DMA=$$dma; \
+	    cp build/virgl/console.log "build/virgl/$$app-$$dma.log"; \
+	  done; \
+	done
+
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
+build/test-browser_live build/test-electron_live: tests/guest_display.fsc
 
 build/test-xdnd_live: tests/app_display.fsc tests/clipboard_live.fsc
 .PHONY: toolkits
