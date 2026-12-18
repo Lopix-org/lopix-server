@@ -8,15 +8,22 @@ import std.io
 import std.process
 import std.env
 import std.mem
+import std.math
 import std.sync
 import boot as machine
 import guest_devices
 import scroll
 
+extern "libX11.so.6" fn XInitThreads() -> i32
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+@link_name("XSetErrorHandler")
+extern "libX11.so.6" fn XSetErrorHandlerRaw(handler: *void) -> *void
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
 extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XQueryExtension(d: *void, name: *const u8, opcode: *i32,
+    event_base: *i32, error_base: *i32) -> i32
 extern "libXi.so.6" fn XIQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
 extern "libXi.so.6" fn XIQueryDevice(d: *void, id: i32, count: *i32) -> *void
 extern "libXi.so.6" fn XIFreeDeviceInfo(info: *void)
@@ -45,6 +52,10 @@ struct XHEventHeader {
     kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
     event: i32, time: u64,
 }
+struct XHErrorEvent {
+    kind: i32, display: *void, resourceid: u64, serial: u64,
+    error_code: u8, request_code: u8, minor_code: u8,
+}
 
 struct ParentWheel {
     id: i32, h_axis: i32, v_axis: i32,
@@ -53,7 +64,10 @@ struct ParentWheel {
 
 struct ParentTraceStat {
     order: i64, device_changed: i64, motion: i64, button: i64,
-    other: i64, bad: i64, truncated: bool,
+    other: i64, bad: i64, source_motion: i64, h_axis: i64, v_axis: i64,
+    switch_seen: bool, switch_order: i64,
+    first_v_seen: bool, first_v_order: i64, first_v_value: f64,
+    truncated: bool,
 }
 
 struct ParentTraceThread {
@@ -64,6 +78,20 @@ struct ParentTraceThread {
 const XH_TRACE_MAX_EVENTS = 4096i64
 const XH_TRACE_MAX_CLASSES = 128i64
 const XH_TRACE_MAX_AXES = 64i64
+const XH_XI_SLAVE_SWITCH = 1i32
+const XH_BAD_WINDOW = 3i32
+const XH_XI_SELECT_EVENTS_MINOR = 46i32
+
+var g_trace_unexpected_errors: AtomicI64 = AtomicI64 { val: 0 }
+var g_trace_tolerated_errors: AtomicI64 = AtomicI64 { val: 0 }
+var g_trace_error_code: AtomicI64 = AtomicI64 { val: -1 }
+var g_trace_error_request: AtomicI64 = AtomicI64 { val: -1 }
+var g_trace_error_minor: AtomicI64 = AtomicI64 { val: -1 }
+var g_trace_error_resource: AtomicI64 = AtomicI64 { val: 0 }
+var g_trace_error_display: AtomicU64 = AtomicU64 { val: 0 }
+var g_trace_trace_display: AtomicU64 = AtomicU64 { val: 0 }
+var g_trace_expected_child: AtomicU64 = AtomicU64 { val: 0 }
+var g_trace_xi_opcode: AtomicI32 = AtomicI32 { val: 0 }
 
 const XORG_CONFIG = "Section \"ServerLayout\"\n    Identifier \"layout\"\n    Screen 0 \"screen\"\nEndSection\nSection \"Device\"\n    Identifier \"gpu\"\n    Driver \"modesetting\"\n    Option \"kmsdev\" \"/dev/dri/card0\"\n    Option \"AccelMethod\" \"none\"\n    Option \"ShadowFB\" \"on\"\n    Option \"SWcursor\" \"on\"\n    Option \"TearFree\" \"false\"\nEndSection\nSection \"Screen\"\n    Identifier \"screen\"\n    Device \"gpu\"\n    DefaultDepth 24\n    SubSection \"Display\"\n        Depth 24\n        Modes \"1024x768\"\n    EndSubSection\nEndSection\nSection \"InputClass\"\n    Identifier \"guest mouse\"\n    MatchProduct \"Lopix mouse\"\n    Driver \"libinput\"\nEndSection\nSection \"InputClass\"\n    Identifier \"guest keyboard\"\n    MatchProduct \"Lopix keyboard\"\n    Driver \"libinput\"\nEndSection\n"
 
@@ -182,6 +210,79 @@ fn negotiate_xi21(d: *void) -> bool {
     return true
 }
 
+fn trace_error_state_reset() {
+    ai64_store(&g_trace_unexpected_errors, 0)
+    ai64_store(&g_trace_tolerated_errors, 0)
+    ai64_store(&g_trace_error_code, -1)
+    ai64_store(&g_trace_error_request, -1)
+    ai64_store(&g_trace_error_minor, -1)
+    ai64_store(&g_trace_error_resource, 0)
+    au64_store(&g_trace_error_display, 0u64)
+    au64_store(&g_trace_trace_display, 0u64)
+    au64_store(&g_trace_expected_child, 0u64)
+    ai32_store(&g_trace_xi_opcode, 0)
+}
+
+fn trace_x_error(display: *void, event: *void) -> i32 {
+    if display != null && event != null {
+        let e = event as *XHErrorEvent
+        let expected = au64_load(&g_trace_expected_child)
+        let trace_display = au64_load(&g_trace_trace_display)
+        let opcode = ai32_load(&g_trace_xi_opcode)
+        if expected != 0u64 && trace_display != 0u64 &&
+           display as u64 == trace_display && e.resourceid == expected &&
+           e.error_code as i32 == XH_BAD_WINDOW &&
+           e.request_code as i32 == opcode &&
+           e.minor_code as i32 == XH_XI_SELECT_EVENTS_MINOR {
+            ai64_fetch_add(&g_trace_tolerated_errors, 1)
+            return 0
+        }
+    }
+    let first = ai64_fetch_add(&g_trace_unexpected_errors, 1)
+    if first == 0 {
+        if display != null {
+            au64_store(&g_trace_error_display, display as u64)
+        } else {
+            au64_store(&g_trace_error_display, 0u64)
+        }
+        if event != null {
+            let e = event as *XHErrorEvent
+            ai64_store(&g_trace_error_code, e.error_code as i64)
+            ai64_store(&g_trace_error_request, e.request_code as i64)
+            ai64_store(&g_trace_error_minor, e.minor_code as i64)
+            ai64_store(&g_trace_error_resource, e.resourceid as i64)
+        } else {
+            ai64_store(&g_trace_error_code, -1)
+            ai64_store(&g_trace_error_request, -1)
+            ai64_store(&g_trace_error_minor, -1)
+            ai64_store(&g_trace_error_resource, 0)
+        }
+    }
+    return 0
+}
+
+fn trace_log_x_errors() {
+    let unexpected = ai64_load(&g_trace_unexpected_errors)
+    let tolerated = ai64_load(&g_trace_tolerated_errors)
+    io_print("Parent passive XI2 trace X errors unexpected ")
+    io_print_i64(unexpected)
+    io_print(" tolerated ")
+    io_print_i64(tolerated)
+    if unexpected != 0 {
+        io_print(" code ")
+        io_print_i64(ai64_load(&g_trace_error_code))
+        io_print(" request ")
+        io_print_i64(ai64_load(&g_trace_error_request))
+        io_print(" minor ")
+        io_print_i64(ai64_load(&g_trace_error_minor))
+        io_print(" resource ")
+        io_print_i64(ai64_load(&g_trace_error_resource))
+        io_print(" display ")
+        io_print_i64(au64_load(&g_trace_error_display) as i64)
+    }
+    io_println("")
+}
+
 fn trace_print_prefix(order: i64, label: *const u8) {
     io_print("Parent passive XI2 trace #")
     io_print_i64(order)
@@ -254,7 +355,7 @@ fn trace_log_device_changed(order: i64, data: *void, stat: *ParentTraceStat) {
     }
 }
 
-fn trace_log_motion(order: i64, data: *void, stat: *ParentTraceStat) {
+fn trace_log_motion(order: i64, data: *void, stat: *ParentTraceStat, wheel: *const ParentWheel) {
     trace_print_prefix(order, "XI_Motion")
     if data == null {
         io_println(" data unavailable")
@@ -286,6 +387,7 @@ fn trace_log_motion(order: i64, data: *void, stat: *ParentTraceStat) {
     }
     var index: i64
     var stop: bool
+    var saw_wheel_axis: bool
     for byte in 0..bytes {
         if stop { break }
         let mask = m.axes.bits[byte] as u32
@@ -298,14 +400,32 @@ fn trace_log_motion(order: i64, data: *void, stat: *ParentTraceStat) {
                 stop = true
                 continue
             }
+            let axis = byte * 8 + bit
+            if m.source == wheel.id {
+                if axis == wheel.h_axis as i64 {
+                    stat.h_axis += 1
+                    saw_wheel_axis = true
+                } else if axis == wheel.v_axis as i64 {
+                    stat.v_axis += 1
+                    saw_wheel_axis = true
+                    if !stat.first_v_seen {
+                        stat.first_v_seen = true
+                        stat.first_v_order = order
+                        stat.first_v_value = m.axes.values[index]
+                    }
+                }
+            }
             trace_print_prefix(order, "XI_Motion axis")
             io_print(" ")
-            io_print_i64(byte * 8 + bit)
+            io_print_i64(axis)
             io_print(" value ")
             io_print_f64(m.axes.values[index], 3)
             io_println("")
             index += 1
         }
+    }
+    if m.source == wheel.id && saw_wheel_axis {
+        stat.source_motion += 1
     }
 }
 
@@ -347,7 +467,7 @@ fn trace_log_other(order: i64, evtype: i32, data: *void) {
     io_println("")
 }
 
-fn trace_parse_event(d: *void, event: *u64, stat: *ParentTraceStat) {
+fn trace_parse_event(d: *void, event: *u64, stat: *ParentTraceStat, wheel: *const ParentWheel) {
     if stat.order >= XH_TRACE_MAX_EVENTS {
         stat.truncated = true
         return
@@ -381,12 +501,21 @@ fn trace_parse_event(d: *void, event: *u64, stat: *ParentTraceStat) {
         return
     }
     let evtype = cookie.event
+    if cookie.data == null { stat.bad += 1 }
     if evtype == 1 {
         stat.device_changed += 1
+        if cookie.data != null {
+            let e = cookie.data as *XHDeviceChanged
+            if e.source == wheel.id && e.reason == XH_XI_SLAVE_SWITCH &&
+               !stat.switch_seen {
+                stat.switch_seen = true
+                stat.switch_order = order
+            }
+        }
         trace_log_device_changed(order, cookie.data, stat)
     } else if evtype == 6 {
         stat.motion += 1
-        trace_log_motion(order, cookie.data, stat)
+        trace_log_motion(order, cookie.data, stat, wheel)
     } else if evtype == 4 || evtype == 5 {
         stat.button += 1
         trace_log_button(order, evtype, cookie.data)
@@ -410,6 +539,16 @@ fn trace_open_parent() -> *void {
         XCloseDisplay(d)
         return null
     }
+    var xi_opcode: i32
+    var xi_event_base: i32
+    var xi_error_base: i32
+    if XQueryExtension(d, "XInputExtension", &xi_opcode, &xi_event_base,
+                       &xi_error_base) == 0 || xi_opcode <= 0 {
+        io_eprintln("Parent passive XI2 trace could not query XInputExtension")
+        XCloseDisplay(d)
+        return null
+    }
+    ai32_store(&g_trace_xi_opcode, xi_opcode)
     var bits: [4]u8 = [0xc2u8, 0x01u8, 0, 0]
     var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
     if XISelectEvents(d, XDefaultRootWindow(d), &mask, 1) != 0 {
@@ -429,34 +568,62 @@ fn trace_watch_seen(ctx: *ParentTraceThread, win: u64) -> bool {
     return false
 }
 
+fn trace_child_listed(children: *u64, count: i64, win: u64) -> bool {
+    for i in 0..count {
+        if children[i] == win { return true }
+    }
+    return false
+}
+
+fn trace_watch_prune(ctx: *ParentTraceThread, children: *u64, count: i64) {
+    var kept: i64
+    for i in 0..ctx.selected_count {
+        let win = ctx.selected[i]
+        if win != 0 && trace_child_listed(children, count, win) {
+            ctx.selected[kept] = win
+            kept += 1
+        }
+    }
+    ctx.selected_count = kept
+}
+
 fn trace_watch_children(ctx: *ParentTraceThread) {
     var root_ret: u64
     var parent_ret: u64
     var children: *u64 = null
     var count: u32
     if XQueryTree(ctx.d, ctx.root, &root_ret, &parent_ret, &children, &count) == 0 { return }
-    if children == null { return }
+    if children == null {
+        ctx.selected_count = 0
+        return
+    }
     var limit = count as i64
     if limit > 64 {
         limit = 64
         ctx.truncated = true
     }
+    trace_watch_prune(ctx, children, limit)
     for i in 0..limit {
         let win = children[i]
         if win == 0 || trace_watch_seen(ctx, win) { continue }
+        if ctx.selected_count >= 16 {
+            ctx.truncated = true
+            continue
+        }
         var bits: [4]u8 = [0xc0u8, 0x01u8, 0, 0]
         var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
-        if XISelectEvents(ctx.d, win, &mask, 1) == 0 {
-            if ctx.selected_count < 16 {
-                ctx.selected[ctx.selected_count] = win
-                ctx.selected_count += 1
-                XSync(ctx.d, 0)
-                io_print("Parent passive XI2 trace followed child window ")
-                io_print_i64(win as i64)
-                io_println("")
-            } else {
-                ctx.truncated = true
-            }
+        au64_store(&g_trace_expected_child, win)
+        let selected = XISelectEvents(ctx.d, win, &mask, 1) == 0
+        if selected {
+            ctx.selected[ctx.selected_count] = win
+            ctx.selected_count += 1
+            XSync(ctx.d, 0)
+        }
+        au64_store(&g_trace_expected_child, 0u64)
+        if selected {
+            io_print("Parent passive XI2 trace followed child window ")
+            io_print_i64(win as i64)
+            io_println("")
         }
     }
     XFree(children as *void)
@@ -469,9 +636,11 @@ fn trace_watch(ctx: *ParentTraceThread) {
         os_sleep_ms(5)
         rounds += 1
     }
+    if ai32_load(&ctx.stop) == 0 { ctx.truncated = true }
+    au64_store(&g_trace_expected_child, 0u64)
 }
 
-fn trace_drain_parent(d: *void) {
+fn trace_drain_parent(d: *void, wheel: *const ParentWheel, watcher_truncated: bool) -> bool {
     var stat = ParentTraceStat {}
     os_sleep_ms(50)
     XSync(d, 0)
@@ -486,7 +655,7 @@ fn trace_drain_parent(d: *void) {
         while left > 0 && stat.order < XH_TRACE_MAX_EVENTS {
             var event: [24]u64
             XNextEvent(d, &event[0])
-            trace_parse_event(d, &event[0], &stat)
+            trace_parse_event(d, &event[0], &stat, wheel)
             left -= 1
         }
         if stat.order >= XH_TRACE_MAX_EVENTS {
@@ -515,9 +684,52 @@ fn trace_drain_parent(d: *void) {
     io_print(" bad ")
     io_print_i64(stat.bad)
     io_println("")
-    if stat.truncated {
+    io_print("Parent passive XI2 trace evidence source ")
+    io_print_i64(wheel.id as i64)
+    io_print(" axes ")
+    io_print_i64(wheel.h_axis as i64)
+    io_print("/")
+    io_print_i64(wheel.v_axis as i64)
+    io_print(" matching_motion ")
+    io_print_i64(stat.source_motion)
+    io_print(" horizontal ")
+    io_print_i64(stat.h_axis)
+    io_print(" vertical ")
+    io_print_i64(stat.v_axis)
+    io_println("")
+    let switch_before_v = stat.switch_seen && stat.first_v_seen &&
+        stat.switch_order < stat.first_v_order
+    let expected_v = -wheel.v_increment
+    let first_v_ok = stat.first_v_seen &&
+        abs_f64(stat.first_v_value - expected_v) <= 0.0005
+    let unexpected = ai64_load(&g_trace_unexpected_errors)
+    var switch_flag: i64
+    if stat.switch_seen { switch_flag = 1 }
+    var before_flag: i64
+    if switch_before_v { before_flag = 1 }
+    io_print("Parent passive XI2 trace transition switch ")
+    io_print_i64(switch_flag)
+    io_print(" before_vertical ")
+    io_print_i64(before_flag)
+    io_print(" first_vertical_value ")
+    io_print_f64(stat.first_v_value, 3)
+    io_print(" expected_vertical_value ")
+    io_print_f64(expected_v, 3)
+    io_println("")
+    trace_log_x_errors()
+    if stat.truncated || watcher_truncated {
         io_println("Parent passive XI2 trace truncated at the bounded limit")
     }
+    let evidence_ok = stat.device_changed > 0 && stat.motion > 0 &&
+        stat.source_motion > 0 && stat.h_axis > 0 && stat.v_axis > 0 &&
+        switch_before_v && first_v_ok && stat.bad == 0 &&
+        !stat.truncated && !watcher_truncated && unexpected == 0
+    if evidence_ok {
+        io_println("Parent passive XI2 trace evidence valid")
+    } else {
+        io_eprintln("Parent passive XI2 trace evidence incomplete")
+    }
+    return evidence_ok
 }
 
 fn run_guest() -> bool {
@@ -593,6 +805,27 @@ fn run_guest() -> bool {
         proc_wait(xorg, &failed)
         return false
     }
+    let traced = fs_exists("/check-xhost-trace")
+    var trace_prev_handler: *void = null
+    var trace_handler_installed = false
+    defer {
+        if trace_handler_installed {
+            XSetErrorHandlerRaw(trace_prev_handler)
+            trace_handler_installed = false
+        }
+    }
+    if traced && XInitThreads() == 0 {
+        io_eprintln("Parent passive XI2 trace could not initialize Xlib threads")
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    if traced {
+        trace_error_state_reset()
+        trace_prev_handler = XSetErrorHandler(trace_x_error)
+        trace_handler_installed = true
+    }
     let d = XOpenDisplay(":74")
     if d == null {
         io_eprintln("Could not connect to guest stock Xorg")
@@ -641,7 +874,6 @@ fn run_guest() -> bool {
     io_print_f64(wheel.h_increment, 0)
     io_println("")
     let primed = fs_exists("/check-xhost-prime")
-    let traced = fs_exists("/check-xhost-trace")
     if primed {
         io_println("Parent XHOST path primed (XHOST_PRIME=1)")
     } else {
@@ -655,14 +887,28 @@ fn run_guest() -> bool {
     var trace_d: *void = null
     var watch_ctx = ParentTraceThread {}
     var watch = Thread {}
+    var trace_ready = false
+    var trace_ok = true
     if traced {
         trace_d = trace_open_parent()
-        if trace_d != null {
+        if trace_d == null {
+            trace_ok = false
+        } else {
+            au64_store(&g_trace_trace_display, trace_d as u64)
             watch_ctx.d = trace_d
             watch_ctx.root = XDefaultRootWindow(trace_d)
             watch = thread_spawn[ParentTraceThread](trace_watch, &watch_ctx)
             if !thread_valid(watch) {
                 io_eprintln("Parent passive XI2 trace watcher could not start")
+                trace_ok = false
+                au64_store(&g_trace_expected_child, 0u64)
+                au64_store(&g_trace_trace_display, 0u64)
+                if XCloseDisplay(trace_d) != 0 {
+                    io_eprintln("Parent passive XI2 trace connection did not close cleanly")
+                }
+                trace_d = null
+            } else {
+                trace_ready = true
             }
         }
     }
@@ -679,29 +925,51 @@ fn run_guest() -> bool {
     }
     let root = XDefaultRootWindow(d)
     let passed = scroll.guest_nested_scroll(d, root, mouse)
-    if trace_d != null {
+    var trace_evidence = false
+    if traced && trace_ready {
         ai32_store(&watch_ctx.stop, 1i32)
-        if thread_valid(watch) && !thread_join(&watch) {
+        if thread_join(&watch) {
+            let watcher_truncated = watch_ctx.truncated
+            trace_evidence = trace_drain_parent(trace_d, &wheel, watcher_truncated)
+            if watcher_truncated {
+                io_println("Parent passive XI2 trace watcher reached its bounded limit")
+            }
+            au64_store(&g_trace_expected_child, 0u64)
+            au64_store(&g_trace_trace_display, 0u64)
+            if XCloseDisplay(trace_d) != 0 {
+                io_eprintln("Parent passive XI2 trace connection did not close cleanly")
+                trace_ok = false
+            }
+            trace_d = null
+        } else {
             io_eprintln("Parent passive XI2 trace watcher did not join")
-        }
-        trace_drain_parent(trace_d)
-        if watch_ctx.truncated {
-            io_println("Parent passive XI2 trace watcher reached its bounded limit")
-        }
-        if XCloseDisplay(trace_d) != 0 {
-            io_eprintln("Parent passive XI2 trace connection did not close cleanly")
+            trace_ok = false
+            trace_d = null
         }
     }
     let closed = XCloseDisplay(d) == 0
+    if traced && trace_handler_installed {
+        XSetErrorHandlerRaw(trace_prev_handler)
+        trace_handler_installed = false
+    }
     let stopped = stop_xorg(xorg)
     @syscall(62, proc_pid(daemon), 15)
+    var trace_errors_ok = true
+    if traced && ai64_load(&g_trace_unexpected_errors) != 0 {
+        trace_log_x_errors()
+        trace_errors_ok = false
+    }
+    let trace_done = !traced || (trace_ok && trace_evidence && trace_errors_ok)
     if !passed {
         io_eprintln("Guest stock Xorg parent nested wheel verification failed")
+    }
+    if traced && !trace_done {
+        io_eprintln("Parent passive XI2 trace verification failed")
     }
     if !closed || !stopped || !prime_ok {
         io_eprintln("Guest stock Xorg did not stop cleanly")
     }
-    return passed && closed && stopped && prime_ok
+    return passed && closed && stopped && prime_ok && trace_done
 }
 
 fn main() -> i64 { return machine.boot(run_guest, "XHOST") }
