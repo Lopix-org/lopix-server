@@ -856,6 +856,109 @@ fn input_frozen(state: *InputState, key: bool) -> bool {
     return !state.step_pointer && (state.pointer.sync_pointer || state.keyboard.sync_pointer)
 }
 
+// Ordinary pointer motion can be combined only when adjacent in the frozen
+// queue. Scroll, warps, buttons and keys remain barriers and exact events.
+fn input_held_motion(event: *DeviceEvent) -> bool {
+    return event.kind == 6 && event.detail <= 1 && event.scroll_axis == 0 &&
+        !event.warp && !event.emulated
+}
+
+fn input_simulate_motion(s: *Server, x: *i64, y: *i64, event: *DeviceEvent) {
+    if event.kind != 6 || event.scroll_axis != 0 { return }
+    var next_x = event.x
+    var next_y = event.y
+    if event.detail == 1 {
+        next_x += x[0]
+        next_y += y[0]
+        if !event.warp && s.regions != null {
+            let region = s.regions as *RegionState
+            if region.barrier_count != 0 {
+                let old_x = s.pointer_x
+                let old_y = s.pointer_y
+                s.pointer_x = x[0] as i16
+                s.pointer_y = y[0] as i16
+                regions_constrain(s, &next_x, &next_y)
+                s.pointer_x = old_x
+                s.pointer_y = old_y
+            }
+        }
+    }
+    let confine = (s.input as *InputState).pointer.confine
+    if !input_confine(s, confine, &next_x, &next_y) { return }
+    if next_x == x[0] && next_y == y[0] { return }
+    x[0] = next_x
+    y[0] = next_y
+}
+
+fn input_simulate_prefix(s: *Server, state: *InputState, end: i64, x: *i64, y: *i64) {
+    x[0] = s.pointer_x as i64
+    y[0] = s.pointer_y as i64
+    for i in 0..end { input_simulate_motion(s, x, y, &state.held[i]) }
+}
+
+// Collapse adjacent compatible motion runs only when the frozen queue is
+// full. Every sample already posted its raw event on arrival; the remaining
+// processed event reaches the exact constrained endpoint without duplicate raw.
+fn input_compact_held(s: *Server) -> bool {
+    let state = s.input as *InputState
+    if state.held_count < 2 { return false }
+    var out: i64
+    var changed: bool
+    var sim_x = s.pointer_x as i64
+    var sim_y = s.pointer_y as i64
+    var i: i64
+    while i < state.held_count {
+        if input_held_motion(&state.held[i]) {
+            var end = i + 1
+            while end < state.held_count && input_held_motion(&state.held[end]) { end += 1 }
+            if end - i >= 2 {
+                var rx = sim_x
+                var ry = sim_y
+                for k in i..end { input_simulate_motion(s, &rx, &ry, &state.held[k]) }
+                state.held[out] = DeviceEvent { kind: 6, x: rx, y: ry, raw_posted: true }
+                out += 1
+                sim_x = rx
+                sim_y = ry
+                changed = true
+                i = end
+                continue
+            }
+            input_simulate_motion(s, &sim_x, &sim_y, &state.held[i])
+            if out != i { state.held[out] = state.held[i] }
+            out += 1
+            i += 1
+            continue
+        }
+        input_simulate_motion(s, &sim_x, &sim_y, &state.held[i])
+        if out != i { state.held[out] = state.held[i] }
+        out += 1
+        i += 1
+    }
+    state.held_count = out
+    return changed
+}
+
+fn input_merge_held_tail(s: *Server, event: *DeviceEvent) -> bool {
+    let state = s.input as *InputState
+    if state.held_count == 0 { return false }
+    let last = &state.held[state.held_count - 1]
+    if !input_held_motion(last) || !input_held_motion(event) { return false }
+    var rx: i64
+    var ry: i64
+    input_simulate_prefix(s, state, state.held_count - 1, &rx, &ry)
+    input_simulate_motion(s, &rx, &ry, last)
+    input_simulate_motion(s, &rx, &ry, event)
+    last[0] = DeviceEvent { kind: 6, x: rx, y: ry, raw_posted: true }
+    return true
+}
+
+fn input_held_reserve(s: *Server, needed: i64) -> bool {
+    let state = s.input as *InputState
+    if needed <= 0 { return true }
+    if state.held_count + needed > 256 { input_compact_held(s) }
+    return state.held_count + needed <= 256
+}
+
 // Repeats are logical events. They do not release the physical key, toggle
 // a lock, consume a latch, activate a new grab, or generate raw key input.
 fn input_repeat_key(s: *Server, code: u8) {
@@ -880,9 +983,22 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     if !event.warp && !event.raw_posted { saver_reset(s) }
     let key = kind == 2 || kind == 3
     if input_frozen(state, key) {
-        if state.held_count == 256 { return false }
-        let held = &state.held[state.held_count]
-        held[0] = event[0]
+        var merged = false
+        if state.held_count >= 256 {
+            input_compact_held(s)
+            if state.held_count >= 256 {
+                if input_held_motion(event) && state.held_count > 0 &&
+                    input_held_motion(&state.held[state.held_count - 1]) {
+                    merged = input_merge_held_tail(s, event)
+                }
+                if !merged { return false }
+            }
+        }
+        if !merged {
+            let held = &state.held[state.held_count]
+            held[0] = event[0]
+            state.held_count += 1
+        }
         // A synchronous grab freezes logical delivery. XI 2.1 raw listeners
         // still receive each sample immediately, once, including on thaw.
         if !event.warp {
@@ -892,9 +1008,8 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             let time = now_ms()
             xi_raw(s, event, dx, dy, time, true)
             xi_legacy_scroll(s, event, time, true)
-            held.raw_posted = true
+            state.held[state.held_count - 1].raw_posted = true
         }
-        state.held_count += 1
         return true
     }
     if kind == 6 {
