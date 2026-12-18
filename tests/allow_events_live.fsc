@@ -1,0 +1,868 @@
+// Independent core AllowEvents regression on a fresh private headless Lopix
+// display. Only public Xlib and XTest calls on separate client connections are
+// used. Every grab, freeze step, pointer query and keymap query is gated by
+// XSync and bounded event drains; no sleeps are used here.
+import std.io
+import std.mem
+import std.env
+import std.process
+import std.testing
+import app_display as app
+
+const KEY: u32 = 38
+const BUTTON: u32 = 1
+const BUTTON1_MASK: u32 = 256
+const MASK_PRESS_RELEASE: u32 = 12
+const MASK_RELEASE_ONLY: u32 = 8
+const GRAB_SYNC: i32 = 0
+const GRAB_ASYNC: i32 = 1
+const ASYNC_POINTER: i32 = 0
+const SYNC_POINTER: i32 = 1
+const ASYNC_KEYBOARD: i32 = 3
+const SYNC_KEYBOARD: i32 = 4
+const ASYNC_BOTH: i32 = 6
+const SYNC_BOTH: i32 = 7
+const KEY_PRESS: i32 = 2
+const KEY_RELEASE: i32 = 3
+const BUTTON_PRESS: i32 = 4
+const BUTTON_RELEASE: i32 = 5
+const MOTION_NOTIFY: i32 = 6
+const START_X: i32 = 40
+const START_Y: i32 = 50
+const MOVE_X: i32 = 177
+const MOVE_Y: i32 = 178
+const LATER_X: i32 = 200
+const LATER_Y: i32 = 201
+
+struct CoreEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32,
+}
+struct Observed {
+    count: i64,
+    kinds: [16]i32,
+    details: [16]u32,
+    states: [16]u32,
+    x: [16]i32,
+    y: [16]i32,
+    invalid: bool,
+    overflow: bool,
+}
+struct PointerState {
+    x: i32,
+    y: i32,
+    mask: u32,
+    ok: bool,
+}
+struct Connections {
+    grab: *void,
+    inject: *void,
+    probe: *void,
+    other: *void,
+    root: u64,
+    valid: bool,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XGrabPointer(d: *void, win: u64, owner: i32, mask: u32,
+    pointer_mode: i32, keyboard_mode: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, win: u64, owner: i32,
+    pointer_mode: i32, keyboard_mode: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XAllowEvents(d: *void, mode: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, raw: *u64) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XQueryKeymap(d: *void, keys: *u8) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, key: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+
+fn open_vendor(display: *const u8) -> *void {
+    let d = XOpenDisplay(display)
+    if d == null { return null }
+    if !str_equal(XServerVendor(d), "Lopix") {
+        XCloseDisplay(d)
+        return null
+    }
+    return d
+}
+
+fn open_connections(display: *const u8) -> Connections {
+    var c = Connections {}
+    c.grab = open_vendor(display)
+    c.inject = open_vendor(display)
+    c.probe = open_vendor(display)
+    c.other = open_vendor(display)
+    let connected = c.grab != null && c.inject != null && c.probe != null && c.other != null
+    test_expect(connected, "allow-events: four independent connections name Lopix")
+    if !connected {
+        if c.other != null { XCloseDisplay(c.other) }
+        if c.probe != null { XCloseDisplay(c.probe) }
+        if c.inject != null { XCloseDisplay(c.inject) }
+        if c.grab != null { XCloseDisplay(c.grab) }
+        return Connections {}
+    }
+    let root = XDefaultRootWindow(c.grab)
+    let same = root != 0 && XDefaultRootWindow(c.inject) == root &&
+        XDefaultRootWindow(c.probe) == root && XDefaultRootWindow(c.other) == root
+    test_expect(same, "allow-events: all connections share the private root window")
+    XSync(c.grab, 0)
+    XSync(c.inject, 0)
+    XSync(c.probe, 0)
+    XSync(c.other, 0)
+    c.root = root
+    c.valid = same
+    if !same {
+        close_connections(&c)
+    }
+    return c
+}
+
+fn close_connections(c: *Connections) {
+    if c.other != null { XCloseDisplay(c.other) }
+    if c.probe != null { XCloseDisplay(c.probe) }
+    if c.inject != null { XCloseDisplay(c.inject) }
+    if c.grab != null { XCloseDisplay(c.grab) }
+    c[0] = Connections {}
+}
+
+fn clear_observed(o: *Observed) {
+    o.count = 0
+    o.invalid = false
+    o.overflow = false
+    for i in 0..16 {
+        o.kinds[i] = 0
+        o.details[i] = 0
+        o.states[i] = 0
+        o.x[i] = 0
+        o.y[i] = 0
+    }
+}
+
+fn observe_one(o: *Observed, raw: *u64, window: u64) {
+    let ev = raw as *CoreEvent
+    if ev.kind != KEY_PRESS && ev.kind != KEY_RELEASE && ev.kind != BUTTON_PRESS &&
+       ev.kind != BUTTON_RELEASE && ev.kind != MOTION_NOTIFY { return }
+    if ev.synthetic != 0 || ev.window != window {
+        o.invalid = true
+        return
+    }
+    if o.count >= 16 {
+        o.overflow = true
+        return
+    }
+    o.kinds[o.count] = ev.kind
+    o.details[o.count] = ev.code
+    o.states[o.count] = ev.state
+    o.x[o.count] = ev.root_x
+    o.y[o.count] = ev.root_y
+    o.count += 1
+}
+
+fn drain_into(d: *void, window: u64, o: *Observed) -> i64 {
+    XSync(d, 0)
+    var scanned: i64
+    var raw: [24]u64
+    while scanned < 64 && XPending(d) > 0 {
+        XNextEvent(d, &raw[0])
+        observe_one(o, &raw[0], window)
+        scanned += 1
+    }
+    if XPending(d) > 0 { o.overflow = true }
+    return scanned
+}
+
+fn collect_grab(c: *Connections, o: *Observed) {
+    clear_observed(o)
+    drain_into(c.grab, c.root, o)
+}
+
+fn drain_quiet(c: *Connections, o: *Observed) {
+    clear_observed(o)
+    drain_into(c.grab, c.root, o)
+}
+
+fn query_pointer(d: *void, root: u64) -> PointerState {
+    var r: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    let ok = XQueryPointer(d, root, &r, &child, &rx, &ry, &wx, &wy, &mask) != 0
+    return PointerState { x: rx, y: ry, mask: mask, ok: ok }
+}
+
+fn key_down(d: *void, code: u32) -> bool {
+    var keys: [32]u8
+    if XQueryKeymap(d, &keys[0]) == 0 { return false }
+    return (keys[code >> 3] & (1u8 << (code & 7))) != 0
+}
+
+fn fake_key(d: *void, down: i32) -> bool {
+    return XTestFakeKeyEvent(d, KEY, down, 0) != 0
+}
+
+fn fake_button(d: *void, down: i32) -> bool {
+    return XTestFakeButtonEvent(d, BUTTON, down, 0) != 0
+}
+
+fn fake_motion(d: *void, x: i32, y: i32) -> bool {
+    return XTestFakeMotionEvent(d, 0, x, y, 0) != 0
+}
+
+fn allow_grab(c: *Connections, mode: i32) {
+    XAllowEvents(c.grab, mode, 0)
+    XSync(c.grab, 0)
+}
+
+fn obs_matches(o: *const Observed, kinds: []const i32, details: []const u32) -> bool {
+    if o.invalid || o.overflow || o.count != kinds.len || kinds.len != details.len {
+        return false
+    }
+    for i in 0..kinds.len {
+        if o.kinds[i] != kinds[i] || o.details[i] != details[i] { return false }
+    }
+    return true
+}
+
+fn obs_empty(o: *const Observed) -> bool {
+    return !o.invalid && !o.overflow && o.count == 0
+}
+
+fn log_events(label: *const u8, o: *const Observed) {
+    io_print(label)
+    io_print(" events=")
+    io_print_i64(o.count)
+    for i in 0..o.count {
+        io_print(" ")
+        io_print_i64(o.kinds[i] as i64)
+        io_print("/")
+        io_print_i64(o.details[i] as i64)
+        io_print("@")
+        io_print_i64(o.x[i] as i64)
+        io_print(",")
+        io_print_i64(o.y[i] as i64)
+        io_print("s")
+        io_print_i64(o.states[i] as i64)
+    }
+    if o.invalid { io_print(" INVALID") }
+    if o.overflow { io_print(" OVERFLOW") }
+    io_println("")
+}
+
+fn log_state(label: *const u8, p: PointerState, held: bool) {
+    io_print(label)
+    io_print(" pointer=")
+    io_print_i64(p.x as i64)
+    io_print(",")
+    io_print_i64(p.y as i64)
+    io_print(" mask=")
+    io_print_i64(p.mask as i64)
+    if p.ok { io_print(" query=ok") } else { io_print(" query=FAIL") }
+    if held { io_println(" key38=down") } else { io_println(" key38=up") }
+}
+
+fn reset_inputs(c: *Connections, label: *const u8) {
+    XAllowEvents(c.grab, ASYNC_BOTH, 0)
+    XUngrabPointer(c.grab, 0)
+    XUngrabKeyboard(c.grab, 0)
+    XSync(c.grab, 0)
+    var ok = fake_key(c.inject, 0) && fake_button(c.inject, 0) &&
+        fake_motion(c.inject, START_X, START_Y)
+    XSync(c.inject, 0)
+    var scratch = Observed {}
+    clear_observed(&scratch)
+    drain_into(c.grab, c.root, &scratch)
+    clear_observed(&scratch)
+    drain_into(c.probe, c.root, &scratch)
+    clear_observed(&scratch)
+    drain_into(c.other, c.root, &scratch)
+    let p = query_pointer(c.probe, c.root)
+    let held = key_down(c.probe, KEY)
+    log_state(label, p, held)
+    test_expect(ok && p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "allow-events: neutral pointer, buttons and key before scenario")
+}
+
+fn cleanup_inputs(c: *Connections, label: *const u8) {
+    XAllowEvents(c.grab, ASYNC_BOTH, 0)
+    XUngrabPointer(c.grab, 0)
+    XUngrabKeyboard(c.grab, 0)
+    XSync(c.grab, 0)
+    let released = fake_key(c.inject, 0) && fake_button(c.inject, 0)
+    XSync(c.inject, 0)
+    var scratch = Observed {}
+    clear_observed(&scratch)
+    drain_into(c.grab, c.root, &scratch)
+    clear_observed(&scratch)
+    drain_into(c.probe, c.root, &scratch)
+    clear_observed(&scratch)
+    drain_into(c.other, c.root, &scratch)
+    let p = query_pointer(c.probe, c.root)
+    let held = key_down(c.probe, KEY)
+    log_state(label, p, held)
+    test_expect(released && p.ok && p.mask == 0 && !held,
+        "allow-events: cleanup releases key/button and ungrabs both devices")
+}
+
+fn scenario_sync_both(c: *Connections) {
+    reset_inputs(c, "sync-both start")
+    let gp = XGrabPointer(c.grab, c.root, 0, MASK_PRESS_RELEASE, GRAB_SYNC, GRAB_SYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    test_expect(gp == 0, "sync-both: XGrabPointer sync/sync on root succeeds")
+    let gk = XGrabKeyboard(c.grab, c.root, 0, GRAB_SYNC, GRAB_SYNC, 0)
+    XSync(c.grab, 0)
+    test_expect(gk == 0, "sync-both: XGrabKeyboard sync/sync on root succeeds")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y) &&
+        fake_button(c.inject, 1) && fake_key(c.inject, 0) && fake_button(c.inject, 0)
+    XSync(c.inject, 0)
+    test_expect(sent, "sync-both: key38 down, motion 177,178, button1 down, key38 up, button1 up injected")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("sync-both frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "sync-both: both devices are frozen before AllowEvents")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    log_events("sync-both frozen", &obs)
+    test_expect(obs_empty(&obs), "sync-both: no device events are reported while frozen")
+
+    let modes: [4]i32 = [ASYNC_POINTER, ASYNC_KEYBOARD, ASYNC_BOTH, SYNC_BOTH]
+    for i in 0..4 {
+        XAllowEvents(c.other, modes[i], 0)
+        XSync(c.other, 0)
+        drain_quiet(c, &obs)
+        p = query_pointer(c.probe, c.root)
+        held = key_down(c.probe, KEY)
+        if modes[i] == ASYNC_POINTER {
+            log_events("sync-both other AsyncPointer", &obs)
+        } else if modes[i] == ASYNC_KEYBOARD {
+            log_events("sync-both other AsyncKeyboard", &obs)
+        } else if modes[i] == ASYNC_BOTH {
+            log_events("sync-both other AsyncBoth", &obs)
+        } else {
+            log_events("sync-both other SyncBoth", &obs)
+        }
+        log_state("sync-both other state", p, held)
+        test_expect(obs_empty(&obs), "other-client AllowEvents releases no frozen event")
+        test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+            "other-client AllowEvents leaves frozen pointer and keymap unchanged")
+    }
+
+    allow_grab(c, SYNC_BOTH)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("sync-both step1", &obs)
+    log_state("sync-both step1 state", p, held)
+    let k1: [1]i32 = [KEY_PRESS]
+    let d1: [1]u32 = [KEY]
+    test_expect(obs_matches(&obs, k1[..], d1[..]),
+        "SyncBoth once reports only KeyPress key38")
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && held,
+        "SyncBoth once changes only logical key38, not pointer or button")
+
+    allow_grab(c, SYNC_BOTH)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("sync-both step2", &obs)
+    log_state("sync-both step2 state", p, held)
+    let k2: [1]i32 = [BUTTON_PRESS]
+    let d2: [1]u32 = [BUTTON]
+    test_expect(obs_matches(&obs, k2[..], d2[..]),
+        "second SyncBoth updates motion and reports only ButtonPress")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == BUTTON1_MASK && held,
+        "second SyncBoth moves logical pointer to 177,178 and presses button1")
+
+    allow_grab(c, ASYNC_BOTH)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("sync-both async", &obs)
+    log_state("sync-both async state", p, held)
+    let k3: [2]i32 = [KEY_RELEASE, BUTTON_RELEASE]
+    let d3: [2]u32 = [KEY, BUTTON]
+    test_expect(obs_matches(&obs, k3[..], d3[..]),
+        "AsyncBoth reports remaining KeyRelease then ButtonRelease")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == 0 && !held,
+        "AsyncBoth completes logical key and button release")
+    cleanup_inputs(c, "sync-both cleanup")
+}
+
+fn scenario_pointer_only_freeze(c: *Connections) {
+    reset_inputs(c, "pointer-only start")
+    let g = XGrabPointer(c.grab, c.root, 0, MASK_PRESS_RELEASE, GRAB_SYNC, GRAB_ASYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    test_expect(g == 0, "pointer-only: XGrabPointer sync/async on root succeeds")
+    let sent = fake_motion(c.inject, MOVE_X, MOVE_Y) && fake_button(c.inject, 1) &&
+        fake_key(c.inject, 1)
+    XSync(c.inject, 0)
+    test_expect(sent, "pointer-only: pointer events and key38 down injected")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("pointer-only frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && held,
+        "pointer-only: pointer frozen while keyboard alone stays active")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    log_events("pointer-only frozen", &obs)
+    test_expect(obs_empty(&obs), "pointer-only: no device events before thaw")
+
+    let modes: [2]i32 = [SYNC_BOTH, ASYNC_BOTH]
+    for i in 0..2 {
+        allow_grab(c, modes[i])
+        collect_grab(c, &obs)
+        p = query_pointer(c.probe, c.root)
+        held = key_down(c.probe, KEY)
+        if modes[i] == SYNC_BOTH {
+            log_events("pointer-only SyncBoth", &obs)
+            log_state("pointer-only SyncBoth state", p, held)
+        } else {
+            log_events("pointer-only AsyncBoth", &obs)
+            log_state("pointer-only AsyncBoth state", p, held)
+        }
+        test_expect(obs_empty(&obs),
+            "SyncBoth/AsyncBoth does nothing when only pointer is frozen")
+        test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && held,
+            "SyncBoth/AsyncBoth leaves lone frozen pointer unchanged")
+    }
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("pointer-only thaw", &obs)
+    log_state("pointer-only thaw state", p, held)
+    let k: [1]i32 = [BUTTON_PRESS]
+    let d: [1]u32 = [BUTTON]
+    test_expect(obs_matches(&obs, k[..], d[..]), "AsyncPointer thaws lone frozen pointer")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == BUTTON1_MASK && held,
+        "AsyncPointer applies queued motion and button press")
+    cleanup_inputs(c, "pointer-only cleanup")
+}
+
+fn scenario_keyboard_only_freeze(c: *Connections) {
+    reset_inputs(c, "keyboard-only start")
+    let g = XGrabKeyboard(c.grab, c.root, 0, GRAB_ASYNC, GRAB_SYNC, 0)
+    XSync(c.grab, 0)
+    test_expect(g == 0, "keyboard-only: XGrabKeyboard async/sync on root succeeds")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y)
+    XSync(c.inject, 0)
+    test_expect(sent, "keyboard-only: key38 down and pointer motion injected")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("keyboard-only frozen", p, held)
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == 0 && !held,
+        "keyboard-only: keyboard frozen while pointer alone moves normally")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    log_events("keyboard-only frozen", &obs)
+    test_expect(obs_empty(&obs), "keyboard-only: no device events before thaw")
+
+    let modes: [2]i32 = [SYNC_BOTH, ASYNC_BOTH]
+    for i in 0..2 {
+        allow_grab(c, modes[i])
+        collect_grab(c, &obs)
+        p = query_pointer(c.probe, c.root)
+        held = key_down(c.probe, KEY)
+        if modes[i] == SYNC_BOTH {
+            log_events("keyboard-only SyncBoth", &obs)
+            log_state("keyboard-only SyncBoth state", p, held)
+        } else {
+            log_events("keyboard-only AsyncBoth", &obs)
+            log_state("keyboard-only AsyncBoth state", p, held)
+        }
+        test_expect(obs_empty(&obs),
+            "SyncBoth/AsyncBoth does nothing when only keyboard is frozen")
+        test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == 0 && !held,
+            "SyncBoth/AsyncBoth leaves lone frozen keyboard unchanged")
+    }
+
+    allow_grab(c, ASYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-only thaw", &obs)
+    log_state("keyboard-only thaw state", p, held)
+    let k: [1]i32 = [KEY_PRESS]
+    let d: [1]u32 = [KEY]
+    test_expect(obs_matches(&obs, k[..], d[..]), "AsyncKeyboard thaws lone frozen keyboard")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == 0 && held,
+        "AsyncKeyboard applies queued KeyPress while pointer stays normal")
+    let up = fake_key(c.inject, 0)
+    XSync(c.inject, 0)
+    collect_grab(c, &obs)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-only release", &obs)
+    let ku: [1]i32 = [KEY_RELEASE]
+    let du: [1]u32 = [KEY]
+    test_expect(up && obs_matches(&obs, ku[..], du[..]) && !held,
+        "keyboard-only: released key38 reports KeyRelease and clears keymap")
+    cleanup_inputs(c, "keyboard-only cleanup")
+}
+
+fn scenario_release_only_mask(c: *Connections) {
+    reset_inputs(c, "release-only start")
+    let g = XGrabPointer(c.grab, c.root, 0, MASK_RELEASE_ONLY, GRAB_SYNC, GRAB_ASYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    test_expect(g == 0, "release-only: XGrabPointer with ButtonRelease mask succeeds")
+    let sent = fake_button(c.inject, 1)
+    XSync(c.inject, 0)
+    test_expect(sent, "release-only: button1 press injected while frozen")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("release-only frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "release-only: sync pointer grab freezes before press processing")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    test_expect(obs_empty(&obs), "release-only: no event while pointer frozen")
+
+    allow_grab(c, SYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    log_events("release-only press step", &obs)
+    log_state("release-only press state", p, false)
+    test_expect(obs_empty(&obs),
+        "release-only: unreported ButtonPress is discarded by SyncPointer")
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == BUTTON1_MASK,
+        "release-only: SyncPointer processes unreported press without refreezing")
+
+    let moved = fake_motion(c.inject, MOVE_X, MOVE_Y)
+    XSync(c.inject, 0)
+    p = query_pointer(c.probe, c.root)
+    drain_quiet(c, &obs)
+    log_events("release-only motion", &obs)
+    log_state("release-only motion state", p, false)
+    test_expect(moved && obs_empty(&obs) && p.ok && p.x == MOVE_X && p.y == MOVE_Y &&
+        p.mask == BUTTON1_MASK,
+        "release-only: pointer moves freely after discarded press before release")
+
+    let up = fake_button(c.inject, 0)
+    XSync(c.inject, 0)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    log_events("release-only release", &obs)
+    log_state("release-only release state", p, false)
+    let k: [1]i32 = [BUTTON_RELEASE]
+    let d: [1]u32 = [BUTTON]
+    test_expect(up && obs_matches(&obs, k[..], d[..]),
+        "release-only: ButtonRelease is reported after unreported presses")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == 0,
+        "release-only: reported release clears button state and refreezes pointer")
+
+    let later = fake_motion(c.inject, LATER_X, LATER_Y)
+    XSync(c.inject, 0)
+    p = query_pointer(c.probe, c.root)
+    drain_quiet(c, &obs)
+    log_events("release-only refrozen", &obs)
+    log_state("release-only refrozen state", p, false)
+    test_expect(later && obs_empty(&obs) && p.ok && p.x == MOVE_X && p.y == MOVE_Y &&
+        p.mask == 0,
+        "release-only: motion remains queued after reported release refreezes pointer")
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    log_events("release-only thaw", &obs)
+    log_state("release-only thaw state", p, false)
+    test_expect(obs_empty(&obs) && p.ok && p.x == LATER_X && p.y == LATER_Y && p.mask == 0,
+        "release-only: AsyncPointer thaws motion queued after release step")
+    cleanup_inputs(c, "release-only cleanup")
+}
+
+fn scenario_pointer_grab_step_gate(c: *Connections) {
+    reset_inputs(c, "pointer-grab-step start")
+    let g = XGrabPointer(c.grab, c.root, 0, MASK_PRESS_RELEASE, GRAB_SYNC, GRAB_SYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    test_expect(g == 0, "pointer-grab-step: pointer grab freezes both devices")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y)
+    XSync(c.inject, 0)
+    test_expect(sent, "pointer-grab-step: key38 down and motion injected")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("pointer-grab-step frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "pointer-grab-step: both devices frozen by sync/sync pointer grab")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    test_expect(obs_empty(&obs), "pointer-grab-step: no event while both frozen")
+
+    allow_grab(c, SYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("pointer-grab-step SyncKeyboard", &obs)
+    log_state("pointer-grab-step SyncKeyboard state", p, held)
+    test_expect(obs_empty(&obs) && p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 &&
+        !held,
+        "pointer-grab-step: SyncKeyboard has no effect when keyboard is not grabbed")
+
+    allow_grab(c, ASYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("pointer-grab-step AsyncKeyboard", &obs)
+    log_state("pointer-grab-step AsyncKeyboard state", p, held)
+    test_expect(obs_empty(&obs) && held && p.ok && p.x == START_X && p.y == START_Y &&
+        p.mask == 0,
+        "pointer-grab-step: AsyncKeyboard thaws keyboard but leaves pointer frozen")
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("pointer-grab-step AsyncPointer", &obs)
+    log_state("pointer-grab-step AsyncPointer state", p, held)
+    test_expect(obs_empty(&obs) && held && p.ok && p.x == MOVE_X && p.y == MOVE_Y &&
+        p.mask == 0,
+        "pointer-grab-step: AsyncPointer thaws queued motion on grabbed pointer")
+    cleanup_inputs(c, "pointer-grab-step cleanup")
+}
+
+fn scenario_keyboard_grab_step_gate(c: *Connections) {
+    reset_inputs(c, "keyboard-grab-step start")
+    let g = XGrabKeyboard(c.grab, c.root, 0, GRAB_SYNC, GRAB_SYNC, 0)
+    XSync(c.grab, 0)
+    test_expect(g == 0, "keyboard-grab-step: keyboard grab freezes both devices")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y) &&
+        fake_button(c.inject, 1)
+    XSync(c.inject, 0)
+    test_expect(sent, "keyboard-grab-step: key38 down, motion and button1 down injected")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("keyboard-grab-step frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "keyboard-grab-step: both devices frozen by sync/sync keyboard grab")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    test_expect(obs_empty(&obs), "keyboard-grab-step: no event while both frozen")
+
+    allow_grab(c, SYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-grab-step SyncPointer", &obs)
+    log_state("keyboard-grab-step SyncPointer state", p, held)
+    test_expect(obs_empty(&obs) && p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 &&
+        !held,
+        "keyboard-grab-step: SyncPointer has no effect when pointer is not grabbed")
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-grab-step AsyncPointer", &obs)
+    log_state("keyboard-grab-step AsyncPointer state", p, held)
+    test_expect(obs_empty(&obs) && !held && p.ok && p.x == MOVE_X && p.y == MOVE_Y &&
+        p.mask == BUTTON1_MASK,
+        "keyboard-grab-step: AsyncPointer thaws pointer while keyboard stays frozen")
+
+    let btn_up = fake_button(c.inject, 0)
+    XSync(c.inject, 0)
+    p = query_pointer(c.probe, c.root)
+    drain_quiet(c, &obs)
+    test_expect(btn_up && obs_empty(&obs) && p.ok && p.x == MOVE_X && p.y == MOVE_Y &&
+        p.mask == 0,
+        "keyboard-grab-step: button release clears state after pointer thaw")
+
+    allow_grab(c, ASYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-grab-step AsyncKeyboard", &obs)
+    log_state("keyboard-grab-step AsyncKeyboard state", p, held)
+    let k: [1]i32 = [KEY_PRESS]
+    let d: [1]u32 = [KEY]
+    test_expect(obs_matches(&obs, k[..], d[..]) && held,
+        "keyboard-grab-step: AsyncKeyboard thaws queued key press on grabbed keyboard")
+
+    let key_up = fake_key(c.inject, 0)
+    XSync(c.inject, 0)
+    collect_grab(c, &obs)
+    held = key_down(c.probe, KEY)
+    log_events("keyboard-grab-step release", &obs)
+    let ku: [1]i32 = [KEY_RELEASE]
+    let du: [1]u32 = [KEY]
+    test_expect(key_up && obs_matches(&obs, ku[..], du[..]) && !held,
+        "keyboard-grab-step: key release reports and clears keymap")
+    cleanup_inputs(c, "keyboard-grab-step cleanup")
+}
+
+fn scenario_async_pointer_both_grabs(c: *Connections) {
+    reset_inputs(c, "async-pointer-both start")
+    let gp = XGrabPointer(c.grab, c.root, 0, MASK_PRESS_RELEASE, GRAB_SYNC, GRAB_SYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    let gk = XGrabKeyboard(c.grab, c.root, 0, GRAB_SYNC, GRAB_SYNC, 0)
+    XSync(c.grab, 0)
+    test_expect(gp == 0 && gk == 0, "async-pointer-both: simultaneous sync/sync grabs succeed")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y) &&
+        fake_button(c.inject, 1)
+    XSync(c.inject, 0)
+    test_expect(sent, "async-pointer-both: key, motion and button queued under double freeze")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("async-pointer-both frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "async-pointer-both: both devices frozen twice before AsyncPointer")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    test_expect(obs_empty(&obs), "async-pointer-both: no device events before thaw")
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("async-pointer-both AsyncPointer", &obs)
+    log_state("async-pointer-both AsyncPointer state", p, held)
+    let k: [1]i32 = [BUTTON_PRESS]
+    let d: [1]u32 = [BUTTON]
+    test_expect(obs_matches(&obs, k[..], d[..]),
+        "async-pointer-both: AsyncPointer clears both pointer freezes and reports ButtonPress")
+    test_expect(p.ok && p.x == MOVE_X && p.y == MOVE_Y && p.mask == BUTTON1_MASK && !held,
+        "async-pointer-both: pointer updates while keyboard remains frozen")
+
+    let moved = fake_motion(c.inject, LATER_X, LATER_Y)
+    XSync(c.inject, 0)
+    p = query_pointer(c.probe, c.root)
+    drain_quiet(c, &obs)
+    log_events("async-pointer-both later motion", &obs)
+    log_state("async-pointer-both later motion state", p, held)
+    test_expect(moved && obs_empty(&obs) && p.ok && p.x == LATER_X && p.y == LATER_Y &&
+        p.mask == BUTTON1_MASK && !held,
+        "async-pointer-both: pointer stays thawed for both grabs while keyboard is frozen")
+
+    allow_grab(c, ASYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("async-pointer-both AsyncKeyboard", &obs)
+    log_state("async-pointer-both AsyncKeyboard state", p, held)
+    let kp: [1]i32 = [KEY_PRESS]
+    let dp: [1]u32 = [KEY]
+    test_expect(obs_matches(&obs, kp[..], dp[..]),
+        "async-pointer-both: AsyncKeyboard then reports queued KeyPress")
+    test_expect(p.ok && p.x == LATER_X && p.y == LATER_Y && p.mask == BUTTON1_MASK && held,
+        "async-pointer-both: AsyncKeyboard clears both keyboard freezes")
+    let key_up = fake_key(c.inject, 0)
+    XSync(c.inject, 0)
+    collect_grab(c, &obs)
+    held = key_down(c.probe, KEY)
+    log_events("async-pointer-both key release", &obs)
+    let ku: [1]i32 = [KEY_RELEASE]
+    let du: [1]u32 = [KEY]
+    test_expect(key_up && obs_matches(&obs, ku[..], du[..]) && !held,
+        "async-pointer-both: subsequent key release is processed without another AllowEvents")
+    cleanup_inputs(c, "async-pointer-both cleanup")
+}
+
+fn scenario_async_keyboard_both_grabs(c: *Connections) {
+    reset_inputs(c, "async-keyboard-both start")
+    let gp = XGrabPointer(c.grab, c.root, 0, MASK_PRESS_RELEASE, GRAB_SYNC, GRAB_SYNC, 0, 0, 0)
+    XSync(c.grab, 0)
+    let gk = XGrabKeyboard(c.grab, c.root, 0, GRAB_SYNC, GRAB_SYNC, 0)
+    XSync(c.grab, 0)
+    test_expect(gp == 0 && gk == 0, "async-keyboard-both: simultaneous sync/sync grabs succeed")
+    let sent = fake_key(c.inject, 1) && fake_motion(c.inject, MOVE_X, MOVE_Y) &&
+        fake_button(c.inject, 1)
+    XSync(c.inject, 0)
+    test_expect(sent, "async-keyboard-both: key, motion and button queued under double freeze")
+    var p = query_pointer(c.probe, c.root)
+    var held = key_down(c.probe, KEY)
+    log_state("async-keyboard-both frozen", p, held)
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && !held,
+        "async-keyboard-both: both devices frozen twice before AsyncKeyboard")
+    var obs = Observed {}
+    drain_quiet(c, &obs)
+    test_expect(obs_empty(&obs), "async-keyboard-both: no device events before thaw")
+
+    allow_grab(c, ASYNC_KEYBOARD)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("async-keyboard-both AsyncKeyboard", &obs)
+    log_state("async-keyboard-both AsyncKeyboard state", p, held)
+    let kp: [1]i32 = [KEY_PRESS]
+    let dp: [1]u32 = [KEY]
+    test_expect(obs_matches(&obs, kp[..], dp[..]),
+        "async-keyboard-both: AsyncKeyboard clears both keyboard freezes and reports KeyPress")
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0 && held,
+        "async-keyboard-both: keyboard updates while pointer remains frozen")
+
+    let key_up = fake_key(c.inject, 0)
+    XSync(c.inject, 0)
+    collect_grab(c, &obs)
+    held = key_down(c.probe, KEY)
+    p = query_pointer(c.probe, c.root)
+    log_events("async-keyboard-both key release", &obs)
+    log_state("async-keyboard-both key release state", p, held)
+    let ku: [1]i32 = [KEY_RELEASE]
+    let du: [1]u32 = [KEY]
+    test_expect(key_up && obs_matches(&obs, ku[..], du[..]) && !held,
+        "async-keyboard-both: keyboard stays thawed for both grabs while pointer is frozen")
+    test_expect(p.ok && p.x == START_X && p.y == START_Y && p.mask == 0,
+        "async-keyboard-both: pointer state remains frozen after AsyncKeyboard")
+
+    let moved = fake_motion(c.inject, LATER_X, LATER_Y)
+    XSync(c.inject, 0)
+    p = query_pointer(c.probe, c.root)
+    drain_quiet(c, &obs)
+    log_events("async-keyboard-both frozen motion", &obs)
+    test_expect(moved && obs_empty(&obs) && p.ok && p.x == START_X && p.y == START_Y &&
+        p.mask == 0,
+        "async-keyboard-both: pointer motion stays queued while pointer remains frozen")
+
+    allow_grab(c, ASYNC_POINTER)
+    collect_grab(c, &obs)
+    p = query_pointer(c.probe, c.root)
+    held = key_down(c.probe, KEY)
+    log_events("async-keyboard-both AsyncPointer", &obs)
+    log_state("async-keyboard-both AsyncPointer state", p, held)
+    let kbb: [1]i32 = [BUTTON_PRESS]
+    let dbb: [1]u32 = [BUTTON]
+    test_expect(obs_matches(&obs, kbb[..], dbb[..]),
+        "async-keyboard-both: AsyncPointer clears both pointer freezes and reports ButtonPress")
+    test_expect(p.ok && p.x == LATER_X && p.y == LATER_Y && p.mask == BUTTON1_MASK && !held,
+        "async-keyboard-both: AsyncPointer applies queued motion and button press")
+    cleanup_inputs(c, "async-keyboard-both cleanup")
+}
+
+fn exercise(opts: *ProcOpts, app_display: *void) {
+    let _ = opts
+    var display_buf: [32]u8
+    let n = env_get("DISPLAY", display_buf[..])
+    if app_display == null || n <= 0 {
+        test_expect(false, "allow-events: private display is available")
+        return
+    }
+    test_expect(str_equal(XServerVendor(app_display), "Lopix"),
+        "allow-events: app display names Lopix")
+    var c = open_connections(&display_buf[0] as *const u8)
+    if !c.valid {
+        test_expect(false, "allow-events: independent connections ready")
+        return
+    }
+    scenario_sync_both(&c)
+    scenario_pointer_only_freeze(&c)
+    scenario_keyboard_only_freeze(&c)
+    scenario_release_only_mask(&c)
+    scenario_pointer_grab_step_gate(&c)
+    scenario_keyboard_grab_step_gate(&c)
+    scenario_async_pointer_both_grabs(&c)
+    scenario_async_keyboard_both_grabs(&c)
+    close_connections(&c)
+}
+
+fn main() -> i64 {
+    return app.app_display_size(true, false, exercise, "--refresh", "60", "960", "640")
+}
