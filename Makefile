@@ -101,6 +101,11 @@ browsers: $(BINARY) build/test-browser_live
 wine: $(BINARY) build/test-wine_live
 	timeout 75 build/test-wine_live
 
+PROTON_ROOT ?=
+.PHONY: proton
+proton: $(BINARY) build/test-wine_live
+	timeout 75 build/test-wine_live --proton $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
+
 build/test-electron_live: tests/clipboard_live.fsc tests/app_display.fsc
 
 .PHONY: electron
