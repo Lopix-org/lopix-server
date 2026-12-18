@@ -251,6 +251,160 @@ fn xkb_map_reply(s: *Server, c: *Client, q: []const u8) {
     if len >= 0 { send_bytes(c, b[..len]) }
 }
 
+const XKB_COMPAT_MAX_SI = 1024
+
+// Lopix keyboard actions are modifier masks attached to each physical key.
+// Compatibility interpretations describe the same actions by keysym so that
+// clients can reconstruct legacy core semantics, while the map itself keeps
+// explicit actions on the keys that carry them. The virtual modifier names
+// and real modifier bindings match the GetNames and GetMap replies:
+// NumLock->Mod2, Alt->Mod1, Super->Mod4 and LevelThree->Mod5.
+fn xkb_compat_vmod(mods: u8) -> u8 {
+    if (mods & 16) != 0 { return 0 } // NumLock
+    if (mods & 8) != 0 { return 1 } // Alt
+    if (mods & 64) != 0 { return 2 } // Super
+    if (mods & 128) != 0 { return 3 } // LevelThree
+    return 0xff
+}
+
+fn xkb_compat_vmods_mask(mods: u8) -> u16 {
+    var virtuals: u16
+    if (mods & 16) != 0 { virtuals |= 1u16 } // NumLock
+    if (mods & 8) != 0 { virtuals |= 2u16 } // Alt
+    if (mods & 64) != 0 { virtuals |= 4u16 } // Super
+    if (mods & 128) != 0 { virtuals |= 8u16 } // LevelThree
+    return virtuals
+}
+
+fn xkb_compat_add(syms: *u32, mods: *u8, flags: *u8, count: *i64, limit: i64,
+                  sym: u32, mod: u8, flag: u8) -> bool {
+    if sym == 0 || mod == 0 { return true }
+    for i in 0..count[0] {
+        if syms[i] == sym { return true }
+    }
+    if count[0] >= limit { return false }
+    let i = count[0]
+    syms[i] = sym
+    mods[i] = mod
+    flags[i] = flag
+    count[0] += 1
+    return true
+}
+
+fn xkb_compat_collect(state: *InputState, syms: *u32, mods: *u8, flags: *u8, limit: i64) -> i64 {
+    let profile = &state.profile
+    var count: i64
+    for key in 8..256 {
+        let repeated = (state.control.repeats[key >> 3] & (1u8 << (key & 7))) != 0
+        var repeat_flag: u8
+        if repeated { repeat_flag = 1 }
+        let groups = profile.groups[key] as i64
+        if groups == 0 {
+            let mod = key_modifier(state, key)
+            if mod != 0 {
+                if !xkb_compat_add(syms, mods, flags, &count, limit,
+                    state.symbols[key * INPUT_KEYSYMS], mod, repeat_flag) { return -1 }
+            }
+            continue
+        }
+        let width = profile.width[key] as i64
+        for g in 0..groups {
+            let mod = profile.actions[key * LAYOUT_GROUPS + g]
+            if mod == 0 { continue }
+            let sym = state.symbols[key * INPUT_KEYSYMS + g * width]
+            if !xkb_compat_add(syms, mods, flags, &count, limit, sym, mod, repeat_flag) { return -1 }
+        }
+    }
+    return count
+}
+
+fn xkb_compat_write_si(b: []u8, off: i64, big: bool, sym: u32, mod: u8, flag: u8) {
+    let virtuals = xkb_compat_vmods_mask(mod)
+    write32(b, off, sym, big)
+    b[off + 4] = 0xff // all real modifiers are applicable
+    b[off + 5] = 1 // XkbSI_AnyOfOrNone
+    b[off + 6] = xkb_compat_vmod(mod)
+    b[off + 7] = flag
+    b[off + 8] = 1 // XkbSA_SetMods
+    if (mod & 18) != 0 { b[off + 8] = 3 } // XkbSA_LockMods
+    b[off + 9] = 0 // action flags
+    b[off + 10] = mod // effective mask
+    b[off + 11] = mod // real modifiers
+    b[off + 12] = (virtuals >> 8) as u8
+    b[off + 13] = virtuals as u8
+    b[off + 14] = 0
+    b[off + 15] = 0
+}
+
+// One GetCompatMap reply writer shared by the standalone request and the
+// GetKbdByName embedded component. Lopix reports group index in bits 13-14
+// for XKB clients and never folds groups into modifier bits for core events,
+// so every group compatibility entry is empty rather than a fabricated Mod5.
+fn xkb_compat_build(s: *Server, c: *Client, groups_in: u8, get_all: u8,
+                    first_in: i64, n_in: i64, b: []u8) -> i64 {
+    if (groups_in & 0xf0) != 0 { send_error(c, XKB_OP, 2, groups_in as u32); return -1 }
+    if get_all > 1 { send_error(c, XKB_OP, 2, get_all as u32); return -1 }
+    let state = s.input as *InputState
+    var syms: [XKB_COMPAT_MAX_SI]u32
+    var mods: [XKB_COMPAT_MAX_SI]u8
+    var flags: [XKB_COMPAT_MAX_SI]u8
+    let total = xkb_compat_collect(state, &syms[0], &mods[0], &flags[0], XKB_COMPAT_MAX_SI as i64)
+    if total < 0 { send_error(c, XKB_OP, 8, 0); return -1 }
+    var first: i64
+    var count: i64
+    if get_all != 0 {
+        first = 0
+        count = total
+    } else {
+        if first_in > total || n_in > total - first_in {
+            send_error(c, XKB_OP, 2, first_in as u32)
+            return -1
+        }
+        first = first_in
+        count = n_in
+    }
+    let groups = groups_in & 0x0f
+    var group_count: i64
+    for g in 0..4 { if (groups & (1u8 << g)) != 0 { group_count += 1 } }
+    let length = 32 + count * 16 + group_count * 4
+    if length > b.len {
+        send_error(c, XKB_OP, 8, 0)
+        return -1
+    }
+    for i in 9..32 { b[i] = 0 }
+    b[8] = groups
+    write16(b, 10, first as u16, c.big)
+    write16(b, 12, count as u16, c.big)
+    write16(b, 14, total as u16, c.big)
+    var pos: i64 = 32
+    for i in first..(first + count) {
+        xkb_compat_write_si(b, pos, c.big, syms[i], mods[i], flags[i])
+        pos += 16
+    }
+    for g in 0..4 {
+        if (groups & (1u8 << g)) == 0 { continue }
+        b[pos] = 0
+        b[pos + 1] = 0
+        write16(b, pos + 2, 0, c.big)
+        pos += 4
+    }
+    reply_header(c, b, KBD, pos - 32)
+    return pos
+}
+
+fn xkb_compat_reply(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 12 { send_error(c, XKB_OP, 16, 0); return }
+    let device = read16(q, 4, c.big)
+    if device != 256 && device != 3 && device != 5 {
+        send_error(c, XKB_OP, XKB_ERROR, 0xff000000 | device as u32)
+        return
+    }
+    var b: [32 + XKB_COMPAT_MAX_SI * 16 + 16]u8
+    let len = xkb_compat_build(s, c, q[6], q[7], read16(q, 8, c.big) as i64,
+        read16(q, 10, c.big) as i64, b[..])
+    if len >= 0 { send_bytes(c, b[..len]) }
+}
+
 fn name_atom(s: *Server, name: *const u8) -> u32 {
     return atom_intern(s, name[0..str_len(name)], false)
 }
@@ -797,7 +951,7 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
     let found = requested
     let reported = requested
     var mapbuf: [122880]u8
-    var compatbuf: [48]u8
+    var compatbuf: [32 + XKB_COMPAT_MAX_SI * 16 + 16]u8
     var indbuf: [416]u8
     var namebuf: [4096]u8
     var total: i64
@@ -814,11 +968,11 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
         if maplen < 0 { return }
         total += maplen
     }
+    var compatlen: i64
     if (reported & 2) != 0 {
-        reply_header(c, compatbuf[..], KBD, 16)
-        write16(compatbuf[..], 12, 1, c.big)
-        write16(compatbuf[..], 14, 1, c.big)
-        total += 48
+        compatlen = xkb_compat_build(s, c, 15, 1, 0, 0, compatbuf[..])
+        if compatlen < 0 { return }
+        total += compatlen
     }
     if (reported & 16) != 0 {
         indlen = 416
@@ -849,7 +1003,7 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
     write16(header[..], 14, reported, c.big)
     send_bytes(c, header[..])
     if map_section { send_bytes(c, mapbuf[..maplen]) }
-    if (reported & 2) != 0 { send_bytes(c, compatbuf[..]) }
+    if (reported & 2) != 0 { send_bytes(c, compatbuf[..compatlen]) }
     if (reported & 16) != 0 { send_bytes(c, indbuf[..indlen]) }
     if (reported & 160) != 0 { send_bytes(c, namebuf[..namelen]) }
 }
@@ -857,6 +1011,7 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
 fn xkb_request(s: *Server, c: *Client, q: []const u8) {
     let op = q[1]
     if op == 1 { xkb_select(c, q); return }
+    if op == 10 { xkb_compat_reply(s, c, q); return }
     if op == 23 { xkb_get_kbd_by_name(s, c, q); return }
     let sizes: [25]i64 = [8,0,0,28,8,16,8,100,28,0,12,0,8,12,0,16,0,12,0,12,0,28,0,0,16]
     if op >= 25 || sizes[op] == 0 { send_error(c, XKB_OP, 1, 0); return }
@@ -913,10 +1068,6 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
         }
         7 => { xkb_set_controls(s, c, q); return }
         8 => { xkb_map_reply(s, c, q); return }
-        10 => {
-            b[8] = q[6] & 15
-            for i in 0..4 { if (b[8] & (1u8 << i)) != 0 { pos += 4 } }
-        }
         12 => { write32(b[..], 8, state.control.leds, c.big) }
         13 => {
             let which = read32(q, 8, c.big)

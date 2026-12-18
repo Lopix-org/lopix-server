@@ -42,6 +42,197 @@ fn kb_key(s: *Server, code: u8, pressed: bool) {
     input_inject(s, &event)
 }
 
+const TEST_COMPAT_SI = 64
+const TEST_COMPAT_BYTES = 4096
+
+fn compat_send_dev(s: *Server, c: *Client, device: u16, groups: u8, get_all: u8, first: u16, n: u16) {
+    var q: [12]u8
+    q[0] = 137
+    q[1] = 10
+    write16(q[..], 2, 3, c.big)
+    write16(q[..], 4, device, c.big)
+    q[6] = groups
+    q[7] = get_all
+    write16(q[..], 8, first, c.big)
+    write16(q[..], 10, n, c.big)
+    c.seq += 1
+    c.minor = 10
+    c.out_len = 0
+    xkb_request(s, c, q[..])
+}
+
+fn compat_send(s: *Server, c: *Client, groups: u8, get_all: u8, first: u16, n: u16) {
+    compat_send_dev(s, c, 256, groups, get_all, first, n)
+}
+
+fn compat_find(c: *Client, count: i64, sym: u32) -> i64 {
+    let b = c.output[0..c.out_len]
+    for i in 0..count {
+        let off = 32 + i * 16
+        if off + 16 <= c.out_len && read32(b, off, c.big) == sym { return off }
+    }
+    return -1
+}
+
+fn compat_si_matches(c: *Client, off: i64, sym: u32, vmod: u8, flag: u8,
+                     kind: u8, mod: u8, vmods: u16) -> bool {
+    if off < 32 || c.out_len < off + 16 { return false }
+    let b = c.output[0..c.out_len]
+    let got_vmods = ((b[off + 12] as u16) << 8) | (b[off + 13] as u16)
+    return read32(b, off, c.big) == sym && b[off + 4] == 0xff && b[off + 5] == 1 &&
+        b[off + 6] == vmod && b[off + 7] == flag &&
+        b[off + 8] == kind && b[off + 9] == 0 && b[off + 10] == mod && b[off + 11] == mod &&
+        got_vmods == vmods && b[off + 14] == 0 && b[off + 15] == 0
+}
+
+fn compat_all_valid(c: *Client, count: i64) -> bool {
+    let b = c.output[0..c.out_len]
+    if count < 0 || count > TEST_COMPAT_SI || c.out_len < 32 + count * 16 { return false }
+    for i in 0..count {
+        let off = 32 + i * 16
+        let sym = read32(b, off, c.big)
+        let vmod = b[off + 6]
+        let kind = b[off + 8]
+        let mask = b[off + 10]
+        let vmods = ((b[off + 12] as u16) << 8) | (b[off + 13] as u16)
+        if sym == 0 || b[off + 4] != 0xff || b[off + 5] != 1 { return false }
+        if (kind != 1 && kind != 3) || b[off + 9] != 0 || mask == 0 || b[off + 11] != mask { return false }
+        if b[off + 14] != 0 || b[off + 15] != 0 || (vmods & 0xfff0) != 0 { return false }
+        if vmod != 0xff {
+            if vmod >= 4 { return false }
+            if (vmods & (1u16 << (vmod as i64))) == 0 { return false }
+        }
+        if (vmods & 1) != 0 && (mask & 16) == 0 { return false }
+        if (vmods & 2) != 0 && (mask & 8) == 0 { return false }
+        if (vmods & 4) != 0 && (mask & 64) == 0 { return false }
+        if (vmods & 8) != 0 && (mask & 128) == 0 { return false }
+        for j in 0..i {
+            if read32(b, 32 + j * 16, c.big) == sym { return false }
+        }
+    }
+    return true
+}
+
+fn compat_groups_zero(c: *Client, off: i64, count: i64) -> bool {
+    let b = c.output[0..c.out_len]
+    if off < 32 || count < 0 || off + count * 4 > c.out_len { return false }
+    for g in 0..count {
+        let p = off + g * 4
+        if b[p] != 0 || b[p + 1] != 0 || read16(b, p + 2, c.big) != 0 { return false }
+    }
+    return true
+}
+
+fn compat_embedded_matches(s: *Server, c: *Client, off: i64) -> bool {
+    let out = c.output[0..c.out_len]
+    if off < 0 || off + 32 > c.out_len { return false }
+    let words = read32(out, off + 4, c.big) as i64
+    let total = 32 + words * 4
+    if total < 48 || off + total > c.out_len || total > TEST_COMPAT_BYTES { return false }
+    var embedded: [TEST_COMPAT_BYTES]u8
+    mem_copy_bytes(&embedded[0], out.ptr + off, total)
+    compat_send(s, c, 15, 1, 0, 0)
+    if c.out_len != total { return false }
+    let got = c.output[0..c.out_len]
+    let want = embedded[0..total]
+    return got[0] == 1 && got[1] == 3 && want[0] == 1 && want[1] == 3 &&
+        read32(got, 4, c.big) == read32(want, 4, c.big) &&
+        mem_cmp_bytes(got.ptr + 8, want.ptr + 8, total - 8) == 0
+}
+
+fn kb_compat_cases(s: *Server, c: *Client, observer: *Client) {
+    compat_send(s, c, 15, 1, 0, 0)
+    let total = kb16(c, 14) as i64
+    test_expect(c.out_len == 32 + total * 16 + 16 && c.output[0] == 1 && c.output[1] == 3 &&
+        kb32(c, 4) == ((c.out_len - 32) / 4) as u32 && c.output[8] == 15 && c.output[9] == 0 &&
+        kb16(c, 10) == 0 && kb16(c, 12) == total as u16 && kb16(c, 14) == total as u16 &&
+        total >= 11 && total <= TEST_COMPAT_SI, "GetCompatMap all returns every interpretation and group")
+    test_expect(compat_all_valid(c, total) && compat_groups_zero(c, 32 + total * 16, 4),
+        "compat interpretations match all modifiers and group compatibility stays empty")
+    var full_si: [TEST_COMPAT_SI * 16]u8
+    mem_copy_bytes(&full_si[0], c.output + 32, total * 16)
+
+    let shift_l = compat_find(c, total, 0xffe1)
+    let shift_r = compat_find(c, total, 0xffe2)
+    let control_l = compat_find(c, total, 0xffe3)
+    let control_r = compat_find(c, total, 0xffe4)
+    let caps = compat_find(c, total, 0xffe5)
+    let num = compat_find(c, total, 0xff7f)
+    let level3 = compat_find(c, total, 0xfe03)
+    let alt_l = compat_find(c, total, 0xffe9)
+    let alt_r = compat_find(c, total, 0xffea)
+    let super_l = compat_find(c, total, 0xffeb)
+    let super_r = compat_find(c, total, 0xffec)
+    test_expect(compat_si_matches(c, shift_l, 0xffe1, 0xff, 0, 1, 1, 0) &&
+        compat_si_matches(c, shift_r, 0xffe2, 0xff, 0, 1, 1, 0) &&
+        compat_si_matches(c, control_l, 0xffe3, 0xff, 0, 1, 4, 0) &&
+        compat_si_matches(c, control_r, 0xffe4, 0xff, 0, 1, 4, 0),
+        "compat Shift and Control interpretations use SetMods")
+    test_expect(compat_si_matches(c, caps, 0xffe5, 0xff, 0, 3, 2, 0) &&
+        compat_si_matches(c, num, 0xff7f, 0, 0, 3, 16, 1),
+        "compat Caps Lock and Num Lock interpretations use LockMods")
+    test_expect(compat_si_matches(c, alt_l, 0xffe9, 1, 0, 1, 8, 2) &&
+        compat_si_matches(c, alt_r, 0xffea, 1, 0, 1, 8, 2) &&
+        compat_si_matches(c, super_l, 0xffeb, 2, 0, 1, 64, 4) &&
+        compat_si_matches(c, super_r, 0xffec, 2, 0, 1, 64, 4),
+        "compat Alt and Super interpretations carry their virtual modifiers")
+    test_expect(compat_si_matches(c, level3, 0xfe03, 3, 0, 1, 128, 8),
+        "compat German level3 interpretation carries LevelThree")
+
+    compat_send(s, c, 15, 0, 2, 3)
+    test_expect(c.out_len == 32 + 3 * 16 + 16 && c.output[8] == 15 && kb16(c, 10) == 2 &&
+        kb16(c, 12) == 3 && kb16(c, 14) == total as u16 &&
+        mem_cmp_bytes(c.output + 32, &full_si[2 * 16], 3 * 16) == 0 &&
+        compat_groups_zero(c, 32 + 3 * 16, 4), "GetCompatMap partial returns the requested range")
+    compat_send(s, c, 5, 0, total as u16 - 1, 1)
+    test_expect(c.out_len == 32 + 16 + 8 && c.output[8] == 5 && kb16(c, 10) == total as u16 - 1 &&
+        kb16(c, 12) == 1 && kb16(c, 14) == total as u16 &&
+        mem_cmp_bytes(c.output + 32, &full_si[(total - 1) * 16], 16) == 0 &&
+        compat_groups_zero(c, 32 + 16, 2), "GetCompatMap sparse range and group selection")
+    compat_send(s, c, 15, 0, 0, 0)
+    test_expect(c.out_len == 48 && c.output[8] == 15 && kb16(c, 10) == 0 && kb16(c, 12) == 0 &&
+        kb16(c, 14) == total as u16 && compat_groups_zero(c, 32, 4),
+        "GetCompatMap groups-only omits interpretations")
+    compat_send(s, c, 0x0a, 0, 0, 0)
+    test_expect(c.out_len == 40 && c.output[8] == 0x0a && kb16(c, 12) == 0 &&
+        kb16(c, 14) == total as u16 && compat_groups_zero(c, 32, 2),
+        "GetCompatMap sparse groups-only selection")
+    compat_send(s, c, 0, 0, 0, 0)
+    test_expect(c.out_len == 32 && c.output[8] == 0 && kb16(c, 12) == 0 &&
+        kb16(c, 14) == total as u16, "GetCompatMap empty group selection")
+
+    compat_send(s, c, 15, 0, total as u16, 1)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects first range beyond total")
+    compat_send(s, c, 15, 0, total as u16 + 1, 0)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects first range past total")
+    compat_send(s, c, 15, 0, total as u16 - 1, 2)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects range crossing total")
+    compat_send(s, c, 15, 0, 0, total as u16 + 1)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects oversized range count")
+    compat_send(s, c, 16, 1, 0, 0)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects invalid group bits")
+    compat_send(s, c, 15, 2, 0, 0)
+    test_expect(kb_error(c, 10, 2), "GetCompatMap rejects a non-boolean getAllSI")
+    compat_send_dev(s, c, 0x0123, 15, 1, 0, 0)
+    test_expect(kb_error(c, 10, 138), "GetCompatMap rejects an unknown device")
+    var short: [8]u8
+    send_xkb(s, c, short[..], 10)
+    test_expect(kb_error(c, 10, 16), "GetCompatMap rejects a truncated request")
+    var long: [16]u8
+    send_xkb(s, c, long[..], 10)
+    test_expect(kb_error(c, 10, 16), "GetCompatMap rejects an oversized request")
+
+    compat_send(s, observer, 15, 1, 0, 0)
+    let other_total = kb16(observer, 14) as i64
+    let other_shift = compat_find(observer, other_total, 0xffe1)
+    test_expect(observer.out_len == 32 + other_total * 16 + 16 && other_total == total &&
+        observer.output[0] == 1 && observer.output[1] == 3 &&
+        kb32(observer, 4) == ((observer.out_len - 32) / 4) as u32 && observer.output[8] == 15 &&
+        kb16(observer, 10) == 0 && kb16(observer, 12) == total as u16 &&
+        compat_si_matches(observer, other_shift, 0xffe1, 0xff, 0, 1, 1, 0),
+        "GetCompatMap uses the recipient's byte order")
+}
+
 fn kb_names_and_map(s: *Server, c: *Client) {
     var q: [28]u8
     send_xkb(s, c, q[..8], 0)
@@ -215,6 +406,7 @@ fn kb_cases(big: bool) -> i64 {
     c.big = big
     observer.big = !big
     kb_names_and_map(s, c)
+    kb_compat_cases(s, c, observer)
     kb_state_changes(s, c, observer)
     kb_control_cases(s, c, observer)
     return 0
@@ -346,9 +538,18 @@ fn kb_by_name_cases(big: bool) -> i64 {
     test_expect(read16(out, map_off + 12, c.big) == 0xff && out[map_off + 10] == 8 &&
         out[map_off + 11] == 255 && out[map_off + 16] == xkb_type_count(state) as u8,
         "embedded GetMap reports measures in the client byte order")
-    test_expect(read16(out, compat_off + 12, c.big) == 1 && read16(out, compat_off + 14, c.big) == 1 &&
-        out[ind_off + 16] == 32 && read32(out, ind_off + 8, c.big) == 0xffffffff,
-        "embedded compat and indicator maps are complete")
+    let compat_words = read32(out, compat_off + 4, c.big) as i64
+    let compat_total = 32 + compat_words * 4
+    let compat_total_si = read16(out, compat_off + 12, c.big) as i64
+    test_expect(compat_total_si >= 11 && compat_total_si <= TEST_COMPAT_SI &&
+        read16(out, compat_off + 14, c.big) as i64 == compat_total_si &&
+        out[compat_off] == 1 && out[compat_off + 1] == 3 &&
+        compat_total == 32 + compat_total_si * 16 + 16 &&
+        out[compat_off + 8] == 15 && out[compat_off + 9] == 0 &&
+        read16(out, compat_off + 10, c.big) == 0,
+        "embedded compat map carries complete interpretations and groups")
+    test_expect(out[ind_off + 16] == 32 && read32(out, ind_off + 8, c.big) == 0xffffffff,
+        "embedded indicator map is complete")
     test_expect(read32(out, names_off + 8, c.big) == 0x3fff && out[names_off + 15] == 3 &&
         out[names_off + 19] == 248 && out[names_off + 14] == xkb_type_count(state) as u8,
         "embedded GetNames reflects the two loaded groups")
@@ -363,6 +564,15 @@ fn kb_by_name_cases(big: bool) -> i64 {
     test_expect(layout_groups(&state.profile) == 2 && state.symbols[24 * INPUT_KEYSYMS] == 113 &&
         atom_intern(s, "pc+us+ru:2+inet(evdev)"[..], true) == state.profile.symbols_name,
         "loaded profile holds both layout groups and decoded symbols")
+    test_expect(compat_embedded_matches(s, c, compat_off),
+        "standalone GetCompatMap matches embedded GetKbdByName compat for us,ru")
+    let ru_total = kb16(c, 14) as i64
+    let ru_l3 = compat_find(c, ru_total, 0xfe03)
+    let ru_num = compat_find(c, ru_total, 0xff7f)
+    test_expect(compat_all_valid(c, ru_total) && compat_groups_zero(c, 32 + ru_total * 16, 4) &&
+        compat_si_matches(c, ru_l3, 0xfe03, 3, 0, 1, 128, 8) &&
+        compat_si_matches(c, ru_num, 0xff7f, 0, 0, 3, 16, 1),
+        "loaded us,ru compat carries LevelThree and NumLock actions")
     test_expect(kbd_property_matches(s, c, "us,ru", ""), "live load publishes _XKB_RULES_NAMES")
 
     kb_key(s, 66, true)
@@ -384,6 +594,13 @@ fn kb_by_name_cases(big: bool) -> i64 {
     kb_key(s, 66, true)
     kb_key(s, 66, false)
     test_expect(s.locked_mods == 0, "Caps Lock toggles on the new map")
+    test_expect(compat_embedded_matches(s, c, offsets[1]),
+        "standalone GetCompatMap matches embedded GetKbdByName compat for de")
+    let de_total = kb16(c, 14) as i64
+    let de_l3 = compat_find(c, de_total, 0xfe03)
+    test_expect(compat_all_valid(c, de_total) && compat_groups_zero(c, 32 + de_total * 16, 4) &&
+        compat_si_matches(c, de_l3, 0xfe03, 3, 0, 1, 128, 8),
+        "German compat carries the level3 action and valid modifiers")
     test_expect(kbd_property_matches(s, c, "de", ""), "German load updates _XKB_RULES_NAMES")
 
     let bad_symbols: [10]*const u8 = [
@@ -484,6 +701,10 @@ fn group_state_cases(big: bool) -> i64 {
     observer.out_len = 0
     handle_input(s, observer, pointer[..8])
     test_expect(observer.out_len == 32 && kb16(observer, 24) == 0, "pre-XKB client receives compatibility state")
+    compat_send(s, observer, 15, 0, 0, 0)
+    test_expect(observer.out_len == 48 && observer.output[8] == 15 && kb16(observer, 10) == 0 &&
+        kb16(observer, 12) == 0 && kb16(observer, 14) >= 10 && compat_groups_zero(observer, 32, 4),
+        "group compatibility entries match core state without fabricated modifiers")
     pointer[0] = 134
     pointer[1] = 40
     write32(pointer[..], 4, ROOT, big)
