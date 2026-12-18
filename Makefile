@@ -78,6 +78,14 @@ zen-software: $(BINARY) build/test-browser_live
 	@test -x /usr/bin/zen-browser && test -x "$(ZEN_ROOT)/zen-bin"
 	@$(SOFTWARE_SESSION) timeout 50 build/test-browser_live zen
 
+build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
+.PHONY: nested-scroll
+SCROLL_APPS ?= chromium firefox $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
+nested-scroll: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
+nested-scroll: $(BINARY) build/test-scroll_live
+	@set -e; for app in $(SCROLL_APPS); do \
+	    echo "Nested browser $$app"; $(SOFTWARE_SESSION) timeout 50 build/test-scroll_live "$$app"; done
+
 .PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
 build/test-raster_live: tests/arc_compare.fsc
 build/test-raster_live build/test-gtk_workflow_live build/test-qt_workflow_live: tests/app_display.fsc tests/clipboard_live.fsc
@@ -365,8 +373,8 @@ qualify-virtual-apps:
 	  done; \
 	done
 
-build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
-build/test-browser_live build/test-electron_live: tests/guest_display.fsc tests/guest_devices.fsc
+build/test-toolkit_live build/test-browser_live build/test-scroll_live: tests/clipboard_live.fsc tests/app_display.fsc
+build/test-browser_live build/test-electron_live build/test-scroll_live: tests/guest_display.fsc tests/guest_devices.fsc
 
 build/test-xdnd_live: tests/app_display.fsc tests/clipboard_live.fsc
 .PHONY: toolkits

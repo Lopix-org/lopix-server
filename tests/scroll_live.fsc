@@ -1,0 +1,206 @@
+// The browser sees the nested server. Only the private parent receives
+// wheel input and supplies pixels. No event goes to the user's desktop.
+import std.fmt
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display
+import guest_display as guest
+import browser_app as web
+import clipboard_live as clip
+
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+// Sample 13 columns by 9 rows while the browser opens. These applications
+// start over a colored underlay. A client may still explicitly paint black.
+fn startup(d: *void, launching: bool) -> bool {
+    let start = os_clock_ns()
+    var samples: i64
+    var black: i64
+    let root = web.XDefaultRootWindow(d)
+    while os_clock_ns() - start < 6000000000 {
+        var blank: i64
+        var base: i64
+        var stripes: i64
+        for y in 160..561 by 50 {
+            let img = web.XGetImage(d, root, 80, y as i32, 721, 1, 0xffffff, 2)
+            if img == null { return false }
+            for x in 0..721 by 60 {
+                let px = web.XGetPixel(img, x as i32, 0) & 0xffffff
+                if px == 0 { blank += 1 }
+                if px == 0x285c87 { base += 1 }
+                if px == 0x1768ad || px == 0x893125 { stripes += 1 }
+            }
+            web.XDestroyImage(img)
+        }
+        if !launching && base >= 112 { return true }
+        samples += 1
+        if blank >= 112 { black += 1 }
+        if launching && stripes > 50 {
+            io_print("Browser startup samples=")
+            io_print_i64(samples)
+            io_print(" black=")
+            io_print_i64(black)
+            io_println("")
+            return black == 0
+        }
+        os_sleep_ms(5)
+    }
+    return false
+}
+
+// Find the first blue-to-red edge in a full period. The browser's toolbar
+// can change the initial phase. Avoid the cursor and any window borders.
+fn edge(d: *void) -> i64 {
+    let image = web.XGetImage(d, web.XDefaultRootWindow(d), 555, 265, 1, 207, 0xffffff, 2)
+    if image == null { return -1 }
+    defer web.XDestroyImage(image)
+    var previous: u64
+    for y in 0..207 {
+        let rgb = web.XGetPixel(image, 0, y as i32) & 0xffffff
+        if previous == 0x1768ad && rgb == 0x893125 { return y }
+        previous = rgb
+    }
+    return -1
+}
+
+fn tick(d: *void, button: u32) -> bool {
+    var last = edge(d)
+    if last < 0 { return false }
+    let start = os_clock_ns()
+    if XTestFakeButtonEvent(d, button, 1, 0) == 0 || XTestFakeButtonEvent(d, button, 0, 0) == 0 { return false }
+    XSync(d, 0)
+    var first: i64
+    var changes: i64
+    while os_clock_ns() - start < 500000000 {
+        let current = edge(d)
+        if current >= 0 && current != last {
+            if changes == 0 { first = os_clock_ns() - start }
+            changes += 1
+            last = current
+        }
+        os_sleep_ms(2)
+    }
+    io_print("Nested wheel button=")
+    io_print_i64(button as i64)
+    io_print(" first_us=")
+    io_print_i64(first / 1000)
+    io_print(" observed_changes=")
+    io_print_i64(changes)
+    io_println("")
+    return changes > 0
+}
+
+fn exercise(opts: *ProcOpts, d: *void, input: *guest.GuestInput) {
+    test_expect(startup(d, true), "browser reaches the striped page without a black startup sample")
+    let locate: [17]*const u8 = ["timeout", "12", "xdotool", "search", "--sync", "--onlyvisible", "--limit", "1",
+        "--name", "LopixScroll", "windowfocus", "windowsize", "900", "590", "windowmove", "0", "0"]
+    let found = app_command(opts, locate[..])
+    test_expect(found, "resize and focus the nested browser")
+    if !found { return }
+    for i in 0..120 {
+        if edge(d) >= 0 { break }
+        os_sleep_ms(25)
+    }
+    os_sleep_ms(400)
+    let visible = edge(d) >= 0
+    test_expect(visible, "striped page visible on the outside display")
+    if !visible { return }
+    for i in 0..6 {
+        if i == 2 {
+            // Repeat after a real leave and enter. Moving back into the
+            // window must not replay wheel activity from over the root.
+            let before = edge(d)
+            let moved = XTestFakeMotionEvent(d, 0, 947, 615, 0) != 0 &&
+                XTestFakeButtonEvent(d, 5, 1, 0) != 0 && XTestFakeButtonEvent(d, 5, 0, 0) != 0 &&
+                XTestFakeMotionEvent(d, 0, 450, 415, 0) != 0
+            XSync(d, 0)
+            os_sleep_ms(400)
+            test_expect(moved && before >= 0 && before == edge(d), "re-entry does not replay scrolling outside the window")
+        }
+        test_expect(tick(d, 5), "one downward tick moves the outer image")
+        test_expect(tick(d, 4), "one upward tick moves the outer image")
+    }
+}
+
+fn open_page(opts: *ProcOpts, d: *void, gecko: *const u8, display: *const u8, auth: *const u8) {
+    var settings: [32]ProcEnvPair
+    let count = opts.env_overrides.len
+    if count > settings[..].len { test_expect(false, "browser environment fits"); return }
+    var outer_auth: *const u8
+    for i in 0..count {
+        settings[i] = opts.env_overrides[i]
+        if str_equal(settings[i].key, "DISPLAY") { settings[i].val = display }
+        if str_equal(settings[i].key, "XAUTHORITY") {
+            outer_auth = settings[i].val
+            settings[i].val = auth
+        }
+    }
+    if outer_auth == null { test_expect(false, "private parent authority"); return }
+    env_set("XAUTHORITY", auth)
+    let canvas = clip.XOpenDisplay(display)
+    env_set("XAUTHORITY", outer_auth)
+    if canvas == null { test_expect(false, "connect to nested display"); return }
+    defer clip.XCloseDisplay(canvas)
+    let base = clip.XCreateSimpleWindow(canvas, web.XDefaultRootWindow(canvas), 0, 0, 960, 640, 0, 0, 0x285c87)
+    XMapWindow(canvas, base)
+    XSync(canvas, 0)
+    // Open under a stationary pointer. The first wheel click must work
+    // before any in-window mouse motion.
+    let ready = XTestFakeMotionEvent(d, 0, 450, 415, 0) != 0 && startup(d, false)
+    test_expect(ready, "colored underlay visible before browser launch")
+    if !ready { return }
+    var inner = opts[0]
+    inner.env_overrides = settings[..count]
+    web.browser_session(&inner, d, gecko, null, exercise)
+}
+
+fn nested_browser(opts: *ProcOpts, d: *void, gecko: *const u8) {
+    let html = "<!doctype html><meta charset=utf-8><title>LopixScroll</title><body style='margin:0;height:500vh;background:repeating-linear-gradient(#1768ad 0 103px,#893125 103px 206px)'>"
+    if !web.page(opts.cwd, "/first.html", html) { test_expect(false, "create scrolling fixture"); return }
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + @syscall(39) % 10000)
+    let display = strbuf_cstr(&name)
+    var path: [128]u8
+    let auth = app_path(path[..], opts.cwd, "/inner.auth")
+    let args: [10]*const u8 = ["build/lopix-server", display, "--nested", "--software",
+        "--width", "960", "--height", "640", "--auth-out", auth]
+    var launch = opts[0]
+    launch.cwd = null
+    launch.stdout_mode = PROC_STDIO_PIPE
+    let server = proc_spawn(args[..], &launch)
+    if server == null { test_expect(false, "start nested server"); return }
+    var byte: u8
+    for i in 0..256 {
+        if proc_read_stdout(server, &byte, 1) != 1 || byte == 10 { break }
+    }
+    let ready = byte == 10 && fs_exists(auth)
+    test_expect(ready, "nested server ready with separate authority")
+    if ready { open_page(opts, d, gecko, display, auth) }
+    @syscall(62, proc_pid(server), 15)
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 &&
+                !fs_exists(auth), "nested server shuts down cleanly")
+}
+
+fn chromium(opts: *ProcOpts, d: *void) { nested_browser(opts, d, null) }
+fn firefox(opts: *ProcOpts, d: *void) { nested_browser(opts, d, "firefox") }
+fn zen(opts: *ProcOpts, d: *void) { nested_browser(opts, d, "zen-browser") }
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 { return 2 }
+    if str_equal(argv[1], "chromium") { return with_display(true, chromium) }
+    if str_equal(argv[1], "firefox") { return with_display(true, firefox) }
+    if str_equal(argv[1], "zen") { return with_display(true, zen) }
+    return 2
+}
