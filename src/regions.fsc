@@ -2,6 +2,7 @@
 // rectangles. Explicit shapes live in window-local coordinates so resizing
 // changes the effective region without mutating the application's shape.
 import std.mem
+import std.math
 import model
 import composite
 import wire
@@ -11,6 +12,8 @@ import pixman
 import draw
 import render
 import input
+import xi
+import colors
 
 const SHAPE_OPCODE: u8 = 138
 const FIXES_OPCODE: u8 = 139
@@ -18,6 +21,8 @@ const SHAPE_EVENT: u8 = 92
 const SELECTION_EVENT: u8 = 93
 const CURSOR_EVENT: u8 = 94
 const BAD_REGION: u8 = 148
+const BAD_BARRIER: u8 = 149
+const BARRIER_LIMIT = 1024
 const REGION_LIMIT = 4096
 const REGION_RECTS = 65536
 const REGION_WATCHES = 4096
@@ -32,12 +37,21 @@ struct NamedRegion {
 struct RegionWatch {
     window: u32, slot: i64, atom: u32, mask: u32,
 }
+struct PointerBarrier {
+    id: u32, owner: i64,
+    vertical: bool, pointer: bool, directions: u32,
+    position: i64, low: i64, high: i64,
+}
 struct RegionState {
     regions: [4096]NamedRegion,
     watches: [4096]RegionWatch,
     cursor_subscribers: i64,
     serial: u32,
     displayed: u32,
+    hide_count: [MAX_CLIENTS]u32,
+    hidden: u64,
+    barriers: [BARRIER_LIMIT]PointerBarrier,
+    barrier_count: i64,
 }
 
 fn regions_init(s: *Server) -> bool {
@@ -60,8 +74,22 @@ fn region_find(s: *Server, id: u32) -> *NamedRegion {
     return null
 }
 
+fn barrier_index(state: *RegionState, id: u32) -> i64 {
+    if state != null {
+        for i in 0..state.barrier_count {
+            if state.barriers[i].id == id { return i }
+        }
+    }
+    return -1
+}
+
+fn barrier_drop(state: *RegionState, index: i64) {
+    state.barrier_count -= 1
+    state.barriers[index] = state.barriers[state.barrier_count]
+}
+
 fn regions_has_id(s: *Server, id: u32) -> bool {
-    return id != 0 && region_find(s, id) != null
+    return id != 0 && (region_find(s, id) != null || barrier_index(s.regions as *RegionState, id) >= 0)
 }
 
 fn region_drop(r: *NamedRegion) {
@@ -95,6 +123,19 @@ fn regions_free_window(s: *Server, w: *Window) {
 fn regions_disconnect(s: *Server, slot: i64) {
     let state = s.regions as *RegionState
     if state == null { return }
+    // Hides are connection state even for clients retaining named resources.
+    if state.hide_count[slot] != 0 {
+        state.hide_count[slot] = 0
+        state.hidden &= ~(1u64 << slot)
+        if state.hidden == 0 { s.repaint = true }
+    }
+    if !s.clients[slot].retained {
+        var index = state.barrier_count
+        while index > 0 {
+            index -= 1
+            if state.barriers[index].owner == slot { barrier_drop(state, index) }
+        }
+    }
     for i in 0..REGION_LIMIT {
         let r = &state.regions[i]
         if !s.clients[slot].retained && r.id != 0 && r.owner == slot { region_drop(r) }
@@ -488,7 +529,7 @@ fn regions_selection_changed(s: *Server, atom: u32, owner: u32, changed: u32, ca
 }
 
 fn active_cursor_item(s: *Server) -> *Item {
-    return find_item(s, input_active_cursor(s), 93)
+    return cursor_resolve(s, input_active_cursor(s))
 }
 
 fn active_serial(s: *Server) -> u32 {
@@ -866,6 +907,7 @@ fn replace_cursor(src: *Item, dest: *Item) -> bool {
     var next = src[0]
     next.id = dest.id
     next.owner = dest.owner
+    next.cursor_refs = dest.cursor_refs
     let bytes = render_cursor_bytes(src)
     if bytes > 0 {
         next.cursor_bits = heap_alloc(bytes)
@@ -911,24 +953,172 @@ fn fixes_cursor(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
+// Expand each source rectangle separately. Canonicalizing their union before
+// replacing the destination also handles in-place expansion.
+fn fixes_expand(s: *Server, c: *Client, q: []const u8) {
+    let src = checked_region(s, c, read32(q, 4, c.big))
+    if src == null { return }
+    let id = read32(q, 8, c.big)
+    let dest = checked_region(s, c, id)
+    if dest == null { return }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&src.data, &count)
+    if count == 0 { commit_region(c, dest, id, region_new()); return }
+    let expanded = heap_alloc(count as i64 * sizeof(PxBox)) as *PxBox
+    if expanded == null { send_error(c, FIXES_OPCODE, 11, 0); return }
+    defer heap_free(expanded as *u8)
+    let left = read16(q, 12, c.big) as i64
+    let right = read16(q, 14, c.big) as i64
+    let top = read16(q, 16, c.big) as i64
+    let bottom = read16(q, 18, c.big) as i64
+    for i in 0..(count as i64) {
+        let b = &boxes[i]
+        expanded[i] = PxBox {
+            x1: max_i64(-2147483648, b.x1 as i64 - left) as i32,
+            y1: max_i64(-2147483648, b.y1 as i64 - top) as i32,
+            x2: min_i64(2147483647, b.x2 as i64 + right) as i32,
+            y2: min_i64(2147483647, b.y2 as i64 + bottom) as i32,
+        }
+    }
+    commit_region(c, dest, id, region_from_boxes(expanded, count as i64))
+}
+
+fn regions_cursor_visible(s: *Server) -> bool {
+    let state = s.regions as *RegionState
+    return state == null || state.hidden == 0
+}
+
+fn fixes_visibility(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    if find_window(s, id) == null { send_error(c, FIXES_OPCODE, 3, id); return }
+    let state = s.regions as *RegionState
+    let was_visible = state.hidden == 0
+    let bit = 1u64 << c.slot
+    if q[1] == 29 {
+        if state.hide_count[c.slot] == 0xffffffff { send_error(c, FIXES_OPCODE, 11, 0); return }
+        state.hide_count[c.slot] += 1
+        state.hidden |= bit
+    } else {
+        if state.hide_count[c.slot] == 0 { send_error(c, FIXES_OPCODE, 8, 0); return }
+        state.hide_count[c.slot] -= 1
+        if state.hide_count[c.slot] == 0 { state.hidden &= ~bit }
+    }
+    if was_visible != (state.hidden == 0) { s.repaint = true }
+}
+
+fn fixes_barrier(s: *Server, c: *Client, q: []const u8) {
+    let state = s.regions as *RegionState
+    let id = read32(q, 4, c.big)
+    if q[1] == 32 {
+        let index = barrier_index(state, id)
+        if index < 0 { send_error(c, FIXES_OPCODE, BAD_BARRIER, id); return }
+        barrier_drop(state, index)
+        return
+    }
+    let count = read16(q, 26, c.big) as i64
+    if q.len != 28 + pad4(count * 2) { send_error(c, FIXES_OPCODE, 16, 0); return }
+    if !valid_new_id(s, c, id) { send_error(c, FIXES_OPCODE, 14, id); return }
+    let window = read32(q, 8, c.big)
+    if find_window(s, window) == null { send_error(c, FIXES_OPCODE, 3, window); return }
+    let x1 = read16(q, 12, c.big) as i16 as i64
+    let y1 = read16(q, 14, c.big) as i16 as i64
+    let x2 = read16(q, 16, c.big) as i16 as i64
+    let y2 = read16(q, 18, c.big) as i16 as i64
+    if (x1 == x2) == (y1 == y2) { send_error(c, FIXES_OPCODE, 2, 0); return }
+    // Lopix exposes one permanently paired master pointer and keyboard.
+    // The keyboard is a legal target but never generates pointer motion.
+    var pointer = count == 0
+    for i in 0..count {
+        let device = read16(q, 28 + i * 2, c.big)
+        if device <= XI_MASTER_POINTER { pointer = true }
+        else if device != XI_MASTER_KEYBOARD { send_error(c, FIXES_OPCODE, XI_BAD_DEVICE, device as u32); return }
+    }
+    if state.barrier_count == BARRIER_LIMIT { send_error(c, FIXES_OPCODE, 11, 0); return }
+    let b = &state.barriers[state.barrier_count]
+    b.id = id
+    b.owner = c.slot
+    b.vertical = x1 == x2
+    b.pointer = pointer
+    b.directions = read32(q, 20, c.big)
+    if b.vertical { b.position = x1; b.low = min_i64(y1, y2); b.high = max_i64(y1, y2) }
+    else { b.position = y1; b.low = min_i64(x1, x2); b.high = max_i64(x1, x2) }
+    state.barrier_count += 1
+}
+
+// Return the first crossing along one axis after 'after / total' of the
+// movement. Integer products preserve subpixel intersections at endpoints.
+fn barrier_first(state: *RegionState, vertical: bool, start: i64, target: i64,
+                 along: i64, end: i64, after: i64, total: i64) -> i64 {
+    let delta = abs_i64(target - start)
+    if delta == 0 { return -1 }
+    var allowed = 1u32
+    if !vertical { allowed <<= 1 }
+    if target < start { allowed <<= 2 }
+    var nearest = -1
+    for i in 0..state.barrier_count {
+        let b = &state.barriers[i]
+        if !b.pointer || b.vertical != vertical || (b.directions & allowed) != 0 { continue }
+        if (start < b.position) == (target < b.position) { continue }
+        let distance = abs_i64(b.position - start)
+        if nearest >= 0 && distance >= nearest { continue }
+        if distance * total < after * delta { continue }
+        let point = along * delta + (end - along) * distance
+        if point >= b.low * delta && point <= b.high * delta { nearest = distance }
+    }
+    return nearest
+}
+
+fn barrier_stop(start: i64, target: i64, distance: i64) -> i64 {
+    // A barrier sits on the left/top edge of its pixel.
+    if target > start { return start + distance - 1 }
+    return start - distance
+}
+
+fn regions_constrain(s: *Server, x: *i64, y: *i64) {
+    let state = s.regions as *RegionState
+    if state == null || state.barrier_count == 0 { return }
+    let sx = s.pointer_x as i64
+    let sy = s.pointer_y as i64
+    let dx = abs_i64(x[0] - sx)
+    let dy = abs_i64(y[0] - sy)
+    var vx = barrier_first(state, true, sx, x[0], sy, y[0], 0, 1)
+    var hy = barrier_first(state, false, sy, y[0], sx, x[0], 0, 1)
+    if vx < 0 && hy < 0 { return }
+    // After the first impact, slide along the barrier. A second barrier may
+    // stop the remaining component even if it missed the original diagonal.
+    if vx >= 0 && (hy < 0 || vx * dy < hy * dx) {
+        x[0] = barrier_stop(sx, x[0], vx)
+        hy = barrier_first(state, false, sy, y[0], x[0], x[0], vx, dx)
+        if hy >= 0 { y[0] = barrier_stop(sy, y[0], hy) }
+    } else if hy >= 0 && (vx < 0 || hy * dx < vx * dy) {
+        y[0] = barrier_stop(sy, y[0], hy)
+        vx = barrier_first(state, true, sx, x[0], y[0], y[0], hy, dy)
+        if vx >= 0 { x[0] = barrier_stop(sx, x[0], vx) }
+    } else {
+        x[0] = barrier_stop(sx, x[0], vx)
+        y[0] = barrier_stop(sy, y[0], hy)
+    }
+}
+
 fn fixes_request(s: *Server, c: *Client, q: []const u8) {
     let minor = q[1]
-    let sizes: [28]i64 = [
+    let sizes: [33]i64 = [
         12, 12, 16, 12, 4, 8, 12, 16, 12, 12, 8, 8, 12, 16,
         16, 16, 20, 12, 12, 8, 16, 20, 16, 12, 8, 4, 12, 12,
+        20, 8, 8, 28, 8,
     ]
-    if minor > 27 { send_error(c, FIXES_OPCODE, 1, 0); return }
+    if minor > 32 { send_error(c, FIXES_OPCODE, 1, 0); return }
     if q.len < sizes[minor] { send_error(c, FIXES_OPCODE, 16, 0); return }
     if minor == 5 || minor == 11 {
         if (q.len - 8) % 8 != 0 { send_error(c, FIXES_OPCODE, 16, 0); return }
-    } else if minor != 23 && minor != 27 && q.len != sizes[minor] {
+    } else if minor != 23 && minor != 27 && minor != 31 && q.len != sizes[minor] {
         send_error(c, FIXES_OPCODE, 16, 0)
         return
     }
     match minor {
         0 => {
             var major = read32(q, 4, c.big)
-            if major > 2 { major = 2 }
+            if major > 5 { major = 5 }
             var b: [32]u8
             reply_header(c, b[..], 0, 0)
             write32(b[..], 8, major, c.big)
@@ -939,6 +1129,9 @@ fn fixes_request(s: *Server, c: *Client, q: []const u8) {
         5, 6, 7, 8, 9, 11 => { fixes_define(s, c, q) }
         10, 12, 13, 14, 15, 16, 17, 18, 19 => { fixes_math(s, c, q) }
         20, 21, 22 => { fixes_clip(s, c, q) }
+        28 => { fixes_expand(s, c, q) }
+        29, 30 => { fixes_visibility(s, c, q) }
+        31, 32 => { fixes_barrier(s, c, q) }
     }
 }
 

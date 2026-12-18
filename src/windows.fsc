@@ -11,6 +11,8 @@ import regions
 import composite
 import glx
 import present
+import saver
+import colors
 
 const MASK_EXPOSURE = 0x00008000u32
 const MASK_STRUCTURE = 0x00020000u32
@@ -46,6 +48,7 @@ fn gravity_delta(gravity: i64, span_delta: i64, origin_delta: i64, vertical: boo
 // stacking order, so pointer hit tests and QueryTree never sort resource IDs.
 struct WindowMeta {
     xi: *XiSelections,
+    saver: *Window,
     parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
     saved: u64, saved_root: u64, saved_unmap: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
     planes: u32, backing_pixel: u32, save_under: bool,
@@ -74,6 +77,9 @@ fn window_origin(w: *Window, x: *i64, y: *i64) {
 
 fn window_child_at(w: *Window, x: i64, y: i64) -> *Window {
     if !shape_clip(w, x, y) { return null }
+    let top = w.meta.saver
+    if top != null && top.mapped && shape_input(top, x - top.x as i64 - top.border as i64,
+        y - top.y as i64 - top.border as i64) { return top }
     let overlay = composite_overlay(w)
     if overlay != null && shape_input(overlay, x, y) { return overlay }
     var child = w.meta.top
@@ -93,6 +99,7 @@ fn window_child_at(w: *Window, x: i64, y: i64) -> *Window {
 
 fn win_detach(w: *Window) {
     let parent = w.meta.parent
+    if parent.meta.saver == w { parent.meta.saver = null; w.meta.parent = null; w.parent = 0; return }
     let above = w.meta.above
     let below = w.meta.below
     if above != null { above.meta.below = below } else { parent.meta.top = below }
@@ -268,6 +275,7 @@ fn win_destroy(s: *Server, w: *Window) {
         draw_free_window(s, at)
         pixmap_drop(s, at.meta.background_pixmap)
         pixmap_drop(s, at.meta.border_pixmap)
+        cursor_drop(s, at.meta.cursor)
         if s.focus == at.id { s.focus = 1 }
         at[0] = Window {}
         if at == w { return }
@@ -371,11 +379,13 @@ fn win_attributes(s: *Server, c: *Client, w: *Window, q: []const u8, start: i64)
 }
 
 fn win_commit(s: *Server, w: *Window, updates: *Window) {
+    let cursor = cursor_assign(s, w.meta.cursor, updates.meta.cursor)
     if updates.meta.background_pixmap != null { updates.meta.background_pixmap.refs += 1 }
     if updates.meta.border_pixmap != null { updates.meta.border_pixmap.refs += 1 }
     pixmap_drop(s, w.meta.background_pixmap)
     pixmap_drop(s, w.meta.border_pixmap)
     w[0] = updates[0]
+    w.meta.cursor = cursor
 }
 
 fn win_create(s: *Server, c: *Client, q: []const u8) {
@@ -385,42 +395,8 @@ fn win_create(s: *Server, c: *Client, q: []const u8) {
     let parent = find_window(s, parent_id)
     if parent == null { send_error(c, 1, 3, parent_id); return }
     if !valid_new_id(s, c, id) { send_error(c, 1, 14, id); return }
-    let class = read16(q, 22, c.big)
-    if class > 2 { send_error(c, 1, 2, class as u32); return }
-    var next = Window {
-        id: id, owner: c.slot, parent: parent_id, x: read16(q, 12, c.big) as i16,
-        y: read16(q, 14, c.big) as i16, width: read16(q, 16, c.big),
-        height: read16(q, 18, c.big), border: read16(q, 20, c.big), depth: q[1],
-        input_only: class == 2 || (class == 0 && parent.input_only),
-        visual: read32(q, 24, c.big),
-    }
-    next.meta.parent = parent
-    next.meta.win_gravity = 1
-    next.meta.planes = 0xffffffff
-    if next.width == 0 || next.height == 0 { send_error(c, 1, 2, 0); return }
-    if next.visual == 0 { next.visual = parent.visual }
-    if next.visual != VISUAL && next.visual != ARGB_VISUAL { send_error(c, 1, 8, 0); return }
-    if next.input_only {
-        if next.depth != 0 || next.border != 0 { send_error(c, 1, 8, 0); return }
-    } else {
-        if next.depth == 0 { next.depth = parent.depth }
-        if parent.input_only || (next.depth != 24 && next.depth != 32) ||
-           (next.depth == 24) != (next.visual == VISUAL) {
-            send_error(c, 1, 8, 0)
-            return
-        }
-        let mask = read32(q, 28, c.big)
-        if (mask & 12) == 0 {
-            if next.depth != parent.depth { send_error(c, 1, 8, 0); return }
-            next.meta.border_pixel = parent.meta.border_pixel
-            next.meta.border_pixmap = parent.meta.border_pixmap
-        }
-        if (mask & 8192) == 0 {
-            if parent.visual != next.visual || parent.colormap == 0 { send_error(c, 1, 8, 0); return }
-            next.colormap = parent.colormap
-        }
-    }
-    if !win_attributes(s, c, &next, q, 32) { return }
+    var next: Window
+    if !win_prepare(s, c, q, id, parent, &next) { return }
     for i in 1..MAX_WINDOWS {
         let w = &s.windows[i]
         if w.id != 0 { continue }
@@ -430,6 +406,48 @@ fn win_create(s: *Server, c: *Client, q: []const u8) {
         return
     }
     send_error(c, 1, 11, 0)
+}
+
+// Screen saver attributes have the same validation and resource lifetimes
+// as a CreateWindow value list, but take effect only on activation.
+fn win_prepare(s: *Server, c: *Client, q: []const u8, id: u32, parent: *Window, next: *Window) -> bool {
+    let parent_id = parent.id
+    let class = read16(q, 22, c.big)
+    if class > 2 { send_error(c, q[0], 2, class as u32); return false }
+    next[0] = Window {
+        id: id, owner: c.slot, parent: parent_id, x: read16(q, 12, c.big) as i16,
+        y: read16(q, 14, c.big) as i16, width: read16(q, 16, c.big),
+        height: read16(q, 18, c.big), border: read16(q, 20, c.big), depth: q[1],
+        input_only: class == 2 || (class == 0 && parent.input_only),
+        visual: read32(q, 24, c.big),
+    }
+    next.meta.parent = parent
+    next.meta.win_gravity = 1
+    next.meta.planes = 0xffffffff
+    if next.width == 0 || next.height == 0 { send_error(c, q[0], 2, 0); return false }
+    if next.visual == 0 { next.visual = parent.visual }
+    if next.visual != VISUAL && next.visual != ARGB_VISUAL { send_error(c, q[0], 8, 0); return false }
+    if next.input_only {
+        if next.depth != 0 || next.border != 0 { send_error(c, q[0], 8, 0); return false }
+    } else {
+        if next.depth == 0 { next.depth = parent.depth }
+        if parent.input_only || (next.depth != 24 && next.depth != 32) ||
+           (next.depth == 24) != (next.visual == VISUAL) {
+            send_error(c, q[0], 8, 0)
+            return false
+        }
+        let mask = read32(q, 28, c.big)
+        if (mask & 12) == 0 {
+            if next.depth != parent.depth { send_error(c, q[0], 8, 0); return false }
+            next.meta.border_pixel = parent.meta.border_pixel
+            next.meta.border_pixmap = parent.meta.border_pixmap
+        }
+        if (mask & 8192) == 0 {
+            if parent.visual != next.visual || parent.colormap == 0 { send_error(c, q[0], 8, 0); return false }
+            next.colormap = parent.colormap
+        }
+    }
+    return win_attributes(s, c, next, q, 32)
 }
 
 fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
@@ -716,7 +734,7 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
                 cfg.sibling = value
                 sibling = find_window(s, value)
                 if sibling == null { send_error(c, 12, 3, value); return }
-                if sibling == w || sibling.id == OVERLAY_ID || sibling.parent != w.parent || (mask & 64) == 0 {
+                if sibling == w || sibling.id == OVERLAY_ID || sibling.id == SAVER_ID || sibling.parent != w.parent || (mask & 64) == 0 {
                     send_error(c, 12, 8, 0)
                     return
                 }
@@ -809,6 +827,10 @@ fn win_dispatch(s: *Server, c: *Client, q: []const u8) {
         return
     }
     if w.id == OVERLAY_ID && (op == 4 || op == 7 || op == 8 || op == 10 || op == 12) { return }
+    if w.id == SAVER_ID {
+        if op == 4 || op == 10 { saver_reset(s); return }
+        if op == 7 || op == 8 || op == 12 { return }
+    }
     match op {
         2 => { win_change(s, w, c, q) }
         3 => { win_get_attributes(s, c, w) }

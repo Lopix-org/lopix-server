@@ -1,0 +1,285 @@
+// Xdnd v5 (https://wiki.freedesktop.org/Specifications/XDND/).
+// A native Xlib source sends a drag to a GTK 3 destination on an independent
+// connection. GTK does negotiation, selection conversion and completion.
+import std.env
+import std.mem
+import std.os
+import std.process
+import app_display
+import std.testing
+import clipboard_live as x
+
+struct DropTarget { name: *const u8, flags: u32, info: u32 }
+struct DropResult { received: i32, x: i32, y: i32, time: u32, exact: bool }
+struct DropMessage {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    atom: u64, format: i32, words: [5]u64,
+}
+struct DropPointer {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    root: u64, child: u64, time: u64, x: i32, y: i32, rx: i32, ry: i32, state: u32, button: u32,
+}
+struct DropSource {
+    d: *void, gdk: *void, src: u64, dst: u64, selection: u64, copy: u64, utf8: u64,
+    drop_time: u64, pressed: bool,
+}
+const DROP_POINTER_MASK = 76 // ButtonPress, ButtonRelease, PointerMotion
+
+extern "libgtk-3.so.0" fn gtk_init_check(argc: *i32, argv: ***u8) -> i32
+extern "libgtk-3.so.0" fn gtk_window_new(kind: i32) -> *void
+extern "libgtk-3.so.0" fn gtk_window_set_decorated(win: *void, decorated: i32)
+extern "libgtk-3.so.0" fn gtk_window_set_default_size(win: *void, width: i32, height: i32)
+extern "libgtk-3.so.0" fn gtk_window_move(win: *void, x: i32, y: i32)
+extern "libgtk-3.so.0" fn gtk_widget_show_all(w: *void)
+extern "libgtk-3.so.0" fn gtk_widget_get_window(w: *void) -> *void
+extern "libgtk-3.so.0" fn gtk_widget_destroy(w: *void)
+extern "libgtk-3.so.0" fn gtk_drag_dest_set(w: *void, defaults: i32, targets: *DropTarget, n: i32, actions: i32)
+extern "libgtk-3.so.0" fn gtk_selection_data_get_data_with_length(data: *void, n: *i32) -> *const u8
+extern "libgtk-3.so.0" fn gtk_selection_data_get_format(data: *void) -> i32
+extern "libgobject-2.0.so.0" fn g_signal_connect_data(obj: *void, signal: *const u8,
+    callback: fn(*void, *void, i32, i32, *void, u32, u32, *DropResult),
+    data: *DropResult, destroy: *void, flags: i32) -> u64
+extern "libglib-2.0.so.0" fn g_main_context_iteration(ctx: *void, block: i32) -> i32
+extern "libgdk-3.so.0" fn gdk_display_get_default() -> *void
+extern "libgdk-3.so.0" fn gdk_display_sync(d: *void)
+extern "libgdk-3.so.0" fn gdk_display_flush(d: *void)
+extern "libgdk-3.so.0" fn gdk_x11_window_get_xid(win: *void) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, win: u64) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, win: u64, owner: i32, mask: u32, pointer_mode: i32,
+    keyboard_mode: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64, child: *u64,
+    rx: *i32, ry: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, down: i32, delay: u64) -> i32
+
+fn drop_text() -> *const u8 { return "Lopix — café, 茶, 🚆" }
+
+fn drop_received(w: *void, ctx: *void, px: i32, py: i32, data: *void,
+                 info: u32, time: u32, out: *DropResult) {
+    var n: i32
+    let bytes = gtk_selection_data_get_data_with_length(data, &n)
+    out.received += 1
+    out.x = px
+    out.y = py
+    out.time = time
+    out.exact = info == 37 && gtk_selection_data_get_format(data) == 8 &&
+                bytes != null && n as i64 == str_len(drop_text()) &&
+                mem_cmp_bytes(bytes, drop_text(), n as i64) == 0
+}
+
+fn drop_pump(s: *DropSource) {
+    for n in 0..32 { if g_main_context_iteration(null, 0) == 0 { break } }
+    gdk_display_flush(s.gdk)
+}
+
+fn drop_wait(s: *DropSource, kind: i32, event: *u64) -> bool {
+    for i in 0..500 {
+        drop_pump(s)
+        if x.XCheckTypedEvent(s.d, kind, event) != 0 { return true }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn drop_aware(s: *DropSource) -> bool {
+    var actual: u64
+    var format: i32
+    var count: u64
+    var rest: u64
+    var bytes: *u8
+    let prop = x.XInternAtom(s.d, "XdndAware", 0)
+    let rc = x.XGetWindowProperty(s.d, s.dst, prop, 0, 1, 0, 4, &actual, &format, &count, &rest, &bytes)
+    let ok = rc == 0 && actual == 4 && format == 32 && count == 1 && rest == 0 &&
+             bytes != null && (bytes as *u64)[0] >= 5
+    if bytes != null { x.XFree(bytes as *void) }
+    return ok
+}
+
+fn drop_send(s: *DropSource, name: *const u8, a: u64, b: u64, c: u64, d: u64) -> bool {
+    var raw: [24]u64
+    let msg = &raw[0] as *DropMessage
+    msg.kind = 33
+    msg.display = s.d
+    msg.window = s.dst
+    msg.atom = x.XInternAtom(s.d, name, 0)
+    msg.format = 32
+    msg.words[0] = s.src
+    msg.words[1] = a
+    msg.words[2] = b
+    msg.words[3] = c
+    msg.words[4] = d
+    let sent = x.XSendEvent(s.d, s.dst, 0, 0, &raw[0]) != 0
+    x.XSync(s.d, 0)
+    return sent
+}
+
+fn drop_reply(s: *DropSource, name: *const u8, accept: bool, action_index: i64) -> bool {
+    var raw: [24]u64
+    if !drop_wait(s, 33, &raw[0]) { return false }
+    let msg = &raw[0] as *DropMessage
+    var action: u64
+    if accept { action = s.copy }
+    return msg.synthetic != 0 && msg.window == s.src && msg.atom == x.XInternAtom(s.d, name, 0) &&
+           msg.format == 32 && msg.words[0] == s.dst && ((msg.words[1] & 1) != 0) == accept &&
+           msg.words[action_index] == action
+}
+
+fn drop_release(s: *DropSource) {
+    if !s.pressed { return }
+    XTestFakeButtonEvent(s.d, 1, 0, 0)
+    XUngrabPointer(s.d, 0)
+    x.XSync(s.d, 0)
+    s.pressed = false
+}
+
+fn drop_drag(s: *DropSource, accept: bool) -> bool {
+    var raw: [24]u64
+    XTestFakeMotionEvent(s.d, 0, 32, 36, 0)
+    x.XSync(s.d, 1)
+    XTestFakeButtonEvent(s.d, 1, 1, 0)
+    s.pressed = true
+    defer drop_release(s)
+    x.XSync(s.d, 0)
+    if !drop_wait(s, 4, &raw[0]) { return false }
+    let pointer = &raw[0] as *DropPointer
+    let start = pointer.time
+    if pointer.window != s.src || pointer.button != 1 ||
+       XGrabPointer(s.d, s.src, 0, DROP_POINTER_MASK, 1, 1, 0, 0, start) != 0 { return false }
+    x.XSetSelectionOwner(s.d, s.selection, s.src, start)
+    test_expect(x.XGetSelectionOwner(s.d, s.selection) == s.src, "drag owns XdndSelection")
+    // Motion while the pointer is grabbed must reach the source, although
+    // QueryPointer on the root identifies the destination under the mouse.
+    XTestFakeMotionEvent(s.d, 0, 303, 180, 0)
+    x.XSync(s.d, 0)
+    if !drop_wait(s, 6, &raw[0]) { return false }
+    var root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var state: u32
+    let over = XQueryPointer(s.d, x.XDefaultRootWindow(s.d), &root, &child, &rx, &ry, &wx, &wy, &state) != 0 &&
+        child == s.dst && pointer.window == s.src && (state & 256) != 0 && pointer.rx == rx && pointer.ry == ry
+    test_expect(over, "grab delivers motion to drag source over GTK destination")
+    if !over { return false }
+    let other = x.XInternAtom(s.d, "application/x-lopix-unsupported", 0)
+    if accept {
+        // The only compatible type is fourth, forcing a property round-trip.
+        let types: [4]u64 = [other, x.XInternAtom(s.d, "text/html", 0), x.XInternAtom(s.d, "text/csv", 0), s.utf8]
+        x.XChangeProperty(s.d, s.src, x.XInternAtom(s.d, "XdndTypeList", 0), 4, 32, 0, &types[0] as *const u8, 4)
+        if !drop_send(s, "XdndEnter", 0x05000001, types[0], types[1], types[2]) { return false }
+    } else if !drop_send(s, "XdndEnter", 0x05000000, other, 0, 0) { return false }
+    let pos = (rx as u64 << 16) | ry as u64
+    if !drop_send(s, "XdndPosition", 0, pos, pointer.time, s.copy) { return false }
+    let ok = drop_reply(s, "XdndStatus", accept, 4)
+    test_expect(ok, "XdndStatus identifies target and negotiated action")
+    if !ok { return false }
+    drop_release(s)
+    if !drop_wait(s, 5, &raw[0]) || pointer.window != s.src || pointer.button != 1 { return false }
+    if !accept {
+        if !drop_send(s, "XdndLeave", 0, 0, 0, 0) { return false }
+        drop_pump(s)
+        gdk_display_sync(s.gdk)
+        x.XSetSelectionOwner(s.d, s.selection, 0, 0)
+        test_expect(x.XGetSelectionOwner(s.d, s.selection) == 0, "cancelled drag releases XdndSelection")
+        return x.XCheckTypedEvent(s.d, 30, &raw[0]) == 0 && x.XCheckTypedEvent(s.d, 33, &raw[0]) == 0
+    }
+    s.drop_time = pointer.time
+    return drop_send(s, "XdndDrop", 0, s.drop_time, 0, 0)
+}
+
+fn drop_convert(s: *DropSource) -> bool {
+    var raw: [24]u64
+    if !drop_wait(s, 30, &raw[0]) { return false }
+    let req = &raw[0] as *x.ClipRequest
+    let valid = req.synthetic == 0 && req.owner == s.src && req.requestor != 0 &&
+                req.requestor != s.src && req.selection == s.selection && req.target == s.utf8 &&
+                req.property != 0 && req.time == s.drop_time
+    test_expect(valid, "GTK requests the fourth advertised type using the drop timestamp")
+    if !valid { return false }
+    let text = drop_text()
+    x.XChangeProperty(s.d, req.requestor, req.property, s.utf8, 8, 0, text, str_len(text) as i32)
+    var reply: [24]u64
+    let notify = &reply[0] as *x.ClipReply
+    notify[0] = x.ClipReply { kind: 31, display: s.d, requestor: req.requestor,
+        selection: req.selection, target: req.target, property: req.property, time: req.time }
+    if x.XSendEvent(s.d, req.requestor, 0, 0, &reply[0]) == 0 { return false }
+    x.XSync(s.d, 0)
+    return drop_reply(s, "XdndFinished", true, 2)
+}
+
+fn xdnd_live(display: *const u8) {
+    var s: DropSource
+    s.d = x.XOpenDisplay(display)
+    test_expect(s.d != null, "Xlib drag source connects")
+    if s.d == null { return }
+    defer x.XCloseDisplay(s.d)
+    if !str_equal(x.XServerVendor(s.d), "Lopix") {
+        test_expect(false, "private Lopix display required")
+        return
+    }
+    let ready = gtk_init_check(null, null) != 0
+    test_expect(ready, "GTK 3 X11 drop target connects")
+    if !ready { return }
+    s.gdk = gdk_display_get_default()
+    let win = gtk_window_new(0)
+    if win == null { test_expect(false, "create GTK drop target"); return }
+    // GTK owns its default display for the lifetime of this test process.
+    defer {
+        gtk_widget_destroy(win)
+        gdk_display_sync(s.gdk)
+        drop_pump(&s)
+    }
+    gtk_window_set_decorated(win, 0)
+    gtk_window_set_default_size(win, 260, 170)
+    gtk_window_move(win, 180, 96)
+    var result: DropResult
+    var entry = DropTarget { name: "text/plain;charset=utf-8", info: 37 }
+    gtk_drag_dest_set(win, 7, &entry, 1, 2) // GTK_DEST_DEFAULT_ALL, GDK_ACTION_COPY
+    let handler = g_signal_connect_data(win, "drag-data-received", drop_received, &result, null, 0)
+    test_expect(handler != 0, "observe GTK drag-data-received")
+    gtk_widget_show_all(win)
+    drop_pump(&s)
+    gdk_display_sync(s.gdk)
+    s.dst = gdk_x11_window_get_xid(gtk_widget_get_window(win))
+    let aware = s.dst != 0 && drop_aware(&s)
+    test_expect(aware, "GTK advertises Xdnd version 5 on its top level")
+    if !aware { return }
+    s.src = x.XCreateSimpleWindow(s.d, x.XDefaultRootWindow(s.d), 20, 20, 64, 64, 0, 0, 0)
+    x.XSelectInput(s.d, s.src, DROP_POINTER_MASK)
+    XMapWindow(s.d, s.src)
+    s.selection = x.XInternAtom(s.d, "XdndSelection", 0)
+    s.copy = x.XInternAtom(s.d, "XdndActionCopy", 0)
+    s.utf8 = x.XInternAtom(s.d, entry.name, 0)
+    let refused = drop_drag(&s, false)
+    test_expect(refused && result.received == 0, "unsupported drag leaves without conversion")
+    if !refused { return }
+    let accepted = drop_drag(&s, true)
+    test_expect(accepted, "GTK accepts a compatible offer after refusal")
+    if !accepted { return }
+    test_expect(drop_convert(&s), "XdndFinished reports successful copy to the source")
+    test_expect(result.received == 1 && result.exact, "GTK receives the exact UTF-8 bytes once")
+    test_expect(result.x == 123 && result.y == 84 && result.time == s.drop_time as u32,
+        "GTK converts root coordinates to widget coordinates and preserves drop time")
+    x.XSetSelectionOwner(s.d, s.selection, 0, 0)
+    test_expect(x.XGetSelectionOwner(s.d, s.selection) == 0, "source releases XdndSelection")
+}
+
+// GTK runs in this standalone executable. Use the same private directories
+// as external app tests and prevent activation of desktop services.
+extern "libc.so.6" fn clearenv() -> i32
+
+fn drop_session(opts: *ProcOpts, d: *void) {
+    if clearenv() != 0 { test_expect(false, "isolate GTK environment"); return }
+    for setting in opts.env_overrides { env_set(setting.key, setting.val) }
+    env_set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+    env_set("NO_AT_BRIDGE", "1")
+    var display: [32]u8
+    let n = env_get("DISPLAY", display[..])
+    if n < 2 || n >= 32 || display[0] != 58 { test_expect(false, "local display required"); return }
+    xdnd_live(&display[0])
+}
+
+fn main() -> i64 { return with_display(true, drop_session) }

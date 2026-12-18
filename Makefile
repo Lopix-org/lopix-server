@@ -21,10 +21,10 @@ check:
 clean:
 	rm -rf build
 
-UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases monitor_cases composite_cases sync_cases present_cases dri3_cases glx_cases native_input_cases scanout_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases
+UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
-build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc
+build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc
 
 build/test-%: tests/%.fsc $(SOURCES) Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
@@ -82,9 +82,11 @@ vkms: $(BINARY) build/vm/init
 
 build/test-toolkit_live build/test-browser_live: tests/clipboard_live.fsc tests/app_display.fsc
 
+build/test-xdnd_live: tests/app_display.fsc tests/clipboard_live.fsc
 .PHONY: toolkits
-toolkits: $(BINARY) build/test-toolkit_live
+toolkits: $(BINARY) build/test-toolkit_live build/test-xdnd_live
 	timeout 40 build/test-toolkit_live
+	timeout 40 build/test-xdnd_live
 
 .PHONY: soak
 soak: $(BINARY) build/test-soak
@@ -111,9 +113,14 @@ build/test-layout_live: tests/xkb_live.fsc
 applications: toolkits browsers electron wine
 
 XCOMPMGR ?= /usr/bin/xcompmgr
-.PHONY: compositor
+OFFICE_ROOT ?=
+.PHONY: compositor office
 compositor: $(BINARY) build/test-compositor_live
 	timeout 40 build/test-compositor_live "$(XCOMPMGR)"
+
+build/test-office_live: tests/app_display.fsc tests/clipboard_live.fsc
+office: $(BINARY) build/test-office_live
+	timeout 75 build/test-office_live $(if $(OFFICE_ROOT),"$(OFFICE_ROOT)")
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin

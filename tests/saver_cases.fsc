@@ -1,0 +1,139 @@
+// Screen saver timers are advanced without sleeping. The live counterpart
+// separately checks epoll wakeups and public libXss interoperability.
+import std.os
+import std.testing
+import saver
+import model
+import wire
+import draw
+import windows
+import scanout
+
+fn call_saver(s: *Server, c: *Client, q: []u8, minor: u8) {
+    c.out_len = 0
+    c.minor = minor as u16
+    q[0] = SAVER_OPCODE
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    saver_extension(s, c, q)
+}
+
+fn saver_cases(big: bool) {
+    let s = server_new(64, 32)
+    if s == null { test_expect(false, "allocate saver display"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let d = &s.clients[1]
+    c.active = true
+    d.active = true
+    c.big = big
+    d.big = !big
+    c.seq = 183
+    d.seq = 421
+    var q: [96]u8
+    call_saver(s, c, q[..8], 0)
+    test_expect(c.out_len == 32 && read16(c.output[0..32], 8, big) == 1 &&
+        read16(c.output[0..32], 10, big) == 1, "saver version")
+    write32(q[..], 4, ROOT, big)
+    call_saver(s, c, q[..8], 1)
+    test_expect(c.out_len == 32 && c.output[1] == 3 && c.output[24] == 1 &&
+        read32(c.output[0..32], 8, big) == SAVER_ID, "disabled internal saver")
+    write32(q[..], 8, 3, big)
+    call_saver(s, c, q[..12], 2)
+    test_expect(c.out_len == 0 && s.saver.masks[0] == 3, "subscribe to activation and cycles")
+    write32(q[..], 8, 4, big)
+    call_saver(s, c, q[..12], 2)
+    test_expect(c.out_len == 32 && c.output[1] == 2 && s.saver.masks[0] == 3, "bad selection is atomic")
+    write32(q[..], 4, 0x123456, big)
+    call_saver(s, c, q[..8], 1)
+    test_expect(c.out_len == 32 && c.output[1] == 9 && c.output[10] == SAVER_OPCODE &&
+        read16(c.output[0..32], 8, big) == 1, "BadDrawable carries extension and minor")
+    for minor in 0..6 {
+        call_saver(s, c, q[..4], minor as u8)
+        test_expect(c.out_len == 32 && c.output[1] == 16, "short request")
+    }
+    call_saver(s, c, q[..92], 3)
+    test_expect(c.out_len == 32 && c.output[1] == 16, "oversized attribute list")
+    call_saver(s, c, q[..8], 6)
+    test_expect(c.out_len == 32 && c.output[1] == 1, "unknown saver minor")
+    s.saver.timeout = 15
+    s.saver.interval = 4
+    s.saver.last_input = os_clock_ns() - 16000000000
+    saver_suspend(s, c, 1)
+    saver_suspend(s, c, 1)
+    saver_suspend(s, d, 1)
+    saver_suspend(s, c, 0)
+    test_expect(s.saver.inhibitors == 2 && saver_tick(s) < 0, "nested client holds")
+    saver_suspend(s, c, 0)
+    saver_suspend(s, c, 0)
+    test_expect(s.saver.inhibitors == 1 && saver_tick(s) < 0, "excess resume ignored")
+    saver_suspend(s, d, 0)
+    test_expect(saver_tick(s) > 14000 && !s.saver.active, "last resume restarts timer")
+    write32(q[..], 4, ROOT, big)
+    call_saver(s, c, q[..8], 1)
+    test_expect(c.output[1] == 0 && read32(c.output[0..32], 16, big) >= 16000 &&
+        read32(c.output[0..32], 20, big) == 3, "inhibition preserves idle time")
+    c.out_len = 0
+    s.saver.armed = 0
+    test_expect(saver_tick(s) == 0 && s.saver.active && c.out_len == 32 &&
+        c.output[0] == SAVER_NOTIFY && c.output[1] == 1 && c.output[17] == 0, "automatic activation")
+    c.out_len = 0
+    s.saver.cycle -= 13000000000
+    test_expect(saver_tick(s) == 0 && c.out_len == 32 && c.output[1] == 2 &&
+        read32(c.output[0..32], 8, big) == ROOT && saver_tick(s) > 0, "coalesce missed cycles")
+    saver_reset(s)
+    test_expect(c.out_len == 64 && c.output[33] == 0 && d.out_len == 0, "notify only selected clients")
+    let id = c.base | 44
+    let pm = draw_allocate_pixmap(s, c, id, 1, 1, 24, null)
+    if pm == null { test_expect(false, "saver tile"); return }
+    pm.surface.pixels[0] = 0x234abc
+    write32(q[..], 4, id, big)
+    write16(q[..], 8, 5, big)
+    write16(q[..], 10, 3, big)
+    write16(q[..], 12, 18, big)
+    write16(q[..], 14, 16, big)
+    q[18] = 1
+    write32(q[..], 24, 1, big)
+    write32(q[..], 28, id, big)
+    call_saver(s, c, q[..32], 3)
+    test_expect(c.out_len == 0 && pm.refs == 2, "attribute record holds background pixmap")
+    write16(q[..], 12, 0, big)
+    call_saver(s, c, q[..32], 3)
+    test_expect(c.out_len == 32 && c.output[1] == 2 && pm.refs == 2, "failed replace retains attributes")
+    write32(q[..], 4, ROOT, !big)
+    call_saver(s, d, q[..32], 3)
+    test_expect(d.out_len == 32 && d.output[1] == 10, "external saver has one owner")
+    d.out_len = 0
+    c.out_len = 0
+    pm.id = 0
+    pixmap_drop(s, pm)
+    s.grab = d.slot
+    saver_activate(s, true)
+    test_expect(saver_kind(s) == 1 && find_window(s, SAVER_ID) == null, "foreign grab forces internal saver")
+    s.grab = -1
+    saver_activate(s, true)
+    let w = find_window(s, SAVER_ID)
+    test_expect(w != null && w.mapped && w.override_redirect && w.parent == ROOT &&
+        w.meta.background_pixmap == pm && pm.refs == 2, "external saver activated after grab release")
+    var pixels: [2048]u32
+    scanout_paint(s, &pixels[0], 64, false)
+    test_expect(pixels[3*64 + 5] == 0x234abc && pixels[18*64 + 22] == 0x234abc &&
+        pixels[3*64 + 4] == 0 && pixels[19*64 + 5] == 0, "clipped external saver scanout")
+    test_expect(s.windows[0].meta.top == null && window_child_at(&s.windows[0], 5, 3) == w,
+        "saver picked separately from normal root children")
+    write32(q[..], 4, ROOT, !big)
+    write32(q[..], 8, 1, !big)
+    call_saver(s, d, q[..12], 2)
+    server_disconnect(s, 0)
+    test_expect(s.saver.active && saver_kind(s) == 1 && find_window(s, SAVER_ID) == null &&
+        s.windows[0].meta.saver == null && pm.refs == 0, "owner loss restores internal saver and retires pixmap")
+    test_expect(d.out_len == 64 && d.output[1] == 0 && d.output[16] == 2 &&
+        d.output[33] == 1 && d.output[48] == 1 && read16(d.output[0..64], 2, !big) == 421,
+        "observer sees external off then internal on in its own byte order")
+}
+
+fn main() -> i64 {
+    saver_cases(false)
+    saver_cases(true)
+    return test_finish()
+}

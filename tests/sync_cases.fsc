@@ -3,6 +3,7 @@
 import std.testing
 import std.os
 import model
+import input
 import wire
 import syncproto
 
@@ -56,13 +57,21 @@ fn sync_counters(s: *Server, c: *Client, other: *Client, id: u32) {
     send_sync(s, c, q[..8], 0)
     test_expect(c.out_len == 32 && c.output[8] == 3 && c.output[9] == 1, "Initialize 3.1")
     send_sync(s, c, q[..4], 1)
-    test_expect(c.out_len == 56 && sync32(c, 4) == 6 && sync32(c, 8) == 1 && sync32(c, 32) == 0x110 &&
+    test_expect(c.out_len == 80 && sync32(c, 4) == 12 && sync32(c, 8) == 2 && sync32(c, 32) == 0x110 &&
         sync64(c, 36) == 1 && sync16(c, 44) == 10 && c.output[46] == 83 && c.output[55] == 69,
-        "one SERVERTIME system counter at 1ms resolution")
+        "SERVERTIME first of two system counters at 1ms resolution")
+    test_expect(sync32(c, 56) == 0x111 && sync64(c, 60) == 1 && sync16(c, 68) == 8 &&
+        c.output[70] == 'I' && c.output[77] == 'E' && sync16(c, 78) == 0, "IDLETIME name, resolution and padding")
     sync_request_id(s, c, 5, 0x110)
     test_expect(c.out_len == 32 && sync64(c, 8) > 0, "monotonic system time")
     sync_request_id(s, c, 6, 0x110)
     test_expect(sync_error(c, 10, 6), "server owns SERVERTIME")
+    sync_request_id(s, c, 6, 0x111)
+    test_expect(sync_error(c, 10, 6), "IDLETIME cannot be destroyed")
+    sync_request_value(s, c, 3, 0x111, 42)
+    test_expect(sync_error(c, 10, 3), "IDLETIME cannot be set")
+    sync_request_value(s, c, 4, 0x111, 42)
+    test_expect(sync_error(c, 10, 4), "IDLETIME cannot be changed")
     sync_request_value(s, c, 2, id, -4294967297)
     test_expect(c.out_len == 0 && !valid_new_id(s, c, id), "counter occupies global XID")
     sync_request_id(s, other, 5, id)
@@ -95,6 +104,81 @@ fn sync_wait_condition(q: []u8, off: i64, big: bool, id: u32, relative: u32, val
     sync_write(q, off + 8, value, big)
     write32(q, off + 16, test, big)
     sync_write(q, off + 20, threshold, big)
+}
+
+fn sync_idle_waits(s: *Server, c: *Client) {
+    var q: [32]u8
+    s.saver.last_input = os_clock_ns() - 1000000000
+    sync_request_id(s, c, 5, 0x111)
+    test_expect(c.out_len == 32 && sync64(c, 8) >= 1000, "IDLETIME reports elapsed milliseconds")
+    sync_wait_condition(q[..], 4, c.big, 0x111, 0, 0, 1, 0)
+    send_sync(s, c, q[..], 7)
+    test_expect(c.sync_wait && sync_tick(s) == -1, "awaiting activity needs no timer")
+    var event = DeviceEvent { kind: 6, detail: 1, warp: true, x: 1 }
+    input_inject(s, &event)
+    test_expect(c.sync_wait && sync_tick(s) == -1 && c.out_len == 0, "warping does not reset IDLETIME")
+    event.warp = false
+    input_inject(s, &event)
+    test_expect(sync_tick(s) == 0 && !c.sync_wait && c.out_len == 32 && c.output[0] == 96 &&
+        sync32(c, 4) == 0x111 && sync64(c, 8) == 0 && sync64(c, 16) == 0,
+        "relative device input wakes negative transition at zero")
+    sync_wait_condition(q[..], 4, c.big, 0x111, 0, 9223372036854775807, 2, 0)
+    send_sync(s, c, q[..], 7)
+    test_expect(c.sync_wait && sync_tick(s) == 1000000, "maximum idle target cannot overflow timeout")
+    sync_disconnect(s, c.slot)
+    test_expect(!c.sync_wait && sync_tick(s) == -1, "idle wait timer removed on disconnect")
+}
+
+fn sync_idle_alarm(s: *Server, c: *Client, id: u32, target: i64, test: u32) {
+    var q: [44]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, 63, c.big)
+    sync_wait_condition(q[..], 12, c.big, 0x111, 0, target, test, 0)
+    write32(q[..], 40, 1, c.big)
+    send_sync(s, c, q[..], 8)
+}
+
+// Advance the same scheduler used by the poll loop at explicit times. No
+// real sleeps are needed to test long intervals or dispatch after a reset.
+fn sync_idle_transitions(big: bool) {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "idle test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let other = &s.clients[1]
+    c.active = true
+    c.big = big
+    other.active = true
+    other.big = !big
+    let start = s.saver.last_input
+    let second = 1000000000
+    sync_idle_alarm(s, c, c.base + 1, 60000, 0)
+    sync_idle_alarm(s, other, other.base + 1, 0, 1)
+    test_expect(sync_tick_at(s, start + 30 * second) == 30000 && c.out_len == 0 && other.out_len == 0,
+        "idle alarm contributes a timer only on an upcoming positive transition")
+    test_expect(sync_tick_at(s, start + 60 * second) == -1 && c.out_len == 32 &&
+        c.output[0] == 97 && sync64(c, 8) == 60000 && sync64(c, 16) == 60000 && c.output[28] == 0,
+        "positive idle transition remains active without periodic wakeups")
+    test_expect(sync_tick_at(s, start + 90 * second) == -1 && c.out_len == 32 && other.out_len == 0,
+        "no repeated notification above threshold")
+    s.saver.last_input = start + 95 * second
+    test_expect(sync_tick_at(s, start + 100 * second) == 55000 && other.out_len == 32 &&
+        other.output[0] == 97 && sync64(other, 8) == 0 && sync64(other, 16) == 0,
+        "late tick observes crossing zero and rearms positive transition")
+    s.saver.last_input = start + 165 * second
+    test_expect(sync_tick_at(s, start + 170 * second) == 55000 && other.out_len == 64 && c.out_len == 64 &&
+        sync64(c, 40) == 70000 && sync64(other, 40) == 0,
+        "threshold reached before reset fires before next idle interval")
+    sync_request_id(s, other, 11, other.base + 1)
+    sync_request_id(s, c, 11, c.base + 1)
+    test_expect(sync_tick_at(s, start + 171 * second) == -1, "destroyed idle alarms clear deadlines")
+    var q: [60]u8
+    sync_wait_condition(q[..], 4, c.big, 0x111, 0, 80000, 2, 0)
+    sync_wait_condition(q[..], 32, c.big, 0x110, 1, 7000, 2, 0)
+    send_sync(s, c, q[..], 7)
+    test_expect(sync_tick_at(s, start + 171 * second) == 7000, "earliest of idle and server clock deadlines")
+    test_expect(sync_tick_at(s, start + 178 * second) == 0 && !c.sync_wait && sync32(c, 4) == 0x110 &&
+        sync_tick_at(s, start + 178 * second) == -1, "server clock wins and removes the idle deadline")
 }
 
 fn sync_waits(s: *Server, c: *Client, other: *Client, id: u32) {
@@ -274,6 +358,7 @@ fn sync_cases(big: bool) -> i64 {
     other.active = true
     other.big = !big
     let id = c.base + 1
+    sync_idle_waits(s, c)
     sync_counters(s, c, other, id)
     sync_waits(s, c, other, id)
     sync_alarms(s, c, other, id)
@@ -284,5 +369,7 @@ fn sync_cases(big: bool) -> i64 {
 
 fn main() -> i64 {
     if sync_cases(false) != 0 || sync_cases(true) != 0 { return 1 }
+    sync_idle_transitions(false)
+    sync_idle_transitions(true)
     return test_finish()
 }

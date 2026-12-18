@@ -1,0 +1,265 @@
+// Cursor names disappear at FreeCursor. Their image, name and identity can
+// live longer in windows, passive grabs, active grabs and saver attributes.
+import std.testing
+import dispatch
+import model
+import wire
+import colors
+import draw
+import regions
+import saver
+import input
+import render
+
+fn send(s: *Server, c: *Client, op: u8, minor: u8, q: []u8) -> []const u8 {
+    q[0] = op
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.out_len = 0
+    c.seq += 1
+    c.minor = minor as u16
+    dispatch_request(s, c, q)
+    return c.output[0..c.out_len]
+}
+
+fn xid(s: *Server, c: *Client, op: u8, id: u32) -> []const u8 {
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    return send(s, c, op, 0, q[..])
+}
+
+fn bitmap(s: *Server, c: *Client, id: u32, green: bool) -> *Item {
+    let source = c.base + 100
+    var q: [32]u8
+    write32(q[..], 4, source, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 12, 2, c.big)
+    write16(q[..], 14, 1, c.big)
+    send(s, c, 53, 1, q[..16])
+    let pm = pixmap_lookup(s, source)
+    if pm == null { return null }
+    pm.surface.pixels[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, source, c.big)
+    write32(q[..], 12, 0, c.big)
+    if green { write16(q[..], 18, 65535, c.big) }
+    else { write16(q[..], 16, 65535, c.big) }
+    send(s, c, 93, 0, q[..])
+    xid(s, c, 54, source)
+    return find_item(s, id, 93)
+}
+
+fn assign(s: *Server, c: *Client, w: u32, cursor: u32) -> []const u8 {
+    var q: [16]u8
+    write32(q[..], 4, w, c.big)
+    write32(q[..], 8, 0x4000, c.big)
+    write32(q[..], 12, cursor, c.big)
+    return send(s, c, 2, 0, q[..])
+}
+
+fn compare(s: *Server, c: *Client, w: u32, id: u32, same: u8) -> bool {
+    var q: [12]u8
+    write32(q[..], 4, w, c.big)
+    write32(q[..], 8, id, c.big)
+    let r = send(s, c, 129, 1, q[..])
+    return r.len == 32 && r[0] == 1 && r[1] == same
+}
+
+fn window(s: *Server, c: *Client, name: u32, cursor: u32) -> *Window {
+    var q: [36]u8
+    write32(q[..], 4, name, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 16, 100, c.big)
+    write16(q[..], 18, 100, c.big)
+    write32(q[..], 28, 0x4000, c.big)
+    write32(q[..], 32, cursor, c.big)
+    send(s, c, 1, 0, q[..])
+    xid(s, c, 8, name)
+    return find_window(s, name)
+}
+
+fn check_windows(s: *Server, c: *Client, other: *Client) {
+    let id = c.base + 1
+    let old = bitmap(s, c, id, false)
+    let w = window(s, other, other.base + 2, id)
+    if old == null || w == null { test_expect(false, "cursor window fixture"); return }
+    test_expect(old.cursor_refs == 1 && active_cursor_item(s) == old && compare(s, c, w.id, id, 1),
+        "CreateWindow installs cursor and XTEST compares the same object")
+    assign(s, c, ROOT, id)
+    test_expect(old.cursor_refs == 2, "shared across window owners")
+    let serial = active_serial(s)
+    xid(s, c, 95, id)
+    test_expect(valid_new_id(s, c, id) && old.cursor_refs == 2 && old.cursor_bits != null &&
+        active_serial(s) == serial && compare(s, c, w.id, 1, 1), "FreeCursor releases only the name")
+    let hidden = w.meta.cursor
+    let bad = assign(s, c, w.id, hidden)
+    test_expect(bad.len == 32 && bad[0] == 0 && bad[1] == 6 && old.cursor_refs == 2,
+        "private handles are not valid client resource IDs")
+    let again = xid(s, c, 95, hidden)
+    test_expect(again.len == 32 && again[0] == 0 && again[1] == 6, "private handle cannot be freed")
+    let replacement = bitmap(s, c, id, true)
+    if replacement == null { test_expect(false, "reuse XID"); return }
+    test_expect(replacement != old && replacement.cursor_refs == 0 && compare(s, c, w.id, id, 0),
+        "same XID does not alias old cursor")
+    var q: [16]u8
+    let image = send(s, c, FIXES_OPCODE, 4, q[..4])
+    test_expect(image.len == 40 && read32(image, 32, c.big) == 0xffff0000 &&
+        read32(image, 20, c.big) == serial, "GetCursorImage retains old pixels and serial")
+    write32(q[..], 4, w.id, c.big)
+    write32(q[..], 8, 2, c.big)
+    write32(q[..], 12, 0xfefefe, c.big)
+    send(s, c, 2, 0, q[..])
+    test_expect(old.cursor_refs == 2 && active_cursor_item(s) == old, "unrelated attribute update preserves reference")
+    write32(q[..], 8, id, c.big)
+    write16(q[..], 12, 2, c.big)
+    send(s, c, 134, 42, q[..])
+    test_expect(old.cursor_refs == 1 && replacement.cursor_refs == 1 && active_cursor_item(s) == replacement,
+        "XIChangeCursor swaps the reference")
+    xid(s, c, 95, id)
+    xid(s, other, 4, w.id)
+    test_expect(replacement.id == 0 && replacement.cursor_bits == null && active_cursor_item(s) == old,
+        "destroying child releases its cursor and restores parent")
+    assign(s, c, ROOT, 0)
+    test_expect(old.id == 0 && old.cursor_bits == null && active_cursor_item(s) == null,
+        "replacing final window releases private cursor")
+}
+
+fn grab(s: *Server, c: *Client, win: u32, id: u32, passive: bool) {
+    var q: [24]u8
+    write32(q[..], 4, win, c.big)
+    write16(q[..], 8, 12, c.big)
+    q[10] = 1
+    q[11] = 1
+    write32(q[..], 16, id, c.big)
+    if passive { q[20] = 1; send(s, c, 28, 0, q[..]) }
+    else { send(s, c, 26, 0, q[..]) }
+}
+
+fn check_grabs(s: *Server, c: *Client, other: *Client) {
+    let id = c.base + 2
+    let old = bitmap(s, c, id, false)
+    if old == null { test_expect(false, "grab cursor"); return }
+    grab(s, other, ROOT, id, true)
+    test_expect(old.cursor_refs == 1 && active_cursor_item(s) == null, "passive grab stores a private reference")
+    xid(s, c, 95, id)
+    var button = DeviceEvent { kind: 4, detail: 1 }
+    input_inject(s, &button)
+    test_expect(old.cursor_refs == 2 && active_cursor_item(s) == old, "activation takes a second reference")
+    var q: [24]u8
+    write32(q[..], 4, ROOT, other.big)
+    send(s, other, 29, 1, q[..12])
+    test_expect(old.cursor_refs == 1 && active_cursor_item(s) == old, "UngrabButton leaves active grab intact")
+    button.kind = 5
+    input_inject(s, &button)
+    test_expect(old.id == 0 && old.cursor_bits == null && active_cursor_item(s) == null,
+        "automatic ungrab releases the last reference")
+    let active = bitmap(s, c, id, false)
+    if active == null { test_expect(false, "active cursor"); return }
+    grab(s, other, ROOT, id, false)
+    xid(s, c, 95, id)
+    let next = bitmap(s, c, id, true)
+    if next == null { test_expect(false, "next cursor"); return }
+    test_expect(active_cursor_item(s) == active && active.cursor_refs == 1 && next.cursor_refs == 0,
+        "explicit pointer grab survives cursor ID reuse")
+    write32(q[..], 4, id, other.big)
+    send(s, other, 30, 0, q[..16])
+    test_expect(active.id == 0 && active.cursor_bits == null && active_cursor_item(s) == next && next.cursor_refs == 1,
+        "ChangeActivePointerGrab releases old reference")
+    xid(s, c, 95, id)
+    xid(s, other, 27, 0)
+    test_expect(next.id == 0 && next.cursor_bits == null, "explicit ungrab releases private cursor")
+    let w = window(s, c, c.base + 3, 0)
+    let stored = bitmap(s, c, id, true)
+    if w == null || stored == null { test_expect(false, "passive cursor fixture"); return }
+    grab(s, other, w.id, id, true)
+    xid(s, c, 95, id)
+    xid(s, c, 4, w.id)
+    test_expect(stored.id == 0 && stored.cursor_bits == null, "destroying a passive grab window drops its cursor")
+}
+
+fn check_saver(s: *Server, c: *Client, other: *Client) {
+    let id = c.base + 4
+    let it = bitmap(s, c, id, false)
+    if it == null { test_expect(false, "saver cursor"); return }
+    var q: [32]u8
+    write32(q[..], 4, ROOT, other.big)
+    write16(q[..], 12, 100, other.big)
+    write16(q[..], 14, 100, other.big)
+    write32(q[..], 24, 0x4000, other.big)
+    write32(q[..], 28, id, other.big)
+    send(s, other, SAVER_OPCODE, 3, q[..])
+    xid(s, c, 95, id)
+    test_expect(it.cursor_refs == 1 && cursor_resolve(s, s.saver.attributes.meta.cursor) == it,
+        "saved attributes retain a cursor while inactive")
+    send(s, other, 115, 1, q[..4])
+    let w = s.windows[0].meta.saver
+    test_expect(w != null && it.cursor_refs == 2 && cursor_resolve(s, w.meta.cursor) == it,
+        "saver activation acquires an independent cursor reference")
+    send(s, other, SAVER_OPCODE, 4, q[..8])
+    test_expect(it.cursor_refs == 1 && s.saver.attributes.meta.cursor == 0,
+        "clearing attributes preserves the displayed saver cursor")
+    send(s, other, 115, 0, q[..4])
+    test_expect(it.id == 0 && it.cursor_bits == null, "saver deactivation releases the final reference")
+}
+
+fn check_animation(s: *Server, c: *Client) {
+    let id = c.base + 6
+    let dest = bitmap(s, c, id, false)
+    let source = bitmap(s, c, id + 1, true)
+    if dest == null || source == null { test_expect(false, "animation fixture"); return }
+    assign(s, c, ROOT, id)
+    var q: [16]u8
+    write32(q[..], 4, id + 2, c.big)
+    write32(q[..], 8, id + 1, c.big)
+    write32(q[..], 12, 25, c.big)
+    send(s, c, RENDER_OPCODE, 31, q[..])
+    write32(q[..], 8, id, c.big)
+    send(s, c, FIXES_OPCODE, 26, q[..12])
+    test_expect(dest.value == CURSOR_ANIM && dest.cursor_refs == 1, "ChangeCursor preserves destination holders")
+    xid(s, c, 95, id + 2)
+    xid(s, c, 95, id + 1)
+    xid(s, c, 95, id)
+    let image = send(s, c, FIXES_OPCODE, 4, q[..4])
+    test_expect(image.len == 40 && read32(image, 32, c.big) == 0xff00ff00,
+        "animated cursor image outlives all source names")
+    assign(s, c, ROOT, 0)
+    test_expect(dest.id == 0 && dest.cursor_bits == null, "animated cursor storage released")
+}
+
+fn check_disconnect(s: *Server, c: *Client, other: *Client) {
+    let id = c.base + 8
+    let it = bitmap(s, c, id, false)
+    if it == null { test_expect(false, "disconnect cursor"); return }
+    assign(s, other, ROOT, id)
+    grab(s, other, ROOT, id, false)
+    server_disconnect(s, c.slot)
+    test_expect(!valid_cursor(s, id) && it.cursor_refs == 2 && active_cursor_item(s) == it,
+        "owner disconnect preserves a different client's grab and the root cursor")
+    server_disconnect(s, other.slot)
+    test_expect(it.cursor_refs == 1 && active_cursor_item(s) == it, "disconnect releases the active grab")
+    test_expect(reset_session(s) && active_cursor_item(s) == null && s.windows[0].meta.cursor == 0,
+        "session reset removes remaining root cursor")
+}
+
+fn run_cases(big: bool) {
+    let s = server_new(100, 100)
+    if s == null { test_expect(false, "cursor server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let other = &s.clients[1]
+    c.active = true
+    c.big = big
+    other.active = true
+    other.big = !big
+    check_windows(s, c, other)
+    check_grabs(s, c, other)
+    check_saver(s, c, other)
+    check_animation(s, c)
+    check_disconnect(s, c, other)
+}
+
+fn main() -> i64 {
+    run_cases(false)
+    run_cases(true)
+    return test_finish()
+}
