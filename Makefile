@@ -81,7 +81,7 @@ zen-software: $(BINARY) build/test-browser_live
 	@$(SOFTWARE_SESSION) timeout 50 build/test-browser_live zen
 
 build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
-.PHONY: nested-scroll preview-scroll
+.PHONY: nested-scroll preview-scroll composited-scroll
 SCROLL_APPS ?= chromium firefox $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
 nested-scroll: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 nested-scroll: $(BINARY) build/test-scroll_live
@@ -89,12 +89,29 @@ nested-scroll: $(BINARY) build/test-scroll_live
 	    echo "Nested browser $$app"; $(SOFTWARE_SESSION) timeout 50 build/test-scroll_live "$$app"; done
 
 JWM_BIN ?= /usr/bin/jwm
+XCOMPMGR ?= /usr/bin/xcompmgr
 PREVIEW_HZ ?= 60
 preview-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(JWM_BIN))" /fixtures/jwm $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 preview-scroll: $(BINARY) build/test-scroll_live
 	@test -x "$(JWM_BIN)" || { echo "Set JWM_BIN to the path of a JWM executable"; exit 1; }
 	@set -e; for app in $(SCROLL_APPS); do \
 	    echo "Preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)"; done
+
+composited-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(JWM_BIN))" /fixtures/jwm --ro-bind "$(abspath $(XCOMPMGR))" /fixtures/xcompmgr $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
+composited-scroll: $(BINARY) build/test-scroll_live
+	@test -x "$(JWM_BIN)" || { echo "Set JWM_BIN to the path of a JWM executable"; exit 1; }
+	@test -x "$(XCOMPMGR)" || { echo "Set XCOMPMGR to the path of an xcompmgr executable"; exit 1; }
+	@set -e; for app in $(SCROLL_APPS); do \
+	    echo "Composited preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)" --composited; done
+
+build/test-latency_live: tests/app_display.fsc tests/clipboard_live.fsc
+LATENCY_HZ ?= 60 144
+.PHONY: latency
+latency: $(BINARY) build/test-latency_live
+	@set -e; for hz in $(LATENCY_HZ); do \
+	    echo "Latency refresh $$hz Hz"; \
+	    $(SOFTWARE_SESSION) timeout 120 build/test-latency_live --refresh "$$hz"; \
+	done
 
 .PHONY: raster raster-arcs perf editors gtk-editor qt-editor multilingual
 build/test-raster_live: tests/arc_compare.fsc
@@ -528,7 +545,6 @@ build/test-refresh_live: tests/vkms/timing.fsc tests/present_live.fsc tests/app_
 .PHONY: applications
 applications: toolkits browsers electron wine
 
-XCOMPMGR ?= /usr/bin/xcompmgr
 OFFICE_ROOT ?=
 .PHONY: compositor office
 compositor: $(BINARY) build/test-compositor_live

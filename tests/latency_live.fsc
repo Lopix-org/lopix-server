@@ -1,0 +1,631 @@
+// Independent latency and ordering probe. Outer and inner servers are
+// private Lopix instances launched by the public CLI inside SOFTWARE_SESSION.
+// Only public Xlib and XTEST interfaces are used. Timings are monotonic
+// client observations; no server event timestamps are trusted.
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.fmt
+import std.env
+import std.process
+import std.testing
+import app_display as app
+
+const WIDTH = 960
+const HEIGHT = 640
+const PATCH_X = 352
+const PATCH_Y = 520
+const PATCH_W = 64
+const PATCH_H = 64
+const PATCH_CX = PATCH_X + PATCH_W / 2
+const PATCH_CY = PATCH_Y + PATCH_H / 2
+const BASE_COLOR = 0x203040
+const FIXED_X = 240
+const FIXED_Y = 320
+const SAMPLE_COUNT = 40
+const TIMEOUT_NS = 2000000000
+const DRAW_FILLS = 40
+const DRAW_DEADLINE_NS = 90000000000
+const DRAW_MAX_ITERATIONS = 10000000
+const KIND_KEY = 0
+const KIND_BUTTON = 1
+const KIND_WHEEL = 2
+const KIND_MOTION = 3
+const KIND_COUNT = 4
+const INPUT_MASK = 79
+
+struct PollFd { fd: i32, events: i16, revents: i16 }
+struct XInputEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void,
+    window: u64, root: u64, subwindow: u64, time: u64,
+    x: i32, y: i32, x_root: i32, y_root: i32,
+    state: u32, detail: u32, same_screen: i32,
+}
+struct HostGeometry {
+    root: u64, x: i32, y: i32, width: u32, height: u32,
+    border: u32, depth: u32,
+}
+struct Probe {
+    outer: *void, outer_root: u64,
+    inner: *void, inner_root: u64, win: u64, gc: *void,
+    host: u64, host_x: i32, host_y: i32,
+    ptr_x: i32, ptr_y: i32,
+    hz: *const u8,
+    worker: *Process,
+    progress: i64,
+}
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
+    width: u32, height: u32, border: u32, color: u64, background: u64) -> u64
+extern "libX11.so.6" fn XDestroyWindow(d: *void, window: u64) -> i32
+extern "libX11.so.6" fn XMapWindow(d: *void, window: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32,
+    h: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(img: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(img: *void) -> i32
+extern "libX11.so.6" fn XCreateGC(d: *void, w: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, pixel: u64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, id: u64, gc: *void,
+    x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, id: u64, root: *u64, x: *i32,
+    y: *i32, width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64,
+    child: *u64, rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, keysym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, keycode: u32, press: i32, delay: u64) -> i32
+extern "libXfixes.so.3" fn XFixesHideCursor(d: *void, win: u64)
+
+var requested_hz: *const u8
+
+fn make_color(seed: i64, index: i64) -> u64 {
+    var value = (((seed + 1) << 20) ^ ((index + 1) * 0x010101)) & 0xffffff
+    if value == 0 || value == 0xffffff || value == BASE_COLOR {
+        value ^= 0x010203
+    }
+    return value as u64
+}
+
+fn outer_pixel(d: *void, root: u64, x: i32, y: i32) -> i64 {
+    let img = XGetImage(d, root, x, y, 1, 1, 0xffffff, 2)
+    if img == null { return -1 }
+    let px = (XGetPixel(img, 0, 0) & 0xffffff) as i64
+    XDestroyImage(img)
+    return px
+}
+
+fn wait_pixel_until(d: *void, root: u64, x: i32, y: i32, color: u64, deadline: i64) -> i64 {
+    while os_clock_ns() < deadline {
+        if outer_pixel(d, root, x, y) == color as i64 {
+            return os_clock_ns()
+        }
+        os_sleep_ms(1)
+    }
+    return -1
+}
+
+fn wait_pixel(d: *void, root: u64, x: i32, y: i32, color: u64, timeout_ns: i64) -> i64 {
+    return wait_pixel_until(d, root, x, y, color, os_clock_ns() + timeout_ns)
+}
+
+fn wait_visible(p: *Probe, color: u64, deadline: i64) -> i64 {
+    return wait_pixel_until(p.outer, p.outer_root, p.host_x + PATCH_CX,
+                            p.host_y + PATCH_CY, color, deadline)
+}
+
+fn read_event(p: *Probe, raw: *u64, timeout_ns: i64, arrived: *i64) -> i32 {
+    let deadline = os_clock_ns() + timeout_ns
+    while os_clock_ns() < deadline {
+        if XPending(p.inner) > 0 {
+            XNextEvent(p.inner, raw)
+            arrived[0] = os_clock_ns()
+            return (&raw[0] as *XInputEvent).kind
+        }
+        var remain = (deadline - os_clock_ns()) / 1000000
+        if remain < 1 { remain = 1 }
+        if remain > 5 { remain = 5 }
+        var fd = PollFd { fd: XConnectionNumber(p.inner), events: 1 }
+        poll(&fd, 1, remain as i32)
+    }
+    return 0
+}
+
+fn wait_ready(process: *Process, timeout_ms: i64) -> bool {
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    var byte: u8
+    while os_clock_ns() < deadline {
+        if proc_read_stdout(process, &byte, 1) != 1 { return false }
+        if byte == 10 { return true }
+    }
+    return false
+}
+
+fn stop_process(process: *Process, allow_signal: bool) -> bool {
+    @syscall(62, proc_pid(process), 15)
+    let deadline = os_clock_ns() + 2500000000
+    var status: ProcStatus
+    var ended = false
+    while os_clock_ns() < deadline {
+        if proc_try_wait(process, &status) == 1 {
+            ended = true
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !ended { proc_kill(process) }
+    return proc_wait(process, &status) == 0 && ended &&
+        ((status.exited && status.exit_code == 0) || (allow_signal && status.signal == 15))
+}
+
+fn host_geometry(d: *void, host: u64, geo: *HostGeometry) -> bool {
+    return XGetGeometry(d, host, &geo.root, &geo.x, &geo.y,
+                        &geo.width, &geo.height, &geo.border, &geo.depth) != 0
+}
+
+fn find_host(outer: *void, root: u64) -> u64 {
+    if XTestFakeMotionEvent(outer, 0, (WIDTH / 2) as i32, (HEIGHT / 2) as i32, 0) == 0 { return 0 }
+    XSync(outer, 0)
+    for i in 0..300 {
+        var r: u64
+        var child: u64
+        var rx: i32
+        var ry: i32
+        var wx: i32
+        var wy: i32
+        var mask: u32
+        if XQueryPointer(outer, root, &r, &child, &rx, &ry, &wx, &wy, &mask) != 0 &&
+           child != 0 {
+            var geo: HostGeometry
+            if host_geometry(outer, child, &geo) && geo.width == WIDTH as u32 &&
+               geo.height == HEIGHT as u32 {
+                return child
+            }
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn drain_progress(p: *Probe) -> i64 {
+    if p.worker == null { return 0 }
+    var buf: [256]u8
+    loop {
+        var fd = PollFd { fd: p.worker.stdout_fd as i32, events: 1 }
+        if poll(&fd, 1, 0) <= 0 { break }
+        let got = proc_read_stdout(p.worker, &buf[0], 256)
+        if got <= 0 { break }
+        p.progress += got
+    }
+    return p.progress
+}
+
+fn draw_patch(p: *Probe, color: u64) {
+    XSetForeground(p.inner, p.gc, color)
+    XFillRectangle(p.inner, p.win, p.gc, PATCH_X, PATCH_Y, PATCH_W, PATCH_H)
+    XFlush(p.inner)
+}
+
+fn clear_events(p: *Probe) -> bool {
+    if XPending(p.inner) == 0 { return true }
+    var raw: [24]u64
+    while XPending(p.inner) > 0 { XNextEvent(p.inner, &raw[0]) }
+    return false
+}
+
+fn position_pointer(p: *Probe, ix: i32, iy: i32) -> bool {
+    let tx = p.host_x + ix
+    let ty = p.host_y + iy
+    if p.ptr_x == tx && p.ptr_y == ty { return true }
+    if XTestFakeMotionEvent(p.outer, 0, tx, ty, 0) == 0 { return false }
+    XFlush(p.outer)
+    p.ptr_x = tx
+    p.ptr_y = ty
+    let deadline = os_clock_ns() + 1000000000
+    var raw: [24]u64
+    var arrived: i64
+    loop {
+        let remain = deadline - os_clock_ns()
+        if remain <= 0 { return false }
+        let kind = read_event(p, &raw[0], remain, &arrived)
+        if kind == 0 { return false }
+        let ev = &raw[0] as *XInputEvent
+        if kind == 6 && ev.synthetic == 0 && ev.window == p.win &&
+           ev.x == ix && ev.y == iy {
+            break
+        }
+        if kind == 6 && ev.synthetic == 0 { continue }
+        return false
+    }
+    return true
+}
+
+fn verify_patch(p: *Probe, color: u64) -> bool {
+    if outer_pixel(p.outer, p.outer_root, p.host_x + PATCH_X + 2,
+                   p.host_y + PATCH_Y + 2) != color as i64 { return false }
+    if outer_pixel(p.outer, p.outer_root, p.host_x + PATCH_X + PATCH_W - 3,
+                   p.host_y + PATCH_Y + PATCH_H - 3) != color as i64 { return false }
+    if outer_pixel(p.outer, p.outer_root, p.host_x + PATCH_X - 24,
+                   p.host_y + PATCH_Y - 24) != BASE_COLOR as i64 { return false }
+    return true
+}
+
+fn kind_name(kind: i64) -> *const u8 {
+    match kind {
+        KIND_KEY => { return "key" }
+        KIND_BUTTON => { return "button" }
+        KIND_WHEEL => { return "wheel" }
+        KIND_MOTION => { return "motion" }
+        _ => { return "unknown" }
+    }
+}
+
+fn sort_samples(values: *i64, n: i64) {
+    for i in 1..n {
+        let next = values[i]
+        var j = i
+        while j > 0 && values[j - 1] > next {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = next
+    }
+}
+
+fn report(p: *Probe, kind: i64, heavy: bool, event_ns: *i64,
+          visible_ns: *i64, n: i64, progress_delta: i64) {
+    sort_samples(event_ns, n)
+    sort_samples(visible_ns, n)
+    let e_med = (event_ns[(n - 1) / 2] + event_ns[n / 2]) / 2
+    let v_med = (visible_ns[(n - 1) / 2] + visible_ns[n / 2]) / 2
+    let e95 = event_ns[(95 * n + 99) / 100 - 1]
+    let e99 = event_ns[(99 * n + 99) / 100 - 1]
+    let v95 = visible_ns[(95 * n + 99) / 100 - 1]
+    let v99 = visible_ns[(99 * n + 99) / 100 - 1]
+    io_print("Latency refresh_hz=")
+    io_print(p.hz)
+    io_print(" load=")
+    if heavy { io_print("heavy") } else { io_print("idle") }
+    io_print(" input=")
+    io_print(kind_name(kind))
+    io_print(" samples=")
+    io_print_i64(n)
+    io_print(" draw_progress=")
+    io_print_i64(progress_delta)
+    io_print(" event_median_us=")
+    io_print_i64(e_med / 1000)
+    io_print(" event_p95_us=")
+    io_print_i64(e95 / 1000)
+    io_print(" event_p99_us=")
+    io_print_i64(e99 / 1000)
+    io_print(" event_max_us=")
+    io_print_i64(event_ns[n - 1] / 1000)
+    io_print(" visible_median_us=")
+    io_print_i64(v_med / 1000)
+    io_print(" visible_p95_us=")
+    io_print_i64(v95 / 1000)
+    io_print(" visible_p99_us=")
+    io_print_i64(v99 / 1000)
+    io_print(" visible_max_us=")
+    io_print_i64(visible_ns[n - 1] / 1000)
+    io_println("")
+}
+
+// Each sample injects one discrete input at a known monotonic instant, waits
+// for the exact inner event(s), immediately paints a new patch color, and
+// polls the outer root until that exact pixel is visible.
+fn scenario(p: *Probe, kind: i64, heavy: bool, seed: i64) -> bool {
+    drain_progress(p)
+    let start_progress = p.progress
+    if !clear_events(p) { return false }
+    draw_patch(p, BASE_COLOR)
+    if wait_pixel(p.outer, p.outer_root, p.host_x + PATCH_CX,
+                  p.host_y + PATCH_CY, BASE_COLOR, TIMEOUT_NS) < 0 { return false }
+    if outer_pixel(p.outer, p.outer_root, p.host_x + PATCH_X - 24,
+                   p.host_y + PATCH_Y - 24) != BASE_COLOR as i64 { return false }
+    if kind == KIND_MOTION {
+        if !position_pointer(p, 8, 8) { return false }
+    } else {
+        if !position_pointer(p, FIXED_X, FIXED_Y) { return false }
+    }
+    if !clear_events(p) { return false }
+    var event_ns: [64]i64
+    var visible_ns: [64]i64
+    var previous = BASE_COLOR as u64
+    var completed: i64 = 0
+    for i in 0..SAMPLE_COUNT {
+        let color = make_color(seed, i)
+        if color == previous { return false }
+        if outer_pixel(p.outer, p.outer_root, p.host_x + PATCH_CX,
+                       p.host_y + PATCH_CY) != previous as i64 { return false }
+        var keycode: u32 = 0
+        var button: u32 = 0
+        var motion_x: i32 = 0
+        var motion_y: i32 = 0
+        if kind == KIND_KEY {
+            let sym = (0x61 + (i % 26)) as u64
+            let kc = XKeysymToKeycode(p.outer, sym)
+            if kc == 0 { return false }
+            keycode = kc as u32
+        }
+        if kind == KIND_BUTTON { button = 1 }
+        if kind == KIND_WHEEL { button = 4 + (i % 2) as u32 }
+        if kind == KIND_MOTION {
+            motion_x = 32 + ((i % 8) * 40) as i32
+            motion_y = 32 + (((i / 8) % 8) * 48) as i32
+            if motion_x == p.ptr_x - p.host_x && motion_y == p.ptr_y - p.host_y {
+                return false
+            }
+        }
+        let inject = os_clock_ns()
+        var sent = false
+        if kind == KIND_KEY {
+            sent = XTestFakeKeyEvent(p.outer, keycode, 1, 0) != 0 &&
+                   XTestFakeKeyEvent(p.outer, keycode, 0, 0) != 0
+        } else if kind == KIND_BUTTON || kind == KIND_WHEEL {
+            sent = XTestFakeButtonEvent(p.outer, button, 1, 0) != 0 &&
+                   XTestFakeButtonEvent(p.outer, button, 0, 0) != 0
+        } else {
+            let tx = p.host_x + motion_x
+            let ty = p.host_y + motion_y
+            sent = XTestFakeMotionEvent(p.outer, 0, tx, ty, 0) != 0
+            if sent {
+                p.ptr_x = tx
+                p.ptr_y = ty
+            }
+        }
+        if !sent { return false }
+        XFlush(p.outer)
+        var raw: [24]u64
+        var arrived: i64
+        let first_kind = read_event(p, &raw[0], TIMEOUT_NS, &arrived)
+        if first_kind == 0 { return false }
+        let ev = &raw[0] as *XInputEvent
+        if ev.synthetic != 0 || ev.window != p.win || ev.root != p.inner_root {
+            return false
+        }
+        if kind == KIND_KEY {
+            if first_kind != 2 || ev.detail != keycode { return false }
+        } else if kind == KIND_BUTTON || kind == KIND_WHEEL {
+            if first_kind != 4 || ev.detail != button { return false }
+        } else {
+            if first_kind != 6 || ev.x != motion_x || ev.y != motion_y { return false }
+        }
+        event_ns[i] = arrived - inject
+        if event_ns[i] < 0 { return false }
+        draw_patch(p, color)
+        let visible = wait_visible(p, color, inject + TIMEOUT_NS)
+        if visible < 0 { return false }
+        visible_ns[i] = visible - inject
+        if visible_ns[i] < event_ns[i] { return false }
+        if kind != KIND_MOTION {
+            var release_raw: [24]u64
+            var release_at: i64
+            let release_kind = read_event(p, &release_raw[0], TIMEOUT_NS, &release_at)
+            let rel = &release_raw[0] as *XInputEvent
+            var expected_release: i32 = 5
+            var detail: u32 = button
+            if kind == KIND_KEY {
+                expected_release = 3
+                detail = keycode
+            }
+            if release_kind != expected_release || rel.synthetic != 0 ||
+               rel.window != p.win || rel.root != p.inner_root || rel.detail != detail ||
+               release_at < arrived {
+                return false
+            }
+        }
+        if XPending(p.inner) != 0 { return false }
+        if !verify_patch(p, color) { return false }
+        previous = color
+        completed += 1
+    }
+    let end_progress = drain_progress(p)
+    let progress_delta = end_progress - start_progress
+    if completed != SAMPLE_COUNT { return false }
+    report(p, kind, heavy, &event_ns[0], &visible_ns[0], completed, progress_delta)
+    if heavy {
+        var status: ProcStatus
+        let alive = p.worker != null && proc_try_wait(p.worker, &status) == 0
+        if !alive || progress_delta < 10 { return false }
+    }
+    return true
+}
+
+fn draw_worker() -> i64 {
+    let d = XOpenDisplay(null)
+    if d == null { return 1 }
+    defer XCloseDisplay(d)
+    let root = XDefaultRootWindow(d)
+    let win = XCreateSimpleWindow(d, root, 480, 0, 480, 640, 0, 0, 0x111111)
+    if win == 0 { return 1 }
+    XMapWindow(d, win)
+    let gc = XCreateGC(d, win, 0, null)
+    if gc == null { return 1 }
+    defer XFreeGC(d, gc)
+    XSync(d, 0)
+    let deadline = os_clock_ns() + DRAW_DEADLINE_NS
+    var iteration: i64 = 0
+    var marker: [1]u8 = [46]
+    while os_clock_ns() < deadline && iteration < DRAW_MAX_ITERATIONS {
+        for band in 0..DRAW_FILLS {
+            let ink = 0x101010 + ((iteration * 0x010203 + band * 0x111111) & 0xdddddd)
+            XSetForeground(d, gc, ink as u64)
+            XFillRectangle(d, win, gc, 0, 0, 480, 640)
+        }
+        XSync(d, 0)
+        if os_write(1, &marker[0], 1) != 1 { break }
+        iteration += 1
+    }
+    return 0
+}
+
+fn run_probe(opts: *ProcOpts, p: *Probe, child_display: *const u8,
+             child_auth: *const u8) -> bool {
+    p.inner_root = XDefaultRootWindow(p.inner)
+    p.win = XCreateSimpleWindow(p.inner, p.inner_root, 0, 0, 480, 640, 0, 0, BASE_COLOR)
+    if p.win == 0 { return false }
+    defer XDestroyWindow(p.inner, p.win)
+    XSelectInput(p.inner, p.win, INPUT_MASK)
+    XMapWindow(p.inner, p.win)
+    p.gc = XCreateGC(p.inner, p.win, 0, null)
+    if p.gc == null { return false }
+    defer XFreeGC(p.inner, p.gc)
+    XFixesHideCursor(p.inner, p.inner_root)
+    XSync(p.inner, 0)
+    XSetInputFocus(p.inner, p.win, 1, 0)
+    XSync(p.inner, 0)
+    var inner_focus: u64
+    var revert: i32
+    XGetInputFocus(p.inner, &inner_focus, &revert)
+    if inner_focus != p.win { return false }
+    XSetInputFocus(p.outer, p.host, 1, 0)
+    XSync(p.outer, 0)
+    var outer_focus: u64
+    XGetInputFocus(p.outer, &outer_focus, &revert)
+    if outer_focus != p.host { return false }
+    p.ptr_x = (WIDTH / 2) as i32
+    p.ptr_y = (HEIGHT / 2) as i32
+    if wait_pixel(p.outer, p.outer_root, p.host_x + PATCH_CX,
+                  p.host_y + PATCH_CY, BASE_COLOR, 3000000000) < 0 { return false }
+    for k in 0..KIND_COUNT {
+        let ok = scenario(p, k, false, k as i64)
+        test_expect(ok, "idle latency scenario completed in exact order with visible pixels")
+        if !ok { return false }
+    }
+    var settings: [32]ProcEnvPair
+    let count = opts.env_overrides.len
+    if count > settings[..].len { return false }
+    for i in 0..count {
+        settings[i] = opts.env_overrides[i]
+        if str_equal(settings[i].key, "DISPLAY") { settings[i].val = child_display }
+        if str_equal(settings[i].key, "XAUTHORITY") { settings[i].val = child_auth }
+    }
+    var worker_opts = opts[0]
+    worker_opts.cwd = null
+    worker_opts.env_overrides = settings[..count]
+    worker_opts.stdin_mode = PROC_STDIO_NULL
+    worker_opts.stdout_mode = PROC_STDIO_PIPE
+    worker_opts.stderr_mode = PROC_STDIO_INHERIT
+    let worker_args: [2]*const u8 = ["/proc/self/exe", "--draw"]
+    p.worker = proc_spawn(worker_args[..], &worker_opts)
+    if p.worker == null { return false }
+    defer {
+        let stopped = stop_process(p.worker, true)
+        test_expect(stopped, "bounded drawing worker stopped cleanly")
+        p.worker = null
+    }
+    let ready_deadline = os_clock_ns() + 5000000000
+    while p.progress == 0 && os_clock_ns() < ready_deadline {
+        drain_progress(p)
+        if p.progress == 0 { os_sleep_ms(1) }
+    }
+    if p.progress == 0 { return false }
+    for k in 0..KIND_COUNT {
+        let ok = scenario(p, k, true, (k + 4) as i64)
+        test_expect(ok, "heavy latency scenario completed in exact order with competing progress")
+        if !ok { return false }
+    }
+    return true
+}
+
+fn nested_latency(opts: *ProcOpts, outer: *void) -> bool {
+    let outer_root = XDefaultRootWindow(outer)
+    var root_size: HostGeometry
+    if !host_geometry(outer, outer_root, &root_size) ||
+       root_size.width != WIDTH as u32 || root_size.height != HEIGHT as u32 {
+        return false
+    }
+    var geo: HostGeometry
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + @syscall(39) % 10000)
+    let child_display = strbuf_cstr(&name)
+    var path: [128]u8
+    let child_auth = app.app_path(path[..], opts.cwd, "/inner.auth")
+    if child_auth == null { return false }
+    var outer_auth: *const u8
+    for i in 0..opts.env_overrides.len {
+        if str_equal(opts.env_overrides[i].key, "XAUTHORITY") {
+            outer_auth = opts.env_overrides[i].val
+        }
+    }
+    if outer_auth == null { return false }
+    var launch = opts[0]
+    launch.cwd = null
+    launch.stdout_mode = PROC_STDIO_PIPE
+    let args: [12]*const u8 = ["build/lopix-server", child_display, "--nested", "--software",
+        "--width", "960", "--height", "640", "--auth-out", child_auth,
+        "--refresh", requested_hz]
+    let server = proc_spawn(args[..12], &launch)
+    if server == null { return false }
+    let ready = wait_ready(server, 5000) && fs_exists(child_auth)
+    test_expect(ready, "nested Lopix server ready with private authority")
+    var ok = false
+    if ready {
+        let host = find_host(outer, outer_root)
+        test_expect(host != 0, "nested output window visible on outer display")
+        if host != 0 {
+            let host_ok = host_geometry(outer, host, &geo)
+            if host_ok && geo.width == WIDTH as u32 && geo.height == HEIGHT as u32 {
+                env_set("XAUTHORITY", child_auth)
+                let inner = XOpenDisplay(child_display)
+                env_set("XAUTHORITY", outer_auth)
+                let valid = inner != null && str_equal(XServerVendor(inner), "Lopix")
+                test_expect(valid, "connect to inner Lopix display")
+                if valid {
+                    var probe = Probe {
+                        outer: outer, outer_root: outer_root,
+                        inner: inner, inner_root: 0, win: 0, gc: null,
+                        host: host, host_x: geo.x, host_y: geo.y,
+                        ptr_x: 0, ptr_y: 0, hz: requested_hz,
+                        worker: null, progress: 0,
+                    }
+                    ok = run_probe(opts, &probe, child_display, child_auth)
+                }
+                if inner != null { XCloseDisplay(inner) }
+            }
+        }
+    }
+    let clean = stop_process(server, false)
+    test_expect(clean && !fs_exists(child_auth), "nested server shuts down cleanly")
+    return ok && clean
+}
+
+fn exercise(opts: *ProcOpts, outer: *void) {
+    if !str_equal(XServerVendor(outer), "Lopix") {
+        test_expect(false, "outer Lopix display required")
+        return
+    }
+    let ok = nested_latency(opts, outer)
+    test_expect(ok, "latency and ordering probe completed")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "--draw") {
+        return draw_worker()
+    }
+    if argc != 3 || !str_equal(argv[1], "--refresh") {
+        io_eprintln("Usage: build/test-latency_live --refresh HZ")
+        return 2
+    }
+    requested_hz = argv[2]
+    return app.app_display_size(true, false, exercise, "--refresh", requested_hz, "960", "640")
+}

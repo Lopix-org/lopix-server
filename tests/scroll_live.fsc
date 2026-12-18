@@ -14,6 +14,7 @@ import browser_app as web
 import clipboard_live as clip
 
 var preview: bool
+var composited: bool
 var preview_hz: *const u8
 
 extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
@@ -75,6 +76,31 @@ fn startup(d: *void, launching: bool) -> bool {
             return black == 0 && partial == 0
         }
         os_sleep_ms(5)
+    }
+    return false
+}
+
+fn background_stable(d: *void) -> bool {
+    let deadline = os_clock_ns() + 6000000000
+    var streak: i64
+    while os_clock_ns() < deadline {
+        let root = web.XDefaultRootWindow(d)
+        var base: i64
+        for y in 160..561 by 50 {
+            let img = web.XGetImage(d, root, 80, y as i32, 721, 1, 0xffffff, 2)
+            if img == null { return false }
+            for x in 0..721 by 60 {
+                if (web.XGetPixel(img, x as i32, 0) & 0xffffff) == 0x285c87 { base += 1 }
+            }
+            web.XDestroyImage(img)
+        }
+        if base >= 112 {
+            streak += 1
+            if streak >= 3 { return true }
+        } else {
+            streak = 0
+        }
+        os_sleep_ms(10)
     }
     return false
 }
@@ -201,7 +227,7 @@ fn exercise(opts: *ProcOpts, d: *void, input: *guest.GuestInput) {
 
 // Reproduce the preview's tray, frame and click focus without launching
 // any extra applications or reading the user's window manager settings.
-fn preview_browser(inner: *ProcOpts, d: *void, gecko: *const u8) {
+fn preview_browser(inner: *ProcOpts, d: *void, canvas: *void, gecko: *const u8) {
     let xml = "<JWM><Desktops width=\"1\" height=\"1\"><Background type=\"solid\">#285c87</Background></Desktops><Tray x=\"0\" y=\"-1\" height=\"40\"><TaskList maxwidth=\"260\"/></Tray><WindowStyle decorations=\"flat\"><Height>30</Height><Width>3</Width></WindowStyle><FocusModel>click</FocusModel></JWM>"
     if !web.page(inner.cwd, "/preview.xml", xml) { test_expect(false, "write private JWM configuration"); return }
     let args: [3]*const u8 = ["/fixtures/jwm", "-f", "preview.xml"]
@@ -209,7 +235,61 @@ fn preview_browser(inner: *ProcOpts, d: *void, gecko: *const u8) {
     if wm == null { test_expect(false, "launch JWM on child display"); return }
     let ready = XTestFakeMotionEvent(d, 0, 450, 415, 0) != 0 && startup(d, false)
     test_expect(ready, "JWM background reached the outer display")
-    if ready { web.browser_session(inner, d, gecko, null, exercise) }
+    var comp: *Process = null
+    var selection: u64
+    var launch_browser = !composited && ready
+    if composited && ready {
+        if !fs_exists("/fixtures/xcompmgr") {
+            test_expect(false, "xcompmgr fixture is available")
+        } else {
+            selection = clip.XInternAtom(canvas, "_NET_WM_CM_S0", 0)
+            let clear = selection != 0 && clip.XGetSelectionOwner(canvas, selection) == 0
+            test_expect(clear, "nested display starts without a compositor")
+            if clear {
+                let cargs: [2]*const u8 = ["/fixtures/xcompmgr", "-n"]
+                comp = proc_spawn(cargs[..], inner)
+                if comp == null {
+                    test_expect(false, "launch xcompmgr -n on the nested display")
+                } else {
+                    var owned = false
+                    for i in 0..250 {
+                        if proc_try_wait(comp, null) != 0 { break }
+                        if clip.XGetSelectionOwner(canvas, selection) != 0 { owned = true; break }
+                        os_sleep_ms(8)
+                    }
+                    test_expect(owned, "xcompmgr owns the nested screen compositor selection")
+                    if owned {
+                        let stable = background_stable(d)
+                        test_expect(stable, "composited colored background stable on the outer display")
+                        launch_browser = stable
+                    }
+                }
+            }
+        }
+    }
+    if launch_browser { web.browser_session(inner, d, gecko, null, exercise) }
+    if comp != null {
+        let alive = proc_try_wait(comp, null) == 0
+        test_expect(alive, "compositor stayed alive through the browser test")
+        if alive { @syscall(62, proc_pid(comp), 15) }
+        var cstatus: ProcStatus
+        var ended = false
+        let reap_deadline = os_clock_ns() + 2500000000
+        while os_clock_ns() < reap_deadline {
+            if proc_try_wait(comp, &cstatus) == 1 { ended = true; break }
+            os_sleep_ms(10)
+        }
+        if !ended { proc_kill(comp) }
+        test_expect(proc_wait(comp, &cstatus) == 0 && ended &&
+            (cstatus.signal == 15 || (cstatus.exited && cstatus.exit_code == 0)), "reap compositor")
+        var released = false
+        let release_deadline = os_clock_ns() + 2000000000
+        while os_clock_ns() < release_deadline {
+            if clip.XGetSelectionOwner(canvas, selection) == 0 { released = true; break }
+            os_sleep_ms(10)
+        }
+        test_expect(released, "compositor exit releases the nested screen selection")
+    }
     let alive = proc_try_wait(wm, null) == 0
     test_expect(alive, "JWM stayed alive through the test")
     if alive { @syscall(62, proc_pid(wm), 15) }
@@ -239,7 +319,7 @@ fn open_page(opts: *ProcOpts, d: *void, gecko: *const u8, display: *const u8, au
     defer clip.XCloseDisplay(canvas)
     var inner = opts[0]
     inner.env_overrides = settings[..count]
-    if preview { preview_browser(&inner, d, gecko); return }
+    if preview { preview_browser(&inner, d, canvas, gecko); return }
     let base = clip.XCreateSimpleWindow(canvas, web.XDefaultRootWindow(canvas), 0, 0, 960, 640, 0, 0, 0x285c87)
     XMapWindow(canvas, base)
     XSync(canvas, 0)
@@ -298,7 +378,8 @@ fn firefox(opts: *ProcOpts, d: *void) { nested_browser(opts, d, "firefox") }
 fn zen(opts: *ProcOpts, d: *void) { nested_browser(opts, d, "zen-browser") }
 
 fn main(argc: i64, argv: **u8) -> i64 {
-    preview = argc == 4 && str_equal(argv[2], "--preview")
+    composited = argc == 5 && str_equal(argv[2], "--preview") && str_equal(argv[4], "--composited")
+    preview = composited || (argc == 4 && str_equal(argv[2], "--preview"))
     if argc != 2 && !preview { return 2 }
     var browser: fn(*ProcOpts, *void) = chromium
     if str_equal(argv[1], "firefox") { browser = firefox }
