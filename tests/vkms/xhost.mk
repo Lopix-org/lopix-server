@@ -20,7 +20,7 @@ XHOST_FIXTURES = /usr/bin/udevadm /usr/share/libinput \
 	/usr/share/X11/xkb /usr/share/X11/locale /usr/share/X11/Xcms.txt \
 	/usr/share/X11/XErrorDB $(XHOST_XORG_MODULES)
 
-build/xhost/init: tests/vkms/xhost.fsc tests/vkms/boot.fsc tests/vkms/scroll.fsc tests/vkms/devices.fsc tests/guest_devices.fsc Makefile tests/vkms/xhost.mk | build
+build/xhost/init: tests/vkms/xhost.fsc tests/vkms/boot.fsc tests/vkms/scroll.fsc tests/vkms/wheel_order.fsc tests/vkms/devices.fsc tests/guest_devices.fsc Makefile tests/vkms/xhost.mk | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors tests/vkms/xhost.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
@@ -91,6 +91,8 @@ endif
 	@grep -q '^Nested wheel re-entry did not replay outside scrolling' build/xhost/console.log
 	@grep -q '^Nested quick re-entry preserved a single fractional wheel sample' build/xhost/console.log
 	@grep -q '^Nested stationary wheel produced no synthetic pointer motion' build/xhost/console.log
+	@grep -q '^Wheel order probe passed source ' build/xhost/console.log
+	@! grep -q '^Wheel order probe failed:' build/xhost/console.log
 ifeq ($(XHOST_TRACE),1)
 	@grep -q '^Parent passive XI2 trace active (XHOST_TRACE=1)' build/xhost/console.log
 	@grep -Eq '^Parent passive XI2 trace summary events [1-9][0-9]* device_changed [1-9][0-9]* motion [1-9][0-9]* .* bad 0' build/xhost/console.log
