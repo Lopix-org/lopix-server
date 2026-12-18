@@ -1,0 +1,829 @@
+// Independent protocol-generation reset soak over Xlib. Each cycle closes
+// the only connection, reconnects to the same private server, and proves a
+// fresh session before mutating it again. A --no-reset control proves the
+// fresh-state checks detect retained state rather than only reconnecting.
+import std.io
+import std.os
+import std.env
+import std.process
+import std.fmt
+import std.fs
+import std.mem
+import std.testing
+import process_stats
+
+const START_PTR_X: i32 = 160
+const START_PTR_Y: i32 = 100
+const WARP_X: i32 = 211
+const WARP_Y: i32 = 37
+const DRAW_X: i32 = 64
+const DRAW_Y: i32 = 40
+const DRAW_W: u32 = 12
+const DRAW_H: u32 = 8
+const DRAW_COLOR = 0x00C86432u64
+const CHILD_X: i32 = 12
+const CHILD_Y: i32 = 10
+const DEFAULT_CYCLES = 100
+const LAYOUT_EVERY = 16
+const MAX_RETRY = 16
+const RETRY_SLEEP_MS = 2
+
+const STALE_ATOM_A = 1
+const STALE_ATOM_B = 2
+const STALE_PROPERTY = 4
+const STALE_CHILD = 8
+const STALE_PIXEL = 16
+const STALE_POINTER = 32
+const STALE_FOCUS = 64
+const STALE_LAYOUT = 128
+
+struct Config {
+    cycles: i64,
+    no_reset_control: bool,
+}
+
+struct Baseline {
+    ready: bool,
+    pixel: u64,
+    rules: [256]u8,
+    rules_len: i64,
+}
+
+struct Metrics {
+    cycles: i64,
+    elapsed_ms: i64,
+    server_rss_kb: i64,
+    server_fds: i64,
+    client_rss_kb: i64,
+    client_fds: i64,
+    rss_ok: bool,
+    fds_ok: bool,
+    client_ok: bool,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XDefaultGC(d: *void, screen: i32) -> *void
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only_if_exists: i32) -> u64
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, border_pixel: u64, background: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, window: u64) -> i32
+extern "libX11.so.6" fn XQueryTree(d: *void, window: u64, root_return: *u64, parent_return: *u64, children_return: **u64, nchildren_return: *u32) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, window: u64, property: u64, ptype: u64, format: i32, mode: i32, data: *const u8, nelements: i32) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, window: u64, property: u64, long_offset: i64, long_length: i64, del: i32, req_type: u64, actual_type: *u64, actual_format: *i32, nitems: *u64, bytes_after: *u64, prop: **u8) -> i32
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, pixel: u64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, drawable: u64, gc: *void, x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, drawable: u64, x: i32, y: i32, w: u32, h: u32, plane_mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dst: u64, src_x: i32, src_y: i32, src_w: u32, src_h: u32, dst_x: i32, dst_y: i32) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64, child: *u64, rx: *i32, ry: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+
+var g_x_errors: i64 = 0
+
+fn reset_x_error(d: *void, ev: *void) -> i32 {
+    g_x_errors += 1
+    return 0
+}
+
+fn usage() {
+    io_println("Usage: build/test-reset_soak [--cycles N] [--no-reset-control]")
+    io_println("  --cycles N           protocol generations to reset (1..100000, default 100)")
+    io_println("  --no-reset-control   verify retention checks against a --no-reset server")
+}
+
+fn parse_args(argc: i64, argv: **u8, cfg: *Config) -> i64 {
+    cfg.cycles = DEFAULT_CYCLES
+    cfg.no_reset_control = false
+    var i: i64 = 1
+    while i < argc {
+        let a = argv[i]
+        i += 1
+        if str_equal(a, "--help") || str_equal(a, "-h") {
+            usage()
+            return 1
+        } else if str_equal(a, "--cycles") {
+            if i >= argc {
+                usage()
+                return 2
+            }
+            var v: i64 = 0
+            if !fmt_parse_i64(argv[i], &v) || v <= 0 || v > 100000 {
+                usage()
+                return 2
+            }
+            cfg.cycles = v
+            i += 1
+        } else if str_equal(a, "--no-reset-control") {
+            cfg.no_reset_control = true
+        } else {
+            usage()
+            return 2
+        }
+    }
+    return 0
+}
+
+fn strbuf_reset(sb: *StrBuf) {
+    sb.len = 0
+    if sb.data != null {
+        sb.data[0] = 0u8
+    }
+}
+
+fn pick_display_number(seed: i64) -> i64 {
+    var num = 30000 + (seed % 30000)
+    if num < 30000 {
+        num = 30000
+    }
+    var chk: StrBuf
+    strbuf_init(&chk, 64)
+    defer strbuf_free(&chk)
+    for attempt in 0..64 {
+        strbuf_reset(&chk)
+        strbuf_push_cstr(&chk, "/tmp/.X11-unix/X")
+        strbuf_push_i64(&chk, num)
+        let sock_exists = fs_exists(strbuf_cstr(&chk))
+        strbuf_reset(&chk)
+        strbuf_push_cstr(&chk, "/tmp/.X")
+        strbuf_push_i64(&chk, num)
+        strbuf_push_cstr(&chk, "-lock")
+        let lock_exists = fs_exists(strbuf_cstr(&chk))
+        if !sock_exists && !lock_exists {
+            return num
+        }
+        num += 1
+        if num >= 60000 {
+            num = 30000
+        }
+    }
+    return -1
+}
+
+fn build_socket_path(sb: *StrBuf, display_num: i64) {
+    strbuf_reset(sb)
+    strbuf_push_cstr(sb, "/tmp/.X11-unix/X")
+    strbuf_push_i64(sb, display_num)
+}
+
+fn property_present(d: *void, win: u64, atom: u64) -> bool {
+    var actual_type: u64 = 0
+    var format: i32 = 0
+    var nitems: u64 = 0
+    var after: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(d, win, atom, 0, 1024, 0, 0,
+        &actual_type, &format, &nitems, &after, &data)
+    if data != null {
+        XFree(data as *void)
+    }
+    return rc == 0 && actual_type != 0
+}
+
+fn read_property_8(d: *void, win: u64, atom: u64, out_buf: *u8, cap: i64, out_len: *i64) -> bool {
+    var actual_type: u64 = 0
+    var format: i32 = 0
+    var nitems: u64 = 0
+    var after: u64 = 0
+    var data: *u8 = null
+    out_len[0] = 0
+    let rc = XGetWindowProperty(d, win, atom, 0, 1024, 0, 0,
+        &actual_type, &format, &nitems, &after, &data)
+    if rc != 0 || data == null {
+        if data != null {
+            XFree(data as *void)
+        }
+        return false
+    }
+    var ok = false
+    if actual_type != 0 && format == 8 && after == 0 && (nitems as i64) <= cap {
+        let n = nitems as i64
+        if n > 0 {
+            mem_copy_bytes(out_buf, data, n)
+        }
+        out_len[0] = n
+        ok = true
+    }
+    XFree(data as *void)
+    return ok
+}
+
+fn rules_match(buf: *const u8, len: i64, layouts: *const u8) -> bool {
+    var expect: [128]u8
+    let fields: [5]*const u8 = ["evdev", "pc105", layouts, "", ""]
+    var pos: i64 = 0
+    for field in fields {
+        let n = str_len(field) + 1
+        if pos + n > 128 {
+            return false
+        }
+        mem_copy_bytes(&expect[pos], field, n)
+        pos += n
+    }
+    return len == pos && mem_cmp_bytes(buf, &expect[0], pos) == 0
+}
+
+fn read_rules(d: *void, root: u64, out_buf: *u8, cap: i64, out_len: *i64) -> bool {
+    let atom = XInternAtom(d, "_XKB_RULES_NAMES", 1)
+    if atom == 0 {
+        return false
+    }
+    return read_property_8(d, root, atom, out_buf, cap, out_len)
+}
+
+fn wait_rules_layout(d: *void, root: u64, layouts: *const u8, timeout_ms: i64) -> bool {
+    var waited: i64 = 0
+    loop {
+        XSync(d, 0)
+        var rules: [256]u8
+        var len: i64 = 0
+        if read_rules(d, root, &rules[0], 256, &len) && rules_match(&rules[0], len, layouts) {
+            return true
+        }
+        if waited >= timeout_ms {
+            return false
+        }
+        os_sleep_ms(1)
+        waited += 1
+    }
+}
+
+fn query_root_tree(d: *void, root: u64, want: u64, out_count: *i64, out_found: *bool) -> bool {
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var n: u32 = 0
+    let rc = XQueryTree(d, root, &root_ret, &parent_ret, &children, &n)
+    var found = false
+    if rc != 0 && want != 0 && children != null {
+        for i in 0..(n as i64) {
+            if children[i] == want {
+                found = true
+                break
+            }
+        }
+    }
+    if children != null {
+        XFree(children as *void)
+    }
+    out_count[0] = n as i64
+    out_found[0] = found
+    return rc != 0
+}
+
+fn read_pixel(d: *void, drawable: u64, x: i32, y: i32, out_pixel: *u64) -> bool {
+    let img = XGetImage(d, drawable, x, y, 1, 1, 0xffffffff, 2)
+    if img == null {
+        return false
+    }
+    let px = XGetPixel(img, 0, 0)
+    XDestroyImage(img)
+    out_pixel[0] = px
+    return true
+}
+
+fn read_pointer(d: *void, root: u64, out_x: *i32, out_y: *i32) -> bool {
+    var root_ret: u64 = 0
+    var child_ret: u64 = 0
+    var rx: i32 = 0
+    var ry: i32 = 0
+    var wx: i32 = 0
+    var wy: i32 = 0
+    var mask: u32 = 0
+    if XQueryPointer(d, root, &root_ret, &child_ret, &rx, &ry, &wx, &wy, &mask) == 0 ||
+       root_ret != root {
+        return false
+    }
+    out_x[0] = rx
+    out_y[0] = ry
+    return true
+}
+
+fn run_setxkbmap_de() -> bool {
+    let args: [3]*const u8 = ["setxkbmap", "-layout", "de"]
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    var status: ProcStatus
+    let rc = proc_run(args[..], &opts, &status)
+    return rc == 0 && status.exited && status.exit_code == 0 && status.signal == 0
+}
+
+fn fresh_state_mask(d: *void, root: u64, base: *Baseline) -> i64 {
+    var mask: i64 = 0
+    if XInternAtom(d, "_LOPIX_RESET_SOAK_ATOM_A", 1) != 0 {
+        mask |= STALE_ATOM_A
+    }
+    if XInternAtom(d, "_LOPIX_RESET_SOAK_ATOM_B", 1) != 0 {
+        mask |= STALE_ATOM_B
+    }
+    let wm = XInternAtom(d, "WM_NAME", 1)
+    if wm != 0 && property_present(d, root, wm) {
+        mask |= STALE_PROPERTY
+    }
+    var count: i64 = -1
+    var found = false
+    if !query_root_tree(d, root, 0, &count, &found) || count != 0 {
+        mask |= STALE_CHILD
+    }
+    var px: u64 = 0
+    let px_ok = read_pixel(d, root, DRAW_X + 3, DRAW_Y + 3, &px)
+    if !base.ready {
+        if !px_ok {
+            mask |= STALE_PIXEL
+        }
+        base.pixel = px
+    } else if !px_ok || px != base.pixel {
+        mask |= STALE_PIXEL
+    }
+    var ptr_x: i32 = 0
+    var ptr_y: i32 = 0
+    if !read_pointer(d, root, &ptr_x, &ptr_y) || ptr_x != START_PTR_X || ptr_y != START_PTR_Y {
+        mask |= STALE_POINTER
+    }
+    var focus: u64 = 0
+    var revert: i32 = 0
+    XGetInputFocus(d, &focus, &revert)
+    if focus != 1 {
+        mask |= STALE_FOCUS
+    }
+    var rules: [256]u8
+    var rules_len: i64 = 0
+    if !read_rules(d, root, &rules[0], 256, &rules_len) {
+        mask |= STALE_LAYOUT
+    } else if !base.ready {
+        mem_copy_bytes(&base.rules[0], &rules[0], rules_len)
+        base.rules_len = rules_len
+        if !rules_match(&base.rules[0], rules_len, "us") {
+            mask |= STALE_LAYOUT
+        }
+    } else if rules_len != base.rules_len ||
+              mem_cmp_bytes(&base.rules[0], &rules[0], rules_len) != 0 {
+        mask |= STALE_LAYOUT
+    }
+    if !base.ready {
+        base.ready = true
+    }
+    return mask
+}
+
+fn open_fresh(display: *const u8, base: *Baseline, require_fresh: bool,
+              out_mask: *i64, out_retries: *i64) -> *void {
+    out_retries[0] = 0
+    loop {
+        let d = XOpenDisplay(display)
+        if d == null {
+            out_mask[0] = -1
+            return null
+        }
+        let vendor = XServerVendor(d)
+        if vendor == null || !str_equal(vendor, "Lopix") {
+            XCloseDisplay(d)
+            out_mask[0] = -1
+            return null
+        }
+        let root = XDefaultRootWindow(d)
+        let mask = fresh_state_mask(d, root, base)
+        if !require_fresh || mask == 0 {
+            out_mask[0] = mask
+            return d
+        }
+        XCloseDisplay(d)
+        if out_retries[0] >= MAX_RETRY {
+            out_mask[0] = mask
+            return null
+        }
+        out_retries[0] += 1
+        os_sleep_ms(RETRY_SLEEP_MS)
+    }
+}
+
+fn mutate_generation(d: *void, root: u64, change_layout: bool, out_stage: *i64) -> bool {
+    out_stage[0] = 0
+    let atom_a = XInternAtom(d, "_LOPIX_RESET_SOAK_ATOM_A", 0)
+    let atom_b = XInternAtom(d, "_LOPIX_RESET_SOAK_ATOM_B", 0)
+    if atom_a == 0 || atom_b == 0 || atom_a == atom_b {
+        out_stage[0] = 1
+        return false
+    }
+    let wm = XInternAtom(d, "WM_NAME", 1)
+    let string_atom = XInternAtom(d, "STRING", 1)
+    if wm == 0 || string_atom == 0 {
+        out_stage[0] = 2
+        return false
+    }
+    let child = XCreateSimpleWindow(d, root, CHILD_X, CHILD_Y, 20, 20, 0, 0, 0x112233)
+    if child == 0 {
+        out_stage[0] = 3
+        return false
+    }
+    XMapWindow(d, child)
+    XChangeProperty(d, root, wm, string_atom, 8, 0, "reset-soak" as *const u8, 10)
+    let gc = XDefaultGC(d, 0)
+    if gc == null {
+        out_stage[0] = 4
+        return false
+    }
+    XSetForeground(d, gc, DRAW_COLOR)
+    XFillRectangle(d, root, gc, DRAW_X, DRAW_Y, DRAW_W, DRAW_H)
+    XWarpPointer(d, 0, root, 0, 0, 0, 0, WARP_X, WARP_Y)
+    XSetInputFocus(d, root, 1, 0)
+    XSync(d, 0)
+    var count: i64 = -1
+    var found = false
+    if !query_root_tree(d, root, child, &count, &found) || !found || count < 1 {
+        out_stage[0] = 5
+        return false
+    }
+    var pbuf: [16]u8
+    var plen: i64 = 0
+    if !read_property_8(d, root, wm, &pbuf[0], 16, &plen) || plen != 10 ||
+       mem_cmp_bytes(&pbuf[0], "reset-soak" as *const u8, 10) != 0 {
+        out_stage[0] = 6
+        return false
+    }
+    var px: u64 = 0
+    if !read_pixel(d, root, DRAW_X + 3, DRAW_Y + 3, &px) || px != DRAW_COLOR {
+        out_stage[0] = 7
+        return false
+    }
+    var ptr_x: i32 = 0
+    var ptr_y: i32 = 0
+    if !read_pointer(d, root, &ptr_x, &ptr_y) || ptr_x != WARP_X || ptr_y != WARP_Y {
+        out_stage[0] = 8
+        return false
+    }
+    var focus: u64 = 0
+    var revert: i32 = 0
+    XGetInputFocus(d, &focus, &revert)
+    if focus != root {
+        out_stage[0] = 9
+        return false
+    }
+    if change_layout {
+        if !run_setxkbmap_de() || !wait_rules_layout(d, root, "de", 500) {
+            out_stage[0] = 10
+            return false
+        }
+    }
+    XSync(d, 0)
+    return true
+}
+
+fn collect_metrics(out: *Metrics, cycles: i64, start_ns: i64, server_pid: i64) {
+    out.cycles = cycles
+    out.elapsed_ms = (os_clock_ns() - start_ns) / 1000000
+    var rss: i64 = -1
+    var fds: i64 = -1
+    out.rss_ok = read_process_rss_kb(server_pid, &rss)
+    out.fds_ok = count_process_fds(server_pid, &fds)
+    out.server_rss_kb = rss
+    out.server_fds = fds
+    let client = @syscall(39)
+    out.client_ok = read_process_rss_kb(client, &out.client_rss_kb) &&
+        count_process_fds(client, &out.client_fds)
+}
+
+fn print_metrics(label: *const u8, m: *const Metrics) {
+    io_print("reset-soak ")
+    io_print(label)
+    io_print(" cycles=")
+    io_print_i64(m.cycles)
+    io_print(" elapsed_ms=")
+    io_print_i64(m.elapsed_ms)
+    io_print(" server_rss_kb=")
+    io_print_i64(m.server_rss_kb)
+    io_print(" server_fds=")
+    io_print_i64(m.server_fds)
+    io_print(" client_rss_kb=")
+    io_print_i64(m.client_rss_kb)
+    io_print(" client_fds=")
+    io_print_i64(m.client_fds)
+    io_println("")
+}
+
+fn run_reset(display: *const u8, cycles: i64, server_pid: i64, base: *Baseline) -> bool {
+    let start_ns = os_clock_ns()
+    var warmup_cycles = cycles / 10
+    if warmup_cycles < 2 {
+        warmup_cycles = 2
+    }
+    if warmup_cycles > cycles {
+        warmup_cycles = cycles
+    }
+    var retries_total: i64 = 0
+    var max_retry_seen: i64 = 0
+    var fresh_ok: i64 = 0
+    var draw_ok: i64 = 0
+    var layout_changes: i64 = 0
+    var layout_restorations: i64 = 0
+    var pending_layout = false
+    var warm: Metrics
+    var finalm: Metrics
+    var have_warm = false
+    var ok = true
+    var i: i64 = 0
+    while i < cycles {
+        var mask: i64 = -1
+        var retries: i64 = 0
+        let d = open_fresh(display, base, i > 0, &mask, &retries)
+        retries_total += retries
+        if retries > max_retry_seen {
+            max_retry_seen = retries
+        }
+        if d == null || mask != 0 {
+            io_print("reset-soak fresh failure cycle=")
+            io_print_i64(i)
+            io_print(" mask=")
+            io_print_hex(mask as u64)
+            io_println("")
+            if d != null {
+                XCloseDisplay(d)
+            }
+            test_expect(false, "fresh protocol generation state")
+            ok = false
+            break
+        }
+        fresh_ok += 1
+        if pending_layout {
+            layout_restorations += 1
+            pending_layout = false
+        }
+        let root = XDefaultRootWindow(d)
+        let change_layout = (i % LAYOUT_EVERY) == 0
+        var stage: i64 = 0
+        if !mutate_generation(d, root, change_layout, &stage) {
+            io_print("reset-soak mutation failure cycle=")
+            io_print_i64(i)
+            io_print(" stage=")
+            io_print_i64(stage)
+            io_println("")
+            XCloseDisplay(d)
+            test_expect(false, "generation mutation, draw/read and input state")
+            ok = false
+            break
+        }
+        draw_ok += 1
+        if change_layout {
+            layout_changes += 1
+            pending_layout = true
+        }
+        XCloseDisplay(d)
+        i += 1
+        if i == warmup_cycles {
+            os_sleep_ms(5)
+            collect_metrics(&warm, i, start_ns, server_pid)
+            print_metrics("warmup", &warm)
+            have_warm = true
+        }
+    }
+    os_sleep_ms(5)
+    collect_metrics(&finalm, i, start_ns, server_pid)
+    print_metrics("final", &finalm)
+    io_print("reset-soak evidence fresh_ok=")
+    io_print_i64(fresh_ok)
+    io_print(" draw_ok=")
+    io_print_i64(draw_ok)
+    io_print(" retries=")
+    io_print_i64(retries_total)
+    io_print(" max_retry=")
+    io_print_i64(max_retry_seen)
+    io_print(" layout_changes=")
+    io_print_i64(layout_changes)
+    io_print(" layout_restorations=")
+    io_print_i64(layout_restorations)
+    io_println("")
+    if ok && i == cycles {
+        test_expect(fresh_ok == cycles && draw_ok == cycles,
+            "every cycle verifies fresh state and draw/read")
+        test_expect(layout_changes >= 1 && layout_restorations >= layout_changes - 1,
+            "stock setxkbmap layout resets to the startup map")
+    }
+    test_expect(finalm.rss_ok && finalm.fds_ok,
+        "server RSS and descriptors readable at final")
+    if have_warm {
+        test_expect(warm.rss_ok && warm.fds_ok && warm.client_ok && finalm.client_ok,
+            "server and client metrics readable at warmup and final")
+        io_print("reset-soak growth server_rss_kb_delta=")
+        io_print_i64(finalm.server_rss_kb - warm.server_rss_kb)
+        io_print(" server_fds_delta=")
+        io_print_i64(finalm.server_fds - warm.server_fds)
+        io_print(" client_rss_kb_delta=")
+        io_print_i64(finalm.client_rss_kb - warm.client_rss_kb)
+        io_print(" client_fds_delta=")
+        io_print_i64(finalm.client_fds - warm.client_fds)
+        io_println("")
+        if warm.rss_ok && warm.fds_ok && finalm.rss_ok && finalm.fds_ok && warm.client_ok && finalm.client_ok {
+            test_expect(finalm.server_fds <= warm.server_fds + 4, "server descriptors stay bounded")
+            test_expect(finalm.server_rss_kb <= warm.server_rss_kb + 65536, "server RSS growth bounded")
+            test_expect(finalm.client_rss_kb <= warm.client_rss_kb + 16384 &&
+                        finalm.client_fds <= warm.client_fds + 2, "test client stays bounded")
+        }
+    }
+    return ok && i == cycles
+}
+
+fn run_control(display: *const u8, base: *Baseline) -> bool {
+    var mask: i64 = -1
+    var retries: i64 = 0
+    let d = open_fresh(display, base, false, &mask, &retries)
+    if d == null || mask != 0 {
+        io_print("reset-soak control startup mask=")
+        io_print_hex(mask as u64)
+        io_println("")
+        if d != null {
+            XCloseDisplay(d)
+        }
+        test_expect(false, "no-reset control starts fresh")
+        return false
+    }
+    let root = XDefaultRootWindow(d)
+    var stage: i64 = 0
+    if !mutate_generation(d, root, true, &stage) {
+        io_print("reset-soak control mutation stage=")
+        io_print_i64(stage)
+        io_println("")
+        XCloseDisplay(d)
+        test_expect(false, "no-reset control mutation")
+        return false
+    }
+    XCloseDisplay(d)
+    os_sleep_ms(10)
+    var check_mask: i64 = -1
+    let c = open_fresh(display, base, false, &check_mask, &retries)
+    if c == null {
+        test_expect(false, "no-reset control reconnects")
+        return false
+    }
+    io_print("reset-soak control retention_mask=")
+    io_print_hex(check_mask as u64)
+    io_println("")
+    let required: i64 = STALE_ATOM_A | STALE_ATOM_B | STALE_PROPERTY | STALE_PIXEL |
+        STALE_POINTER | STALE_FOCUS | STALE_LAYOUT
+    let kept = (check_mask & required) == required
+    test_expect(kept, "--no-reset retains atoms, root property, pixels, focus, pointer and layout")
+    XCloseDisplay(c)
+    return kept
+}
+
+fn read_small_file(path: *const u8, out_buf: *u8, cap: i64, out_len: *i64) -> bool {
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 {
+        return false
+    }
+    defer os_close(fd)
+    var total: i64 = 0
+    loop {
+        if total >= cap {
+            break
+        }
+        let got = os_read(fd, out_buf + total, cap - total)
+        if got <= 0 {
+            break
+        }
+        total += got
+    }
+    out_len[0] = total
+    return total > 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var cfg: Config
+    let parsed = parse_args(argc, argv, &cfg)
+    if parsed == 1 {
+        return 0
+    }
+    if parsed == 2 {
+        return 2
+    }
+    XSetErrorHandler(reset_x_error)
+    var display_buf: StrBuf
+    strbuf_init(&display_buf, 32)
+    defer strbuf_free(&display_buf)
+    var auth_buf: StrBuf
+    strbuf_init(&auth_buf, 64)
+    defer strbuf_free(&auth_buf)
+    let pid = @syscall(39)
+    let seed = pid * 7919 + (os_clock_ns() / 1000000)
+    let dnum = pick_display_number(seed)
+    if dnum < 0 {
+        io_eprintln("cannot find an unused high display")
+        return 1
+    }
+    strbuf_push_byte(&display_buf, ':')
+    strbuf_push_i64(&display_buf, dnum)
+    strbuf_push_cstr(&auth_buf, "build/reset-soak-auth-")
+    strbuf_push_i64(&auth_buf, pid)
+    strbuf_push_byte(&auth_buf, '-')
+    strbuf_push_i64(&auth_buf, os_clock_ns() % 1000000000)
+    let display = strbuf_cstr(&display_buf)
+    let auth = strbuf_cstr(&auth_buf)
+    if fs_exists(auth) {
+        io_eprintln("unique authority path already exists")
+        return 1
+    }
+    let args: [13]*const u8 = ["build/lopix-server", display, "--headless", "--software",
+        "--width", "320", "--height", "200", "--layout", "us", "--auth-out", auth, "--no-reset"]
+    var server_argc: i64 = 12
+    if cfg.no_reset_control {
+        server_argc = 13
+    }
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..server_argc], &opts)
+    if server == null {
+        io_eprintln("cannot start build/lopix-server")
+        return 1
+    }
+    let server_pid = proc_pid(server)
+    var byte: u8
+    var ready = false
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 {
+            break
+        }
+        if byte == 10 {
+            ready = true
+            break
+        }
+    }
+    test_expect(ready, "isolated private server ready")
+    var auth_start: [256]u8
+    var auth_start_len: i64 = 0
+    var have_auth_start = false
+    if ready {
+        have_auth_start = fs_exists(auth) && read_small_file(auth, &auth_start[0], 256, &auth_start_len)
+        test_expect(have_auth_start, "private Xauthority file exists")
+    }
+    var run_ok = ready
+    if ready && have_auth_start {
+        env_set("DISPLAY", display)
+        env_set("XAUTHORITY", auth)
+        var base: Baseline
+        base.ready = false
+        base.pixel = 0
+        base.rules_len = 0
+        if cfg.no_reset_control {
+            if !run_control(display, &base) {
+                run_ok = false
+            }
+        } else {
+            if !run_reset(display, cfg.cycles, server_pid, &base) {
+                run_ok = false
+            }
+        }
+    } else if ready {
+        run_ok = false
+    }
+    var auth_end: [256]u8
+    var auth_end_len: i64 = 0
+    let auth_end_ok = read_small_file(auth, &auth_end[0], 256, &auth_end_len)
+    if ready && have_auth_start {
+        test_expect(auth_end_ok && auth_start_len == auth_end_len &&
+                    mem_cmp_bytes(&auth_start[0], &auth_end[0], auth_end_len) == 0,
+            "authority file stays stable across connections")
+        var alive_status: ProcStatus
+        test_expect(proc_try_wait(server, &alive_status) == 0, "same server process survives all generations")
+    }
+    @syscall(62, server_pid, 15)
+    var status: ProcStatus
+    var reaped = false
+    for attempt in 0..200 {
+        let r = proc_try_wait(server, &status)
+        if r == 1 {
+            reaped = true
+            break
+        }
+        if r < 0 {
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !reaped {
+        proc_kill(server)
+    }
+    proc_wait(server, &status)
+    if ready {
+        test_expect(status.exited && status.exit_code == 0 && status.signal == 0, "clean server shutdown")
+    }
+    let auth_left = fs_exists(auth)
+    if ready {
+        test_expect(!auth_left, "authority file removed")
+    }
+    var sock_buf: StrBuf
+    strbuf_init(&sock_buf, 64)
+    defer strbuf_free(&sock_buf)
+    build_socket_path(&sock_buf, dnum)
+    let sock_left = fs_exists(strbuf_cstr(&sock_buf))
+    if ready {
+        test_expect(!sock_left, "display socket removed")
+    }
+    test_eq_i64(g_x_errors, 0, "no X protocol errors")
+    if !run_ok {
+        return 1
+    }
+    return test_finish()
+}
