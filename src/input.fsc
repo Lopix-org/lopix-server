@@ -1,0 +1,1100 @@
+// Core input state is owned by the dispatch thread. Device backends feed
+// events through the same delivery functions as the XTEST extension.
+import std.mem
+import std.os
+import model
+import windows
+import wire
+
+const INPUT_BUTTONS = 12
+const INPUT_PASSIVE_LIMIT = 1024
+const INPUT_KEYSYMS = 255
+
+struct DeviceGrab {
+    window: *Window, confine: *Window, cursor: u32, mask: u16,
+    owner_events: bool, sync_pointer: bool, sync_keyboard: bool,
+    passive: bool, trigger: u8, implicit: bool,
+}
+
+struct PassiveGrab {
+    owner: i64, key: bool, detail: u8, modifiers: u16, grab: DeviceGrab,
+}
+
+struct DeviceEvent {
+    kind: u8, detail: u8, x: i64, y: i64,
+}
+
+struct KeyboardControl {
+    leds: u32, click: u8, bell: u8, pitch: u16, duration: u16,
+    auto_repeat: u8, repeats: [32]u8,
+}
+
+struct InputState {
+    keyboard: DeviceGrab, pointer: DeviceGrab,
+    passive: [INPUT_PASSIVE_LIMIT]PassiveGrab,
+    pending: [MAX_CLIENTS]DeviceEvent,
+    held: [256]DeviceEvent, held_count: i64, draining: bool,
+    step_pointer: bool, step_keyboard: bool, replay: *Window,
+    last_pointer: u32, last_keyboard: u32,
+    buttons: [INPUT_BUTTONS]u8, down: [INPUT_BUTTONS]bool,
+    modifiers: [2040]u8, per_modifier: u8,
+    symbols: [256 * INPUT_KEYSYMS]u32, per_code: u8,
+    control: KeyboardControl, numerator: u16, denominator: u16, threshold: u16,
+}
+
+fn input_init(s: *Server) -> bool {
+    let state = heap_alloc_zeroed(sizeof(InputState)) as *InputState
+    if state == null { return false }
+    s.input = state as *void
+    input_us_layout(state)
+    state.numerator = 1
+    state.denominator = 1
+    state.control = KeyboardControl { bell: 50, pitch: 400, duration: 100, auto_repeat: 1 }
+    for i in 1..32 { state.control.repeats[i] = 255 }
+    for i in 0..INPUT_BUTTONS { state.buttons[i] = (i + 1) as u8 }
+    return true
+}
+
+fn input_disconnect(s: *Server, slot: i64) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    if s.pointer_grab == slot || s.pointer_grab < 0 { state.pointer = DeviceGrab {}; s.pointer_grab = -1 }
+    if s.keyboard_grab == slot || s.keyboard_grab < 0 { state.keyboard = DeviceGrab {}; s.keyboard_grab = -1 }
+    for i in 0..INPUT_PASSIVE_LIMIT {
+        if state.passive[i].owner == slot { state.passive[i] = PassiveGrab {} }
+    }
+    state.pending[slot] = DeviceEvent {}
+    input_drain(s)
+}
+
+fn input_destroy(s: *Server) {
+    if s.input != null { heap_free(s.input as *u8); s.input = null }
+}
+
+// Initial headless layout. Linux physical key number plus eight gives the
+// standard evdev X keycode. Keysyms are public X11 identifiers.
+fn input_us_layout(state: *InputState) {
+    let modkeys: [16]u8 = [50, 62, 66, 0, 37, 105, 64, 108, 77, 0, 0, 0, 133, 134, 92, 0]
+    state.per_modifier = 2
+    for i in 0..16 { state.modifiers[i] = modkeys[i] }
+    state.per_code = 2
+    let codes: [40]u8 = [
+        9, 22, 23, 36, 37, 50, 62, 64, 65, 66, 77, 78, 104, 105, 106, 107, 108,
+        110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 127, 133, 134, 135,
+        63, 82, 86, 92, 121, 122, 123, 124, 179,
+    ]
+    let symbols: [40]u32 = [
+        0xff1b, 0xff08, 0xff09, 0xff0d, 0xffe3, 0xffe1, 0xffe2, 0xffe9, 32, 0xffe5,
+        0xff7f, 0xff14, 0xff8d, 0xffe4, 0xffaf, 0xff61, 0xffea,
+        0xff50, 0xff52, 0xff55, 0xff51, 0xff53, 0xff57, 0xff54, 0xff56, 0xff63,
+        0xffff, 0xff13, 0xffeb, 0xffec, 0xff67, 0xffaa, 0xffad, 0xffab, 0xfe03,
+        0x1008ff12, 0x1008ff11, 0x1008ff13, 0x1008ff2a, 0x1008ff17,
+    ]
+    for i in 0..40 { state.symbols[codes[i] as i64 * INPUT_KEYSYMS] = symbols[i] }
+    let rows: [5]i64 = [10, 24, 38, 49, 52]
+    let plain: [5]*const u8 = ["1234567890-=", "qwertyuiop[]", "asdfghjkl;'", "\x60", "zxcvbnm,./"]
+    let shift: [5]*const u8 = ["!@#$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:\"", "~", "ZXCVBNM<>?"]
+    for i in 0..5 {
+        let n = str_len(plain[i])
+        for j in 0..n {
+            let off = (rows[i] + j) * INPUT_KEYSYMS
+            state.symbols[off] = plain[i][j] as u32
+            state.symbols[off + 1] = shift[i][j] as u32
+        }
+    }
+    state.symbols[51 * INPUT_KEYSYMS] = 92
+    state.symbols[51 * INPUT_KEYSYMS + 1] = 124
+    state.symbols[23 * INPUT_KEYSYMS + 1] = 0xfe20
+    for i in 0..10 { state.symbols[(67 + i) * INPUT_KEYSYMS] = 0xffbe + i as u32 }
+    state.symbols[95 * INPUT_KEYSYMS] = 0xffc8
+    state.symbols[96 * INPUT_KEYSYMS] = 0xffc9
+    let keypad: [11]i64 = [90, 87, 88, 89, 83, 84, 85, 79, 80, 81, 91]
+    let arrows: [11]u32 = [0xff9e, 0xff9c, 0xff99, 0xff9b, 0xff96, 0xff9d, 0xff98, 0xff95, 0xff97, 0xff9a, 0xff9f]
+    for i in 0..11 {
+        let off = keypad[i] * INPUT_KEYSYMS
+        state.symbols[off] = arrows[i]
+        state.symbols[off + 1] = 0xffb0 + i as u32
+    }
+    state.symbols[91 * INPUT_KEYSYMS + 1] = 0xffae
+}
+
+fn input_mapping_notify(s: *Server, request: u8, first: u8, count: u8) {
+    var event: [32]u8
+    event[0] = 34
+    event[4] = request
+    event[5] = first
+    event[6] = count
+    for i in 0..MAX_CLIENTS {
+        if s.clients[i].active { send_event(&s.clients[i], event[..]) }
+    }
+}
+
+fn input_reply(c: *Client, status: u8) {
+    var b: [32]u8
+    reply_header(c, b[..], status, 0)
+    send_bytes(c, b[..])
+}
+
+fn input_key_down(s: *Server, key: u8) -> bool {
+    return (s.keys[key >> 3] & (1u8 << (key & 7))) != 0
+}
+
+fn input_keyboard_map(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    let state = s.input as *InputState
+    if q.len < 8 || (op == 101 && q.len != 8) { send_error(c, op, 16, 0); return }
+    let first = q[4] as i64
+    var count = q[5] as i64
+    if op == 100 { count = q[1] as i64 }
+    if first < 8 || first + count > 256 { send_error(c, op, 2, first as u32); return }
+    if op == 100 {
+        let per = q[5] as i64
+        if per == 0 || count == 0 { send_error(c, op, 2, 0); return }
+        if q.len != 8 + count * per * 4 { send_error(c, op, 16, 0); return }
+        for i in 0..count {
+            let start = (first + i) * INPUT_KEYSYMS
+            for j in 0..per { state.symbols[start + j] = read32(q, 8 + (i * per + j) * 4, c.big) }
+            for j in per..state.per_code as i64 { state.symbols[start + j] = 0 }
+        }
+        if q[5] > state.per_code { state.per_code = q[5] }
+        input_mapping_notify(s, 1, q[4], q[1])
+    } else {
+        let per = state.per_code as i64
+        var header: [32]u8
+        reply_header(c, header[..], state.per_code, count * per * 4)
+        send_bytes(c, header[..])
+        var row: [INPUT_KEYSYMS * 4]u8
+        for i in 0..count {
+            for j in 0..per { write32(row[..], j * 4, state.symbols[(first + i) * INPUT_KEYSYMS + j], c.big) }
+            send_bytes(c, row[..per * 4])
+        }
+    }
+}
+
+fn input_device_map(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let op = q[0]
+    let n = q[1] as i64
+    if op == 116 {
+        if q.len != 4 + pad4(n) { send_error(c, op, 16, 0); return }
+        if n != INPUT_BUTTONS { send_error(c, op, 2, n as u32); return }
+        var seen: [256]bool
+        for i in 0..n {
+            let button = q[4 + i]
+            if button != 0 && seen[button] { send_error(c, op, 2, button as u32); return }
+            seen[button] = true
+            if state.buttons[i] != button && state.down[i] { input_reply(c, 1); return }
+        }
+        for i in 0..n { state.buttons[i] = q[4 + i] }
+        input_reply(c, 0)
+        input_mapping_notify(s, 2, 0, 0)
+    } else if op == 118 {
+        if q.len != 4 + n * 8 { send_error(c, op, 16, 0); return }
+        for i in 0..n * 8 {
+            let key = q[4 + i]
+            if key != 0 && key < 8 { send_error(c, op, 2, key as u32); return }
+            if key != 0 && input_key_down(s, key) { input_reply(c, 1); return }
+        }
+        for i in 0..(state.per_modifier as i64 * 8) {
+            let key = state.modifiers[i]
+            if key != 0 && input_key_down(s, key) { input_reply(c, 1); return }
+        }
+        state.per_modifier = q[1]
+        for i in 0..n * 8 { state.modifiers[i] = q[4 + i] }
+        input_reply(c, 0)
+        input_mapping_notify(s, 0, 0, 0)
+    } else {
+        if q.len != 4 { send_error(c, op, 16, 0); return }
+        var b: [32]u8
+        if op == 117 {
+            reply_header(c, b[..], INPUT_BUTTONS as u8, INPUT_BUTTONS)
+            send_bytes(c, b[..])
+            send_bytes(c, state.buttons[..])
+        } else {
+            let bytes = state.per_modifier as i64 * 8
+            reply_header(c, b[..], state.per_modifier, bytes)
+            send_bytes(c, b[..])
+            send_bytes(c, state.modifiers[..bytes])
+        }
+    }
+}
+
+fn input_keyboard_control(c: *Client, state: *InputState, q: []const u8) {
+    if q.len < 8 { send_error(c, 102, 16, 0); return }
+    let mask = read32(q, 4, c.big)
+    if mask > 255 { send_error(c, 102, 2, mask); return }
+    if q.len != 8 + win_value_bytes(mask) { send_error(c, 102, 16, 0); return }
+    if (mask & 48) == 16 || (mask & 192) == 64 { send_error(c, 102, 8, 0); return }
+    var next = state.control
+    var leds = 0xffffffffu32
+    var key: u8
+    var offset = 8
+    for i in 0..8 {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let v = read32(q, offset, c.big)
+        offset += 4
+        match i {
+            0, 1 => {
+                let value = v as i8
+                if value < -1 || value > 100 { send_error(c, 102, 2, v); return }
+                if i == 0 {
+                    next.click = value as u8
+                    if value == -1 { next.click = 0 }
+                } else {
+                    next.bell = value as u8
+                    if value == -1 { next.bell = 50 }
+                }
+            }
+            2, 3 => {
+                let value = v as i16
+                if value < -1 { send_error(c, 102, 2, v); return }
+                if i == 2 {
+                    next.pitch = value as u16
+                    if value == -1 { next.pitch = 400 }
+                } else {
+                    next.duration = value as u16
+                    if value == -1 { next.duration = 100 }
+                }
+            }
+            4 => {
+                if v < 1 || v > 32 { send_error(c, 102, 2, v); return }
+                leds = 1u32 << (v - 1)
+            }
+            5 => {
+                if v > 1 { send_error(c, 102, 2, v); return }
+                if v == 0 { next.leds &= ~leds } else { next.leds |= leds }
+            }
+            6 => {
+                if v < 8 || v > 255 { send_error(c, 102, 2, v); return }
+                key = v as u8
+            }
+            7 => {
+                if v > 2 { send_error(c, 102, 2, v); return }
+                if key == 0 {
+                    next.auto_repeat = 1
+                    if v == 0 { next.auto_repeat = 0 }
+                } else if v == 0 { next.repeats[key >> 3] &= ~(1u8 << (key & 7)) }
+                else { next.repeats[key >> 3] |= 1u8 << (key & 7) }
+            }
+        }
+    }
+    state.control = next
+}
+
+fn input_controls(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let op = q[0]
+    if op == 102 { input_keyboard_control(c, state, q); return }
+    if op == 105 {
+        if q.len != 12 { send_error(c, op, 16, 0); return }
+        var num = read16(q, 4, c.big) as i16
+        var den = read16(q, 6, c.big) as i16
+        var threshold = read16(q, 8, c.big) as i16
+        if q[10] > 1 || q[11] > 1 { send_error(c, op, 2, 2); return }
+        if q[10] != 0 && (num < -1 || den < -1 || den == 0) { send_error(c, op, 2, den as u32); return }
+        if q[11] != 0 && threshold < -1 { send_error(c, op, 2, threshold as u32); return }
+        if num == -1 { num = 1 }
+        if den == -1 { den = 1 }
+        if threshold == -1 { threshold = 0 }
+        if q[10] == 1 { state.numerator = num as u16; state.denominator = den as u16 }
+        if q[11] == 1 { state.threshold = threshold as u16 }
+        return
+    }
+    if q.len != 4 { send_error(c, op, 16, 0); return }
+    if op == 104 {
+        let percent = q[1] as i8
+        if percent < -100 || percent > 100 { send_error(c, op, 2, q[1] as u32) }
+        return
+    }
+    var b: [52]u8
+    if op == 103 {
+        let k = &state.control
+        reply_header(c, b[..], k.auto_repeat, 20)
+        write32(b[..], 8, k.leds, c.big)
+        b[12] = k.click
+        b[13] = k.bell
+        write16(b[..], 14, k.pitch, c.big)
+        write16(b[..], 16, k.duration, c.big)
+        mem_copy_bytes(&b[20], &k.repeats, 32)
+        send_bytes(c, b[..])
+    } else {
+        reply_header(c, b[..], 0, 0)
+        write16(b[..], 8, state.numerator, c.big)
+        write16(b[..], 10, state.denominator, c.big)
+        write16(b[..], 12, state.threshold, c.big)
+        send_bytes(c, b[..32])
+    }
+}
+
+// Timestamps use modulo 2^32 server time. Zero means CurrentTime.
+fn input_time_valid(t: u32, last: u32, now: u32) -> bool {
+    if t == 0 { return true }
+    return (last == 0 || (t - last) as i32 >= 0) && (now - t) as i32 >= 0
+}
+
+fn input_contains(parent: *Window, w: *Window) -> bool {
+    var at = w
+    while at != null {
+        if at == parent { return true }
+        at = at.meta.parent
+    }
+    return false
+}
+
+fn input_child(parent: *Window, w: *Window) -> u32 {
+    var at = w
+    while at != null {
+        if at.meta.parent == parent { return at.id }
+        at = at.meta.parent
+    }
+    return 0
+}
+
+fn input_common(a: *Window, b: *Window) -> *Window {
+    var left = a
+    var right = b
+    var extra: i64
+    while left != null { extra += 1; left = left.meta.parent }
+    while right != null { extra -= 1; right = right.meta.parent }
+    left = a
+    right = b
+    while extra > 0 { left = left.meta.parent; extra -= 1 }
+    while extra < 0 { right = right.meta.parent; extra += 1 }
+    while left != right { left = left.meta.parent; right = right.meta.parent }
+    return left
+}
+
+fn input_xy(s: *Server, w: *Window, x: *i64, y: *i64) {
+    window_origin(w, x, y)
+    x[0] = s.pointer_x as i64 - x[0]
+    y[0] = s.pointer_y as i64 - y[0]
+}
+
+fn input_xy_packet(s: *Server, c: *Client, w: *Window, event: []u8, offset: i64, child: u32) {
+    var x: i64
+    var y: i64
+    input_xy(s, w, &x, &y)
+    write32(event, offset, child, c.big)
+    write16(event, offset + 4, s.pointer_x as u16, c.big)
+    write16(event, offset + 6, s.pointer_y as u16, c.big)
+    write16(event, offset + 8, x as u16, c.big)
+    write16(event, offset + 10, y as u16, c.big)
+    write16(event, offset + 12, s.input_state, c.big)
+}
+
+fn input_packet(s: *Server, c: *Client, w: *Window, child: u32, kind: u8, detail: u8, mode: u8, time: u32) {
+    var event: [32]u8
+    event[0] = kind
+    event[1] = detail
+    if kind >= 9 {
+        write32(event[..], 4, w.id, c.big)
+        event[8] = mode
+    } else {
+        write32(event[..], 4, time, c.big)
+        write32(event[..], 8, ROOT, c.big)
+        write32(event[..], 12, w.id, c.big)
+        input_xy_packet(s, c, w, event[..], 16, child)
+        if kind == 7 || kind == 8 {
+            event[30] = mode
+            event[31] = 2
+            if s.focus == 1 || input_contains(find_window(s, s.focus), w) { event[31] |= 1 }
+        } else { event[30] = 1 }
+    }
+    send_event(c, event[..])
+}
+
+fn input_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32) {
+    var mask = 0x200000u32
+    if kind == 7 { mask = 16 }
+    if kind == 8 { mask = 32 }
+    let t = now_ms()
+    let state = s.input as *InputState
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if !c.active { continue }
+        var selected = (w.masks[i] & mask) != 0
+        if kind <= 8 && s.pointer_grab >= 0 {
+            if s.pointer_grab != i { continue }
+            let g = &state.pointer
+            selected = (g.owner_events && selected) || (g.window == w && (g.mask as u32 & mask) != 0)
+        }
+        if selected { input_packet(s, c, w, child, kind, detail, mode, t) }
+        if (kind == 7 || kind == 9) && (w.masks[i] & 0x4000) != 0 {
+            var event: [32]u8
+            event[0] = 11
+            mem_copy_bytes(&event[1], &s.keys[1], 31)
+            send_event(c, event[..])
+        }
+    }
+}
+
+// Visit virtual ancestors with a fixed upper bound, including for deep trees.
+fn input_path(s: *Server, src: *Window, stop: *Window, kind: u8, detail: u8, mode: u8, entering: bool) {
+    var path: [MAX_WINDOWS]*Window
+    var count: i64
+    var at = src
+    while at != null && at != stop {
+        path[count] = at
+        count += 1
+        at = at.meta.parent
+    }
+    for i in 0..count {
+        var index = i
+        if entering { index = count - 1 - i }
+        var child: u32
+        if index > 0 { child = path[index - 1].id }
+        input_notify(s, path[index], kind, detail, mode, child)
+    }
+}
+
+fn input_cross(s: *Server, a: *Window, b: *Window, mode: u8) {
+    if a == b { return }
+    let common = input_common(a, b)
+    var leaving = 3u8
+    var entering = 3u8
+    var middle = 4u8
+    if common == a { leaving = 2; entering = 0; middle = 1 }
+    if common == b { leaving = 0; entering = 2; middle = 1 }
+    input_notify(s, a, 8, leaving, mode, input_child(a, b))
+    if a != common { input_path(s, a.meta.parent, common, 8, middle, mode, false) }
+    if b != common { input_path(s, b.meta.parent, common, 7, middle, mode, true) }
+    input_notify(s, b, 7, entering, mode, input_child(b, a))
+}
+
+fn input_focus_events(s: *Server, old: u32, new_id: u32, mode: u8) {
+    if old == new_id { return }
+    let a = find_window(s, old)
+    let b = find_window(s, new_id)
+    let p = pointer_window(s)
+    let root = &s.windows[0]
+    let common = input_common(a, b)
+    var leaving = 3u8
+    var entering = 3u8
+    var middle = 4u8
+    if common != null && common == a { leaving = 2; entering = 0; middle = 1 }
+    if common != null && common == b { leaving = 0; entering = 2; middle = 1 }
+    if a == null {
+        if old == 1 { input_path(s, p, null, 10, 5, mode, false) }
+        input_notify(s, root, 10, 7u8 - old as u8, mode, 0)
+    } else {
+        if input_contains(a, p) && !input_contains(b, p) && !input_contains(p, b) {
+            input_path(s, p, a, 10, 5, mode, false)
+        }
+        input_notify(s, a, 10, leaving, mode, 0)
+        if a != common { input_path(s, a.meta.parent, common, 10, middle, mode, false) }
+    }
+    if b == null {
+        input_notify(s, root, 9, 7u8 - new_id as u8, mode, 0)
+        if new_id == 1 { input_path(s, p, null, 9, 5, mode, true) }
+    } else {
+        if b != common { input_path(s, b.meta.parent, common, 9, middle, mode, true) }
+        input_notify(s, b, 9, entering, mode, 0)
+        if input_contains(b, p) && !input_contains(a, p) && !input_contains(p, a) {
+            input_path(s, p, b, 9, 5, mode, true)
+        }
+    }
+}
+
+fn input_set_focus(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 12 { send_error(c, 42, 16, 0); return }
+    if q[1] > 2 { send_error(c, 42, 2, q[1] as u32); return }
+    let id = read32(q, 4, c.big)
+    if id > 1 {
+        let w = find_window(s, id)
+        if w == null { send_error(c, 42, 3, id); return }
+        if !window_viewable(w) { send_error(c, 42, 8, 0); return }
+    }
+    var time = read32(q, 8, c.big)
+    let now = now_ms()
+    if !input_time_valid(time, s.focus_time, now) { return }
+    if time == 0 { time = now }
+    var mode: u8
+    if s.keyboard_grab >= 0 { mode = 3 }
+    input_focus_events(s, s.focus, id, mode)
+    s.focus = id
+    s.focus_time = time
+    s.revert = q[1]
+}
+
+fn input_query(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    var b: [40]u8
+    if op == 43 || op == 44 {
+        if q.len != 4 { send_error(c, op, 16, 0); return }
+        if op == 43 {
+            reply_header(c, b[..], s.revert, 0)
+            write32(b[..], 8, s.focus, c.big)
+        } else {
+            reply_header(c, b[..], 0, 8)
+            mem_copy_bytes(&b[8], &s.keys, 32)
+            send_bytes(c, b[..])
+            return
+        }
+    } else {
+        if (op == 38 && q.len != 8) || (op == 39 && q.len != 16) { send_error(c, op, 16, 0); return }
+        let id = read32(q, 4, c.big)
+        let w = find_window(s, id)
+        if w == null { send_error(c, op, 3, id); return }
+        if op == 38 {
+            reply_header(c, b[..], 1, 0)
+            write32(b[..], 8, ROOT, c.big)
+            input_xy_packet(s, c, w, b[..], 12, input_child(w, pointer_window(s)))
+        } else {
+            // Connection setup advertises zero motion history.
+            reply_header(c, b[..], 0, 0)
+        }
+    }
+    send_bytes(c, b[..32])
+}
+
+// An active grab may constrain one device, both devices, or neither. The
+// normal propagation search ends at focus for keyboard events.
+fn input_owner(s: *Server, key: bool) -> i64 {
+    if key { return s.keyboard_grab }
+    return s.pointer_grab
+}
+
+fn input_grab(state: *InputState, key: bool) -> *DeviceGrab {
+    if key { return &state.keyboard }
+    return &state.pointer
+}
+
+fn input_stop_grab(s: *Server, key: bool) {
+    if input_owner(s, key) < 0 { return }
+    let state = s.input as *InputState
+    let g = input_grab(state, key)
+    if key {
+        s.keyboard_grab = -1
+        input_focus_events(s, g.window.id, s.focus, 2)
+    } else {
+        s.pointer_grab = -1
+        input_cross(s, g.window, pointer_window(s), 2)
+    }
+    g[0] = DeviceGrab {}
+}
+
+fn input_unmapped(s: *Server, w: *Window) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    if input_contains(w, state.pointer.window) || input_contains(w, state.pointer.confine) { input_stop_grab(s, false) }
+    if input_contains(w, state.keyboard.window) { input_stop_grab(s, true) }
+    if s.focus > 1 && input_contains(w, find_window(s, s.focus)) {
+        var id = s.revert as u32
+        if id == 2 {
+            var at = w.meta.parent
+            while at != null && !window_viewable(at) { at = at.meta.parent }
+            id = 0
+            if at != null { id = at.id }
+            s.revert = 0
+        }
+        var mode: u8
+        if s.keyboard_grab >= 0 { mode = 3 }
+        input_focus_events(s, s.focus, id, mode)
+        s.focus = id
+    }
+}
+
+fn input_forget_window(s: *Server, w: *Window) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    for i in 0..INPUT_PASSIVE_LIMIT {
+        let entry = &state.passive[i]
+        if entry.grab.window == w || entry.grab.confine == w { entry[0] = PassiveGrab {} }
+    }
+}
+
+fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32) {
+    let state = s.input as *InputState
+    let active = input_grab(state, key)
+    var old = active.window
+    active[0] = g[0]
+    if key {
+        var from = s.focus
+        if old != null { from = old.id }
+        s.keyboard_grab = owner
+        state.last_keyboard = time
+        input_focus_events(s, from, g.window.id, 1)
+    } else {
+        if old == null { old = pointer_window(s) }
+        s.pointer_grab = owner
+        state.last_pointer = time
+        input_cross(s, old, g.window, 1)
+    }
+}
+
+fn input_source(s: *Server, key: bool, p: *Window) -> *Window {
+    if !key || s.focus == 1 { return p }
+    if s.focus == 0 { return null }
+    let focus = find_window(s, s.focus)
+    if input_contains(focus, p) { return p }
+    return focus
+}
+
+fn input_activate_passive(s: *Server, src: *Window, key: bool, detail: u8, t: u32) {
+    let state = s.input as *InputState
+    var candidate: *PassiveGrab
+    var at = src
+    while at != null {
+        if state.replay != null && input_contains(at, state.replay) { break }
+        for i in 0..INPUT_PASSIVE_LIMIT {
+            let pg = &state.passive[i]
+            if pg.grab.window != at || pg.key != key { continue }
+            if pg.detail != 0 && pg.detail != detail { continue }
+            if pg.modifiers != 0x8000 && pg.modifiers != (s.input_state & 255) { continue }
+            if pg.grab.confine != null && !window_viewable(pg.grab.confine) { continue }
+            candidate = pg
+            break
+        }
+        at = at.meta.parent
+    }
+    if candidate != null {
+        var g = candidate.grab
+        g.trigger = detail
+        input_start_grab(s, key, candidate.owner, &g, t)
+    }
+}
+
+fn input_event_mask(s: *Server, kind: u8) -> u32 {
+    if kind < 6 { return 1u32 << (kind - 2) }
+    var mask = 64u32 | (s.input_state as u32 & 0x1f00)
+    if (s.input_state & 0x1f00) != 0 { mask |= 0x2000 }
+    return mask
+}
+
+fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) {
+    let key = kind == 2 || kind == 3
+    let p = pointer_window(s)
+    let src = input_source(s, key, p)
+    let state = s.input as *InputState
+    if (kind == 2 || kind == 4) && input_owner(s, key) < 0 && src != null {
+        input_activate_passive(s, src, key, detail, t)
+    }
+    let owner = input_owner(s, key)
+    let g = input_grab(state, key)
+    var mask = input_event_mask(s, kind)
+    var at = src
+    if owner >= 0 && !g.owner_events { at = null }
+    while at != null && mask != 0 {
+        var matched = false
+        for i in 0..MAX_CLIENTS {
+            if (at.masks[i] & mask) == 0 || !s.clients[i].active { continue }
+            if owner >= 0 && i != owner { continue }
+            if kind == 4 && owner < 0 {
+                var implicit = DeviceGrab {
+                    window: at, mask: at.masks[i] as u16, implicit: true,
+                    owner_events: (at.masks[i] & 0x1000000) != 0,
+                }
+                input_start_grab(s, false, i, &implicit, t)
+            }
+            input_packet(s, &s.clients[i], at, input_child(at, p), kind, detail, 0, t)
+            matched = true
+        }
+        if matched { return }
+        if key && at.id == s.focus { break }
+        mask &= ~(at.do_not_propagate as u32)
+        at = at.meta.parent
+    }
+    if owner >= 0 && (key || (g.mask as u32 & input_event_mask(s, kind)) != 0) {
+        input_packet(s, &s.clients[owner], g.window, input_child(g.window, p), kind, detail, 0, t)
+    }
+}
+
+fn input_recompute_modifiers(s: *Server) {
+    let state = s.input as *InputState
+    let stride = state.per_modifier as i64
+    s.input_state &= 0xff00
+    for index in 0..8 {
+        for j in 0..stride {
+            let key = state.modifiers[index * stride + j]
+            if key != 0 && input_key_down(s, key) {
+                s.input_state |= 1u16 << index
+                break
+            }
+        }
+    }
+}
+
+fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
+    var left: i64
+    var top: i64
+    var right = s.windows[0].width as i64
+    var bottom = s.windows[0].height as i64
+    if target != null {
+        var x0: i64
+        var y0: i64
+        window_origin(target, &x0, &y0)
+        var at = target
+        while at != null {
+            if x0 > left { left = x0 }
+            if y0 > top { top = y0 }
+            if x0 + at.width as i64 < right { right = x0 + at.width as i64 }
+            if y0 + at.height as i64 < bottom { bottom = y0 + at.height as i64 }
+            x0 -= at.x as i64 + at.border as i64
+            y0 -= at.y as i64 + at.border as i64
+            at = at.meta.parent
+        }
+    }
+    if left >= right || top >= bottom { return false }
+    if x[0] < left { x[0] = left }
+    if y[0] < top { y[0] = top }
+    if x[0] >= right { x[0] = right - 1 }
+    if y[0] >= bottom { y[0] = bottom - 1 }
+    return true
+}
+
+fn input_motion(s: *Server, x: i64, y: i64) {
+    let state = s.input as *InputState
+    var next_x = x
+    var next_y = y
+    if !input_confine(s, state.pointer.confine, &next_x, &next_y) { return }
+    if next_x == s.pointer_x as i64 && next_y == s.pointer_y as i64 { return }
+    let before = pointer_window(s)
+    s.pointer_x = next_x as i16
+    s.pointer_y = next_y as i16
+    input_cross(s, before, pointer_window(s), 0)
+    input_deliver(s, 6, 0, now_ms())
+}
+
+fn input_frozen(state: *InputState, key: bool) -> bool {
+    if key { return !state.step_keyboard && (state.keyboard.sync_keyboard || state.pointer.sync_keyboard) }
+    return !state.step_pointer && (state.pointer.sync_pointer || state.keyboard.sync_pointer)
+}
+
+fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
+    let state = s.input as *InputState
+    let kind = event.kind
+    let key = kind == 2 || kind == 3
+    if input_frozen(state, key) {
+        if state.held_count == 256 { return false }
+        state.held[state.held_count] = event[0]
+        state.held_count += 1
+        return true
+    }
+    if kind == 6 {
+        var x = event.x
+        var y = event.y
+        if event.detail == 1 { x += s.pointer_x as i64; y += s.pointer_y as i64 }
+        input_motion(s, x, y)
+        return true
+    }
+    let time = now_ms()
+    if key {
+        let code = event.detail
+        let bit = 1u8 << (code & 7)
+        if code < 8 { return false }
+        if kind == 3 && !input_key_down(s, code) { return true }
+        input_deliver(s, kind, code, time)
+        if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
+        input_recompute_modifiers(s)
+        if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true) }
+        state.step_keyboard = false
+    } else {
+        if event.detail < 1 || event.detail > INPUT_BUTTONS as u8 { return false }
+        let i = event.detail as i64 - 1
+        let logical = state.buttons[i]
+        if state.down[i] == (kind == 4) { return true }
+        if logical != 0 { input_deliver(s, kind, logical, time) }
+        state.down[i] = kind == 4
+        if logical >= 1 && logical <= 5 {
+            let bit = 1u16 << (logical + 7)
+            if kind == 4 { s.input_state |= bit } else { s.input_state &= ~bit }
+        }
+        if kind == 5 && (state.pointer.passive || state.pointer.implicit) {
+            var any: bool
+            for j in 0..INPUT_BUTTONS { if state.down[j] { any = true } }
+            if !any { input_stop_grab(s, false) }
+        }
+        state.step_pointer = false
+    }
+    return true
+}
+
+fn input_drain(s: *Server) {
+    let state = s.input as *InputState
+    if state.draining { return }
+    state.draining = true
+    var kept: i64
+    for i in 0..state.held_count {
+        let event = &state.held[i]
+        if input_frozen(state, event.kind <= 3) {
+            state.held[kept] = event[0]
+            kept += 1
+        } else { input_inject(s, event) }
+    }
+    state.held_count = kept
+    state.draining = false
+}
+
+fn input_warp(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 24 { send_error(c, 41, 16, 0); return }
+    let src_id = read32(q, 4, c.big)
+    let dst_id = read32(q, 8, c.big)
+    let src = find_window(s, src_id)
+    let dst = find_window(s, dst_id)
+    if src == null && src_id != 0 { send_error(c, 41, 3, src_id); return }
+    if dst == null && dst_id != 0 { send_error(c, 41, 3, dst_id); return }
+    if src != null {
+        if !input_contains(src, pointer_window(s)) { return }
+        var sx: i64
+        var sy: i64
+        input_xy(s, src, &sx, &sy)
+        let left = (read16(q, 12, c.big) as i16) as i64
+        let top = (read16(q, 14, c.big) as i16) as i64
+        let width = read16(q, 16, c.big) as i64
+        let height = read16(q, 18, c.big) as i64
+        if sx < left || sy < top || (width != 0 && sx >= left + width) || (height != 0 && sy >= top + height) { return }
+    }
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    if dst != null { window_origin(dst, &x, &y) }
+    x += (read16(q, 20, c.big) as i16) as i64
+    y += (read16(q, 22, c.big) as i16) as i64
+    var event = DeviceEvent { kind: 6, x: x, y: y }
+    if !input_inject(s, &event) { send_error(c, 41, 11, 0) }
+}
+
+fn input_matches_grab(pg: *PassiveGrab, w: *Window, key: bool, detail: u8, mods: u16) -> bool {
+    return pg.grab.window == w && pg.key == key &&
+        (pg.detail == detail || pg.detail == 0 || detail == 0) &&
+        (pg.modifiers == mods || pg.modifiers == 0x8000 || mods == 0x8000)
+}
+
+fn input_passive_request(s: *Server, c: *Client, q: []const u8, g: *DeviceGrab, key: bool, remove: bool) {
+    let state = s.input as *InputState
+    var detail = q[1]
+    var mods = read16(q, 8, c.big)
+    if !remove {
+        if key { detail = q[10] } else { detail = q[20]; mods = read16(q, 22, c.big) }
+    }
+    if key && detail > 0 && detail < 8 { send_error(c, q[0], 2, detail as u32); return }
+    if mods > 255 && mods != 0x8000 { send_error(c, q[0], 2, mods as u32); return }
+    var free: *PassiveGrab
+    for i in 0..INPUT_PASSIVE_LIMIT {
+        let pg = &state.passive[i]
+        if pg.grab.window == null {
+            if free == null { free = pg }
+            continue
+        }
+        if !input_matches_grab(pg, g.window, key, detail, mods) { continue }
+        if remove {
+            if pg.owner == c.slot { pg[0] = PassiveGrab {} }
+            continue
+        }
+        if pg.owner != c.slot { send_error(c, q[0], 10, 0); return }
+        if pg.detail == detail && pg.modifiers == mods { free = pg }
+    }
+    if remove { return }
+    if free == null { send_error(c, q[0], 11, 0); return }
+    g.passive = true
+    free[0] = PassiveGrab { owner: c.slot, key: key, detail: detail, modifiers: mods, grab: g[0] }
+}
+
+fn input_grab_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    let state = s.input as *InputState
+    let key = op >= 31
+    let remove = op == 29 || op == 34
+    let passive = remove || op == 28 || op == 33
+    var length = 24
+    if key { length = 16 }
+    if remove { length = 12 }
+    if q.len != length { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, op, 3, id); return }
+    var g = DeviceGrab { window: w, owner_events: q[1] == 1 }
+    if remove { input_passive_request(s, c, q, &g, key, true); return }
+    if q[1] > 1 { send_error(c, op, 2, q[1] as u32); return }
+    var mode = 10
+    var time_at = 20
+    if key {
+        mode = 12
+        time_at = 8
+        if passive { mode = 11 }
+    } else {
+        g.mask = read16(q, 8, c.big)
+        if (g.mask & 0x8003) != 0 { send_error(c, op, 2, g.mask as u32); return }
+        let confine = read32(q, 12, c.big)
+        g.confine = find_window(s, confine)
+        if confine != 0 && g.confine == null { send_error(c, op, 3, confine); return }
+        g.cursor = read32(q, 16, c.big)
+        if g.cursor != 0 && !valid_cursor(s, g.cursor) { send_error(c, op, 6, g.cursor); return }
+    }
+    if q[mode] > 1 || q[mode + 1] > 1 { send_error(c, op, 2, 2); return }
+    g.sync_pointer = q[mode] == 0
+    g.sync_keyboard = q[mode + 1] == 0
+    if passive { input_passive_request(s, c, q, &g, key, false); return }
+    var time = read32(q, time_at, c.big)
+    let now = now_ms()
+    var last = state.last_pointer
+    if key { last = state.last_keyboard }
+    let owner = input_owner(s, key)
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    if owner >= 0 && owner != c.slot { input_reply(c, 1); return }
+    if !input_time_valid(time, last, now) { input_reply(c, 2); return }
+    if !window_viewable(w) || (g.confine != null && (!window_viewable(g.confine) ||
+        !input_confine(s, g.confine, &x, &y))) { input_reply(c, 3); return }
+    if input_frozen(state, key) && input_owner(s, !key) != c.slot && owner != c.slot {
+        input_reply(c, 4)
+        return
+    }
+    if time == 0 { time = now }
+    if !key && g.confine != null { input_motion(s, x, y) }
+    input_start_grab(s, key, c.slot, &g, time)
+    input_reply(c, 0)
+}
+
+fn input_change_grab(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    if q[0] == 30 {
+        if q.len != 16 { send_error(c, 30, 16, 0); return }
+        let cursor = read32(q, 4, c.big)
+        let mask = read16(q, 12, c.big)
+        if cursor != 0 && !valid_cursor(s, cursor) { send_error(c, 30, 6, cursor); return }
+        if (mask & 0x8003) != 0 { send_error(c, 30, 2, mask as u32); return }
+        if s.pointer_grab == c.slot && input_time_valid(read32(q, 8, c.big), state.last_pointer, now_ms()) {
+            state.pointer.mask = mask
+            state.pointer.cursor = cursor
+        }
+        return
+    }
+    if q.len != 8 { send_error(c, q[0], 16, 0); return }
+    let key = q[0] == 32
+    var last = state.last_pointer
+    if key { last = state.last_keyboard }
+    if input_owner(s, key) == c.slot && input_time_valid(read32(q, 4, c.big), last, now_ms()) {
+        input_stop_grab(s, key)
+        input_drain(s)
+    }
+}
+
+fn input_allow(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 8 { send_error(c, 35, 16, 0); return }
+    let mode = q[1]
+    if mode > 7 { send_error(c, 35, 2, mode as u32); return }
+    let t = read32(q, 4, c.big)
+    let state = s.input as *InputState
+    let now = now_ms()
+    if s.pointer_grab == c.slot && !input_time_valid(t, state.last_pointer, now) { return }
+    if s.keyboard_grab == c.slot && !input_time_valid(t, state.last_keyboard, now) { return }
+    if mode == 2 || mode == 5 {
+        let key = mode == 5
+        let grab = input_grab(state, key)
+        if input_owner(s, key) != c.slot || !input_frozen(state, key) || !grab.passive { return }
+        let trigger = grab.trigger
+        state.replay = grab.window
+        input_stop_grab(s, key)
+        if key { input_deliver(s, 2, trigger, now) } else { input_deliver(s, 4, trigger, now) }
+        state.replay = null
+    } else {
+        let pointer = mode < 3 || mode >= 6
+        let keyboard = mode >= 3
+        let step = mode == 1 || mode == 4 || mode == 7
+        for i in 0..2 {
+            let key = i != 0
+            if input_owner(s, key) != c.slot { continue }
+            let grab = input_grab(state, key)
+            if pointer && grab.sync_pointer {
+                if step { state.step_pointer = true } else { grab.sync_pointer = false }
+            }
+            if keyboard && grab.sync_keyboard {
+                if step { state.step_keyboard = true } else { grab.sync_keyboard = false }
+            }
+        }
+    }
+    input_drain(s)
+}
+
+fn input_active_cursor(s: *Server) -> u32 {
+    let state = s.input as *InputState
+    if s.pointer_grab >= 0 && state.pointer.cursor != 0 { return state.pointer.cursor }
+    var at = pointer_window(s)
+    while at != null {
+        if at.meta.cursor != 0 { return at.meta.cursor }
+        at = at.meta.parent
+    }
+    return 0
+}
+
+fn input_wake(s: *Server, c: *Client) {
+    let state = s.input as *InputState
+    c.wake_ns = 0
+    let event = &state.pending[c.slot]
+    if !input_inject(s, event) { send_error(c, 129, 11, 0) }
+    event[0] = DeviceEvent {}
+}
+
+fn input_xtest(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let minor = q[1]
+    var bytes = 8
+    if minor == 1 { bytes = 12 }
+    if minor == 2 { bytes = 36 }
+    if minor > 3 { send_error(c, 129, 1, 0); return }
+    if q.len != bytes { send_error(c, 129, 16, 0); return }
+    match minor {
+        0 => {
+            // Protocol 2.1 supports core events. Device-specific XInput
+            // extension events require 2.2 and are deliberately not advertised.
+            var b: [32]u8
+            reply_header(c, b[..], 2, 0)
+            write16(b[..], 8, 1, c.big)
+            send_bytes(c, b[..])
+        }
+        1 => {
+            let id = read32(q, 4, c.big)
+            let w = find_window(s, id)
+            if w == null { send_error(c, 129, 3, id); return }
+            var cursor = read32(q, 8, c.big)
+            if cursor > 1 && !valid_cursor(s, cursor) { send_error(c, 129, 6, cursor); return }
+            if cursor == 1 { cursor = input_active_cursor(s) }
+            var same: u8
+            if w.meta.cursor == cursor { same = 1 }
+            input_reply(c, same)
+        }
+        2 => {
+            let kind = q[4]
+            let detail = q[5]
+            if kind < 2 || kind > 6 { send_error(c, 129, 2, kind as u32); return }
+            if (kind == 6 && detail > 1) || (kind < 4 && detail < 8) ||
+               ((kind == 4 || kind == 5) && (detail == 0 || detail > INPUT_BUTTONS as u8)) {
+                send_error(c, 129, 2, detail as u32)
+                return
+            }
+            let root = read32(q, 12, c.big)
+            if kind == 6 && root != ROOT && root != 0 { send_error(c, 129, 3, root); return }
+            let delay = read32(q, 8, c.big)
+            var event = DeviceEvent {
+                kind: kind, detail: detail,
+                x: (read16(q, 24, c.big) as i16) as i64,
+                y: (read16(q, 26, c.big) as i16) as i64,
+            }
+            if delay != 0 {
+                state.pending[c.slot] = event
+                c.wake_ns = os_clock_ns() + delay as i64 * 1000000
+            } else if !input_inject(s, &event) { send_error(c, 129, 11, 0) }
+        }
+        3 => {
+            if q[4] > 1 { send_error(c, 129, 2, q[4] as u32); return }
+            c.impervious = q[4] != 0
+        }
+    }
+}
+
+fn handle_input(s: *Server, c: *Client, q: []const u8) -> bool {
+    match q[0] {
+        26, 28, 29, 31, 33, 34 => { input_grab_request(s, c, q) }
+        27, 30, 32 => { input_change_grab(s, c, q) }
+        35 => { input_allow(s, c, q) }
+        38, 39, 43, 44 => { input_query(s, c, q) }
+        41 => { input_warp(s, c, q) }
+        42 => { input_set_focus(s, c, q) }
+        100, 101 => { input_keyboard_map(s, c, q) }
+        102, 103, 104, 105, 106 => { input_controls(s, c, q) }
+        116, 117, 118, 119 => { input_device_map(s, c, q) }
+        129 => { input_xtest(s, c, q) }
+        _ => { return false }
+    }
+    return true
+}

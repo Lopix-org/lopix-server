@@ -1,0 +1,242 @@
+// Linux x86-64 AF_UNIX transport. Level-triggered epoll plus bounded batches
+// so buffered requests keep running without requiring another read edge.
+import std.os
+import std.io
+import std.mem
+import std.fs
+import std.fmt
+import model
+import wire
+import setup
+import dispatch
+import ancillary
+
+@packed struct PollEvent { flags: u32, token: u64 }
+const TOKEN_LISTENER: u64 = 64
+const TOKEN_ABSTRACT: u64 = 65
+const TOKEN_STOP: u64 = 66
+
+fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
+    var event = PollEvent { flags: flags, token: token }
+    return @syscall(233, ep, op, fd, &event) == 0
+}
+
+fn listen_local(path: *const u8, abstract: bool) -> i64 {
+    var address: [110]u8
+    let n = str_len(path)
+    if n > 107 { return -1 }
+    address[0] = 1
+    var off: i64 = 2
+    if abstract { off = 3 }
+    mem_copy_bytes(&address[off], path, n)
+    let fd = @syscall(41, 1, 0x80801, 0)
+    if fd < 0 { return -1 }
+    if @syscall(49, fd, &address[0], n + 3) != 0 {
+        os_close(fd)
+        return -1
+    }
+    if @syscall(50, fd, 64) != 0 {
+        os_close(fd)
+        if !abstract { fs_unlink(path) }
+        return -1
+    }
+    return fd
+}
+
+fn accept_client(s: *Server, ep: i64, listener: i64) {
+    let fd = @syscall(288, listener, null, null, 0x80800)
+    if fd < 0 { return }
+    var cred: [3]u32
+    var len: u32 = 12
+    if @syscall(55, fd, 1, 17, &cred[0], &len) != 0 || len != 12 { os_close(fd); return }
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if c.fd >= 0 { continue }
+        if !watch_fd(ep, 1, fd, 1, i as u64) { break }
+        c.fd = fd
+        c.uid = cred[1]
+        c.deadline = os_clock_ns() + 10000000000
+        return
+    }
+    os_close(fd)
+}
+
+fn receive(c: *Client) {
+    if c.start > 0 {
+        c.in_len -= c.start
+        if c.in_len > 0 { mem_move_bytes(c.input, c.input + c.start, c.in_len) }
+        c.start = 0
+    }
+    if c.in_len == c.in_cap {
+        if c.in_cap >= MAX_REQUEST { c.failed = true; return }
+        var cap = c.in_cap * 2
+        if cap == 0 { cap = 8192 }
+        // recvmsg fills a nested iovec outside the verifier. Start with defined bytes.
+        let data = heap_alloc_zeroed(cap)
+        if data == null { c.failed = true; return }
+        if c.input != null {
+            mem_copy_bytes(data, c.input, c.in_len)
+            heap_free(c.input)
+        }
+        c.input = data
+        c.in_cap = cap
+    }
+    var n = c.in_cap - c.in_len
+    if n > 65536 { n = 65536 }
+    let got = receive_packet(c, c.input + c.in_len, n)
+    if got > 0 { c.in_len += got }
+    else if got != -11 && got != -4 { c.failed = true }
+}
+
+fn flush_client(c: *Client) {
+    if c.written < c.out_len {
+        // MSG_NOSIGNAL avoids process-wide signal handling for broken sockets.
+        let n = send_packet(c)
+        if n > 0 { c.written += n }
+        else if n != -11 && n != -4 { c.failed = true }
+    }
+    if c.written == c.out_len {
+        c.out_len = 0
+        c.written = 0
+        if c.closing { c.failed = true }
+    } else if c.written > c.out_cap / 2 {
+        c.out_len -= c.written
+        for i in 0..c.outgoing_count { c.offsets[i] -= c.written }
+        mem_move_bytes(c.output, c.output + c.written, c.out_len)
+        c.written = 0
+    }
+}
+
+fn run_batch(s: *Server, c: *Client) -> bool {
+    for i in 0..128 {
+        if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { return false }
+        let b = c.input[c.start..c.in_len]
+        if !c.active {
+            let n = accept_setup(s, c, b)
+            if n == 0 { return false }
+            c.start += n
+            continue
+        }
+        if s.grab >= 0 && s.grab != c.slot && !c.impervious { return false }
+        if b.len < 4 { return false }
+        var len = read16(b, 2, c.big) as i64 * 4
+        var skip: i64
+        if len == 0 {
+            if !c.large {
+                c.seq += 1
+                c.minor = b[1] as u16
+                send_error(c, b[0], 16, 0)
+                c.start += 4
+                continue
+            }
+            if b.len < 8 { return false }
+            len = read32(b, 4, c.big) as i64 * 4
+            if len < 8 || len > MAX_REQUEST {
+                c.seq += 1
+                c.minor = b[1] as u16
+                send_error(c, b[0], 16, 0)
+                c.closing = true
+                return false
+            }
+            skip = 4
+        }
+        if b.len < len { return false }
+        // Move the opcode to the extended length word to normalize in place.
+        if skip != 0 {
+            b[4] = b[0]
+            b[5] = b[1]
+            write16(b, 6, ((len - 4) / 4) as u16, c.big)
+        }
+        c.seq += 1
+        c.minor = b[1] as u16
+        dispatch_request(s, c, b[skip..len])
+        c.start += len
+    }
+    return true
+}
+
+fn service(s: *Server, ep: i64, listener: i64, abstract: i64) -> i64 {
+    var events: [68]PollEvent
+    var timeout: i64 = -1
+    loop {
+        let count = @syscall(232, ep, &events[0], 68, timeout)
+        if count == -4 { continue }
+        if count < 0 { return 1 }
+        for i in 0..count {
+            let token = events[i].token
+            if token == TOKEN_STOP { return 0 }
+            if token == TOKEN_LISTENER { accept_client(s, ep, listener); continue }
+            if token == TOKEN_ABSTRACT { accept_client(s, ep, abstract); continue }
+            let c = &s.clients[token as i64]
+            if (events[i].flags & 1) != 0 && !c.closing { receive(c) }
+            else if (events[i].flags & 24) != 0 { c.failed = true }
+        }
+        timeout = -1
+        let before = s.grab
+        for i in 0..MAX_CLIENTS {
+            let c = &s.clients[i]
+            if c.fd < 0 { continue }
+            if run_batch(s, c) { timeout = 0 }
+            if !c.active {
+                if os_clock_ns() >= c.deadline { c.failed = true }
+                if timeout < 0 { timeout = 1000 }
+            }
+            if c.failed { server_disconnect(s, i) }
+        }
+        // A later client can enqueue output on an earlier one.
+        for i in 0..MAX_CLIENTS {
+            let c = &s.clients[i]
+            if c.fd < 0 { continue }
+            let throttled = c.out_len > MAX_OUTPUT / 2
+            flush_client(c)
+            if throttled && c.out_len <= MAX_OUTPUT / 2 { timeout = 0 }
+            var flags: u32 = 1
+            if c.closing || c.out_len > MAX_OUTPUT / 2 || (s.grab >= 0 && s.grab != i && c.active && !c.impervious) { flags = 0 }
+            if c.out_len > 0 { flags |= 4 }
+            if c.failed || !watch_fd(ep, 3, c.fd, flags, i as u64) {
+                server_disconnect(s, i)
+                timeout = 0
+            }
+        }
+        if before != s.grab { timeout = 0 }
+    }
+}
+
+// SIGINT and SIGTERM are normal epoll events so all owned resources unwind.
+fn run_server(s: *Server, display: *const u8, auth: *const u8) -> i64 {
+    var signals: u64 = (1u64 << 1) | (1u64 << 14)
+    if @syscall(14, 0, &signals, null, 8) != 0 { return 1 }
+    let signal_fd = @syscall(289, -1, &signals, 8, 0x80800)
+    if signal_fd < 0 { return 1 }
+    defer os_close(signal_fd)
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { return 1 }
+    defer os_close(ep)
+    var path: StrBuf
+    strbuf_init(&path, 64)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "/tmp/.X11-unix/X")
+    strbuf_push_cstr(&path, display)
+    let sock = strbuf_cstr(&path)
+    if !fs_exists("/tmp/.X11-unix") { fs_mkdir("/tmp/.X11-unix", 1023) }
+    let abstract = listen_local(sock, true)
+    if abstract < 0 { io_eprintln("Cannot claim abstract X11 socket. Is this display in use?"); return 1 }
+    defer os_close(abstract)
+    let listener = listen_local(sock, false)
+    if listener < 0 { io_eprintln("Cannot claim X11 socket. Existing paths are never removed."); return 1 }
+    defer fs_unlink(sock)
+    defer os_close(listener)
+    if !create_authority(s, auth, display[0..str_len(display)]) {
+        io_eprintln("Cannot create private authority file. Choose a new --auth-out path.")
+        return 1
+    }
+    defer fs_unlink(auth)
+    if !watch_fd(ep, 1, listener, 1, TOKEN_LISTENER) ||
+        !watch_fd(ep, 1, abstract, 1, TOKEN_ABSTRACT) ||
+        !watch_fd(ep, 1, signal_fd, 1, TOKEN_STOP) { return 1 }
+    io_print("Lopix ready on :")
+    io_print(display)
+    io_print("   XAUTHORITY=")
+    io_println(auth)
+    return service(s, ep, listener, abstract)
+}

@@ -1,0 +1,817 @@
+// X11 core window management, requests 1–15 and 40.
+// See X Window System Protocol, sections 8, 10 and 11 and Appendix B.
+import model
+import wire
+import draw
+import properties
+import input
+
+const MASK_EXPOSURE = 0x00008000u32
+const MASK_STRUCTURE = 0x00020000u32
+const MASK_RESIZE = 0x00040000u32
+const MASK_SUBSTRUCTURE = 0x00080000u32
+const MASK_REDIRECT = 0x00100000u32
+const MASK_EXCLUSIVE = MASK_REDIRECT | MASK_RESIZE | 4u32
+const MASK_INPUT_ONLY_ATTRS = 0x5a20u32
+const MASK_PROPAGATE = 0x3f4fu32
+
+// Count the number of value words without assuming host POPCNT support.
+fn win_value_bytes(bits: u32) -> i64 {
+    var count: i64
+    var remaining = bits
+    while remaining != 0 {
+        remaining &= remaining - 1
+        count += 4
+    }
+    return count
+}
+
+fn gravity_delta(gravity: i64, span_delta: i64, origin_delta: i64, vertical: bool) -> i64 {
+    if gravity == 10 { return -origin_delta }
+    if gravity == 0 { return 0 }
+    var anchor = (gravity - 1) % 3
+    if vertical { anchor = (gravity - 1) / 3 }
+    if anchor == 1 { return span_delta / 2 }
+    if anchor == 2 { return span_delta }
+    return 0
+}
+
+// Links refer to stable slots owned by Server. Child lists are maintained in
+// stacking order, so pointer hit tests and QueryTree never sort resource IDs.
+struct WindowMeta {
+    parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
+    saved: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
+    planes: u32, backing_pixel: u32, save_under: bool,
+    cursor: u32, border_pixel: u32, border_pixmap: *Pixmap, background_pixmap: *Pixmap, parent_relative: bool, solid_background: bool,
+}
+
+fn window_viewable(w: *Window) -> bool {
+    var at = w
+    while at != null {
+        if !at.mapped { return false }
+        at = at.meta.parent
+    }
+    return true
+}
+
+fn window_origin(w: *Window, x: *i64, y: *i64) {
+    x[0] = 0
+    y[0] = 0
+    var at = w
+    while at != null {
+        x[0] += at.x as i64 + at.border as i64
+        y[0] += at.y as i64 + at.border as i64
+        at = at.meta.parent
+    }
+}
+
+fn window_child_at(w: *Window, x: i64, y: i64) -> *Window {
+    var child = w.meta.top
+    while child != null {
+        let left = child.x as i64
+        let top = child.y as i64
+        let edges = 2 * child.border as i64
+        if child.mapped && x >= left && y >= top &&
+           x < left + child.width as i64 + edges && y < top + child.height as i64 + edges {
+            return child
+        }
+        child = child.meta.below
+    }
+    return null
+}
+
+fn win_detach(w: *Window) {
+    let parent = w.meta.parent
+    let above = w.meta.above
+    let below = w.meta.below
+    if above != null { above.meta.below = below } else { parent.meta.top = below }
+    if below != null { below.meta.above = above } else { parent.meta.bottom = above }
+    w.meta.parent = null
+    w.meta.above = null
+    w.meta.below = null
+    w.parent = 0
+}
+
+// Insert immediately above 'below'. A null lower sibling means the bottom.
+fn win_insert(parent: *Window, w: *Window, below: *Window) {
+    var above = parent.meta.bottom
+    if below != null { above = below.meta.above }
+    w.parent = parent.id
+    w.meta.parent = parent
+    w.meta.below = below
+    w.meta.above = above
+    if below != null { below.meta.above = w } else { parent.meta.bottom = w }
+    if above != null { above.meta.below = w } else { parent.meta.top = w }
+}
+
+// StructureNotify receives an event on the window. SubstructureNotify
+// receives its own copy on the parent, even when selected by the same client.
+fn win_notify_at(s: *Server, target: *Window, w: *Window, mask: u32, code: u8, detail: u8) {
+    if target == null { return }
+    for i in 0..MAX_CLIENTS {
+        if (target.masks[i] & mask) == 0 { continue }
+        let c = &s.clients[i]
+        if !c.active { continue }
+        var event: [32]u8
+        event[0] = code
+        write32(event[..], 4, target.id, c.big)
+        write32(event[..], 8, w.id, c.big)
+        match code {
+            16 => {
+                write16(event[..], 12, w.x as u16, c.big)
+                write16(event[..], 14, w.y as u16, c.big)
+                write16(event[..], 16, w.width, c.big)
+                write16(event[..], 18, w.height, c.big)
+                write16(event[..], 20, w.border, c.big)
+                if w.override_redirect { event[22] = 1 }
+            }
+            18 => { event[12] = detail }
+            19 => { if w.override_redirect { event[12] = 1 } }
+            21 => {
+                write32(event[..], 12, w.parent, c.big)
+                write16(event[..], 16, w.x as u16, c.big)
+                write16(event[..], 18, w.y as u16, c.big)
+                if w.override_redirect { event[20] = 1 }
+            }
+            22 => {
+                if w.meta.below != null { write32(event[..], 12, w.meta.below.id, c.big) }
+                write16(event[..], 16, w.x as u16, c.big)
+                write16(event[..], 18, w.y as u16, c.big)
+                write16(event[..], 20, w.width, c.big)
+                write16(event[..], 22, w.height, c.big)
+                write16(event[..], 24, w.border, c.big)
+                if w.override_redirect { event[26] = 1 }
+            }
+            24 => {
+                write16(event[..], 12, w.x as u16, c.big)
+                write16(event[..], 14, w.y as u16, c.big)
+            }
+            26, 27 => { event[16] = detail }
+        }
+        send_event(c, event[..])
+    }
+}
+
+fn win_notify(s: *Server, w: *Window, code: u8, detail: u8) {
+    win_notify_at(s, w, w, MASK_STRUCTURE, code, detail)
+    win_notify_at(s, w.meta.parent, w, MASK_SUBSTRUCTURE, code, detail)
+}
+
+fn win_expose(s: *Server, w: *Window) {
+    if w.input_only { return }
+    for i in 0..MAX_CLIENTS {
+        if (w.masks[i] & MASK_EXPOSURE) == 0 { continue }
+        let c = &s.clients[i]
+        if !c.active { continue }
+        var event: [32]u8
+        event[0] = 12
+        write32(event[..], 4, w.id, c.big)
+        write16(event[..], 12, w.width, c.big)
+        write16(event[..], 14, w.height, c.big)
+        send_event(c, event[..])
+    }
+}
+
+// A newly mapped ancestor can make an arbitrarily deep subtree viewable.
+// Walk parent links instead of recursing on a client-controlled depth.
+fn win_expose_tree(s: *Server, root: *Window) {
+    var at = root
+    loop {
+        if at.mapped {
+            win_expose(s, at)
+            if at.meta.bottom != null { at = at.meta.bottom; continue }
+        }
+        while at != root && at.meta.above == null { at = at.meta.parent }
+        if at == root { return }
+        at = at.meta.above
+    }
+}
+
+fn win_redirect(s: *Server, target: *Window, slot: i64, mask: u32) -> *Client {
+    for i in 0..MAX_CLIENTS {
+        if i != slot && (target.masks[i] & mask) != 0 && s.clients[i].active {
+            return &s.clients[i]
+        }
+    }
+    return null
+}
+
+fn win_map(s: *Server, w: *Window, slot: i64) {
+    if w.mapped || w.id == ROOT { return }
+    if !w.override_redirect && win_redirect(s, w.meta.parent, slot, MASK_REDIRECT) != null {
+        win_notify_at(s, w.meta.parent, w, MASK_REDIRECT, 20, 0)
+        return
+    }
+    let old_pointer = pointer_window(s)
+    w.mapped = true
+    win_notify(s, w, 19, 0)
+    input_cross(s, old_pointer, pointer_window(s), 0)
+    if window_viewable(w) { win_expose_tree(s, w) }
+}
+
+fn win_unmap(s: *Server, w: *Window, from_configure: u8) {
+    if !w.mapped || w.id == ROOT { return }
+    let old_pointer = pointer_window(s)
+    w.mapped = false
+    win_notify(s, w, 18, from_configure)
+    input_unmapped(s, w)
+    input_cross(s, old_pointer, pointer_window(s), 0)
+}
+
+fn win_reparent(s: *Server, w: *Window, parent: *Window, x: i16, y: i16, slot: i64) {
+    let before = w.meta.parent
+    let remap = w.mapped
+    if remap { win_unmap(s, w, 0) }
+    win_detach(w)
+    win_insert(parent, w, parent.meta.top)
+    w.x = x
+    w.y = y
+    win_notify_at(s, w, w, MASK_STRUCTURE, 21, 0)
+    win_notify_at(s, before, w, MASK_SUBSTRUCTURE, 21, 0)
+    if before != parent { win_notify_at(s, parent, w, MASK_SUBSTRUCTURE, 21, 0) }
+    if remap { win_map(s, w, slot) }
+}
+
+// Only the original window is explicitly unmapped. Release each inferior
+// before its parent so DestroyNotify always names a still-live parent.
+fn win_destroy(s: *Server, w: *Window) {
+    if w.id == ROOT { return }
+    win_unmap(s, w, 0)
+    var at = w
+    loop {
+        while at.meta.bottom != null { at = at.meta.bottom }
+        let parent = at.meta.parent
+        win_notify(s, at, 17, 0)
+        input_forget_window(s, at)
+        win_detach(at)
+        properties_free_window(s, at)
+        draw_free_window(s, at)
+        pixmap_drop(s, at.meta.background_pixmap)
+        pixmap_drop(s, at.meta.border_pixmap)
+        if s.focus == at.id { s.focus = 1 }
+        at[0] = Window {}
+        if at == w { return }
+        at = parent
+    }
+}
+
+// Apply to a temporary Window. No resource references or selections are
+// committed until the whole list validates.
+fn win_attribute(s: *Server, c: *Client, w: *Window, bit: i64, value: u32) -> u8 {
+    let parent = w.meta.parent
+    match bit {
+        0 => {
+            if value == 1 && parent != null && parent.depth != w.depth { return 8 }
+            w.background = 0
+            w.meta.solid_background = false
+            w.meta.background_pixmap = null
+            w.meta.parent_relative = value == 1 && parent != null
+            if value > 1 {
+                let pm = pixmap_lookup(s, value)
+                if pm == null { return 4 }
+                if pm.surface.depth != w.depth { return 8 }
+                w.meta.background_pixmap = pm
+            }
+        }
+        1 => {
+            w.background = value & depth_mask(w.depth)
+            w.meta.solid_background = true
+            w.meta.background_pixmap = null
+            w.meta.parent_relative = false
+        }
+        2 => {
+            if value == 0 {
+                if parent == null || parent.depth != w.depth { return 8 }
+                w.meta.border_pixmap = parent.meta.border_pixmap
+                w.meta.border_pixel = parent.meta.border_pixel
+            } else {
+                let pm = pixmap_lookup(s, value)
+                if pm == null { return 4 }
+                if pm.surface.depth != w.depth { return 8 }
+                w.meta.border_pixmap = pm
+            }
+        }
+        3 => {
+            w.meta.border_pixel = value & depth_mask(w.depth)
+            w.meta.border_pixmap = null
+        }
+        4 => { if value > 10 { return 2 }; w.meta.bit_gravity = value as u8 }
+        5 => { if value > 10 { return 2 }; w.meta.win_gravity = value as u8 }
+        6 => { if value > 2 { return 2 }; w.meta.backing = value as u8 }
+        7 => { w.meta.planes = value }
+        8 => { w.meta.backing_pixel = value }
+        9 => { if value > 1 { return 2 }; w.override_redirect = value != 0 }
+        10 => { if value > 1 { return 2 }; w.meta.save_under = value != 0 }
+        11 => {
+            if (value & 0xfe000000) != 0 { return 2 }
+            if win_redirect(s, w, c.slot, value & MASK_EXCLUSIVE) != null { return 10 }
+            w.masks[c.slot] = value
+        }
+        12 => {
+            if (value & ~MASK_PROPAGATE) != 0 { return 2 }
+            w.do_not_propagate = value as u16
+        }
+        13 => {
+            if value == 0 {
+                if parent == null || parent.visual != w.visual || parent.colormap == 0 { return 8 }
+                w.colormap = parent.colormap
+            } else {
+                if !valid_colormap(s, value, w.visual) {
+                    if valid_colormap(s, value, 0) { return 8 }
+                    return 12
+                }
+                w.colormap = value
+            }
+        }
+        14 => {
+            if value != 0 && !valid_cursor(s, value) { return 6 }
+            w.meta.cursor = value
+        }
+    }
+    return 0
+}
+
+fn win_attributes(s: *Server, c: *Client, w: *Window, q: []const u8, start: i64) -> bool {
+    let mask = read32(q, start - 4, c.big)
+    if (mask & 0xffff8000) != 0 { send_error(c, q[0], 2, mask); return false }
+    if q.len != start + win_value_bytes(mask) { send_error(c, q[0], 16, 0); return false }
+    if w.input_only && (mask & ~MASK_INPUT_ONLY_ATTRS) != 0 {
+        send_error(c, q[0], 8, 0)
+        return false
+    }
+    var off = start
+    for i in 0..15 {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let value = read32(q, off, c.big)
+        off += 4
+        let error = win_attribute(s, c, w, i, value)
+        if error != 0 { send_error(c, q[0], error, value); return false }
+    }
+    return true
+}
+
+fn win_commit(s: *Server, w: *Window, updates: *Window) {
+    if updates.meta.background_pixmap != null { updates.meta.background_pixmap.refs += 1 }
+    if updates.meta.border_pixmap != null { updates.meta.border_pixmap.refs += 1 }
+    pixmap_drop(s, w.meta.background_pixmap)
+    pixmap_drop(s, w.meta.border_pixmap)
+    w[0] = updates[0]
+}
+
+fn win_create(s: *Server, c: *Client, q: []const u8) {
+    if q.len < 32 { send_error(c, 1, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let parent_id = read32(q, 8, c.big)
+    let parent = find_window(s, parent_id)
+    if parent == null { send_error(c, 1, 3, parent_id); return }
+    if !valid_new_id(s, c, id) { send_error(c, 1, 14, id); return }
+    let class = read16(q, 22, c.big)
+    if class > 2 { send_error(c, 1, 2, class as u32); return }
+    var next = Window {
+        id: id, owner: c.slot, parent: parent_id, x: read16(q, 12, c.big) as i16,
+        y: read16(q, 14, c.big) as i16, width: read16(q, 16, c.big),
+        height: read16(q, 18, c.big), border: read16(q, 20, c.big), depth: q[1],
+        input_only: class == 2 || (class == 0 && parent.input_only),
+        visual: read32(q, 24, c.big),
+    }
+    next.meta.parent = parent
+    next.meta.win_gravity = 1
+    next.meta.planes = 0xffffffff
+    if next.width == 0 || next.height == 0 { send_error(c, 1, 2, 0); return }
+    if next.visual == 0 { next.visual = parent.visual }
+    if next.visual != VISUAL && next.visual != ARGB_VISUAL { send_error(c, 1, 8, 0); return }
+    if next.input_only {
+        if next.depth != 0 || next.border != 0 { send_error(c, 1, 8, 0); return }
+    } else {
+        if next.depth == 0 { next.depth = parent.depth }
+        if parent.input_only || (next.depth != 24 && next.depth != 32) ||
+           (next.depth == 24) != (next.visual == VISUAL) {
+            send_error(c, 1, 8, 0)
+            return
+        }
+        let mask = read32(q, 28, c.big)
+        if (mask & 12) == 0 {
+            if next.depth != parent.depth { send_error(c, 1, 8, 0); return }
+            next.meta.border_pixel = parent.meta.border_pixel
+            next.meta.border_pixmap = parent.meta.border_pixmap
+        }
+        if (mask & 8192) == 0 {
+            if parent.visual != next.visual || parent.colormap == 0 { send_error(c, 1, 8, 0); return }
+            next.colormap = parent.colormap
+        }
+    }
+    if !win_attributes(s, c, &next, q, 32) { return }
+    for i in 1..MAX_WINDOWS {
+        let w = &s.windows[i]
+        if w.id != 0 { continue }
+        win_commit(s, w, &next)
+        win_insert(parent, w, parent.meta.top)
+        win_notify_at(s, parent, w, MASK_SUBSTRUCTURE, 16, 0)
+        return
+    }
+    send_error(c, 1, 11, 0)
+}
+
+fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
+    var copy = w[0]
+    if !win_attributes(s, c, &copy, q, 12) { return }
+    let changed = w.colormap != copy.colormap
+    win_commit(s, w, &copy)
+    if changed {
+        for i in 0..MAX_CLIENTS {
+            let other = &s.clients[i]
+            if (w.masks[i] & 0x00800000) == 0 || !other.active { continue }
+            var event: [32]u8
+            event[0] = 32
+            write32(event[..], 4, w.id, other.big)
+            write32(event[..], 8, w.colormap, other.big)
+            event[12] = 1
+            if w.colormap == current_colormap(s) { event[13] = 1 }
+            send_event(other, event[..])
+        }
+    }
+}
+
+fn win_get_attributes(s: *Server, c: *Client, w: *Window) {
+    var reply: [44]u8
+    reply_header(c, reply[..], w.meta.backing, 12)
+    write32(reply[..], 8, w.visual, c.big)
+    var class = 1u16
+    if w.input_only { class = 2 }
+    write16(reply[..], 12, class, c.big)
+    reply[14] = w.meta.bit_gravity
+    reply[15] = w.meta.win_gravity
+    write32(reply[..], 16, w.meta.planes, c.big)
+    write32(reply[..], 20, w.meta.backing_pixel, c.big)
+    if w.meta.save_under { reply[24] = 1 }
+    if w.colormap == current_colormap(s) { reply[25] = 1 }
+    if w.mapped { reply[26] = 1 }
+    if window_viewable(w) { reply[26] = 2 }
+    if w.override_redirect { reply[27] = 1 }
+    write32(reply[..], 28, w.colormap, c.big)
+    var all: u32
+    for i in 0..MAX_CLIENTS { all |= w.masks[i] }
+    write32(reply[..], 32, all, c.big)
+    write32(reply[..], 36, w.masks[c.slot], c.big)
+    write16(reply[..], 40, w.do_not_propagate, c.big)
+    send_bytes(c, reply[..])
+}
+
+fn win_get_geometry(c: *Client, w: *Window) {
+    var reply: [32]u8
+    reply_header(c, reply[..], w.depth, 0)
+    write32(reply[..], 8, ROOT, c.big)
+    write16(reply[..], 12, w.x as u16, c.big)
+    write16(reply[..], 14, w.y as u16, c.big)
+    write16(reply[..], 16, w.width, c.big)
+    write16(reply[..], 18, w.height, c.big)
+    write16(reply[..], 20, w.border, c.big)
+    send_bytes(c, reply[..])
+}
+
+fn win_query_tree(c: *Client, w: *Window) {
+    var reply: [32 + MAX_WINDOWS * 4]u8
+    var child = w.meta.bottom
+    var off = 32
+    while child != null {
+        write32(reply[..], off, child.id, c.big)
+        child = child.meta.above
+        off += 4
+    }
+    reply_header(c, reply[..], 0, off - 32)
+    write32(reply[..], 8, ROOT, c.big)
+    write32(reply[..], 12, w.parent, c.big)
+    write16(reply[..], 16, ((off - 32) / 4) as u16, c.big)
+    send_bytes(c, reply[..off])
+}
+
+fn win_translate(s: *Server, c: *Client, src: *Window, q: []const u8) {
+    let dest = read32(q, 8, c.big)
+    let dst = find_window(s, dest)
+    if dst == null { send_error(c, 40, 3, dest); return }
+    var sx: i64
+    var sy: i64
+    var dx: i64
+    var dy: i64
+    window_origin(src, &sx, &sy)
+    window_origin(dst, &dx, &dy)
+    let x = sx - dx + (read16(q, 12, c.big) as i16) as i64
+    let y = sy - dy + (read16(q, 14, c.big) as i16) as i64
+    let child = window_child_at(dst, x, y)
+    var reply: [32]u8
+    reply_header(c, reply[..], 1, 0)
+    if child != null { write32(reply[..], 8, child.id, c.big) }
+    write16(reply[..], 12, x as u16, c.big)
+    write16(reply[..], 14, y as u16, c.big)
+    send_bytes(c, reply[..])
+}
+
+fn window_has_background(w: *Window) -> bool {
+    var at = w
+    while at.meta.parent_relative { at = at.meta.parent }
+    return at.meta.solid_background || at.meta.background_pixmap != null || at.id == ROOT
+}
+
+// ParentRelative uses the parent's tile origin, including negative offsets.
+fn window_background(w: *Window, x: i64, y: i64) -> u32 {
+    var at = w
+    var u = x
+    var v = y
+    while at.meta.parent_relative {
+        u += at.x as i64 + at.border as i64
+        v += at.y as i64 + at.border as i64
+        at = at.meta.parent
+    }
+    let pm = at.meta.background_pixmap
+    if pm == null { return at.background }
+    u %= pm.surface.width
+    v %= pm.surface.height
+    if u < 0 { u += pm.surface.width }
+    if v < 0 { v += pm.surface.height }
+    return pm.surface.pixels[v * pm.surface.width + u]
+}
+
+fn windows_disconnect(s: *Server, slot: i64) {
+    let bit = 1u64 << slot
+    for i in 0..MAX_WINDOWS {
+        let w = &s.windows[i]
+        w.masks[slot] = 0
+        if w.id == 0 || (w.meta.saved & bit) == 0 { continue }
+        w.meta.saved &= ~bit
+        // Preserve the outer corner while moving above the highest ancestor
+        // owned by the exiting client. Unsaved children stay with the window.
+        var target = w.meta.parent
+        var at = target
+        var dx = w.x as i64
+        var dy = w.y as i64
+        var x = dx
+        var y = dy
+        while at != null {
+            dx += at.x as i64 + at.border as i64
+            dy += at.y as i64 + at.border as i64
+            if at.owner == slot { target = at.meta.parent; x = dx; y = dy }
+            at = at.meta.parent
+        }
+        if target != w.meta.parent {
+            win_reparent(s, w, target, x as i16, y as i16, slot)
+        }
+        if !w.mapped { win_map(s, w, slot) }
+    }
+    for i in 1..MAX_WINDOWS {
+        let w = &s.windows[i]
+        if w.id != 0 && w.owner == slot { win_destroy(s, w) }
+    }
+}
+
+// Both windows must be mapped to participate in conditional stacking.
+// Occlusion testing includes borders and is independent of their ancestors.
+fn win_overlap(a: *Window, b: *Window) -> bool {
+    if !a.mapped || !b.mapped || a.input_only || b.input_only { return false }
+    let dx = b.x as i64 - a.x as i64
+    let dy = b.y as i64 - a.y as i64
+    let aw = a.width as i64 + 2 * a.border as i64
+    let ah = a.height as i64 + 2 * a.border as i64
+    let bw = b.width as i64 + 2 * b.border as i64
+    let bh = b.height as i64 + 2 * b.border as i64
+    return dx < aw && -dx < bw && dy < ah && -dy < bh
+}
+
+fn win_occlusion(w: *Window, sibling: *Window, check_above: bool) -> bool {
+    var at = w.meta.below
+    if check_above { at = w.meta.above }
+    while at != null {
+        if (sibling == null || sibling == at) && win_overlap(w, at) { return true }
+        if check_above { at = at.meta.above } else { at = at.meta.below }
+    }
+    return false
+}
+
+fn win_restack(w: *Window, sibling: *Window, mode: u8) -> bool {
+    let parent = w.meta.parent
+    var below = parent.meta.top
+    match mode {
+        0 => { if sibling != null { below = sibling } }
+        1 => {
+            below = null
+            if sibling != null { below = sibling.meta.below }
+        }
+        2, 3, 4 => {
+            if mode == 3 || !win_occlusion(w, sibling, true) {
+                if mode == 2 || !win_occlusion(w, sibling, false) { return false }
+                below = null
+            }
+        }
+    }
+    if below == w || below == w.meta.below { return false }
+    win_detach(w)
+    win_insert(parent, w, below)
+    return true
+}
+
+fn win_circulate(s: *Server, c: *Client, w: *Window, direction: u8) {
+    if direction > 1 { send_error(c, 13, 2, direction as u32); return }
+    var at = w.meta.bottom
+    if direction == 1 { at = w.meta.top }
+    while at != null {
+        if win_occlusion(at, null, direction == 0) {
+            if win_redirect(s, w, c.slot, MASK_REDIRECT) != null {
+                win_notify_at(s, w, at, MASK_REDIRECT, 27, direction)
+            } else {
+                let old_pointer = pointer_window(s)
+                if !win_restack(at, null, direction) { return }
+                input_cross(s, old_pointer, pointer_window(s), 0)
+                win_notify(s, at, 26, direction)
+            }
+            return
+        }
+        if direction == 1 { at = at.meta.below } else { at = at.meta.above }
+    }
+}
+
+fn win_gravity(s: *Server, parent: *Window, dw: i64, dh: i64, dx: i64, dy: i64) {
+    var child = parent.meta.bottom
+    while child != null {
+        let gravity = child.meta.win_gravity as i64
+        if gravity == 0 {
+            win_unmap(s, child, 1)
+        } else {
+            let x = gravity_delta(gravity, dw, dx, false)
+            let y = gravity_delta(gravity, dh, dy, true)
+            if x != 0 || y != 0 {
+                child.x = (child.x as i64 + x) as i16
+                child.y = (child.y as i64 + y) as i16
+                win_notify(s, child, 24, 0)
+            }
+        }
+        child = child.meta.above
+    }
+}
+
+struct WinConfig {
+    x: i16, y: i16, width: u16, height: u16, border: u16,
+    sibling: u32, mode: u8, mask: u16,
+}
+
+fn win_config_request(c: *Client, w: *Window, cfg: *WinConfig) {
+    var event: [32]u8
+    event[0] = 23
+    event[1] = cfg.mode
+    write32(event[..], 4, w.parent, c.big)
+    write32(event[..], 8, w.id, c.big)
+    write32(event[..], 12, cfg.sibling, c.big)
+    write16(event[..], 16, cfg.x as u16, c.big)
+    write16(event[..], 18, cfg.y as u16, c.big)
+    write16(event[..], 20, cfg.width, c.big)
+    write16(event[..], 22, cfg.height, c.big)
+    write16(event[..], 24, cfg.border, c.big)
+    write16(event[..], 26, cfg.mask, c.big)
+    send_event(c, event[..])
+}
+
+fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
+    let mask = read16(q, 8, c.big)
+    if (mask & 0xff80) != 0 { send_error(c, 12, 2, mask as u32); return }
+    if q.len != 12 + win_value_bytes(mask as u32) { send_error(c, 12, 16, 0); return }
+    if w.id == ROOT { return }
+    var cfg = WinConfig {
+        mask: mask, x: w.x, y: w.y, width: w.width, height: w.height, border: w.border,
+    }
+    var sibling: *Window
+    var off = 12
+    for i in 0..7 {
+        if (mask & (1u16 << i)) == 0 { continue }
+        let value = read32(q, off, c.big)
+        off += 4
+        match i {
+            0 => { cfg.x = value as i16 }
+            1 => { cfg.y = value as i16 }
+            2 => { cfg.width = value as u16 }
+            3 => { cfg.height = value as u16 }
+            4 => { cfg.border = value as u16 }
+            5 => {
+                cfg.sibling = value
+                sibling = find_window(s, value)
+                if sibling == null { send_error(c, 12, 3, value); return }
+                if sibling == w || sibling.parent != w.parent || (mask & 64) == 0 {
+                    send_error(c, 12, 8, 0)
+                    return
+                }
+            }
+            6 => {
+                if value > 4 { send_error(c, 12, 2, value); return }
+                cfg.mode = value as u8
+            }
+        }
+    }
+    if cfg.width == 0 || cfg.height == 0 { send_error(c, 12, 2, 0); return }
+    if w.input_only && cfg.border != 0 { send_error(c, 12, 8, 0); return }
+    if !w.override_redirect {
+        let redirect = win_redirect(s, w.meta.parent, c.slot, MASK_REDIRECT)
+        if redirect != null { win_config_request(redirect, w, &cfg); return }
+    }
+    if cfg.width != w.width || cfg.height != w.height {
+        let resize = win_redirect(s, w, c.slot, MASK_RESIZE)
+        if resize != null {
+            var event: [32]u8
+            event[0] = 25
+            write32(event[..], 4, w.id, resize.big)
+            write16(event[..], 8, cfg.width, resize.big)
+            write16(event[..], 10, cfg.height, resize.big)
+            send_event(resize, event[..])
+            cfg.width = w.width
+            cfg.height = w.height
+        }
+    }
+
+    let dw = cfg.width as i64 - w.width as i64
+    let dh = cfg.height as i64 - w.height as i64
+    let db = cfg.border as i64 - w.border as i64
+    let dx = cfg.x as i64 - w.x as i64 + db
+    let dy = cfg.y as i64 - w.y as i64 + db
+    let resized = dw != 0 || dh != 0
+    if resized && !draw_resize(s, w, cfg.width, cfg.height) {
+        send_error(c, 12, 11, 0)
+        return
+    }
+    let old_pointer = pointer_window(s)
+    w.x = cfg.x
+    w.y = cfg.y
+    w.width = cfg.width
+    w.height = cfg.height
+    w.border = cfg.border
+    let moved = (mask & 64) != 0 && win_restack(w, sibling, cfg.mode)
+    if resized || dx != 0 || dy != 0 || db != 0 || moved {
+        win_notify(s, w, 22, 0)
+        input_cross(s, old_pointer, pointer_window(s), 0)
+        if resized {
+            win_gravity(s, w, dw, dh, dx, dy)
+            if window_viewable(w) { win_expose(s, w) }
+        }
+    }
+}
+
+fn win_reparent_request(s: *Server, c: *Client, w: *Window, q: []const u8) {
+    let id = read32(q, 8, c.big)
+    let target = find_window(s, id)
+    if target == null { send_error(c, 7, 3, id); return }
+    if (!w.input_only && target.input_only) || (w.meta.parent_relative && target.depth != w.depth) {
+        send_error(c, 7, 8, 0)
+        return
+    }
+    var at = target
+    while at != null {
+        if at == w { send_error(c, 7, 8, 0); return }
+        at = at.meta.parent
+    }
+    win_reparent(s, w, target, read16(q, 12, c.big) as i16, read16(q, 14, c.big) as i16, c.slot)
+}
+
+fn win_dispatch(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if op == 1 { win_create(s, c, q); return }
+    var length = 8
+    if op == 7 || op == 40 { length = 16 }
+    if op == 2 || op == 12 {
+        if q.len < 12 { send_error(c, op, 16, 0); return }
+    } else if q.len != length { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let w = find_window(s, id)
+    if w == null {
+        if op == 14 { draw_geometry(s, c, q) } else { send_error(c, op, 3, id) }
+        return
+    }
+    match op {
+        2 => { win_change(s, w, c, q) }
+        3 => { win_get_attributes(s, c, w) }
+        4 => { win_destroy(s, w) }
+        5 => { while w.meta.bottom != null { win_destroy(s, w.meta.bottom) } }
+        6 => {
+            if q[1] > 1 { send_error(c, 6, 2, q[1] as u32); return }
+            if w.owner == c.slot { send_error(c, 6, 8, 0); return }
+            let bit = 1u64 << c.slot
+            if q[1] == 0 { w.meta.saved |= bit } else { w.meta.saved &= ~bit }
+        }
+        7 => { win_reparent_request(s, c, w, q) }
+        8 => { win_map(s, w, c.slot) }
+        9 => {
+            var at = w.meta.top
+            while at != null { win_map(s, at, c.slot); at = at.meta.below }
+        }
+        10 => { win_unmap(s, w, 0) }
+        11 => {
+            var at = w.meta.bottom
+            while at != null { win_unmap(s, at, 0); at = at.meta.above }
+        }
+        12 => { win_configure(s, c, w, q) }
+        13 => { win_circulate(s, c, w, q[1]) }
+        14 => { win_get_geometry(c, w) }
+        15 => { win_query_tree(c, w) }
+        40 => { win_translate(s, c, w, q) }
+    }
+}
+
+fn handle_window(s: *Server, c: *Client, q: []const u8) -> bool {
+    if (q[0] < 1 || q[0] > 15) && q[0] != 40 { return false }
+    win_dispatch(s, c, q)
+    return true
+}

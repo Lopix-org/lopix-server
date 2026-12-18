@@ -1,0 +1,278 @@
+// Independent wire-level tests. Writers and readers intentionally have
+// opposite byte orders and different sequence numbers.
+import std.testing
+import std.mem
+import properties
+import model
+import wire
+
+fn issue(s: *Server, c: *Client, q: []u8) -> []const u8 {
+    c.out_len = 0
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    test_expect(handle_property(s, c, q), "handler accepted request")
+    return c.output[0..c.out_len]
+}
+
+fn bad(r: []const u8, op: u8, code: u8) -> bool {
+    return r.len == 32 && r[0] == 0 && r[1] == code && r[10] == op
+}
+
+fn atoms_test(s: *Server, a: *Client, b: *Client) {
+    test_expect(atom_intern(s, "PRIMARY"[..], true) == 1, "predefined PRIMARY")
+    test_expect(atom_intern(s, "STRING"[..], true) == 31, "predefined STRING")
+    test_expect(atom_intern(s, "WM_NAME"[..], true) == 39, "predefined WM_NAME")
+    test_expect(atom_intern(s, "WM_TRANSIENT_FOR"[..], true) == 68, "last predefined atom")
+    var q: [12]u8
+    q[0] = 16
+    q[1] = 1
+    write16(q[..], 4, 3, a.big)
+    q[8] = 65
+    q[10] = 66
+    let absent = issue(s, a, q[..])
+    test_expect(absent.len == 32 && read32(absent, 8, a.big) == 0, "only-if-exists")
+    q[1] = 0
+    let fresh = issue(s, a, q[..])
+    let id = read32(fresh, 8, a.big)
+    test_expect(id > 68 && atom_intern(s, q[8..11], true) == id, "atom with embedded NUL")
+    test_expect(atom_intern(s, q[8..9], true) == 0, "names compared by length")
+    q[0] = 17
+    write32(q[..], 4, id, b.big)
+    let r = issue(s, b, q[..8])
+    test_expect(r.len == 36 && read16(r, 8, b.big) == 3 && r[32] == 65 &&
+                r[33] == 0 && r[34] == 66 && r[35] == 0, "name and padding")
+    write32(q[..], 4, 0, b.big)
+    test_expect(bad(issue(s, b, q[..8]), 17, 5), "invalid atom")
+    q[0] = 16
+    write16(q[..], 4, 65535, b.big)
+    test_expect(bad(issue(s, b, q[..]), 16, 16), "truncated name")
+    write16(q[..], 4, 0, b.big)
+    let empty = issue(s, b, q[..8])
+    test_expect(read32(empty, 8, b.big) > 68, "empty atom name")
+}
+
+fn set_word(s: *Server, c: *Client, name: u32, mode: u8, value: u32) {
+    var q: [28]u8
+    q[0] = 18
+    q[1] = mode
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, name, c.big)
+    write32(q[..], 12, 6, c.big)
+    q[16] = 32
+    write32(q[..], 20, 1, c.big)
+    write32(q[..], 24, value, c.big)
+    test_expect(issue(s, c, q[..]).len == 0, "change word property")
+}
+
+fn get_words(s: *Server, c: *Client, name: u32, kind: u32, start: u32, size: u32, remove: u8) -> []const u8 {
+    var q: [24]u8
+    q[0] = 20
+    q[1] = remove
+    write32(q[..], 4, ROOT, c.big)
+    write32(q[..], 8, name, c.big)
+    write32(q[..], 12, kind, c.big)
+    write32(q[..], 16, start, c.big)
+    write32(q[..], 20, size, c.big)
+    return issue(s, c, q[..])
+}
+
+fn property_test(s: *Server, a: *Client, b: *Client) {
+    s.windows[0].masks[b.slot] = PROPERTY_CHANGE
+    b.out_len = 0
+    set_word(s, a, 39, 0, 0xab0123cd)
+    test_expect(b.out_len == 32 && b.output[0] == 28 && b.output[16] == 0 &&
+                read16(b.output[0..32], 2, b.big) == b.seq &&
+                read32(b.output[0..32], 8, b.big) == 39, "observer gets PropertyNotify")
+    set_word(s, a, 39, 1, 0x12345678)
+    set_word(s, a, 39, 2, 0x7890abcd)
+    let wrong = get_words(s, b, 39, 31, 0xffffffff, 1, 1)
+    test_expect(wrong.len == 32 && wrong[1] == 32 && read32(wrong, 8, b.big) == 6 &&
+                read32(wrong, 12, b.big) == 12 && read32(wrong, 16, b.big) == 0,
+                "mismatch preserves property and reports full byte count")
+    let part = get_words(s, b, 39, 0, 0, 2, 1)
+    test_expect(part.len == 40 && read32(part, 12, b.big) == 4 && read32(part, 16, b.big) == 2 &&
+                read32(part, 32, b.big) == 0x12345678 && read32(part, 36, b.big) == 0xab0123cd,
+                "prepended items preserve order across endian conversion")
+    test_expect(bad(get_words(s, b, 39, 6, 0xffffffff, 1, 0), 20, 2), "offset checked in 64 bits")
+    let last = get_words(s, b, 39, 6, 2, 0xffffffff, 1)
+    test_expect(last.len == 68 && read32(last, 32, b.big) == 0x7890abcd &&
+                last[36] == 28 && last[52] == 1, "final read deletes and notifies")
+    let missing = get_words(s, b, 39, 6, 0, 1, 0)
+    test_expect(missing.len == 32 && missing[1] == 0 && read32(missing, 8, b.big) == 0, "property removed")
+    s.windows[0].masks[b.slot] = 0
+
+    var q: [32]u8
+    q[0] = 18
+    write32(q[..], 4, ROOT, b.big)
+    write32(q[..], 8, 39, b.big)
+    write32(q[..], 12, 6, b.big)
+    q[16] = 16
+    write32(q[..], 20, 3, b.big)
+    write16(q[..], 24, 0x1020, b.big)
+    write16(q[..], 26, 0x3456, b.big)
+    write16(q[..], 28, 0x9856, b.big)
+    q[30] = 87
+    test_expect(issue(s, b, q[..]).len == 0, "store 16-bit elements")
+    q[1] = 2
+    q[16] = 8
+    write32(q[..], 20, 6, b.big)
+    test_expect(bad(issue(s, b, q[..]), 18, 8), "type/format mismatch is BadMatch")
+    let shorts = get_words(s, a, 39, 6, 0, 2, 0)
+    test_expect(shorts.len == 40 && shorts[1] == 16 && read32(shorts, 16, a.big) == 3 &&
+                read16(shorts, 32, a.big) == 0x1020 && read16(shorts, 34, a.big) == 0x3456 &&
+                read16(shorts, 36, a.big) == 0x9856 && shorts[38] == 0 && shorts[39] == 0,
+                "16-bit typed property, zeroed padding and failed append left data unchanged")
+    write32(q[..], 20, 0xffffffff, b.big)
+    test_expect(bad(issue(s, b, q[..]), 18, 16), "payload count checked")
+    q[1] = 0
+    write32(q[..], 20, 0, b.big)
+    test_expect(issue(s, b, q[..24]).len == 0, "empty property kept")
+    let empty = get_words(s, a, 39, 6, 0, 1, 0)
+    test_expect(empty.len == 32 && empty[1] == 8 && read32(empty, 8, a.big) == 6, "typed empty result")
+    q[0] = 19
+    test_expect(issue(s, b, q[..12]).len == 0, "delete")
+    test_expect(issue(s, b, q[..12]).len == 0, "delete missing is a no-op")
+}
+
+fn rotation_test(s: *Server, a: *Client) {
+    set_word(s, a, 39, 0, 11)
+    set_word(s, a, 67, 0, 22)
+    set_word(s, a, 34, 0, 33)
+    var q: [24]u8
+    q[0] = 21
+    write32(q[..], 4, ROOT, a.big)
+    let list = issue(s, a, q[..8])
+    test_expect(list.len == 44 && read16(list, 8, a.big) == 3, "ListProperties has three atoms")
+    q[0] = 114
+    write16(q[..], 8, 3, a.big)
+    write16(q[..], 10, 0xffff, a.big)
+    write32(q[..], 12, 39, a.big)
+    write32(q[..], 16, 67, a.big)
+    write32(q[..], 20, 39, a.big)
+    test_expect(bad(issue(s, a, q[..]), 114, 8), "duplicate atom is BadMatch")
+    test_expect(read32(get_words(s, a, 39, 0, 0, 1, 0), 32, a.big) == 11,
+                "failed rotation atomic")
+    write32(q[..], 20, 34, a.big)
+    test_expect(issue(s, a, q[..]).len == 0, "negative-delta rotation")
+    test_expect(read32(get_words(s, a, 39, 0, 0, 1, 0), 32, a.big) == 22, "left rotation")
+    test_expect(read32(get_words(s, a, 34, 0, 0, 1, 0), 32, a.big) == 11, "rotation wrap")
+    properties_disconnect(s, a.slot)
+    test_expect(read32(get_words(s, a, 67, 0, 0, 1, 0), 32, a.big) == 33, "properties outlive writer")
+}
+
+fn select_owner(s: *Server, c: *Client, owner: u32, time: u32) {
+    var q: [16]u8
+    q[0] = 22
+    write32(q[..], 4, owner, c.big)
+    write32(q[..], 8, 1, c.big)
+    write32(q[..], 12, time, c.big)
+    test_expect(issue(s, c, q[..]).len == 0, "set owner")
+}
+
+fn owner_window(s: *Server, c: *Client) -> u32 {
+    var q: [8]u8
+    q[0] = 23
+    write32(q[..], 4, 1, c.big)
+    return read32(issue(s, c, q[..]), 8, c.big)
+}
+
+fn selections_test(s: *Server, a: *Client, b: *Client) {
+    test_expect(selection_before(0xfffffffe, 1) && !selection_before(1, 0xfffffffe), "timestamp wrap")
+    let w = &s.windows[1]
+    w.id = b.base + 10
+    w.owner = b.slot
+    w.parent = ROOT
+    var q: [24]u8
+    q[0] = 24
+    write32(q[..], 4, w.id, b.big)
+    write32(q[..], 8, 1, b.big)
+    write32(q[..], 12, 31, b.big)
+    write32(q[..], 16, 39, b.big)
+    write32(q[..], 20, 0x120304, b.big)
+    let no = issue(s, b, q[..])
+    test_expect(no.len == 32 && no[0] == 31 && read32(no, 8, b.big) == w.id &&
+                read32(no, 20, b.big) == 0, "SelectionNotify failure has None property")
+    select_owner(s, a, w.id, 0)
+    test_expect(owner_window(s, b) == w.id, "selection window may belong to another client")
+    select_owner(s, b, ROOT, now_ms() + 50000)
+    test_expect(owner_window(s, b) == w.id, "future ownership change ignored")
+    test_expect(issue(s, b, q[..]).len == 0, "owner receives request")
+    let event = a.output[0..a.out_len]
+    test_expect(event.len == 32 && event[0] == 30 && read16(event, 2, a.big) == a.seq &&
+                read32(event, 4, a.big) == 0x120304 && read32(event, 24, a.big) == 39,
+                "SelectionRequest in owner's byte order")
+    a.out_len = 0
+    select_owner(s, b, ROOT, 0)
+    test_expect(a.out_len == 32 && a.output[0] == 29 && read32(a.output[0..32], 8, a.big) == w.id,
+                "SelectionClear on owner change")
+    properties_disconnect(s, b.slot)
+    test_expect(owner_window(s, a) == 0, "owner disconnect clears ownership")
+    select_owner(s, a, w.id, 0)
+    properties_free_window(s, w)
+    test_expect(owner_window(s, a) == 0, "destroying ownership window clears ownership")
+}
+
+fn synthetic_test(s: *Server, a: *Client, b: *Client) {
+    let w = &s.windows[1]
+    var q: [44]u8
+    q[0] = 25
+    write32(q[..], 4, w.id, a.big)
+    q[12] = 33
+    q[13] = 32
+    write32(q[..], 16, w.id, a.big)
+    write32(q[..], 20, 6, a.big)
+    write32(q[..], 24, 0x12345678, a.big)
+    b.out_len = 0
+    test_expect(issue(s, a, q[..]).len == 0, "SendEvent accepted")
+    let event = b.output[0..b.out_len]
+    test_expect(event.len == 32 && event[0] == 0xa1 && read16(event, 2, b.big) == b.seq &&
+                read32(event, 4, b.big) == w.id && read32(event, 12, b.big) == 0x12345678,
+                "ClientMessage sent to owner in recipient byte order")
+    write32(q[..], 8, 1, a.big)
+    s.windows[0].masks[b.slot] = 1
+    q[1] = 1
+    w.do_not_propagate = 1
+    b.out_len = 0
+    issue(s, a, q[..])
+    test_expect(b.out_len == 0, "do-not-propagate mask respected")
+    w.do_not_propagate = 0
+    issue(s, a, q[..])
+    test_expect(b.out_len == 32, "propagation reaches matching parent")
+    q[12] = 11
+    q[14] = 201
+    q[15] = 167
+    b.out_len = 0
+    issue(s, a, q[..])
+    test_expect(b.out_len == 32 && b.output[2] == 201 && b.output[3] == 167,
+                "KeymapNotify has no sequence field")
+    q[12] = 1
+    test_expect(bad(issue(s, a, q[..]), 25, 2), "reject invalid event code")
+    w.id = 0
+}
+
+fn property_cases(s: *Server) {
+    let a = &s.clients[0]
+    let b = &s.clients[1]
+    a.active = true
+    b.active = true
+    a.seq = 0x1234
+    b.seq = 0x5678
+    b.big = true
+    atoms_test(s, a, b)
+    property_test(s, a, b)
+    rotation_test(s, a)
+    selections_test(s, a, b)
+    synthetic_test(s, a, b)
+    var short: [4]u8
+    for i in 16..26 {
+        short[0] = i as u8
+        test_expect(bad(issue(s, a, short[..]), short[0], 16), "truncated request")
+    }
+}
+
+fn main() -> i64 {
+    let s = server_new(80, 60)
+    if s == null { return 1 }
+    defer server_free(s)
+    property_cases(s)
+    return test_finish()
+}

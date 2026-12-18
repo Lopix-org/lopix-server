@@ -1,0 +1,117 @@
+// Real Xlib clients, in an isolated display. The server is a child process.
+// The only communication with it is its public CLI and ordinary X11 traffic.
+import std.io
+import std.env
+import std.os
+import std.process
+import std.fmt
+import std.fs
+import std.mem
+import std.testing
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, frame: u64, color: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, win: u64) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+
+fn readback(display: *const u8) {
+    let d = XOpenDisplay(display)
+    test_expect(d != null, "unmodified Xlib connects")
+    if d == null { return }
+    defer XCloseDisplay(d)
+    let root = XDefaultRootWindow(d)
+    let w = XCreateSimpleWindow(d, root, 4, 5, 30, 20, 1, 0x123456, 0x98abef)
+    XMapWindow(d, w)
+    let image = XGetImage(d, root, 0, 0, 64, 64, 0xffffffff, 2)
+    test_expect(image != null, "XGetImage reads back the root")
+    if image == null { return }
+    defer XDestroyImage(image)
+    test_eq_i64(XGetPixel(image, 4, 5) as i64, 0x123456, "mapped window border")
+    test_eq_i64(XGetPixel(image, 5, 6) as i64, 0x98abef, "mapped window interior")
+    test_eq_i64(XGetPixel(image, 3, 4) as i64, 0, "uncovered root pixel")
+}
+
+fn probe(args: []const *const u8, expected: []const u8) -> bool {
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(args, &opts)
+    if p == null { return false }
+    var output: [32768]u8
+    var n: i64
+    var match_found: bool
+    loop {
+        let got = proc_read_stdout(p, &output[n], 32768 - n)
+        if got <= 0 { break }
+        n += got
+        if n == 32768 { break }
+    }
+    var status: ProcStatus
+    if proc_wait(p, &status) != 0 || !status.exited || status.exit_code != 0 { return false }
+    if expected.len == 0 { return true }
+    for i in 0..(n - expected.len + 1) {
+        if mem_cmp_bytes(&output[i], expected.ptr, expected.len) == 0 { match_found = true; break }
+    }
+    return match_found
+}
+
+fn exercise(display: *const u8, auth: *const u8) {
+    let info: [3]*const u8 = ["timeout", "4", "xdpyinfo"]
+    env_set("DISPLAY", display)
+    env_set("XAUTHORITY", "/dev/null")
+    test_expect(!probe(info[..], ""[..]), "missing cookie refused")
+    env_set("XAUTHORITY", auth)
+    test_expect(probe(info[..], "vendor string:    Lopix"[..]), "xdpyinfo names Lopix")
+    test_expect(probe(info[..], "640x480 pixels"[..]), "requested geometry")
+    readback(display)
+    let command: [6]*const u8 = ["timeout", "4", "xmessage", "-timeout", "2", "Lopix"]
+    let opts = ProcOpts { stderr_mode: PROC_STDIO_NULL }
+    let message = proc_spawn(command[..], &opts)
+    test_expect(message != null, "start xmessage")
+    if message != null {
+        let props: [6]*const u8 = ["timeout", "3", "xprop", "-name", "xmessage", "WM_CLASS"]
+        var found: bool
+        for i in 0..50 {
+            if probe(props[..], "Xmessage"[..]) { found = true; break }
+            os_sleep_ms(20)
+        }
+        test_expect(found, "xprop sees another client's top level window")
+        var status: ProcStatus
+        test_expect(proc_wait(message, &status) == 0 && status.exited && status.exit_code == 0, "xmessage draws and exits")
+        test_expect(!probe(props[..], "Xmessage"[..]), "window removed after client exit")
+    }
+}
+
+fn main() -> i64 {
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 15000 + @syscall(39) % 30000)
+    let display = strbuf_cstr(&name)
+    var path: StrBuf
+    strbuf_init(&path, 64)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "build/test-auth-")
+    strbuf_push_i64(&path, @syscall(39))
+    let auth = strbuf_cstr(&path)
+    let args: [9]*const u8 = ["build/lopix-server", display, "--headless", "--width", "640", "--height", "480", "--auth-out", auth]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..], &opts)
+    if server == null { io_eprintln("cannot start server"); return 1 }
+    var byte: u8
+    var ready: bool
+    for i in 0..256 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    test_expect(ready, "isolated server ready")
+    if ready { exercise(display, auth) }
+    @syscall(62, proc_pid(server), 15)
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0, "clean shutdown")
+    test_expect(!fs_exists(auth), "authority file removed")
+    return test_finish()
+}

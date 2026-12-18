@@ -1,0 +1,236 @@
+// Only the dispatch thread mutates these records. Window addresses stay stable
+// until teardown. Client slots are reused only after removing all references.
+import std.mem
+import std.os
+import wire
+import windows
+import properties
+import draw
+import input
+import colors
+
+const MAX_CLIENTS = 64
+const MAX_WINDOWS = 4096
+const ROOT: u32 = 0x100
+const VISUAL: u32 = 0x101
+const COLORMAP: u32 = 0x102
+const ARGB_VISUAL: u32 = 0x103
+const ID_MASK: u32 = 0x1fffff
+const MAX_REQUEST = 16777216
+const MAX_OUTPUT = 33554432
+
+struct Client {
+    active: bool, uid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
+    fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
+    input: *u8, in_len: i64, in_cap: i64, start: i64,
+    output: *u8, out_len: i64, out_cap: i64, written: i64,
+    received: [64]i64, received_count: i64,
+    outgoing: [64]i64, offsets: [64]i64, outgoing_count: i64,
+}
+
+struct Window {
+    id: u32, owner: i64, parent: u32, x: i16, y: i16, width: u16, height: u16,
+    border: u16, depth: u8, visual: u32, colormap: u32, background: u32,
+    mapped: bool, override_redirect: bool, input_only: bool, masks: [64]u32,
+    do_not_propagate: u16, pixels: *u32, meta: WindowMeta,
+}
+
+struct Item { id: u32, owner: i64, kind: u8, value: u32, cursor_fg: u32, cursor_bg: u32, hotspot_x: u16, hotspot_y: u16, cursor_width: u16, cursor_height: u16, cursor_bits: *u8 }
+struct Server {
+    clients: [64]Client, windows: [4096]Window, items: [4096]Item,
+    focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
+    grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
+    trace: bool, focus_time: u32, input_state: u16, keys: [32]u8,
+    glyphs: [32768]u8, glyphs_ready: bool,
+    render: *void, shm: *void,
+    input: *void, installed_map: u32, cookie: [16]u8,
+}
+
+fn now_ms() -> u32 { return (os_clock_ns() / 1000000) as u32 }
+
+fn find_window(s: *Server, id: u32) -> *Window {
+    if id == 0 { return null }
+    for i in 0..MAX_WINDOWS {
+        if s.windows[i].id == id { return &s.windows[i] }
+    }
+    return null
+}
+
+fn pointer_window(s: *Server) -> *Window {
+    var w = &s.windows[0]
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    loop {
+        let child = window_child_at(w, x, y)
+        if child == null { return w }
+        x -= child.x as i64 + child.border as i64
+        y -= child.y as i64 + child.border as i64
+        w = child
+    }
+}
+
+fn find_item(s: *Server, id: u32, kind: u8) -> *Item {
+    if id == 0 { return null }
+    for i in 0..4096 {
+        let it = &s.items[i]
+        if it.id == id && (kind == 0 || it.kind == kind) { return it }
+    }
+    return null
+}
+
+fn valid_colormap(s: *Server, id: u32, visual: u32) -> bool {
+    if id == COLORMAP { return visual == VISUAL || visual == 0 }
+    let it = find_item(s, id, 78)
+    return it != null && (it.value == visual || visual == 0)
+}
+
+fn valid_cursor(s: *Server, id: u32) -> bool { return find_item(s, id, 93) != null }
+
+fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
+    return (id & ~ID_MASK) == c.base && find_window(s, id) == null &&
+        find_item(s, id, 0) == null && !draw_has_id(s, id)
+}
+
+// Keep copies of pending output independent of the caller and request arena.
+fn send_bytes(c: *Client, data: []const u8) {
+    if c.failed || data.len == 0 { return }
+    if data.len > MAX_OUTPUT - c.out_len { c.failed = true; return }
+    let end = c.out_len + data.len
+    if end > c.out_cap {
+        var cap: i64 = 1024
+        while cap < end { cap *= 2 }
+        let p = heap_alloc(cap)
+        if p == null { c.failed = true; return }
+        if c.output != null {
+            mem_copy_bytes(p, c.output, c.out_len)
+            heap_free(c.output)
+        }
+        c.output = p
+        c.out_cap = cap
+    }
+    mem_copy_bytes(c.output + c.out_len, data.ptr, data.len)
+    c.out_len = end
+}
+
+fn send_error(c: *Client, opcode: u8, code: u8, value: u32) {
+    var e: [32]u8
+    e[1] = code
+    write16(e[..], 2, c.seq, c.big)
+    write32(e[..], 4, value, c.big)
+    if opcode >= 128 { write16(e[..], 8, c.minor, c.big) }
+    e[10] = opcode
+    send_bytes(c, e[..])
+}
+
+fn reply_header(c: *Client, buf: []u8, detail: u8, extra_bytes: i64) {
+    buf[0] = 1
+    buf[1] = detail
+    write16(buf, 2, c.seq, c.big)
+    write32(buf, 4, (pad4(extra_bytes) / 4) as u32, c.big)
+}
+
+fn send_event(c: *Client, buf: []u8) {
+    if (buf[0] & 127) != 11 { write16(buf, 2, c.seq, c.big) }
+    send_bytes(c, buf)
+}
+
+fn reset_client(c: *Client, slot: i64) {
+    for i in 0..c.received_count { os_close(c.received[i]) }
+    for i in 0..c.outgoing_count { os_close(c.outgoing[i]) }
+    if c.output != null { heap_free(c.output) }
+    if c.input != null { heap_free(c.input) }
+    c[0] = Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: (slot + 1) as u32 << 21 }
+}
+
+fn server_disconnect(s: *Server, slot: i64) {
+    let c = &s.clients[slot]
+    if c.active {
+        c.active = false
+        if s.grab == slot { s.grab = -1 }
+        input_disconnect(s, slot)
+        windows_disconnect(s, slot)
+        properties_disconnect(s, slot)
+        draw_disconnect(s, slot)
+        for i in 0..4096 {
+            if s.items[i].owner == slot {
+                let it = &s.items[i]
+                if it.kind == 78 && it.id != 0 { free_colormap(s, it.id) }
+                if it.kind == 93 && it.cursor_bits != null { heap_free(it.cursor_bits); it.cursor_bits = null }
+                if it.id == s.installed_map { s.installed_map = 0 }
+                it.id = 0
+            }
+        }
+    }
+    if c.fd >= 0 { os_close(c.fd) }
+    reset_client(c, slot)
+}
+
+fn server_new(width: u16, height: u16) -> *Server {
+    let s = heap_alloc_zeroed(sizeof(Server)) as *Server
+    if s == null { return null }
+    s.grab = -1
+    s.pointer_grab = -1
+    s.keyboard_grab = -1
+    s.focus = 1
+    s.pointer_x = (width / 2) as i16
+    s.pointer_y = (height / 2) as i16
+    for i in 0..MAX_CLIENTS { reset_client(&s.clients[i], i) }
+    let root = &s.windows[0]
+    root.id = ROOT
+    root.owner = -1
+    root.width = width
+    root.height = height
+    root.depth = 24
+    root.visual = VISUAL
+    root.colormap = COLORMAP
+    root.mapped = true
+    root.meta.win_gravity = 1
+    root.meta.planes = 0xffffffff
+    if !properties_init(s) { heap_free(s as *u8); return null }
+    if !draw_init(s) { properties_destroy(s); heap_free(s as *u8); return null }
+    if !input_init(s) { draw_destroy(s); properties_destroy(s); heap_free(s as *u8); return null }
+    return s
+}
+
+fn server_free(@consume s: *Server) {
+    for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    input_destroy(s)
+    draw_destroy(s)
+    properties_destroy(s)
+    heap_free(s as *u8)
+}
+
+fn new_item(s: *Server, c: *Client, id: u32, kind: u8, value: u32) -> bool {
+    if !valid_new_id(s, c, id) { return false }
+    for i in 0..4096 {
+        if s.items[i].id == 0 {
+            s.items[i] = Item { id: id, owner: c.slot, kind: kind, value: value }
+            return true
+        }
+    }
+    return false
+}
+
+fn current_colormap(s: *Server) -> u32 {
+    if s.installed_map != 0 { return s.installed_map }
+    return COLORMAP
+}
+
+// UNIX descriptor transfers are ordered within a client's stream. On both
+// paths ownership passes to the receiver, including when a send is rejected.
+fn take_fd(c: *Client) -> i64 {
+    if c.received_count == 0 { return -1 }
+    let fd = c.received[0]
+    c.received_count -= 1
+    for i in 0..c.received_count { c.received[i] = c.received[i + 1] }
+    return fd
+}
+
+fn send_fd(c: *Client, fd: i64) {
+    if fd < 0 { c.failed = true; return }
+    let n = c.outgoing_count
+    if n == 64 || c.failed { os_close(fd); c.failed = true; return }
+    c.offsets[n] = c.out_len
+    c.outgoing[n] = fd
+    c.outgoing_count += 1
+}
