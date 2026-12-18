@@ -31,6 +31,7 @@ UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
 build/test-live: tests/damage_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
+build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 
 build/test-live build/test-modes_live: tests/vkms/timing.fsc tests/present_live.fsc
 build/test-modes_live: tests/app_display.fsc tests/clipboard_live.fsc tests/vidmode_live.fsc
@@ -65,11 +66,12 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live $(MODE_CLIENTS)
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live build/test-refresh_live build/test-nested_repeat $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
 	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live build/test-groups_live $(MODE_CLIENTS); do \
 	    echo "$$binary"; $(SOFTWARE_SESSION) timeout 45 "$$binary"; done
+	@echo "build/test-nested_repeat"; $(SOFTWARE_SESSION) timeout 45 build/test-nested_repeat
 
 applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
