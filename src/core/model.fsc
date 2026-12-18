@@ -1,0 +1,416 @@
+// Only the dispatch thread mutates these records. Window addresses stay stable
+// until teardown. Client slots are reused only after removing all references.
+import std.mem
+import std.io
+import std.os
+import protocol.wire
+import display.saver
+import display.frameclock
+import input.layout
+import core.windows
+import core.properties
+import graphics.draw
+import input.input
+import graphics.colors
+import graphics.render
+import graphics.shm
+import input.xi
+import graphics.regions
+import display.monitors
+import core.syncproto
+import display.composite
+import gpu.dri3
+import display.present
+import gpu.glx
+
+const MAX_CLIENTS = 64
+const MAX_WINDOWS = 4096
+const ROOT: u32 = 0x100
+const VISUAL: u32 = 0x101
+const COLORMAP: u32 = 0x102
+const ARGB_VISUAL: u32 = 0x103
+const ID_MASK: u32 = 0x1fffff
+const MAX_REQUEST = 16777216
+const MAX_OUTPUT = 33554432
+const MAX_SCREEN_PIXELS = 33554432
+
+struct Client {
+    trace: bool, request_error: bool, sync_wait: bool, active: bool, uid: u32, pid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
+    fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
+    vidmode_major: u16,
+    close_mode: u8, retained: bool,
+    xkb: bool, xkb_flags: u32, xkb_map: u16, xkb_state: u16, xkb_controls: u32, xkb_indicators: u32,
+    next_xid: u32,
+    input: *u8, in_len: i64, in_cap: i64, start: i64,
+    output: *u8, out_len: i64, out_cap: i64, written: i64,
+    received: [64]i64, received_count: i64,
+    outgoing: [64]i64, offsets: [64]i64, outgoing_count: i64,
+}
+
+struct Window {
+    id: u32, owner: i64, parent: u32, x: i16, y: i16, width: u16, height: u16,
+    border: u16, depth: u8, visual: u32, colormap: u32, background: u32,
+    mapped: bool, override_redirect: bool, input_only: bool, masks: [64]u32,
+    randr_masks: [MAX_CLIENTS]u16,
+    do_not_propagate: u16, pixels: *u32, meta: WindowMeta, shape: *void, composite: *void,
+}
+
+struct Item { id: u32, owner: i64, kind: u8, value: u32, cursor_refs: u32, cursor_serial: u32, cursor_name: u32, cursor_fg: u32, cursor_bg: u32, hotspot_x: u16, hotspot_y: u16, cursor_width: u16, cursor_height: u16, cursor_bits: *u8 }
+struct Server {
+    frame_clock: FrameClock, requested_millihz: i64,
+    virtual_width: u16, virtual_height: u16,
+    native_ctx: *void, native_select: fn(*Server, i64, u16, u16) -> bool,
+    clients: [64]Client, windows: [4096]Window, items: [4096]Item,
+    focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
+    grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
+    base_mods: u8, latched_mods: u8, locked_mods: u8,
+    saver: Saver, native_path: *const u8, preferred: bool, native_flips: i64, seat_pauses: i64, output_losses: i64,
+    frames: i64, dma_frames: i64,
+    nested_paints: i64, nested_pixels: i64, nested_sent: i64,
+    reset_pending: bool, keep_session: bool, layout_name: *const u8, render_path: *const u8,
+    trace: bool, nested: bool, repaint: bool, focus_time: u32, input_state: u16, keys: [32]u8,
+    glyphs: [32768]u8, glyphs_ready: bool,
+    composite: *void, sync_state: *void,
+    monitor: MonState, dri3: *void, present: *void, glx: *void,
+    render: *void, shm: *void, xi: *void, regions: *void,
+    input: *void, installed_map: u32, cookie: [16]u8,
+}
+
+fn now_ms() -> u32 { return (os_clock_ns() / 1000000) as u32 }
+
+fn find_window(s: *Server, id: u32) -> *Window {
+    if id == 0 { return null }
+    for i in 0..MAX_WINDOWS {
+        if s.windows[i].id == id { return &s.windows[i] }
+    }
+    return null
+}
+
+fn pointer_window(s: *Server) -> *Window {
+    var w = &s.windows[0]
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    loop {
+        let child = window_child_at(w, x, y)
+        if child == null { return w }
+        x -= child.x as i64 + child.border as i64
+        y -= child.y as i64 + child.border as i64
+        w = child
+    }
+}
+
+fn find_item(s: *Server, id: u32, kind: u8) -> *Item {
+    if id == 0 || (id & 0x80000000) != 0 { return null }
+    for i in 0..4096 {
+        let it = &s.items[i]
+        if it.id == id && (kind == 0 || it.kind == kind) { return it }
+    }
+    return null
+}
+
+fn valid_colormap(s: *Server, id: u32, visual: u32) -> bool {
+    if id == COLORMAP { return visual == VISUAL || visual == 0 }
+    let it = find_item(s, id, 78)
+    return it != null && (it.value == visual || visual == 0)
+}
+
+fn valid_cursor(s: *Server, id: u32) -> bool { return find_item(s, id, 93) != null }
+
+fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
+    return (id & ~ID_MASK) == c.base && find_window(s, id) == null &&
+        find_item(s, id, 0) == null && !draw_has_id(s, id) &&
+        !render_has_id(s, id) && !shm_has_id(s, id) && !regions_has_id(s, id) &&
+        !sync_has_id(s, id) && !composite_has_id(s, id) && !present_has_id(s, id) && !glx_has_id(s, id) && !dri3_has_id(s, id)
+}
+
+// Keep copies of pending output independent of the caller and request arena.
+fn send_bytes(c: *Client, data: []const u8) {
+    if c.failed || data.len == 0 { return }
+    if c.out_len < 0 || c.out_len > MAX_OUTPUT || data.len > MAX_OUTPUT - c.out_len { c.failed = true; return }
+    let end = c.out_len + data.len
+    if end > c.out_cap {
+        var cap: i64 = 1024
+        while cap < end {
+            if cap > MAX_OUTPUT / 2 { c.failed = true; return }
+            cap *= 2
+        }
+        if cap < 1024 || cap > MAX_OUTPUT { c.failed = true; return }
+        let p = heap_alloc(cap)
+        if p == null { c.failed = true; return }
+        if c.output != null {
+            mem_copy_bytes(p, c.output, c.out_len)
+            heap_free(c.output)
+        }
+        c.output = p
+        c.out_cap = cap
+    }
+    mem_copy_bytes(c.output + c.out_len, data.ptr, data.len)
+    c.out_len = end
+}
+
+fn send_error(c: *Client, opcode: u8, code: u8, value: u32) {
+    c.request_error = true
+    if c.trace {
+        io_print("error client ")
+        io_print_i64(c.slot)
+        io_print(" sequence ")
+        io_print_i64(c.seq as i64)
+        io_print(" code ")
+        io_print_i64(code as i64)
+        io_print(" value ")
+        io_print_i64(value as i64)
+        io_println("")
+    }
+    var e: [32]u8
+    e[1] = code
+    write16(e[..], 2, c.seq, c.big)
+    write32(e[..], 4, value, c.big)
+    if opcode >= 128 { write16(e[..], 8, c.minor, c.big) }
+    e[10] = opcode
+    send_bytes(c, e[..])
+}
+
+fn reply_header(c: *Client, buf: []u8, detail: u8, extra_bytes: i64) {
+    buf[0] = 1
+    buf[1] = detail
+    write16(buf, 2, c.seq, c.big)
+    write32(buf, 4, (pad4(extra_bytes) / 4) as u32, c.big)
+}
+
+fn send_event(c: *Client, buf: []u8) {
+    if (buf[0] & 127) != 11 { write16(buf, 2, c.seq, c.big) }
+    send_bytes(c, buf)
+}
+
+fn reset_client(c: *Client, slot: i64) {
+    for i in 0..c.received_count { os_close(c.received[i]) }
+    for i in 0..c.outgoing_count { os_close(c.outgoing[i]) }
+    if c.output != null { heap_free(c.output) }
+    if c.input != null { heap_free(c.input) }
+    c[0] = Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: (slot + 1) as u32 << 21 }
+}
+
+// The XID prefix stays reserved for a retained client until its resources
+// are destroyed. File descriptors and subscriptions always die on close.
+fn drop_resources(s: *Server, slot: i64) {
+    saver_drop_owner(s, slot)
+    glx_disconnect(s, slot)
+    dri3_disconnect(s, slot)
+    windows_disconnect(s, slot)
+    render_disconnect(s, slot)
+    shm_disconnect(s, slot)
+    draw_disconnect(s, slot)
+    for i in 0..4096 {
+        let it = &s.items[i]
+        if it.owner != slot || it.id == 0 { continue }
+        if it.kind == 78 { free_colormap(s, it.id) }
+        if it.kind == 93 { cursor_retire(s, it); continue }
+        if it.id == s.installed_map { s.installed_map = 0 }
+        it.id = 0
+    }
+}
+
+fn destroy_retained(s: *Server, slot: i64) {
+    let c = &s.clients[slot]
+    if !c.retained { return }
+    c.retained = false
+    c.close_mode = 0
+    regions_disconnect(s, slot)
+    sync_disconnect(s, slot)
+    composite_disconnect(s, slot)
+    drop_resources(s, slot)
+    s.repaint = true
+}
+
+fn server_disconnect(s: *Server, slot: i64) {
+    let c = &s.clients[slot]
+    let mode = c.close_mode
+    if c.active {
+        s.repaint = true
+        c.active = false
+        c.retained = mode != 0
+        saver_disconnect(s, slot)
+        if s.grab == slot { s.grab = -1 }
+        input_disconnect(s, slot)
+        properties_disconnect(s, slot)
+        xi_disconnect(s, slot)
+        regions_disconnect(s, slot)
+        present_forget(s, slot, 0)
+        sync_disconnect(s, slot)
+        composite_disconnect(s, slot)
+        for i in 0..MAX_WINDOWS {
+            s.windows[i].randr_masks[slot] = 0
+            s.windows[i].masks[slot] = 0
+        }
+        if !c.retained {
+            drop_resources(s, slot)
+            if !s.keep_session {
+                s.reset_pending = true
+                for i in 0..MAX_CLIENTS {
+                    if s.clients[i].active { s.reset_pending = false; break }
+                }
+            }
+        }
+    }
+    if c.fd >= 0 { os_close(c.fd) }
+    reset_client(c, slot)
+    c.close_mode = mode
+    c.retained = mode != 0
+}
+
+fn close_down_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if op == 112 {
+        if q.len != 4 { send_error(c, op, 16, 0); return }
+        if q[1] > 2 { send_error(c, op, 2, q[1] as u32); return }
+        c.close_mode = q[1]
+        return
+    }
+    if q.len != 8 { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    if id == 0 {
+        for i in 0..MAX_CLIENTS {
+            if s.clients[i].close_mode == 2 { destroy_retained(s, i) }
+        }
+        return
+    }
+    let slot = (id >> 21) as i64 - 1
+    if slot < 0 || slot >= MAX_CLIENTS { send_error(c, op, 2, id); return }
+    let owner = &s.clients[slot]
+    if (!owner.active && !owner.retained) || valid_new_id(s, owner, id) {
+        send_error(c, op, 2, id)
+        return
+    }
+    // Never release the requesting client's request arena during dispatch.
+    if owner == c { c.failed = true }
+    else if owner.retained { destroy_retained(s, slot) }
+    else { server_disconnect(s, slot) }
+}
+
+fn start_session(s: *Server, width: u16, height: u16) -> bool {
+    s.grab = -1
+    s.pointer_grab = -1
+    s.keyboard_grab = -1
+    s.focus = 1
+    s.saver = Saver { blank: 1, exposures: 1, last_input: os_clock_ns() }
+    s.pointer_x = (width / 2) as i16
+    s.pointer_y = (height / 2) as i16
+    let root = &s.windows[0]
+    root.id = ROOT
+    root.owner = -1
+    root.width = width
+    root.height = height
+    root.depth = 24
+    root.visual = VISUAL
+    root.colormap = COLORMAP
+    root.mapped = true
+    root.meta.win_gravity = 1
+    root.meta.planes = 0xffffffff
+    return properties_init(s) && draw_init(s) && input_init(s) && render_init(s) &&
+        shm_init(s) && xi_init(s) && regions_init(s) && sync_init(s) &&
+        composite_init(s) && present_init(s) && glx_init(s)
+}
+
+fn end_session(s: *Server) {
+    for i in 0..MAX_CLIENTS { destroy_retained(s, i) }
+    present_destroy(s)
+    glx_destroy(s)
+    sync_destroy(s)
+    composite_destroy(s)
+    xi_destroy(s)
+    regions_destroy(s)
+    input_destroy(s)
+    render_destroy(s)
+    shm_destroy(s)
+    draw_destroy(s)
+    properties_destroy(s)
+}
+
+fn new_item(s: *Server, c: *Client, id: u32, kind: u8, value: u32) -> bool {
+    if !valid_new_id(s, c, id) { return false }
+    for i in 0..4096 {
+        if s.items[i].id == 0 {
+            s.items[i] = Item { id: id, owner: c.slot, kind: kind, value: value }
+            return true
+        }
+    }
+    return false
+}
+
+fn current_colormap(s: *Server) -> u32 {
+    if s.installed_map != 0 { return s.installed_map }
+    return COLORMAP
+}
+
+// UNIX descriptor transfers are ordered within a client's stream. On both
+// paths ownership passes to the receiver, including when a send is rejected.
+fn take_fd(c: *Client) -> i64 {
+    if c.received_count == 0 { return -1 }
+    let fd = c.received[0]
+    c.received_count -= 1
+    for i in 0..c.received_count { c.received[i] = c.received[i + 1] }
+    return fd
+}
+
+fn send_fd(c: *Client, fd: i64) {
+    if fd < 0 { c.failed = true; return }
+    let n = c.outgoing_count
+    if n == 64 || c.failed { os_close(fd); c.failed = true; return }
+    c.offsets[n] = c.out_len
+    c.outgoing[n] = fd
+    c.outgoing_count += 1
+}
+
+// Reset the protocol generation in place. Keep the display backend, cookie,
+// transport, connections awaiting setup and accumulated frame statistics.
+fn reset_session(s: *Server) -> bool {
+    if !s.reset_pending { return true }
+    s.reset_pending = false
+    for i in 0..MAX_CLIENTS { if s.clients[i].active { return true } }
+    var width = s.windows[0].width
+    var height = s.windows[0].height
+    if s.virtual_width != 0 {
+        width = s.virtual_width
+        height = s.virtual_height
+        var rate = FrameRate { numerator: 60, denominator: 1 }
+        if s.requested_millihz > 0 { rate = FrameRate { numerator: s.requested_millihz as u64, denominator: 1000 } }
+        frame_virtual_rate(&s.frame_clock, rate, (os_clock_ns() / 1000) as u64)
+    }
+    if s.monitor.list.native && monitor_restore(s) {
+        width = s.monitor.list.entries[0].width
+        height = s.monitor.list.entries[0].height
+    }
+    end_session(s)
+    mem_set_bytes(&s.windows[0] as *u8, 0, MAX_WINDOWS * sizeof(Window))
+    mem_set_bytes(&s.items[0] as *u8, 0, 4096 * sizeof(Item))
+    let panel = s.monitor.panel
+    let saved_modes = s.monitor.list
+    mem_set_bytes(&s.monitor as *u8, 0, sizeof(MonState))
+    if s.virtual_width == 0 { s.monitor.panel = panel }
+    if saved_modes.native { s.monitor.list = saved_modes }
+    mem_set_bytes(&s.keys[0], 0, 32)
+    s.revert = 0
+    s.focus_time = 0
+    s.base_mods = 0
+    s.latched_mods = 0
+    s.locked_mods = 0
+    s.input_state = 0
+    s.installed_map = 0
+    s.repaint = true
+    return start_session(s, width, height) && (s.layout_name == null || layout_apply(s, s.layout_name))
+}
+
+fn server_new(width: u16, height: u16) -> *Server {
+    let s = heap_alloc_zeroed(sizeof(Server)) as *Server
+    if s == null { return null }
+    for i in 0..MAX_CLIENTS { reset_client(&s.clients[i], i) }
+    if !start_session(s, width, height) { server_free(s); return null }
+    return s
+}
+
+fn server_free(@consume s: *Server) {
+    for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    end_session(s)
+    dri3_destroy(s)
+    heap_free(s as *u8)
+}

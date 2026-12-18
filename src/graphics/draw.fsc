@@ -1,0 +1,1517 @@
+// X11 core protocol, graphics contexts and rendering (requests 53–73).
+// Image layout is fixed by the connection setup, independent of client byte order.
+import std.mem
+import std.math
+import core.model
+import protocol.wire
+import core.windows
+import graphics.regions
+import display.composite
+import gpu.dri3
+import graphics.transfer
+import graphics.stroke
+import display.scanout
+
+fn depth_mask(depth: u8) -> u32 {
+    if depth == 32 { return 0xffffffff }
+    return (1u32 << depth) - 1
+}
+
+// Apply the GC Boolean operation separately from the writable plane mask.
+fn raster_op(op: u32, src: u32, dst: u32) -> u32 {
+    match op {
+        0 => { return 0 }
+        1 => { return src & dst }
+        2 => { return src & ~dst }
+        3 => { return src }
+        4 => { return ~src & dst }
+        5 => { return dst }
+        6 => { return src ^ dst }
+        7 => { return src | dst }
+        8 => { return ~(src | dst) }
+        9 => { return ~(src ^ dst) }
+        10 => { return ~dst }
+        11 => { return src | ~dst }
+        12 => { return ~src }
+        13 => { return ~src | dst }
+        14 => { return ~(src & dst) }
+        _ => { return 0xffffffff }
+    }
+}
+
+// Internal storage always uses one word per pixel. Exposed surface views
+// are borrowed only until the next request (which may resize/free them).
+struct Surface {
+    width: i64, height: i64, depth: u8, pixels: *u32, visual: u32,
+    window: *Window, server: *Server, pitch: i64,
+}
+
+fn surface_pitch(d: *Surface) -> i64 {
+    if d.pitch != 0 { return d.pitch }
+    return d.width
+}
+
+struct Pixmap {
+    backing: *CompositeBacking, dma: *void,
+    id: u32, owner: i64, refs: i64, surface: Surface,
+}
+
+struct ClipRect { x: i16, y: i16, width: u16, height: u16 }
+struct ClipList { refs: i64, count: i64, rects: *ClipRect }
+struct DashList { refs: i64, count: i64, period: i64, lengths: *u8 }
+
+struct GraphicsContext {
+    id: u32, owner: i64, depth: u8,
+    // Index by the value-mask bit defined in CreateGC.
+    values: [23]u32,
+    tile: *Pixmap, stipple: *Pixmap, clip_mask: *Pixmap,
+    clip: *ClipList, dashes: *DashList,
+}
+
+const DRAW_MAX_PIXMAPS = 4096
+const DRAW_MAX_GCS = 2048
+const DRAW_PIXEL_LIMIT = 134217728
+const DRAW_DIMENSION_LIMIT = 65535
+
+struct DrawState {
+    pixmaps: [DRAW_MAX_PIXMAPS]Pixmap,
+    gcs: [DRAW_MAX_GCS]GraphicsContext,
+    pixels_used: i64,
+}
+
+fn draw_init(s: *Server) -> bool {
+    s.draw = heap_alloc_zeroed(sizeof(DrawState)) as *void
+    return s.draw != null
+}
+
+fn pixmap_lookup(s: *Server, id: u32) -> *Pixmap {
+    if id == 0 || s.draw == null { return null }
+    let state = s.draw as *DrawState
+    for i in 0..DRAW_MAX_PIXMAPS {
+        if state.pixmaps[i].id == id { return &state.pixmaps[i] }
+    }
+    return null
+}
+
+fn draw_pixmap_depth(s: *Server, id: u32) -> u8 {
+    let pm = pixmap_lookup(s, id)
+    if pm == null { return 0 }
+    return pm.surface.depth
+}
+
+fn draw_gc(s: *Server, id: u32) -> *GraphicsContext {
+    if id == 0 || s.draw == null { return null }
+    let state = s.draw as *DrawState
+    for i in 0..DRAW_MAX_GCS {
+        if state.gcs[i].id == id { return &state.gcs[i] }
+    }
+    return null
+}
+
+fn draw_has_id(s: *Server, id: u32) -> bool {
+    return pixmap_lookup(s, id) != null || draw_gc(s, id) != null
+}
+
+fn draw_allocate(s: *Server, count: i64, pixel: u32) -> *u32 {
+    let state = s.draw as *DrawState
+    if count <= 0 || count > DRAW_PIXEL_LIMIT || state.pixels_used > DRAW_PIXEL_LIMIT - count { return null }
+    let pixels = heap_alloc_zeroed(count * 4) as *u32
+    if pixels == null { return null }
+    state.pixels_used += count
+    if pixel != 0 {
+        for i in 0..count { pixels[i] = pixel }
+    }
+    return pixels
+}
+
+fn draw_free_window(s: *Server, w: *Window) {
+    if w.pixels == null { return }
+    let state = s.draw as *DrawState
+    state.pixels_used -= (w.width as i64) * (w.height as i64)
+    heap_free(w.pixels as *u8)
+    w.pixels = null
+}
+
+fn draw_window_buffer(s: *Server, w: *Window, width: i64, height: i64) -> *u32 {
+    let pixels = draw_allocate(s, width * height, w.background & depth_mask(w.depth))
+    if pixels != null && (w.meta.parent_relative || w.meta.background_pixmap != null) {
+        for y in 0..height {
+            for x in 0..width {
+                pixels[y * width + x] = window_background(w, x, y)
+            }
+        }
+    }
+    return pixels
+}
+
+fn draw_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64) -> bool {
+    if w.pixels == null || (w.width == width && w.height == height) { return true }
+    var next: *u32
+    if !draw_prepare_resize(s, w, width, height, move_x, move_y, &next) { return false }
+    draw_free_window(s, w)
+    w.pixels = next
+    return true
+}
+
+// Prepare storage separately so a hardware modeset can still fail without
+// invalidating the old drawable or generating ConfigureNotify.
+fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64, out: **u32) -> bool {
+    out[0] = null
+    if w.pixels == null { return true }
+    let previous = w.meta.parent != null && !window_has_background(w) && window_viewable(w) &&
+        w.visual == w.meta.parent.visual
+    if !previous && w.meta.bit_gravity == 0 { return true }
+    let old_stride = w.width as i64
+    let new_stride = width as i64
+    var next: *u32
+    if previous {
+        next = draw_allocate(s, width as i64 * height as i64, 0)
+        if next == null { return false }
+        let x = w.x as i32 + w.border as i32 + move_x as i32
+        let y = w.y as i32 + w.border as i32 + move_y as i32
+        if !scanout_previous(w, w, x, y, width, height, next) {
+            let state = s.draw as *DrawState
+            state.pixels_used -= width as i64 * height as i64
+            heap_free(next as *u8)
+            return false
+        }
+        if composite_manual(w) {
+            let sx1 = max_i64(0, move_x)
+            let sx2 = min_i64(old_stride, new_stride + move_x)
+            let sy1 = max_i64(0, move_y)
+            let sy2 = min_i64(w.height as i64, height as i64 + move_y)
+            if sx2 > sx1 && sy2 > sy1 {
+                for oy in sy1..sy2 {
+                    mem_copy_bytes((next + (oy - move_y) * new_stride + sx1 - move_x) as *u8,
+                        (w.pixels + oy * old_stride + sx1) as *u8, (sx2 - sx1) * 4)
+                }
+            }
+        }
+    } else {
+        next = draw_window_buffer(s, w, new_stride, height as i64)
+        if next == null { return false }
+    }
+    let dx = gravity_delta(w.meta.bit_gravity as i64, new_stride - old_stride, move_x, false)
+    let dy = gravity_delta(w.meta.bit_gravity as i64, height as i64 - w.height as i64, move_y, true)
+    let rows = min_i64(w.height as i64, height as i64 - dy)
+    let start = max_i64(0, -dx)
+    let len = (min_i64(old_stride, new_stride - dx) - start) * 4
+    if w.meta.bit_gravity != 0 && len > 0 && rows > max_i64(0, -dy) {
+        for y in max_i64(0, -dy)..rows {
+            mem_copy_bytes((next + (y + dy) * new_stride + start + dx) as *u8,
+                (w.pixels + y * old_stride + start) as *u8, len)
+        }
+    }
+    out[0] = next
+    return true
+}
+
+fn pixmap_access(pm: *Pixmap) -> bool {
+    if pm.dma != null { return dri3_access(pm) }
+    return pm.surface.pixels != null
+}
+
+fn draw_surface(s: *Server, id: u32, out: *Surface) -> u8 {
+    let w = find_window(s, id)
+    if w != null {
+        if w.input_only { return 8 }
+        if w.pixels == null {
+            w.pixels = draw_window_buffer(s, w, w.width as i64, w.height as i64)
+            if w.pixels == null { return 11 }
+        }
+        out[0] = Surface { width: w.width as i64, height: w.height as i64, depth: w.depth,
+            pixels: w.pixels, visual: w.visual, window: w, server: s }
+        return 0
+    }
+    let pm = pixmap_lookup(s, id)
+    if pm == null { return 9 }
+    if !pixmap_access(pm) { return 11 }
+    out[0] = pm.surface
+    return 0
+}
+
+fn draw_geometry(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 8 { send_error(c, 14, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let pm = pixmap_lookup(s, id)
+    if pm == null { send_error(c, 14, 9, id); return }
+    var b: [32]u8
+    reply_header(c, b[..], pm.surface.depth, 0)
+    write32(b[..], 8, ROOT, c.big)
+    write16(b[..], 16, pm.surface.width as u16, c.big)
+    write16(b[..], 18, pm.surface.height as u16, c.big)
+    send_bytes(c, b[..])
+}
+
+// Each named pixmap has one reference. GCs can outlive the name and even
+// retain their pixmap when a client reuses the same numeric resource ID.
+fn pixmap_drop(s: *Server, pm: *Pixmap) {
+    if pm == null { return }
+    pm.refs -= 1
+    if pm.refs == 0 {
+        if pm.backing != null {
+            backing_drop(s, pm.backing)
+            pm[0] = Pixmap {}
+            return
+        }
+        let state = s.draw as *DrawState
+        state.pixels_used -= pm.surface.width * pm.surface.height
+        if pm.dma != null { dri3_release(pm) }
+        else { heap_free(pm.surface.pixels as *u8) }
+        pm[0] = Pixmap {}
+    }
+}
+
+fn gc_retain(g: *GraphicsContext) {
+    if g.tile != null { g.tile.refs += 1 }
+    if g.stipple != null { g.stipple.refs += 1 }
+    if g.clip_mask != null { g.clip_mask.refs += 1 }
+    if g.clip != null { g.clip.refs += 1 }
+    if g.dashes != null { g.dashes.refs += 1 }
+}
+
+fn gc_release(s: *Server, g: *GraphicsContext) {
+    pixmap_drop(s, g.tile)
+    pixmap_drop(s, g.stipple)
+    pixmap_drop(s, g.clip_mask)
+    if g.clip != null {
+        g.clip.refs -= 1
+        if g.clip.refs == 0 { heap_free(g.clip as *u8) }
+    }
+    if g.dashes != null {
+        g.dashes.refs -= 1
+        if g.dashes.refs == 0 { heap_free(g.dashes as *u8) }
+    }
+    g[0] = GraphicsContext {}
+}
+
+fn gc_replace(s: *Server, g: *GraphicsContext, replacement: *GraphicsContext) {
+    gc_retain(replacement)
+    gc_release(s, g)
+    g[0] = replacement[0]
+}
+
+fn draw_disconnect(s: *Server, slot: i64) {
+    if s.draw == null { return }
+    let state = s.draw as *DrawState
+    for i in 0..DRAW_MAX_GCS {
+        let g = &state.gcs[i]
+        if g.id != 0 && (g.owner == slot || slot < 0) { gc_release(s, g) }
+    }
+    for i in 0..DRAW_MAX_PIXMAPS {
+        let pm = &state.pixmaps[i]
+        if pm.id != 0 && (pm.owner == slot || slot < 0) {
+            damage_forget(s, pm.id)
+            pm.id = 0
+            pixmap_drop(s, pm)
+        }
+    }
+}
+
+fn draw_destroy(s: *Server) {
+    if s.draw == null { return }
+    draw_disconnect(s, -1)
+    for i in 0..MAX_WINDOWS {
+        let w = &s.windows[i]
+        if w.id == 0 { continue }
+        draw_free_window(s, w)
+        pixmap_drop(s, w.meta.background_pixmap)
+        pixmap_drop(s, w.meta.border_pixmap)
+    }
+    heap_free(s.draw as *u8)
+    s.draw = null
+}
+
+// An InputOnly window participates in pointer hit testing but never occludes
+// a drawable. Inspect children in top-to-bottom stacking order.
+fn draw_child(w: *Window, x: i64, y: i64) -> *Window {
+    let top = w.meta.saver
+    if top != null && top.mapped && !top.input_only && shape_bounding(top, x - top.x as i64 - top.border as i64,
+        y - top.y as i64 - top.border as i64) { return top }
+    let overlay = composite_overlay(w)
+    if overlay != null && shape_bounding(overlay, x, y) { return overlay }
+    var child = w.meta.top
+    while child != null {
+        if child.mapped && !child.input_only && !composite_manual(child) {
+            let dx = x - child.x as i64 - child.border as i64
+            let dy = y - child.y as i64 - child.border as i64
+            if shape_bounding(child, dx, dy) { return child }
+        }
+        child = child.meta.below
+    }
+    return null
+}
+
+fn has_inferiors(w: *Window) -> bool {
+    return w.meta.top != null || w.meta.saver != null || composite_overlay(w) != null
+}
+
+fn draw_tile_sample(pm: *Pixmap, x: i64, y: i64) -> u32 {
+    if !pixmap_access(pm) { return 0 }
+    var u = x % pm.surface.width
+    var v = y % pm.surface.height
+    if u < 0 { u += pm.surface.width }
+    if v < 0 { v += pm.surface.height }
+    return pm.surface.pixels[v * surface_pitch(&pm.surface) + u]
+}
+
+// Descend iteratively, even for very deep trees. Coordinates are relative
+// to the interior origin. The caller may sample the outside border too.
+fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
+    var at = w
+    var u = x
+    var v = y
+    loop {
+        if !shape_clip(at, u, v) {
+            if at.meta.border_pixmap != null { return draw_tile_sample(at.meta.border_pixmap, u, v) }
+            return at.meta.border_pixel
+        }
+        let child = draw_child(at, u, v)
+        if child == null {
+            if at.pixels == null { return window_background(at, u, v) }
+            return at.pixels[v * at.width as i64 + u]
+        }
+        u -= child.x as i64 + child.border as i64
+        v -= child.y as i64 + child.border as i64
+        at = child
+    }
+}
+
+fn draw_read(d: *Surface, x: i64, y: i64) -> u32 {
+    if d.window != null { return draw_window_pixel(d.window, x, y) }
+    return d.pixels[y * surface_pitch(d) + x]
+}
+
+fn draw_pixel(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, pixel: u32) {
+    if x < 0 || x >= d.width || y < 0 || y >= d.height { return }
+    if !in_clip(gc, x, y) { return }
+    if d.window != null && d.window.shape != null && !shape_clip(d.window, x, y) { return }
+    var target = d.pixels + y * surface_pitch(d) + x
+    if d.window != null && has_inferiors(d.window) {
+        var u = x
+        var v = y
+        var child = draw_child(d.window, u, v)
+        while child != null {
+            if gc.values[15] == 0 || child.depth != d.depth { return }
+            u -= child.x as i64 + child.border as i64
+            v -= child.y as i64 + child.border as i64
+            if !shape_clip(child, u, v) { return }
+            if child.pixels == null {
+                child.pixels = draw_window_buffer(d.server, child, child.width as i64, child.height as i64)
+                if child.pixels == null { return }
+            }
+            target = child.pixels + v * child.width as i64 + u
+            child = draw_child(child, u, v)
+        }
+    }
+    let mask = gc.values[1] & depth_mask(d.depth)
+    let old = target[0]
+    let result = raster_op(gc.values[0], pixel, old)
+    target[0] = (old & ~mask) | (result & mask)
+}
+
+fn handle_draw(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] < 53 || q[0] > 73 { return false }
+    dispatch_draw(s, c, q)
+    return true
+}
+
+fn draw_new_pixmap(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    if !valid_new_id(s, c, id) { send_error(c, 53, 14, id); return }
+    let source = read32(q, 8, c.big)
+    if find_window(s, source) == null && pixmap_lookup(s, source) == null {
+        send_error(c, 53, 9, source)
+        return
+    }
+    let depth = q[1]
+    if depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32 {
+        send_error(c, 53, 2, depth as u32)
+        return
+    }
+    let width = read16(q, 12, c.big) as i64
+    let height = read16(q, 14, c.big) as i64
+    if width == 0 || height == 0 { send_error(c, 53, 2, 0); return }
+    if draw_allocate_pixmap(s, c, id, width, height, depth, null) == null { send_error(c, 53, 11, 0) }
+}
+
+fn pixmap_slot(s: *Server) -> *Pixmap {
+    let state = s.draw as *DrawState
+    for i in 0..DRAW_MAX_PIXMAPS {
+        if state.pixmaps[i].refs == 0 { return &state.pixmaps[i] }
+    }
+    return null
+}
+
+fn draw_allocate_pixmap(s: *Server, c: *Client, id: u32, width: i64, height: i64,
+    depth: u8, pixels: *u32) -> *Pixmap {
+    return draw_allocate_storage(s, c, id, width, height, depth, pixels, pixels != null)
+}
+
+// An externally backed pixmap can be idle until its first access. Account
+// for its pixels without mapping an image the producer may still be drawing.
+fn draw_allocate_storage(s: *Server, c: *Client, id: u32, width: i64, height: i64,
+    depth: u8, pixels: *u32, external: bool) -> *Pixmap {
+    if width <= 0 || height <= 0 || width > DRAW_DIMENSION_LIMIT || height > DRAW_DIMENSION_LIMIT ||
+        !valid_new_id(s, c, id) { return null }
+    let state = s.draw as *DrawState
+    let pm = pixmap_slot(s)
+    if pm == null || width * height > DRAW_PIXEL_LIMIT - state.pixels_used { return null }
+    var storage = pixels
+    if !external {
+        storage = draw_allocate(s, width * height, 0)
+        if storage == null { return null }
+    } else { state.pixels_used += width * height }
+    pm.surface = Surface { width: width, height: height, depth: depth, pixels: storage }
+    pm.id = id
+    pm.refs = 1
+    pm.owner = c.slot
+    return pm
+}
+
+fn draw_signed(n: u32) -> i64 { return (n as i16) as i64 }
+
+fn draw_gc_values(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    let id = read32(q, 4, c.big)
+    var offset: i64 = 12
+    if op != 56 { offset = 16 }
+    let mask = read32(q, offset - 4, c.big)
+    if (mask & ~0x7fffffu32) != 0 { send_error(c, op, 2, mask); return }
+    var src: *GraphicsContext
+    var dest: *GraphicsContext
+    var staged: GraphicsContext
+    if op == 55 {
+        if !valid_new_id(s, c, id) { send_error(c, op, 14, id); return }
+        let drawable = read32(q, 8, c.big)
+        let w = find_window(s, drawable)
+        if w != null {
+            if w.input_only { send_error(c, op, 8, drawable); return }
+            staged.depth = w.depth
+        } else {
+            staged.depth = draw_pixmap_depth(s, drawable)
+            if staged.depth == 0 { send_error(c, op, 9, drawable); return }
+        }
+        let state = s.draw as *DrawState
+        for i in 0..DRAW_MAX_GCS {
+            if state.gcs[i].id == 0 { dest = &state.gcs[i]; break }
+        }
+        if dest == null { send_error(c, op, 11, 0); return }
+        staged.id = id
+        staged.owner = c.slot
+        staged.values[0] = 3
+        staged.values[1] = 0xffffffff
+        staged.values[3] = 1
+        staged.values[6] = 1
+        staged.values[16] = 1
+        staged.values[21] = 4
+        staged.values[22] = 1
+    } else {
+        dest = draw_gc(s, id)
+        if dest == null { send_error(c, op, 13, id); return }
+        if op == 57 {
+            src = dest
+            let other = read32(q, 8, c.big)
+            dest = draw_gc(s, other)
+            if dest == null { send_error(c, op, 13, other); return }
+            if dest.depth != src.depth { send_error(c, op, 8, other); return }
+        }
+        staged = dest[0]
+    }
+
+    for i in 0..23 {
+        if (mask & (1u32 << i)) == 0 { continue }
+        if src != null {
+            staged.values[i] = src.values[i]
+            match i {
+                10 => { staged.tile = src.tile }
+                11 => { staged.stipple = src.stipple }
+                19 => { staged.clip_mask = src.clip_mask; staged.clip = src.clip }
+                21 => { staged.dashes = src.dashes }
+            }
+            continue
+        }
+        if offset + 4 > q.len { send_error(c, op, 16, 0); return }
+        var v = read32(q, offset, c.big)
+        offset += 4
+        var limit: u32 = 0xffffffff
+        match i {
+            0 => { limit = 15 }
+            4, 12, 13, 17, 18, 20 => { v &= 65535 }
+            5, 7 => { limit = 2 }
+            6, 8 => { limit = 3 }
+            9, 15, 16, 22 => { limit = 1 }
+            14 => {
+                if find_item(s, v, 45) == null { send_error(c, op, 7, v); return }
+            }
+            10, 11, 19 => {
+                var pm: *Pixmap
+                if i != 19 || v != 0 {
+                    pm = pixmap_lookup(s, v)
+                    if pm == null { send_error(c, op, 4, v); return }
+                    var expected: u8 = 1
+                    if i == 10 { expected = staged.depth }
+                    if pm.surface.depth != expected { send_error(c, op, 8, v); return }
+                }
+                if i == 10 { staged.tile = pm }
+                if i == 11 { staged.stipple = pm }
+                if i == 19 { staged.clip_mask = pm; staged.clip = null }
+            }
+            21 => {
+                v &= 255
+                if v == 0 { send_error(c, op, 2, v); return }
+                staged.dashes = null
+            }
+        }
+        if v > limit { send_error(c, op, 2, v); return }
+        staged.values[i] = v
+    }
+    if offset != q.len { send_error(c, op, 16, 0); return }
+    gc_replace(s, dest, &staged)
+}
+
+fn draw_gc_lists(s: *Server, c: *Client, q: []const u8) {
+    let id = read32(q, 4, c.big)
+    let gc = draw_gc(s, id)
+    if gc == null { send_error(c, q[0], 13, id); return }
+    var staged = gc[0]
+    if q[0] == 58 {
+        let n = read16(q, 10, c.big) as i64
+        if q.len != 12 + pad4(n) { send_error(c, 58, 16, 0); return }
+        if n <= 0 || n > 65535 { send_error(c, 58, 2, 0); return }
+        var period: i64 = 0
+        for i in 0..n {
+            if q[12 + i] == 0 { send_error(c, 58, 2, 0); return }
+            period += q[12 + i] as i64
+        }
+        if (n & 1) != 0 { period *= 2 }
+        let list = heap_alloc_zeroed(sizeof(DashList) + n) as *DashList
+        if list == null { send_error(c, 58, 11, 0); return }
+        list.count = n
+        list.period = period
+        list.lengths = (list as *u8) + sizeof(DashList)
+        mem_copy_bytes(list.lengths, q.ptr + 12, n)
+        staged.dashes = list
+        staged.values[20] = read16(q, 8, c.big) as u32
+    } else {
+        if q[1] > 3 { send_error(c, 59, 2, q[1] as u32); return }
+        let n = (q.len - 12) / 8
+        if n < 0 || n > 8192 { send_error(c, 59, 11, 0); return }
+        let list = heap_alloc_zeroed(sizeof(ClipList) + n * sizeof(ClipRect)) as *ClipList
+        if list == null { send_error(c, 59, 11, 0); return }
+        list.count = n
+        list.rects = ((list as *u8) + sizeof(ClipList)) as *ClipRect
+        for i in 0..n {
+            let off = 12 + i * 8
+            list.rects[i] = ClipRect { x: read16(q, off, c.big) as i16, y: read16(q, off + 2, c.big) as i16,
+                width: read16(q, off + 4, c.big), height: read16(q, off + 6, c.big) }
+        }
+        staged.clip_mask = null
+        staged.clip = list
+        staged.values[17] = read16(q, 8, c.big) as u32
+        staged.values[18] = read16(q, 10, c.big) as u32
+        staged.values[19] = 0
+    }
+    gc_replace(s, gc, &staged)
+}
+
+fn in_clip(gc: *GraphicsContext, x: i64, y: i64) -> bool {
+    if gc.clip_mask == null && gc.clip == null { return true }
+    let a = x - draw_signed(gc.values[17])
+    let b = y - draw_signed(gc.values[18])
+    if gc.clip_mask != null {
+        let d = &gc.clip_mask.surface
+        return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * surface_pitch(d) + a] != 0
+    }
+    for i in 0..gc.clip.count {
+        let rect = &gc.clip.rects[i]
+        let dx = a - (rect.x as i64)
+        let dy = b - (rect.y as i64)
+        if dx >= 0 && dx < (rect.width as i64) && dy >= 0 && dy < (rect.height as i64) { return true }
+    }
+    return false
+}
+
+fn draw_pattern(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, odd: bool) {
+    let style = gc.values[8]
+    var pixel = gc.values[2]
+    if odd { pixel = gc.values[3] }
+    if style != 0 {
+        var pm = gc.stipple
+        if style == 1 { pm = gc.tile; pixel = 0 }
+        if pm != null {
+            let sample = draw_tile_sample(pm, x - draw_signed(gc.values[12]), y - draw_signed(gc.values[13]))
+            if style == 1 { pixel = sample }
+            if style == 2 && sample == 0 { return }
+            if style == 3 {
+                pixel = gc.values[2]
+                if sample == 0 { pixel = gc.values[3] }
+            }
+        }
+    }
+    draw_pixel(d, gc, x, y, pixel)
+}
+
+// ZPixmap rows use the advertised machine image format. XY planes begin
+// with the most significant selected plane. Every scanline is word-padded.
+fn image_stride(width: i64, depth: u8) -> i64 {
+    if depth == 1 { return ((width + 31) / 32) * 4 }
+    if depth == 4 || depth == 8 { return pad4(width) }
+    if depth == 16 { return pad4(width * 2) }
+    return width * 4
+}
+
+// The advertised ZPixmap layout uses little-endian 32-bit words for both
+// TrueColor depths. Row and offset validation stays with each transport.
+fn draw_linear(d: *Surface) -> bool {
+    // A ShapeInput region affects hit testing only. Toolkit windows often
+    // install one even when every drawable pixel is directly accessible.
+    return d.pixels != null && (d.window == null ||
+        (!has_inferiors(d.window) && shape_part(d.window, 0) == null && shape_part(d.window, 1) == null))
+}
+
+// Intersect a rectangular GC clip once per operation in drawable coordinates.
+// Keep the general pixel path for nonrectangular clips or raster operations.
+fn draw_replace(d: *Surface, gc: *GraphicsContext, box: *DrawBox) -> bool {
+    let mask = depth_mask(d.depth)
+    if gc.values[0] != 3 || (gc.values[1] & mask) != mask || gc.clip_mask != null || !draw_linear(d) {
+        return false
+    }
+    if gc.clip == null { return true }
+    if gc.clip.count > 1 { return false }
+    if gc.clip.count == 0 { box.right = box.left; return true }
+    let clip = &gc.clip.rects[0]
+    let left = draw_signed(gc.values[17]) + clip.x as i64
+    let top = draw_signed(gc.values[18]) + clip.y as i64
+    box.left = max_i64(box.left, left)
+    box.top = max_i64(box.top, top)
+    box.right = min_i64(box.right, left + clip.width as i64)
+    box.bottom = min_i64(box.bottom, top + clip.height as i64)
+    return true
+}
+
+fn draw_word_row(dest: *u32, bytes: *const u8, count: i64, mask: u32) {
+    draw_transfer_row(dest, bytes, count, mask, false)
+}
+
+fn draw_transfer_row(dest: *u32, bytes: *const u8, count: i64, mask: u32, sysv: bool) {
+    if count <= 0 { return }
+    if mask == 0xffffffff { mem_copy_bytes(dest as *u8, bytes, count * 4); return }
+    // Strict checks on individual reads from a foreign SysV mapping are
+    // expensive. Transfer the validated span once in instrumented builds
+    // and apply the plane mask to the server-owned copy. The default
+    // build can combine the transfer and masking in one pass. Vector
+    // loads and stores handle aligned and unaligned spans alike.
+    var words = bytes as *const u32
+    when memory != "fast" && memory != "off" {
+        if sysv {
+            mem_copy_bytes(dest as *u8, bytes, count * 4)
+            words = dest
+        }
+    }
+    let lanes = u32x4.splat(mask)
+    var at: i64
+    while at + 16 <= count {
+        let src = words + at
+        let dst = dest + at
+        u32x4.store(dst, u32x4.load(src) & lanes)
+        u32x4.store(dst + 4, u32x4.load(src + 4) & lanes)
+        u32x4.store(dst + 8, u32x4.load(src + 8) & lanes)
+        u32x4.store(dst + 12, u32x4.load(src + 12) & lanes)
+        at += 16
+    }
+    while at + 4 <= count {
+        u32x4.store(dest + at, u32x4.load(words + at) & lanes)
+        at += 4
+    }
+    // Vector loads support unaligned input. Copy just the remaining bytes
+    // before masking the last one to three pixels with aligned word access.
+    if at < count && words != dest {
+        mem_copy_bytes((dest + at) as *u8, bytes + at * 4, (count - at) * 4)
+    }
+    for i in at..count { dest[i] &= mask }
+}
+
+fn draw_read_words(d: *Surface, format: u8, x: i64, y: i64, w: i64, h: i64) -> bool {
+    return format == 2 && (d.depth == 24 || d.depth == 32) &&
+        x >= 0 && y >= 0 && x + w <= d.width && y + h <= d.height && draw_linear(d)
+}
+
+// In-interior crops of unshaped windows can use the same layer walk as
+// scanout, at logical X11 colors. Border reads and a shaped drawable itself
+// fall back to the per-pixel path because they also read the window frame.
+fn draw_bulk_ready(d: *Surface, format: u8, x: i64, y: i64, w: i64, h: i64) -> bool {
+    if format != 2 || (d.depth != 24 && d.depth != 32) { return false }
+    if d.window == null || w <= 0 || h <= 0 { return false }
+    if x < 0 || y < 0 || x + w > d.width || y + h > d.height { return false }
+    return shape_part(d.window, 0) == null && shape_part(d.window, 1) == null
+}
+
+// Render a cropped window-tree region into caller-owned row storage. The
+// output is the scene before gamma correction and the software cursor.
+fn draw_bulk_render(d: *Surface, x: i64, y: i64, w: i64, h: i64,
+    pixels: *u32, pitch: i64) -> bool {
+    if d.window == null || pixels == null || w <= 0 || h <= 0 || pitch < w { return false }
+    var target = ScanOutput { pixels: pixels, pitch: pitch, depth: 0, first: null,
+        x: x as i32, y: y as i32, width: w as u32, height: h as u32 }
+    return scanout_tree(d.window, &target)
+}
+
+fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    let format = q[1]
+    let width = read16(q, 12, c.big) as i64
+    let height = read16(q, 14, c.big) as i64
+    let x = read16(q, 16, c.big) as i16 as i64
+    let y = read16(q, 18, c.big) as i16 as i64
+    let pad = q[20] as i64
+    let depth = q[21]
+    if format > 2 { send_error(c, 72, 2, format as u32); return }
+    if (format == 0 && depth != 1) || (format != 0 && depth != d.depth) ||
+        pad >= 32 || (format == 2 && pad != 0) {
+        send_error(c, 72, 8, 0)
+        return
+    }
+    var packed_depth = depth
+    var layers: i64 = 1
+    if format < 2 { packed_depth = 1; layers = depth as i64 }
+    let stride = image_stride(width + pad, packed_depth)
+    let layer_size = stride * height
+    if q.len != 24 + layer_size * layers { send_error(c, 72, 16, 0); return }
+    let end_y = min_i64(height, d.height - y)
+    let end_x = min_i64(width, d.width - x)
+    let start_x = max_i64(0, -x)
+    if start_x >= end_x { return }
+    var area = DrawBox { left: x + start_x, top: max_i64(0, y), right: x + end_x, bottom: y + end_y }
+    if (packed_depth == 24 || packed_depth == 32) && draw_replace(d, gc, &area) {
+        if area.right <= area.left || area.bottom <= area.top { return }
+        let pitch = surface_pitch(d)
+        let mask = depth_mask(d.depth)
+        for j in area.top..area.bottom {
+            draw_word_row(d.pixels + j * pitch + area.left,
+                q.ptr + 24 + (j - y) * stride + (area.left - x) * 4, area.right - area.left, mask)
+        }
+        return
+    }
+    for j in max_i64(0, -y)..end_y {
+        let row = 24 + j * stride
+        for i in start_x..end_x {
+            var pixel: u32
+            if packed_depth == 1 {
+                let off = row + (pad + i) / 8
+                for p in 0..layers {
+                    let bit = (q[off + p * layer_size] >> ((pad + i) & 7)) & 1
+                    pixel = (pixel << 1) | (bit as u32)
+                }
+                if format == 0 {
+                    if pixel != 0 { pixel = gc.values[2] } else { pixel = gc.values[3] }
+                }
+            } else if packed_depth == 4 || packed_depth == 8 {
+                pixel = q[row + i] as u32
+            } else if packed_depth == 16 {
+                pixel = read16(q, row + i * 2, false) as u32
+            } else {
+                pixel = read32(q, row + i * 4, false)
+            }
+            draw_pixel(d, gc, i + x, j + y, pixel)
+        }
+    }
+}
+
+fn draw_get_image(c: *Client, q: []const u8, d: *Surface) {
+    let format = q[1]
+    let x = read16(q, 8, c.big) as i16 as i64
+    let y = read16(q, 10, c.big) as i16 as i64
+    let width = read16(q, 12, c.big) as i64
+    let height = read16(q, 14, c.big) as i64
+    let mask = read32(q, 16, c.big) & depth_mask(d.depth)
+    if format != 1 && format != 2 { send_error(c, 73, 2, format as u32); return }
+    var border: i64
+    if d.window != null {
+        let root = &d.server.windows[0]
+        border = d.window.border as i64
+        var origin_x: i64
+        var origin_y: i64
+        window_origin(d.window, &origin_x, &origin_y)
+        if origin_x + x < 0 || origin_y + y < 0 ||
+            origin_x + x + width > root.width as i64 || origin_y + y + height > root.height as i64 {
+            send_error(c, 73, 8, 0)
+            return
+        }
+    }
+    if x < -border || y < -border || x + width > d.width + border || y + height > d.height + border {
+        send_error(c, 73, 8, 0)
+        return
+    }
+    var stride = image_stride(width, d.depth)
+    var layers: i64 = 1
+    if format == 1 {
+        stride = image_stride(width, 1)
+        layers = 0
+        for bit in 0..32 { if (mask & (1u32 << bit)) != 0 { layers += 1 } }
+    }
+    let layer_size = stride * height
+    let size = layer_size * layers
+    if size < 0 || size > MAX_OUTPUT - 32 || c.out_len > MAX_OUTPUT - 32 - size {
+        send_error(c, 73, 11, 0)
+        return
+    }
+    let bytes = heap_alloc_zeroed(32 + size)
+    if bytes == null { send_error(c, 73, 11, 0); return }
+    defer heap_free(bytes)
+    let b = bytes[0..32 + size]
+    reply_header(c, b, d.depth, size)
+    write32(b, 8, d.visual, c.big)
+    if draw_read_words(d, format, x, y, width, height) && size > 0 {
+        let pitch = surface_pitch(d)
+        for j in 0..height {
+            draw_word_row((bytes + 32 + j * stride) as *u32,
+                (d.pixels + (j + y) * pitch + x) as *u8, width, mask)
+        }
+    } else if size > 0 && draw_bulk_ready(d, format, x, y, width, height) &&
+              draw_bulk_render(d, x, y, width, height, (bytes + 32) as *u32, width) {
+        let pixels = (bytes + 32) as *u32
+        if mask != 0xffffffff {
+            for j in 0..height {
+                draw_word_row(pixels + j * width, (pixels + j * width) as *const u8, width, mask)
+            }
+        }
+    } else if format == 1 || d.depth == 1 {
+        var plane: i64 = 32
+        for bit in 0..32 rev {
+            let flag = 1u32 << bit
+            if (mask & flag) == 0 { continue }
+            for j in 0..height {
+                let row = plane + j * stride
+                for i in 0..width {
+                    if (draw_read(d, i + x, j + y) & flag) != 0 {
+                        b[row + i / 8] |= 1u8 << (i & 7)
+                    }
+                }
+            }
+            plane += layer_size
+        }
+    } else {
+        for j in 0..height {
+            let row = 32 + j * stride
+            for i in 0..width {
+                let pixel = draw_read(d, i + x, j + y) & mask
+                if d.depth == 4 || d.depth == 8 { b[row + i] = pixel as u8 }
+                else if d.depth == 16 { write16(b, row + i * 2, pixel as u16, false) }
+                else { write32(b, row + i * 4, pixel, false) }
+            }
+        }
+    }
+    send_bytes(c, b)
+}
+
+fn draw_fill_rect(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: i64) {
+    let left = max_i64(0, x)
+    let top = max_i64(0, y)
+    let right = min_i64(x + w, d.width)
+    let bottom = min_i64(y + h, d.height)
+    if right <= left || bottom <= top { return }
+    // Most toolkit fills are unmasked GXcopy. Use the bounded scanout span
+    // copy so verified builds still move full rows in a single bulk operation.
+    let mask = depth_mask(d.depth)
+    var area = DrawBox { left: left, top: top, right: right, bottom: bottom }
+    if gc.values[8] == 0 && draw_replace(d, gc, &area) {
+        if area.right <= area.left || area.bottom <= area.top { return }
+        let pixel = gc.values[2] & mask
+        let pitch = surface_pitch(d)
+        scanout_solid(d.pixels + area.top * pitch + area.left,
+            area.right - area.left, area.bottom - area.top, pitch, pixel)
+        return
+    }
+    for row in top..bottom {
+        for i in left..right { draw_pattern(d, gc, i, row, false) }
+    }
+}
+
+fn draw_clear(s: *Server, c: *Client, q: []const u8, d: *Surface) {
+    let id = read32(q, 4, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, 61, 3, id); return }
+    if q[1] > 1 { send_error(c, 61, 2, q[1] as u32); return }
+    let x = read16(q, 8, c.big) as i16 as i64
+    let y = read16(q, 10, c.big) as i16 as i64
+    let width = read16(q, 12, c.big) as i64
+    let height = read16(q, 14, c.big) as i64
+    let left = max_i64(0, x)
+    let top = max_i64(0, y)
+    var right = d.width
+    var bottom = d.height
+    if width != 0 { right = min_i64(right, x + width) }
+    if height != 0 { bottom = min_i64(bottom, y + height) }
+    if right <= left || bottom <= top { return }
+    let redirect = w.composite as *Redirect
+    if window_has_background(w) && (redirect == null || redirect.children_manual == 0) {
+        for row in top..bottom {
+            for i in left..right {
+                if shape_clip(w, i, row) && draw_child(w, i, row) == null {
+                    d.pixels[row * d.width + i] = window_background(w, i, row)
+                }
+            }
+        }
+    }
+    if q[1] == 0 { return }
+    for i in 0..MAX_CLIENTS {
+        let other = &s.clients[i]
+        if !other.active || (w.masks[i] & 0x8000) == 0 { continue }
+        var event: [32]u8
+        event[0] = 12
+        write32(event[..], 4, id, other.big)
+        write16(event[..], 8, left as u16, other.big)
+        write16(event[..], 10, top as u16, other.big)
+        write16(event[..], 12, (right - left) as u16, other.big)
+        write16(event[..], 14, (bottom - top) as u16, other.big)
+        send_event(other, event[..])
+    }
+}
+
+// Rectangle edges are half-open. The uncovered portion of a clipped copy
+// consists of at most four disjoint strips.
+struct DrawBox { left: i64, top: i64, right: i64, bottom: i64 }
+
+fn draw_copy_expose(c: *Client, q: []const u8, target: DrawBox, copied: DrawBox) {
+    var missing: [4]DrawBox
+    if copied.left >= copied.right || copied.top >= copied.bottom {
+        missing[0] = target
+    } else {
+        missing[0] = DrawBox { left: target.left, top: target.top, right: target.right, bottom: copied.top }
+        missing[1] = DrawBox { left: target.left, top: copied.top, right: copied.left, bottom: copied.bottom }
+        missing[2] = DrawBox { left: copied.right, top: copied.top, right: target.right, bottom: copied.bottom }
+        missing[3] = DrawBox { left: target.left, top: copied.bottom, right: target.right, bottom: target.bottom }
+    }
+    var count: u16
+    for r in missing { if r.right > r.left && r.bottom > r.top { count += 1 } }
+    var event: [32]u8
+    write32(event[..], 4, read32(q, 8, c.big), c.big)
+    if count == 0 {
+        event[0] = 14
+        event[10] = q[0]
+        send_event(c, event[..])
+        return
+    }
+    event[0] = 13
+    event[20] = q[0]
+    for r in missing {
+        if r.right <= r.left || r.bottom <= r.top { continue }
+        count -= 1
+        write16(event[..], 8, r.left as u16, c.big)
+        write16(event[..], 10, r.top as u16, c.big)
+        write16(event[..], 12, (r.right - r.left) as u16, c.big)
+        write16(event[..], 14, (r.bottom - r.top) as u16, c.big)
+        write16(event[..], 18, count, c.big)
+        send_event(c, event[..])
+    }
+}
+
+// The caller has already intersected both source and destination bounds.
+// A full-plane GXcopy needs no destination read, which matters especially
+// for mapped graphics memory. XRGB padding is outside the drawable depth.
+fn draw_copy_rows(engine: *Transfer, src: *Surface, dest: *Surface, valid: DrawBox, dx: i64, dy: i64) {
+    let width = valid.right - valid.left
+    let height = valid.bottom - valid.top
+    if width <= 0 || height <= 0 { return }
+    let source_pitch = surface_pitch(src)
+    let dest_pitch = surface_pitch(dest)
+    let input = src.pixels + (valid.top + dy) * source_pitch + (valid.left + dx)
+    let output = dest.pixels + valid.top * dest_pitch + valid.left
+    if src.pixels != dest.pixels {
+        transfer_rows(engine, output as *u8, dest_pitch * 4, input as *u8, source_pitch * 4, width * 4, height)
+        return
+    }
+    if dx == 0 && dy == 0 { return }
+    for i in 0..height {
+        var y = i
+        if dy < 0 { y = height - 1 - i }
+        mem_move_bytes((output + y * dest_pitch) as *u8, (input + y * source_pitch) as *u8, width * 4)
+    }
+}
+
+fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *GraphicsContext) {
+    let id = read32(q, 4, c.big)
+    var src: Surface
+    let err = draw_surface(s, id, &src)
+    if err != 0 { send_error(c, q[0], err, id); return }
+    var plane: u32
+    if q[0] == 63 {
+        plane = read32(q, 28, c.big)
+        if plane == 0 || (plane & (plane - 1)) != 0 || (plane & depth_mask(src.depth)) == 0 {
+            send_error(c, 63, 2, plane)
+            return
+        }
+    } else if src.depth != dest.depth { send_error(c, 62, 8, id); return }
+
+    let x = read16(q, 20, c.big) as i16 as i64
+    let y = read16(q, 22, c.big) as i16 as i64
+    let width = read16(q, 24, c.big) as i64
+    let height = read16(q, 26, c.big) as i64
+    let dx = read16(q, 16, c.big) as i16 as i64 - x
+    let dy = read16(q, 18, c.big) as i16 as i64 - y
+    let target = DrawBox { left: max_i64(0, x), top: max_i64(0, y),
+        right: min_i64(dest.width, x + width), bottom: min_i64(dest.height, y + height) }
+    let valid = DrawBox { left: max_i64(target.left, -dx), top: max_i64(target.top, -dy),
+        right: min_i64(target.right, src.width - dx), bottom: min_i64(target.bottom, src.height - dy) }
+    var area = valid
+    if plane == 0 && draw_replace(dest, gc, &area) && draw_linear(&src) {
+        var engine: *Transfer
+        if src.window == null && s.dri3 != null {
+            let pm = pixmap_lookup(s, id)
+            if pm != null && pm.dma != null { engine = &(s.dri3 as *DriState).transfer }
+        }
+        draw_copy_rows(engine, &src, dest, area, dx, dy)
+        if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
+        return
+    }
+    // Read the source before it is overwritten, including in overlapping self copies.
+    let same = src.pixels == dest.pixels
+    for j in valid.top..valid.bottom {
+        var row = j
+        if same && dy < 0 { row = valid.bottom - 1 - (j - valid.top) }
+        for i in valid.left..valid.right {
+            var col = i
+            if same && dx < 0 { col = valid.right - 1 - (i - valid.left) }
+            if src.window != null && gc.values[15] == 0 && draw_child(src.window, col + dx, row + dy) != null {
+                continue
+            }
+            var pixel = draw_read(&src, col + dx, row + dy)
+            if plane != 0 {
+                if (pixel & plane) == 0 { pixel = gc.values[3] } else { pixel = gc.values[2] }
+            }
+            draw_pixel(dest, gc, col, row, pixel)
+        }
+    }
+    if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
+}
+
+fn dash_odd(gc: *GraphicsContext, distance: i64) -> bool {
+    var index = distance + gc.values[20] as i64
+    if gc.dashes == null { return ((index / gc.values[21] as i64) & 1) != 0 }
+    let list = gc.dashes
+    index %= list.period
+    var odd = false
+    var i: i64
+    loop {
+        let span = list.lengths[i] as i64
+        if index < span { return odd }
+        index -= span
+        odd = !odd
+        i += 1
+        if i == list.count { i = 0 }
+    }
+}
+
+// Integer line stepping with a single write at each connected endpoint.
+fn draw_line(d: *Surface, gc: *GraphicsContext, x1: i64, y1: i64, x2: i64, y2: i64,
+    last: bool, offset: i64) -> i64 {
+    let dx = abs_i64(x2 - x1)
+    let dy = abs_i64(y2 - y1)
+    let span = max_i64(dx, dy)
+    let next = offset + span
+    let pen = max_i64(1, gc.values[4] as i64)
+    if max_i64(x1, x2) + pen < 0 || min_i64(x1, x2) - pen >= d.width ||
+        max_i64(y1, y2) + pen < 0 || min_i64(y1, y2) - pen >= d.height { return next }
+    var sx: i64 = 1
+    var sy: i64 = 1
+    if x2 < x1 { sx = -1 }
+    if y2 < y1 { sy = -1 }
+    var x = x1
+    var y = y1
+    var error = dx - dy
+    var n = span
+    if last && gc.values[6] != 0 { n += 1 }
+    for i in 0..n {
+        let odd = gc.values[5] != 0 && dash_odd(gc, offset + i)
+        if !odd || gc.values[5] == 2 {
+            if pen == 1 { draw_pattern(d, gc, x, y, odd) }
+            else if dx >= dy {
+                let top = y - pen / 2
+                for row in max_i64(0, top)..min_i64(d.height, top + pen) {
+                    draw_pattern(d, gc, x, row, odd)
+                }
+            } else {
+                let left = x - pen / 2
+                for col in max_i64(0, left)..min_i64(d.width, left + pen) {
+                    draw_pattern(d, gc, col, y, odd)
+                }
+            }
+        }
+        let twice = 2 * error
+        if twice >= -dy { x += sx; error -= dy }
+        if twice <= dx { y += sy; error += dx }
+    }
+    return next
+}
+
+fn draw_points(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    if q[1] > 1 { send_error(c, q[0], 2, q[1] as u32); return }
+    var x: i64
+    var y: i64
+    var distance: i64
+    for off in 12..q.len by 4 {
+        var a = read16(q, off, c.big) as i16 as i64
+        var b = read16(q, off + 2, c.big) as i16 as i64
+        if q[1] == 1 { a += x; b += y }
+        if q[0] == 64 { draw_pixel(d, gc, a, b, gc.values[2]) }
+        else if off > 12 {
+            var last = off + 4 == q.len
+            if q.len > 20 && a == read16(q, 12, c.big) as i16 as i64 &&
+                b == read16(q, 14, c.big) as i16 as i64 { last = false }
+            distance = draw_line(d, gc, x, y, a, b, last, distance)
+        }
+        x = a
+        y = b
+    }
+}
+
+fn draw_rects(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    for off in 12..q.len by 8 {
+        let x = read16(q, off, c.big) as i16 as i64
+        let y = read16(q, off + 2, c.big) as i16 as i64
+        let width = read16(q, off + 4, c.big) as i64
+        let height = read16(q, off + 6, c.big) as i64
+        if q[0] == 70 {
+            draw_fill_rect(d, gc, x, y, width, height)
+        } else if q[0] == 66 {
+            draw_line(d, gc, x, y, width as i16 as i64, height as i16 as i64, true, 0)
+        } else if width == 0 || height == 0 {
+            draw_line(d, gc, x, y, x + width, y + height, true, 0)
+        } else {
+            var distance = draw_line(d, gc, x, y, x + width, y, false, 0)
+            distance = draw_line(d, gc, x + width, y, x + width, y + height, false, distance)
+            distance = draw_line(d, gc, x + width, y + height, x, y + height, false, distance)
+            draw_line(d, gc, x, y + height, x, y, false, distance)
+        }
+    }
+}
+
+fn draw_request_shape(op: u8, n: i64) -> bool {
+    match op {
+        53, 57, 61 => { return n == 16 }
+        54, 60 => { return n == 8 }
+        55, 69 => { return n >= 16 }
+        56, 58, 64, 65 => { return n >= 12 }
+        59, 66, 67, 70 => { return n >= 12 && (n - 12) % 8 == 0 }
+        62 => { return n == 28 }
+        63 => { return n == 32 }
+        68, 71 => { return n >= 12 && (n - 12) % 12 == 0 }
+        72 => { return n >= 24 }
+        73 => { return n == 20 }
+        _ => { return false }
+    }
+}
+
+fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if !draw_request_shape(op, q.len) { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    match op {
+        53 => { draw_new_pixmap(s, c, q); return }
+        54 => {
+            let pm = pixmap_lookup(s, id)
+            if pm == null { send_error(c, op, 4, id); return }
+            damage_forget(s, pm.id)
+            pm.id = 0
+            pixmap_drop(s, pm)
+            return
+        }
+        55, 56, 57 => { draw_gc_values(s, c, q); return }
+        58, 59 => { draw_gc_lists(s, c, q); return }
+        60 => {
+            let gc = draw_gc(s, id)
+            if gc == null { send_error(c, op, 13, id); return }
+            gc_release(s, gc)
+            return
+        }
+    }
+    var target = id
+    var gc_pos: i64 = 8
+    if op == 62 || op == 63 { target = read32(q, 8, c.big); gc_pos = 12 }
+    if op == 61 && find_window(s, id) == null { send_error(c, op, 3, id); return }
+    if op == 73 {
+        let w = find_window(s, id)
+        if w != null && !window_viewable(w) { send_error(c, op, 8, id); return }
+    }
+    var dest: Surface
+    let err = draw_surface(s, target, &dest)
+    if err != 0 { send_error(c, op, err, target); return }
+    if op == 61 { draw_clear(s, c, q, &dest); return }
+    if op == 73 { draw_get_image(c, q, &dest); return }
+    let gc_id = read32(q, gc_pos, c.big)
+    let gc = draw_gc(s, gc_id)
+    if gc == null { send_error(c, op, 13, gc_id); return }
+    if gc.depth != dest.depth { send_error(c, op, 8, target); return }
+    if op >= 65 && op <= 67 && gc.values[4] != 0 { draw_wide(c, q, &dest, gc); return }
+    match op {
+        62, 63 => { draw_copy(s, c, q, &dest, gc) }
+        64, 65 => { draw_points(c, q, &dest, gc) }
+        66, 67, 70 => { draw_rects(c, q, &dest, gc) }
+        68, 71 => { draw_arcs(c, q, &dest, gc) }
+        69 => { draw_polygon(c, q, &dest, gc) }
+        72 => { draw_put_image(c, q, &dest, gc) }
+        _ => { send_error(c, op, 1, 0) }
+    }
+}
+
+// Build a list of entering edges per scanline. Crossings at the same x
+// combine before the fill rule is applied, including self-intersections.
+struct FillEdge {
+    next: *FillEdge, x: i64, y: i64, dx: i64, dy: i64, stop: i64, sign: i64,
+}
+
+fn edge_crossing(e: *FillEdge, row: i64) -> i64 {
+    // Ceil the exact rational intersection (integer division truncates toward zero).
+    let dist = (row - e.y) * e.dx
+    var x = e.x + dist / e.dy
+    if dist % e.dy > 0 { x += 1 }
+    return x
+}
+
+fn draw_polygon(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    if q[12] > 2 { send_error(c, 69, 2, q[12] as u32); return }
+    if q[13] > 1 { send_error(c, 69, 2, q[13] as u32); return }
+    let n = (q.len - 16) / 4
+    if n < 3 { return }
+    let width = d.width
+    let height = d.height
+    if width <= 0 || width > DRAW_DIMENSION_LIMIT || height <= 0 || height > DRAW_DIMENSION_LIMIT {
+        send_error(c, 69, 11, 0)
+        return
+    }
+    // Also bounds the closing edge's dx*dy product for relative coordinates.
+    if n > 65536 { send_error(c, 69, 11, 0); return }
+    let edges = heap_alloc(n * sizeof(FillEdge)) as *FillEdge
+    if edges == null { send_error(c, 69, 11, 0); return }
+    defer heap_free(edges as *u8)
+    let buckets = heap_alloc_zeroed(height * sizeof(*FillEdge)) as **FillEdge
+    if buckets == null { send_error(c, 69, 11, 0); return }
+    defer heap_free(buckets as *u8)
+    let steps = heap_alloc_zeroed((width + 1) * sizeof(i64)) as *i64
+    if steps == null { send_error(c, 69, 11, 0); return }
+    defer heap_free(steps as *u8)
+    let first_x = read16(q, 16, c.big) as i16 as i64
+    let first_y = read16(q, 18, c.big) as i16 as i64
+    var x = first_x
+    var y = first_y
+    var first = height
+    var last: i64
+    for i in 0..n {
+        var a = first_x
+        var b = first_y
+        if i + 1 != n {
+            a = read16(q, 20 + 4 * i, c.big) as i16 as i64
+            b = read16(q, 22 + 4 * i, c.big) as i16 as i64
+            if q[13] == 1 { a += x; b += y }
+        }
+        let top = max_i64(0, min_i64(y, b))
+        let bottom = min_i64(height, max_i64(y, b))
+        if top < bottom {
+            let e = &edges[i]
+            if y < b {
+                e.x = x; e.y = y; e.dx = a - x; e.dy = b - y; e.sign = 1
+            } else {
+                e.x = a; e.y = b; e.dx = x - a; e.dy = y - b; e.sign = -1
+            }
+            e.stop = bottom
+            e.next = buckets[top]
+            buckets[top] = e
+            first = min_i64(first, top)
+            last = max_i64(last, bottom)
+        }
+        x = a
+        y = b
+    }
+    var active: *FillEdge
+    for row in first..last {
+        var entering = buckets[row]
+        while entering != null {
+            let next = entering.next
+            entering.next = active
+            active = entering
+            entering = next
+        }
+        var left = width
+        var right: i64
+        var link = &active
+        while link[0] != null {
+            let e = link[0]
+            if e.stop <= row { link[0] = e.next; continue }
+            let col = max_i64(0, min_i64(width, edge_crossing(e, row)))
+            steps[col] += e.sign
+            left = min_i64(left, col)
+            right = max_i64(right, col)
+            link = &e.next
+        }
+        var winding: i64
+        for col in left..right {
+            winding += steps[col]
+            steps[col] = 0
+            if (winding & 1) != 0 || (gc.values[9] == 1 && winding != 0) {
+                draw_pattern(d, gc, col, row, false)
+            }
+        }
+        steps[right] = 0
+    }
+}
+
+fn draw_arc_path(d: *Surface, gc: *GraphicsContext, cx: f64, cy: f64, rx: f64, ry: f64,
+    start: f64, sweep: f64, closed: bool) {
+    // Sample the parametric path at subpixel intervals and connect distinct
+    // rounded vertices. X11's positive angles travel toward decreasing y.
+    let bound = max_i64(rx as i64, ry as i64) + 1
+    let n = 1 + (abs_f64(sweep) * (2 * bound) as f64) as i64
+    var x = floor_f64(cx + rx * cos_f64(start) + 0.5) as i64
+    var y = floor_f64(cy - ry * sin_f64(start) + 0.5) as i64
+    var distance: i64
+    for i in 1..n + 1 {
+        let angle = start + sweep * (i as f64) / (n as f64)
+        let a = floor_f64(cx + rx * cos_f64(angle) + 0.5) as i64
+        let b = floor_f64(cy - ry * sin_f64(angle) + 0.5) as i64
+        if a == x && b == y { continue }
+        distance = draw_line(d, gc, x, y, a, b, false, distance)
+        x = a
+        y = b
+    }
+    if !closed { draw_line(d, gc, x, y, x, y, true, distance) }
+}
+
+fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    for off in 12..q.len by 12 {
+        let x = read16(q, off, c.big) as i16 as i64
+        let y = read16(q, off + 2, c.big) as i16 as i64
+        let w = read16(q, off + 4, c.big) as i64
+        let h = read16(q, off + 6, c.big) as i64
+        let a1 = read16(q, off + 8, c.big) as i16 as i64
+        let a2 = read16(q, off + 10, c.big) as i16 as i64
+        if a2 == 0 { continue }
+        let pad = gc.values[4] as i64
+        if x - pad >= d.width || y - pad >= d.height || x + w + pad < 0 || y + h + pad < 0 { continue }
+        let turn = abs_i64(a2)
+        let closed = turn >= 23040
+        if q[0] == 68 {
+            let rx = w as f64 * 0.5
+            let ry = h as f64 * 0.5
+            let start = a1 as f64 * MATH_TAU / 23040.0
+            let sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
+            draw_arc_path(d, gc, x as f64 + rx, y as f64 + ry, rx, ry, start, sweep, closed)
+            continue
+        }
+        if w == 0 || h == 0 { continue }
+        // Normalize clockwise requests to the same counterclockwise sector.
+        var begin = a1
+        if a2 < 0 { begin += a2 }
+        begin = (begin % 23040 + 23040) % 23040
+        let pie = gc.values[22] == 1
+        let reflex = !closed && pie && turn > 11520
+        // For an odd height, the scanline immediately above the center
+        // belongs to neither radial edge of a strictly upper-half wedge.
+        let above = pie && begin > 0 && begin + turn < 11520
+        var first: ArcEdge
+        var last: ArcEdge
+        if !closed {
+            let radians = MATH_TAU / 23040.0
+            let a = begin as f64 * radians
+            let b = ((begin + turn) % 23040) as f64 * radians
+            let ax = cos_f64(a) * w as f64
+            let ay = sin_f64(a) * h as f64
+            let bx = cos_f64(b) * w as f64
+            let by = sin_f64(b) * h as f64
+            if pie {
+                // A reflex sector is the complement of the minor wedge.
+                if reflex {
+                    first = arc_edge(ay, -ax, false)
+                    last = arc_edge(-by, bx, false)
+                } else {
+                    first = arc_edge(-ay, ax, false)
+                    last = arc_edge(by, -bx, false)
+                }
+            } else {
+                // Split the ellipse along the chord through the midpoint
+                // of the two endpoints. Cardinal endpoints are integral.
+                let exact = begin % 5760 == 0 && turn % 5760 == 0
+                first = arc_chord(ax, ay, bx, by, exact)
+            }
+        }
+        let hh = (h * h) as u64
+        let ww = (w * w) as u64
+        for row in max_i64(0, y)..min_i64(d.height, y + h) {
+            let dy = h - 2 * (row - y)
+            if dy == 1 && above { continue }
+            // Doubled coordinates retain half-pixel centers. Evaluate
+            // dx^2 h^2 <= (h^2 - dy^2) w^2 exactly, even at 65535².
+            let extent = (hh - (dy * dy) as u64) * ww
+            let span = @sqrt((extent / hh) as f64) as i64
+            let left = x + (w - span + 1) / 2
+            var right = x + (w + span) / 2 + 1
+            // Include a tangent at the top, but omit exact right edges.
+            if span != 0 && ((w + span) & 1) == 0 && (span * span) as u64 * hh == extent { right -= 1 }
+            if right <= left { continue }
+            var run = ArcSpan { left: left, right: right }
+            if !closed {
+                arc_clip(&run, &first, 2 * x + w, dy)
+                if pie { arc_clip(&run, &last, 2 * x + w, dy) }
+            }
+            if !reflex {
+                if run.left < run.right { draw_fill_rect(d, gc, run.left, row, run.right - run.left, 1) }
+            } else if run.left >= run.right {
+                draw_fill_rect(d, gc, left, row, right - left, 1)
+            } else {
+                // Disjoint spans ensure XOR and other non-idempotent
+                // operations are applied exactly once at shared edges.
+                if left < run.left { draw_fill_rect(d, gc, left, row, run.left - left, 1) }
+                if run.right < right { draw_fill_rect(d, gc, run.right, row, right - run.right, 1) }
+            }
+        }
+    }
+}
+
+struct ArcSpan { left: i64, right: i64 }
+struct ArcEdge { gx: i64, gy: i64, limit: i64 }
+
+// The interior half-plane has gx*dx + gy*dy >= limit in doubled coordinates
+// with positive y upward. Quantize the direction once at 15 fractional bits.
+// A sample on the edge is owned by the interior to its right, then below.
+fn arc_edge(a: f64, b: f64, exact: bool) -> ArcEdge {
+    var gx = a
+    var gy = b
+    if !exact {
+        var scale = abs_f64(a)
+        if abs_f64(b) > scale { scale = abs_f64(b) }
+        if scale == 0.0 { return ArcEdge { limit: 1 } }
+        gx = a * 32768.0 / scale
+        gy = b * 32768.0 / scale
+    }
+    var edge = ArcEdge { gx: floor_f64(0.5 + gx) as i64, gy: floor_f64(0.5 + gy) as i64 }
+    if edge.gx < 0 || (edge.gx == 0 && edge.gy > 0) { edge.limit = 1 }
+    return edge
+}
+
+fn arc_chord(ax: f64, ay: f64, bx: f64, by: f64, exact: bool) -> ArcEdge {
+    var edge = arc_edge(by - ay, ax - bx, exact)
+    // For a horizontal or vertical edge, retain the first endpoint's
+    // intercept when the slope rounds to zero on a very thin ellipse.
+    var mx = ax
+    var my = ay
+    if edge.gx != 0 && edge.gy != 0 {
+        mx = (ax + bx) * 0.5
+        my = (ay + by) * 0.5
+    }
+    var k = edge.gx as f64 * mx + edge.gy as f64 * my
+    if exact { k = floor_f64(k + 0.5) }
+    if edge.limit == 0 { edge.limit = -floor_f64(-k) as i64 }
+    else { edge.limit = floor_f64(k) as i64 + 1 }
+    return edge
+}
+
+fn arc_floor(n: i64, d: i64) -> i64 {
+    if n < 0 { return -((-n + d - 1) / d) }
+    return n / d
+}
+
+fn arc_clip(run: *ArcSpan, edge: *ArcEdge, center: i64, dy: i64) {
+    let n = edge.limit + edge.gx * center - edge.gy * dy
+    if edge.gx > 0 { run.left = max_i64(run.left, -arc_floor(-n, 2 * edge.gx)) }
+    else if edge.gx < 0 { run.right = min_i64(run.right, arc_floor(-n, -2 * edge.gx) + 1) }
+    else if n > 0 { run.right = run.left }
+}

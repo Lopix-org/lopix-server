@@ -1,0 +1,637 @@
+// Core X11 requests 16–25 and 114. Atom names and format-8 property data
+// are opaque byte strings. Only the atom numbers below are fixed by X11.
+import std.mem
+import core.model
+import protocol.wire
+import graphics.regions
+import graphics.shm
+
+fn load_predefined(s: *Server) -> bool {
+    let names: [69]*const u8 = [
+        "", "PRIMARY", "SECONDARY", "ARC", "ATOM", "BITMAP", "CARDINAL", "COLORMAP", "CURSOR",
+        "CUT_BUFFER0", "CUT_BUFFER1", "CUT_BUFFER2", "CUT_BUFFER3", "CUT_BUFFER4", "CUT_BUFFER5",
+        "CUT_BUFFER6", "CUT_BUFFER7", "DRAWABLE", "FONT", "INTEGER", "PIXMAP", "POINT", "RECTANGLE",
+        "RESOURCE_MANAGER", "RGB_COLOR_MAP", "RGB_BEST_MAP", "RGB_BLUE_MAP", "RGB_DEFAULT_MAP",
+        "RGB_GRAY_MAP", "RGB_GREEN_MAP", "RGB_RED_MAP", "STRING", "VISUALID", "WINDOW", "WM_COMMAND",
+        "WM_HINTS", "WM_CLIENT_MACHINE", "WM_ICON_NAME", "WM_ICON_SIZE", "WM_NAME", "WM_NORMAL_HINTS",
+        "WM_SIZE_HINTS", "WM_ZOOM_HINTS", "MIN_SPACE", "NORM_SPACE", "MAX_SPACE", "END_SPACE",
+        "SUPERSCRIPT_X", "SUPERSCRIPT_Y", "SUBSCRIPT_X", "SUBSCRIPT_Y", "UNDERLINE_POSITION",
+        "UNDERLINE_THICKNESS", "STRIKEOUT_ASCENT", "STRIKEOUT_DESCENT", "ITALIC_ANGLE", "X_HEIGHT",
+        "QUAD_WIDTH", "WEIGHT", "POINT_SIZE", "RESOLUTION", "COPYRIGHT", "NOTICE", "FONT_NAME",
+        "FAMILY_NAME", "FULL_NAME", "CAP_HEIGHT", "WM_CLASS", "WM_TRANSIENT_FOR",
+    ]
+    for id in 1..69 {
+        let name = names[id]
+        if atom_intern(s, name[0..str_len(name)], false) != (id as u32) { return false }
+    }
+    return true
+}
+
+// All multi-byte property values are kept in little-endian order. The same
+// transformation applies in both directions, including unaligned input.
+fn prop_copy(dst: *u8, src: *const u8, bytes: i64, format: u8, swap: bool) {
+    if bytes == 0 { return }
+    if !swap || format == 8 {
+        mem_copy_bytes(dst, src, bytes)
+        return
+    }
+    let stride = (format as i64) / 8
+    var off: i64
+    while off < bytes {
+        for j in 0..stride { dst[off + j] = src[off + stride - 1 - j] }
+        off += stride
+    }
+}
+
+const MAX_ATOMS = 65535
+const MAX_ATOM_STORAGE = 8 * 1024 * 1024
+const MAX_PROPERTIES = 65535
+const MAX_PROP_BYTES = 16 * 1024 * 1024
+const MAX_PROP_STORAGE = 64 * 1024 * 1024
+const PROPERTY_CHANGE = 0x00400000u32
+
+// Selection ownership is a property of a client. That client can name a
+// window owned by somebody else, so destruction and disconnect are distinct.
+struct AtomRecord {
+    name: *u8,
+    length: i64,
+    chain: u32,
+    owner_window: u32,
+    owner_slot: i64,
+    changed: u32,
+    selection: bool,
+    next_selection: u32,
+}
+
+// The encoded value immediately follows the record in the same allocation.
+struct WindowProperty {
+    next: *WindowProperty,
+    window: u32,
+    name: u32,
+    kind: u32,
+    format: u8,
+    bytes: i64,
+}
+
+struct AtomState {
+    count: u32,
+    name_bytes: i64,
+    names: [65536]AtomRecord,
+    buckets: [32768]u32,
+    first_selection: u32,
+    properties: [4096]*WindowProperty,
+    prop_count: i64,
+    prop_bytes: i64,
+}
+
+fn property_state(s: *Server) -> *AtomState {
+    return s.properties as *AtomState
+}
+
+fn valid_atom(s: *Server, id: u32) -> bool {
+    let state = property_state(s)
+    return id != 0 && id <= state.count
+}
+
+// Zero means absent (for only_if_exists) or allocation failure (otherwise).
+fn atom_intern(s: *Server, name: []const u8, only_if_exists: bool) -> u32 {
+    let state = property_state(s)
+    let length = name.len
+    if length < 0 || length > 65535 { return 0 }
+    let bucket = (hash_fnv1a(name.ptr, length) & 32767) as i64
+    var id = state.buckets[bucket]
+    while id != 0 {
+        let atom = &state.names[id]
+        if atom.length == length && mem_cmp_bytes(atom.name, name.ptr, length) == 0 { return id }
+        id = atom.chain
+    }
+    if only_if_exists || state.count == MAX_ATOMS as u32 ||
+       state.name_bytes > MAX_ATOM_STORAGE - length { return 0 }
+    let data = heap_alloc(length + 1)
+    if data == null { return 0 }
+    if length > 0 { mem_copy_bytes(data, name.ptr, length) }
+    data[length] = 0
+    state.count += 1
+    id = state.count
+    let atom = &state.names[id]
+    atom.name = data
+    atom.length = length
+    atom.chain = state.buckets[bucket]
+    state.buckets[bucket] = id
+    state.name_bytes += length
+    return id
+}
+
+fn properties_init(s: *Server) -> bool {
+    let state = heap_alloc_zeroed(sizeof(AtomState))
+    if state == null { return false }
+    s.properties = state as *void
+    // Toolkits can query these atoms with only-if-exists before the window
+    // manager or settings manager starts. No selection ownership is implied.
+    if !load_predefined(s) || atom_intern(s, "WM_PROTOCOLS"[..], false) == 0 ||
+       atom_intern(s, "WM_DELETE_WINDOW"[..], false) == 0 ||
+       atom_intern(s, "_XSETTINGS_S0"[..], false) == 0 {
+        properties_destroy(s)
+        return false
+    }
+    return true
+}
+
+fn release_property(state: *AtomState, link: **WindowProperty) {
+    let p = *link
+    *link = p.next
+    state.prop_bytes -= p.bytes
+    state.prop_count -= 1
+    heap_free(p as *u8)
+}
+
+fn properties_destroy(s: *Server) {
+    let state = property_state(s)
+    if state == null { return }
+    for i in 1..((state.count as i64) + 1) { heap_free(state.names[i].name) }
+    for i in 0..4096 {
+        let link = &state.properties[i]
+        while *link != null { release_property(state, link) }
+    }
+    s.properties = null
+    heap_free(state as *u8)
+}
+
+fn properties_disconnect(s: *Server, slot: i64) {
+    let state = property_state(s)
+    var id = state.first_selection
+    while id != 0 {
+        let atom = &state.names[id]
+        if atom.owner_window != 0 && atom.owner_slot == slot {
+            atom.owner_window = 0
+            regions_selection_changed(s, id, 0, atom.changed, 2)
+        }
+        id = atom.next_selection
+    }
+}
+
+fn properties_free_window(s: *Server, w: *Window) {
+    let state = property_state(s)
+    var id = state.first_selection
+    while id != 0 {
+        let atom = &state.names[id]
+        if atom.owner_window == w.id {
+            atom.owner_window = 0
+            regions_selection_changed(s, id, 0, atom.changed, 1)
+        }
+        id = atom.next_selection
+    }
+    var link = &state.properties[w.id & 4095]
+    while *link != null {
+        let p = *link
+        if p.window == w.id { release_property(state, link) }
+        else { link = &p.next }
+    }
+}
+
+fn lookup_property(state: *AtomState, window: u32, atom: u32) -> **WindowProperty {
+    var link = &state.properties[window & 4095]
+    while *link != null {
+        let p = *link
+        if p.window == window && p.name == atom { break }
+        link = &p.next
+    }
+    return link
+}
+
+fn property_notify(s: *Server, w: *Window, atom: u32, deleted: bool) {
+    let time = now_ms()
+    for i in 0..MAX_CLIENTS {
+        let dest = &s.clients[i]
+        if !dest.active || (w.masks[i] & PROPERTY_CHANGE) == 0 { continue }
+        var e: [32]u8
+        e[0] = 28
+        write32(e[..], 4, w.id, dest.big)
+        write32(e[..], 8, atom, dest.big)
+        write32(e[..], 12, time, dest.big)
+        if deleted { e[16] = 1 }
+        send_event(dest, e[..])
+    }
+}
+
+fn handle_atom(s: *Server, c: *Client, q: []const u8) {
+    var reply: [32]u8
+    if q[0] == 16 {
+        if q.len < 8 { send_error(c, 16, 16, 0); return }
+        let n = read16(q, 4, c.big) as i64
+        if q.len != 8 + pad4(n) { send_error(c, 16, 16, 0); return }
+        if q[1] > 1 { send_error(c, 16, 2, q[1] as u32); return }
+        let id = atom_intern(s, q[8..(8 + n)], q[1] == 1)
+        if id == 0 && q[1] == 0 { send_error(c, 16, 11, 0); return }
+        reply_header(c, reply[..], 0, 0)
+        write32(reply[..], 8, id, c.big)
+        send_bytes(c, reply[..])
+        return
+    }
+    if q.len != 8 { send_error(c, 17, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    if !valid_atom(s, id) { send_error(c, 17, 5, id); return }
+    let state = property_state(s)
+    let atom = &state.names[id]
+    let size = pad4(atom.length)
+    reply_header(c, reply[..], 0, size)
+    write16(reply[..], 8, atom.length as u16, c.big)
+    send_bytes(c, reply[..])
+    send_bytes(c, atom.name[0..atom.length])
+    var padding: [3]u8
+    send_bytes(c, padding[..(size - atom.length)])
+}
+
+fn property_data(p: *WindowProperty) -> *u8 {
+    return (p as *u8) + sizeof(WindowProperty)
+}
+
+// Validate and allocate first, committing in one link update. Even an empty
+// property has a type and format, and participates in selection transfers.
+fn change_property(s: *Server, c: *Client, w: *Window, name: u32, q: []const u8) {
+    let mode = q[1]
+    let kind = read32(q, 12, c.big)
+    let format = q[16]
+    if mode > 2 { send_error(c, 18, 2, mode as u32); return }
+    if format != 8 && format != 16 && format != 32 { send_error(c, 18, 2, format as u32); return }
+    let n = (read32(q, 20, c.big) as i64) * ((format as i64) / 8)
+    if q.len != 24 + pad4(n) { send_error(c, 18, 16, 0); return }
+    if !valid_atom(s, kind) { send_error(c, 18, 5, kind); return }
+    let error = store_property(s, w, name, kind, format, mode, q[24..24 + n], c.big)
+    if error != 0 { send_error(c, 18, error, 0) }
+}
+
+// Shared storage path for validated client requests and initial root
+// properties. A startup property has the same limits and lifetime.
+fn store_property(s: *Server, w: *Window, name: u32, kind: u32, format: u8, mode: u8,
+                  src: []const u8, big: bool) -> u8 {
+    let n = src.len
+    let state = property_state(s)
+    let link = lookup_property(state, w.id, name)
+    let old = *link
+    var removed: i64
+    var kept: i64
+    if old != null {
+        removed = old.bytes
+        if mode != 0 {
+            if old.kind != kind || old.format != format { return 8 }
+            kept = removed
+        }
+    } else if state.prop_count >= MAX_PROPERTIES { return 11 }
+    if n < 0 || n > MAX_PROP_BYTES || kept < 0 || kept > MAX_PROP_BYTES - n { return 11 }
+    let bytes = n + kept
+    if state.prop_bytes - removed > MAX_PROP_STORAGE - bytes { return 11 }
+    let p = heap_alloc(sizeof(WindowProperty) + bytes) as *WindowProperty
+    if p == null { return 11 }
+    p.window = w.id
+    p.name = name
+    p.kind = kind
+    p.format = format
+    p.bytes = bytes
+    let data = property_data(p)
+    var pos: i64
+    if mode == 2 { pos = kept }
+    var old_pos: i64
+    if mode == 1 { old_pos = n }
+    if kept > 0 { mem_copy_bytes(data + old_pos, property_data(old), kept) }
+    if n > 0 { prop_copy(data + pos, src.ptr, n, format, big) }
+    if old != null { release_property(state, link) }
+    p.next = *link
+    *link = p
+    state.prop_count += 1
+    state.prop_bytes += bytes
+    property_notify(s, w, name, false)
+    return 0
+}
+
+fn send_property_data(c: *Client, src: *const u8, bytes: i64, format: u8) {
+    if bytes == 0 { return }
+    if !c.big || format == 8 { send_bytes(c, src[0..bytes]) }
+    else {
+        var chunk: [4096]u8
+        var copied: i64
+        while copied < bytes && !c.failed {
+            var n = bytes - copied
+            if n > 4096 { n = 4096 }
+            prop_copy(&chunk, src + copied, n, format, true)
+            send_bytes(c, chunk[..n])
+            copied += n
+        }
+    }
+    var padding: [3]u8
+    send_bytes(c, padding[..(pad4(bytes) - bytes)])
+}
+
+fn get_property(s: *Server, c: *Client, w: *Window, name: u32, q: []const u8) {
+    if q[1] > 1 { send_error(c, 20, 2, q[1] as u32); return }
+    let kind = read32(q, 12, c.big)
+    if kind != 0 && !valid_atom(s, kind) { send_error(c, 20, 5, kind); return }
+    let state = property_state(s)
+    let link = lookup_property(state, w.id, name)
+    let p = *link
+    var reply: [32]u8
+    if p == null {
+        reply_header(c, reply[..], 0, 0)
+        send_bytes(c, reply[..])
+        return
+    }
+    let matches = kind == 0 || kind == p.kind
+    var start: i64
+    var length: i64
+    if matches {
+        let offset = read32(q, 16, c.big)
+        start = (offset as i64) * 4
+        if start > p.bytes { send_error(c, 20, 2, offset); return }
+        length = (read32(q, 20, c.big) as i64) * 4
+        if length > p.bytes - start { length = p.bytes - start }
+    }
+    let remaining = p.bytes - start - length
+    reply_header(c, reply[..], p.format, pad4(length))
+    write32(reply[..], 8, p.kind, c.big)
+    write32(reply[..], 12, remaining as u32, c.big)
+    write32(reply[..], 16, (length / ((p.format as i64) / 8)) as u32, c.big)
+    send_bytes(c, reply[..])
+    if length > 0 { send_property_data(c, property_data(p) + start, length, p.format) }
+    if matches && q[1] == 1 && remaining == 0 {
+        release_property(state, link)
+        property_notify(s, w, name, true)
+    }
+}
+
+fn list_properties(s: *Server, c: *Client, w: *Window) {
+    let state = property_state(s)
+    let first = state.properties[w.id & 4095]
+    var p = first
+    var count: i64
+    while p != null {
+        if p.window == w.id { count += 1 }
+        p = p.next
+    }
+    var reply: [32]u8
+    reply_header(c, reply[..], 0, count * 4)
+    write16(reply[..], 8, count as u16, c.big)
+    send_bytes(c, reply[..])
+    p = first
+    while p != null && !c.failed {
+        if p.window == w.id {
+            write32(reply[..], 0, p.name, c.big)
+            send_bytes(c, reply[..4])
+        }
+        p = p.next
+    }
+}
+
+// Validate against a snapshot of the window's property set before renaming
+// anything. Renaming records rotates all their values without copying data.
+fn rotate_properties(s: *Server, c: *Client, w: *Window, q: []const u8) {
+    let count = read16(q, 8, c.big) as i64
+    if q.len != 12 + count * 4 { send_error(c, 114, 16, 0); return }
+    if count == 0 { return }
+    let state = property_state(s)
+    let slots = (state.count as i64) + 1
+    let entries = slots + count
+    if entries < 1 || entries > MAX_ATOMS + 1 + MAX_PROPERTIES { send_error(c, 114, 11, 0); return }
+    let table = heap_alloc_zeroed(entries * sizeof(*WindowProperty)) as **WindowProperty
+    if table == null { send_error(c, 114, 11, 0); return }
+    defer heap_free(table as *u8)
+    var p = state.properties[w.id & 4095]
+    while p != null {
+        if p.window == w.id { table[p.name] = p }
+        p = p.next
+    }
+    for i in 0..count {
+        let id = read32(q, 12 + 4 * i, c.big)
+        if !valid_atom(s, id) { send_error(c, 114, 5, id); return }
+        if table[id] == null { send_error(c, 114, 8, 0); return }
+        table[slots + i] = table[id]
+        table[id] = null
+    }
+    let delta = (read16(q, 10, c.big) as i16) as i64
+    let shift = ((delta % count) + count) % count
+    if shift == 0 { return }
+    for i in 0..count {
+        let dest = (i + shift) % count
+        table[slots + i].name = read32(q, 12 + 4 * dest, c.big)
+    }
+    for i in 0..count { property_notify(s, w, read32(q, 12 + 4 * i, c.big), false) }
+}
+
+fn window_property_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if (op == 18 && q.len < 24) || (op == 19 && q.len != 12) ||
+       (op == 20 && q.len != 24) || (op == 21 && q.len != 8) ||
+       (op == 114 && q.len < 12) { send_error(c, op, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let w = find_window(s, id)
+    if w == null { send_error(c, op, 3, id); return }
+    if op == 21 { list_properties(s, c, w); return }
+    if op == 114 { rotate_properties(s, c, w, q); return }
+    let atom = read32(q, 8, c.big)
+    if !valid_atom(s, atom) { send_error(c, op, 5, atom); return }
+    if op == 18 { change_property(s, c, w, atom, q); return }
+    if op == 20 { get_property(s, c, w, atom, q); return }
+    let state = property_state(s)
+    let link = lookup_property(state, id, atom)
+    if *link != null {
+        release_property(state, link)
+        property_notify(s, w, atom, true)
+    }
+}
+
+// X11 timestamps are 32-bit milliseconds. Compare using signed differences
+// so an accepted timestamp can precede a time just past the wrap boundary.
+fn selection_before(a: u32, b: u32) -> bool {
+    return ((a - b) as i32) < 0
+}
+
+fn update_selection(s: *Server, c: *Client, atom: u32, id: u32, requested: u32) {
+    if id != 0 && find_window(s, id) == null { send_error(c, 22, 3, id); return }
+    let state = property_state(s)
+    let sel = &state.names[atom]
+    let now = now_ms()
+    var time = requested
+    if time == 0 { time = now }
+    if selection_before(now, time) || (sel.selection && selection_before(time, sel.changed)) { return }
+    if !sel.selection {
+        sel.selection = true
+        sel.next_selection = state.first_selection
+        state.first_selection = atom
+    }
+    if sel.owner_window != 0 && (sel.owner_slot != c.slot || id == 0) {
+        let prior = &s.clients[sel.owner_slot]
+        if prior.active {
+            var e: [32]u8
+            e[0] = 29
+            write32(e[..], 4, time, prior.big)
+            write32(e[..], 8, sel.owner_window, prior.big)
+            write32(e[..], 12, atom, prior.big)
+            send_event(prior, e[..])
+        }
+    }
+    sel.changed = time
+    sel.owner_window = id
+    sel.owner_slot = c.slot
+    regions_selection_changed(s, atom, id, time, 0)
+}
+
+fn selection_request(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if (op == 22 && q.len != 16) || (op == 23 && q.len != 8) ||
+       (op == 24 && q.len != 24) { send_error(c, op, 16, 0); return }
+    var index: i64 = 8
+    if op == 23 { index = 4 }
+    let atom = read32(q, index, c.big)
+    if !valid_atom(s, atom) { send_error(c, op, 5, atom); return }
+    let state = property_state(s)
+    let sel = &state.names[atom]
+    var e: [32]u8
+    if op == 23 {
+        reply_header(c, e[..], 0, 0)
+        write32(e[..], 8, sel.owner_window, c.big)
+        send_bytes(c, e[..])
+        return
+    }
+    let id = read32(q, 4, c.big)
+    if op == 22 {
+        update_selection(s, c, atom, id, read32(q, 12, c.big))
+        return
+    }
+    if find_window(s, id) == null { send_error(c, 24, 3, id); return }
+    let target = read32(q, 12, c.big)
+    let name = read32(q, 16, c.big)
+    let time = read32(q, 20, c.big)
+    if !valid_atom(s, target) { send_error(c, 24, 5, target); return }
+    if name != 0 && !valid_atom(s, name) { send_error(c, 24, 5, name); return }
+    if sel.owner_window == 0 {
+        e[0] = 31
+        write32(e[..], 4, time, c.big)
+        write32(e[..], 8, id, c.big)
+        write32(e[..], 12, atom, c.big)
+        write32(e[..], 16, target, c.big)
+        send_event(c, e[..])
+        return
+    }
+    let dest = &s.clients[sel.owner_slot]
+    e[0] = 30
+    write32(e[..], 4, time, dest.big)
+    write32(e[..], 8, sel.owner_window, dest.big)
+    write32(e[..], 12, id, dest.big)
+    write32(e[..], 16, atom, dest.big)
+    write32(e[..], 20, target, dest.big)
+    write32(e[..], 24, name, dest.big)
+    send_event(dest, e[..])
+}
+
+// For each core event, the word-sized fields starting at offset 4 are
+// followed by halfwords, then bytes. The KeymapNotify payload has no sequence.
+fn swap_event_fields(e: []u8, src: []const u8, kind: u8) {
+    // GTK tests MIT-SHM event delivery with a synthetic completion.
+    if kind == SHM_COMPLETION {
+        prop_copy(e.ptr + 4, src.ptr + 4, 4, 32, true)
+        prop_copy(e.ptr + 8, src.ptr + 8, 2, 16, true)
+        prop_copy(e.ptr + 12, src.ptr + 12, 8, 32, true)
+        return
+    }
+    var words: i64
+    var halves: i64
+    match kind {
+        2, 3, 4, 5, 6, 7, 8 => { words = 4; halves = 5 }
+        9, 10, 15 => { words = 1 }
+        12 => { words = 1; halves = 5 }
+        13 => { words = 1; halves = 6 }
+        14 => { words = 1; halves = 1 }
+        16 => { words = 2; halves = 5 }
+        17, 18, 19, 20, 26, 27, 32 => { words = 2 }
+        21 => { words = 3; halves = 2 }
+        22 => { words = 3; halves = 5 }
+        23 => { words = 3; halves = 6 }
+        24 => { words = 2; halves = 2 }
+        25 => { words = 1; halves = 2 }
+        28, 29 => { words = 3 }
+        30 => { words = 6 }
+        31 => { words = 5 }
+        33 => {
+            words = 2
+            if src[1] == 32 { words = 7 }
+            if src[1] == 16 { halves = 10 }
+        }
+        _ => {}
+    }
+    let next = 4 + words * 4
+    prop_copy(e.ptr + 4, src.ptr + 4, words * 4, 32, true)
+    prop_copy(e.ptr + next, src.ptr + next, halves * 2, 16, true)
+}
+
+fn deliver_synthetic(dest: *Client, src: []const u8, big: bool) {
+    var e: [32]u8
+    mem_copy_bytes(&e, src.ptr, 32)
+    e[0] |= 0x80
+    let kind = src[0] & 0x7f
+    if kind == 11 { send_bytes(dest, e[..]); return }
+    if dest.big != big { swap_event_fields(e[..], src, kind) }
+    send_event(dest, e[..])
+}
+
+fn focused_destination(s: *Server) -> *Window {
+    if s.focus == 0 { return null }
+    let pointer = pointer_window(s)
+    if s.focus == 1 { return pointer }
+    var w = pointer
+    while w != null {
+        if w.id == s.focus { return pointer }
+        w = find_window(s, w.parent)
+    }
+    return find_window(s, s.focus)
+}
+
+fn send_event_request(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 44 { send_error(c, 25, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    var mask = read32(q, 8, c.big)
+    let event = q[12..44]
+    let kind = event[0] & 0x7f
+    if q[1] > 1 { send_error(c, 25, 2, q[1] as u32); return }
+    if (mask & 0xfe000000) != 0 { send_error(c, 25, 2, mask); return }
+    if kind < 2 || (kind > 34 && kind != SHM_COMPLETION) { send_error(c, 25, 2, event[0] as u32); return }
+    if kind == 33 && event[1] != 8 && event[1] != 16 && event[1] != 32 {
+        send_error(c, 25, 2, event[1] as u32)
+        return
+    }
+    var w: *Window
+    if id == 0 { w = pointer_window(s) }
+    else if id == 1 { w = focused_destination(s) }
+    else {
+        w = find_window(s, id)
+        if w == null { send_error(c, 25, 3, id); return }
+    }
+    if w == null { return }
+    if mask == 0 {
+        if w.owner >= 0 && s.clients[w.owner].active {
+            deliver_synthetic(&s.clients[w.owner], event, c.big)
+        }
+        return
+    }
+    while w != null && mask != 0 {
+        var delivered = false
+        for i in 0..MAX_CLIENTS {
+            if (w.masks[i] & mask) != 0 && s.clients[i].active {
+                deliver_synthetic(&s.clients[i], event, c.big)
+                delivered = true
+            }
+        }
+        if delivered || q[1] == 0 || (id == 1 && w.id == s.focus) { return }
+        mask &= ~(w.do_not_propagate as u32)
+        w = find_window(s, w.parent)
+    }
+}
+
+fn handle_property(s: *Server, c: *Client, q: []const u8) -> bool {
+    match q[0] {
+        16, 17 => { handle_atom(s, c, q) }
+        18, 19, 20, 21, 114 => { window_property_request(s, c, q) }
+        22, 23, 24 => { selection_request(s, c, q) }
+        25 => { send_event_request(s, c, q) }
+        _ => { return false }
+    }
+    return true
+}

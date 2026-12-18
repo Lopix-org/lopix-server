@@ -1,0 +1,372 @@
+// Linux input backend. Device discovery and hotplug belong to libinput's
+// udev context. It cannot open an input device except through the active
+// session. Physical devices share Lopix's single virtual pair of masters.
+import std.dynlib
+import std.os
+import std.math
+import core.model
+import backends.native.seat
+import input.input
+import input.xkb
+import graphics.regions
+import input.xi
+
+struct NativeInterface {
+    open: extern fn(*const u8, i32, *void) -> i32,
+    close: extern fn(i32, *void),
+}
+
+struct NativeAPI {
+    udev_lib: *void, input_lib: *void,
+    new_udev: extern fn() -> *void, free_udev: extern fn(*void) -> *void,
+    create: extern fn(*NativeInterface, *void, *void) -> *void,
+    assign: extern fn(*void, *const u8) -> i32,
+    unref: extern fn(*void) -> *void, suspend: extern fn(*void),
+    get_fd: extern fn(*void) -> i32,
+    dispatch: extern fn(*void) -> i32,
+    next: extern fn(*void) -> *void,
+    destroy: extern fn(*void),
+    kind: extern fn(*void) -> i32,
+    device: extern fn(*void) -> *void,
+    keyboard: extern fn(*void) -> *void, pointer: extern fn(*void) -> *void,
+    key: extern fn(*void) -> u32, key_state: extern fn(*void) -> i32,
+    button: extern fn(*void) -> u32, button_state: extern fn(*void) -> i32,
+    dx: extern fn(*void) -> f64, dy: extern fn(*void) -> f64,
+    raw_dx: extern fn(*void) -> f64, raw_dy: extern fn(*void) -> f64,
+    absolute_x: extern fn(*void, u32) -> f64, absolute_y: extern fn(*void, u32) -> f64,
+    has_axis: extern fn(*void, i32) -> i32, scroll: extern fn(*void, i32) -> f64,
+    wheel: extern fn(*void, i32) -> f64,
+}
+
+struct NativeSource {
+    identity: u64, keys: [256]bool, buttons: [INPUT_BUTTONS]bool,
+    carry_x: f64, carry_y: f64, wheel: [2]f64,
+}
+
+struct NativeInput {
+    session: *Seat, server: *Server, fd: i64,
+    api: NativeAPI, callbacks: NativeInterface, udev: *void, context: *void,
+    sources: [SEAT_DEVICE_LIMIT]NativeSource, queued: bool,
+    keys: [256]u16, buttons: [INPUT_BUTTONS]u16,
+    repeat_code: u8, deadline: i64,
+}
+
+fn native_bind(api: *NativeAPI) -> bool {
+    let u = dynlib_open_pinned("libudev.so.1", DYNLIB_NOW | DYNLIB_LOCAL)
+    if u == null { return false }
+    api.udev_lib = u
+    if dynlib_sym(u, "udev_new") == null || dynlib_sym(u, "udev_unref") == null { return false }
+    api.new_udev = dynlib_sym(u, "udev_new") as extern fn() -> *void
+    api.free_udev = dynlib_sym(u, "udev_unref") as extern fn(*void) -> *void
+    let lib = dynlib_open_pinned("libinput.so.10", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return false }
+    api.input_lib = lib
+    let names: [25]*const u8 = [
+        "libinput_udev_create_context", "libinput_udev_assign_seat", "libinput_unref",
+        "libinput_get_fd", "libinput_dispatch", "libinput_get_event", "libinput_event_destroy",
+        "libinput_event_get_type", "libinput_event_get_device", "libinput_event_get_keyboard_event",
+        "libinput_event_get_pointer_event", "libinput_event_keyboard_get_key",
+        "libinput_event_keyboard_get_key_state", "libinput_event_pointer_get_button",
+        "libinput_event_pointer_get_button_state", "libinput_event_pointer_get_dx",
+        "libinput_event_pointer_get_dy", "libinput_event_pointer_get_absolute_x_transformed",
+        "libinput_event_pointer_get_absolute_y_transformed", "libinput_event_pointer_has_axis",
+        "libinput_event_pointer_get_scroll_value", "libinput_event_pointer_get_scroll_value_v120",
+        "libinput_suspend", "libinput_event_pointer_get_dx_unaccelerated",
+        "libinput_event_pointer_get_dy_unaccelerated",
+    ]
+    for name in names { if dynlib_sym(lib, name) == null { return false } }
+    api.create = dynlib_sym(lib, names[0]) as extern fn(*NativeInterface, *void, *void) -> *void
+    api.assign = dynlib_sym(lib, names[1]) as extern fn(*void, *const u8) -> i32
+    api.unref = dynlib_sym(lib, names[2]) as extern fn(*void) -> *void
+    api.get_fd = dynlib_sym(lib, names[3]) as extern fn(*void) -> i32
+    api.dispatch = dynlib_sym(lib, names[4]) as extern fn(*void) -> i32
+    api.next = dynlib_sym(lib, names[5]) as extern fn(*void) -> *void
+    api.destroy = dynlib_sym(lib, names[6]) as extern fn(*void)
+    api.kind = dynlib_sym(lib, names[7]) as extern fn(*void) -> i32
+    api.device = dynlib_sym(lib, names[8]) as extern fn(*void) -> *void
+    api.keyboard = dynlib_sym(lib, names[9]) as extern fn(*void) -> *void
+    api.pointer = dynlib_sym(lib, names[10]) as extern fn(*void) -> *void
+    api.key = dynlib_sym(lib, names[11]) as extern fn(*void) -> u32
+    api.key_state = dynlib_sym(lib, names[12]) as extern fn(*void) -> i32
+    api.button = dynlib_sym(lib, names[13]) as extern fn(*void) -> u32
+    api.button_state = dynlib_sym(lib, names[14]) as extern fn(*void) -> i32
+    api.dx = dynlib_sym(lib, names[15]) as extern fn(*void) -> f64
+    api.dy = dynlib_sym(lib, names[16]) as extern fn(*void) -> f64
+    api.absolute_x = dynlib_sym(lib, names[17]) as extern fn(*void, u32) -> f64
+    api.absolute_y = dynlib_sym(lib, names[18]) as extern fn(*void, u32) -> f64
+    api.has_axis = dynlib_sym(lib, names[19]) as extern fn(*void, i32) -> i32
+    api.scroll = dynlib_sym(lib, names[20]) as extern fn(*void, i32) -> f64
+    api.wheel = dynlib_sym(lib, names[21]) as extern fn(*void, i32) -> f64
+    api.suspend = dynlib_sym(lib, names[22]) as extern fn(*void)
+    api.raw_dx = dynlib_sym(lib, names[23]) as extern fn(*void) -> f64
+    api.raw_dy = dynlib_sym(lib, names[24]) as extern fn(*void) -> f64
+    return true
+}
+
+fn native_restricted_open(path: *const u8, flags: i32, data: *void) -> i32 {
+    let session = data as *Seat
+    let fd = seat_open_device(session, path)
+    if fd < 0 { return -13 } // EACCES
+    let old = @syscall(72, fd, 3)
+    if old < 0 || @syscall(72, fd, 4, (old & ~2048) | (flags as i64 & 2048)) != 0 {
+        seat_close_device(session, fd)
+        return -5 // EIO
+    }
+    return fd as i32
+}
+
+fn native_restricted_close(fd: i32, data: *void) {
+    seat_close_device(data as *Seat, fd as i64)
+}
+
+fn native_source(n: *NativeInput, id: u64, create: bool) -> *NativeSource {
+    if id == 0 { return null }
+    var free: *NativeSource
+    for i in 0..SEAT_DEVICE_LIMIT {
+        let source = &n.sources[i]
+        if source.identity == id { return source }
+        if source.identity == 0 && free == null { free = source }
+    }
+    if !create || free == null { return null }
+    free.identity = id
+    return free
+}
+
+fn native_repeatable(s: *Server, code: u8) -> bool {
+    let state = s.input as *InputState
+    return state.control.auto_repeat != 0 && (state.control.repeats[code >> 3] & (1u8 << (code & 7))) != 0 &&
+        xkb_action(state, code as i64, state.group) == 0 && state.held_mods[code] == 0
+}
+
+fn native_key(n: *NativeInput, source: *NativeSource, evdev: u32, pressed: bool) {
+    if evdev == 0 || evdev > 247 { return }
+    let code = (evdev + 8) as u8
+    if source.keys[code] == pressed { return }
+    source.keys[code] = pressed
+    var event = DeviceEvent { detail: code }
+    if pressed {
+        n.keys[code] += 1
+        if n.keys[code] != 1 { return }
+        event.kind = 2
+        if native_repeatable(n.server, code) {
+            n.repeat_code = code
+            let state = n.server.input as *InputState
+            n.deadline = os_clock_ns() + state.control.repeat_delay as i64 * 1000000
+        }
+    } else {
+        n.keys[code] -= 1
+        if n.keys[code] != 0 { return }
+        event.kind = 3
+        if n.repeat_code == code { n.repeat_code = 0 }
+    }
+    input_inject(n.server, &event)
+}
+
+fn native_button_code(evdev: u32) -> u8 {
+    // BTN_LEFT, RIGHT, MIDDLE, SIDE, EXTRA, FORWARD, BACK, TASK.
+    let map: [8]u8 = [1, 3, 2, 8, 9, 10, 11, 12]
+    if evdev < 0x110 || evdev > 0x117 { return 0 }
+    return map[evdev - 0x110]
+}
+
+fn native_button(n: *NativeInput, source: *NativeSource, button: u8, pressed: bool) {
+    native_button_event(n, source, button, pressed, false)
+}
+
+fn native_button_event(n: *NativeInput, source: *NativeSource, button: u8, pressed: bool, emulated: bool) {
+    if button == 0 || button > INPUT_BUTTONS as u8 { return }
+    let index = button - 1
+    if source.buttons[index] == pressed { return }
+    source.buttons[index] = pressed
+    var event = DeviceEvent { detail: button, emulated: emulated }
+    if pressed {
+        n.buttons[index] += 1
+        if n.buttons[index] != 1 { return }
+        event.kind = 4
+    } else {
+        n.buttons[index] -= 1
+        if n.buttons[index] != 0 { return }
+        event.kind = 5
+    }
+    input_inject(n.server, &event)
+    regions_cursor_changed(n.server)
+}
+
+fn native_remove(n: *NativeInput, source: *NativeSource) {
+    if source.identity == 0 { return }
+    for code in 9..256 {
+        if source.keys[code] { native_key(n, source, (code - 8) as u32, false) }
+    }
+    for index in 0..INPUT_BUTTONS {
+        if source.buttons[index] { native_button(n, source, (index + 1) as u8, false) }
+    }
+    source[0] = NativeSource {}
+}
+
+fn native_axis_ok(value: f64) -> bool { return value >= -1000000.0 && value <= 1000000.0 }
+
+fn native_absolute(n: *NativeInput, source: *NativeSource, x: f64, y: f64) {
+    if !native_axis_ok(x) || !native_axis_ok(y) { return }
+    var event = DeviceEvent { kind: 6, x: x as i64, y: y as i64 }
+    source.carry_x = 0.0
+    source.carry_y = 0.0
+    input_inject(n.server, &event)
+    regions_cursor_changed(n.server)
+}
+
+fn native_relative(n: *NativeInput, source: *NativeSource, x: f64, y: f64, raw_x: f64, raw_y: f64) {
+    if !native_axis_ok(x) || !native_axis_ok(y) || !native_axis_ok(raw_x) || !native_axis_ok(raw_y) { return }
+    source.carry_x += x
+    source.carry_y += y
+    var event = DeviceEvent {
+        kind: 6, detail: 1, precise: true, x: source.carry_x as i64, y: source.carry_y as i64,
+        dx: x, dy: y, raw_dx: raw_x, raw_dy: raw_y,
+    }
+    source.carry_x -= event.x as f64
+    source.carry_y -= event.y as f64
+    // Subpixel motion is still visible to XI2 raw clients.
+    input_inject(n.server, &event)
+    if event.x == 0 && event.y == 0 { return }
+    regions_cursor_changed(n.server)
+}
+
+fn native_scroll(n: *NativeInput, source: *NativeSource, axis: i64, steps: f64) {
+    if axis < 0 || axis > 1 { return }
+    if steps == 0.0 { source.wheel[axis] = 0.0; return }
+    if !(steps >= -1000000.0 && steps <= 1000000.0) { return }
+    // The smooth sample is independent of button emulation. In particular
+    // the v120 wheel unit can be as small as 1/120 of a logical click.
+    var delta = steps
+    if delta > 32.0 { delta = 32.0 }
+    if delta < -32.0 { delta = -32.0 }
+    let carry = source.wheel[axis] + delta
+    var count = (carry + 0.000000001) as i64
+    if carry < 0.0 { count = (carry - 0.000000001) as i64 }
+    var sample = DeviceEvent { kind: 6, scroll_axis: XI_SCROLL_V, scroll_delta: delta }
+    if axis == 1 { sample.scroll_axis = XI_SCROLL_H }
+    let state = n.server.input as *InputState
+    let pending = state.held_count
+    // Avoid leaving a button held if a frozen grab's queue fills mid-pair.
+    if pending + 1 + abs_i64(count) * 2 > 256 { return }
+    if !input_inject(n.server, &sample) { return }
+    source.wheel[axis] = carry - count as f64
+    var button = (axis * 2 + 5) as u8
+    if count < 0 { button -= 1; count = -count }
+    for i in 0..count {
+        native_button_event(n, source, button, true, true)
+        native_button_event(n, source, button, false, true)
+    }
+}
+
+fn native_event(n: *NativeInput, event: *void) {
+    let api = &n.api
+    let kind = api.kind(event)
+    // A libinput device pointer is used as an opaque identity until its
+    // removal event. No borrowed pointers are dereferenced after destruction.
+    let id = api.device(event) as u64
+    let source = native_source(n, id, kind == 1)
+    if source == null { return }
+    if kind == 2 { native_remove(n, source); return }
+    if kind == 300 {
+        let keyboard = api.keyboard(event)
+        native_key(n, source, api.key(keyboard), api.key_state(keyboard) == 1)
+        return
+    }
+    // The legacy AXIS event duplicates the modern scroll events.
+    if kind < 400 || kind > 406 || kind == 403 { return }
+    let pointer = api.pointer(event)
+    match kind {
+        400 => { native_relative(n, source, api.dx(pointer), api.dy(pointer), api.raw_dx(pointer), api.raw_dy(pointer)) }
+        401 => {
+            let root = &n.server.windows[0]
+            let list = &n.server.monitor.list
+            if list.native && list.current >= 0 {
+                let mode = &list.entries[list.current]
+                native_absolute(n, source, list.x as f64 + api.absolute_x(pointer, mode.width as u32),
+                    list.y as f64 + api.absolute_y(pointer, mode.height as u32))
+            } else {
+                native_absolute(n, source, api.absolute_x(pointer, root.width as u32),
+                    api.absolute_y(pointer, root.height as u32))
+            }
+        }
+        402 => { native_button(n, source, native_button_code(api.button(pointer)), api.button_state(pointer) == 1) }
+        404, 405, 406 => {
+            for axis in 0..2 {
+                if api.has_axis(pointer, axis as i32) == 0 { continue }
+                var steps: f64
+                if kind == 404 { steps = api.wheel(pointer, axis as i32) / 120.0 }
+                else { steps = api.scroll(pointer, axis as i32) / 15.0 }
+                native_scroll(n, source, axis, steps)
+            }
+        }
+    }
+}
+
+// Keep hotplug or a fast motion stream from monopolizing a dispatch round.
+fn native_drain(n: *NativeInput) {
+    n.queued = false
+    for i in 0..128 {
+        let event = n.api.next(n.context)
+        if event == null { return }
+        native_event(n, event)
+        n.api.destroy(event)
+    }
+    n.queued = true
+}
+
+fn native_input_dispatch(n: *NativeInput) -> bool {
+    if n.context == null || !n.session.enabled { return true }
+    let result = n.api.dispatch(n.context)
+    if result == -4 { return true }
+    if result < 0 { return false }
+    if n.session.enabled { native_drain(n) }
+    return true
+}
+
+fn native_input_tick(n: *NativeInput) -> i64 {
+    if n.session == null || !n.session.enabled { return -1 }
+    if n.queued {
+        native_drain(n)
+        if n.queued { return 0 }
+    }
+    if n.repeat_code == 0 { return -1 }
+    if !native_repeatable(n.server, n.repeat_code) { n.repeat_code = 0; return -1 }
+    let now = os_clock_ns()
+    if now >= n.deadline {
+        input_repeat_key(n.server, n.repeat_code)
+        let state = n.server.input as *InputState
+        n.deadline = now + state.control.repeat_interval as i64 * 1000000
+    }
+    return (n.deadline - now + 999999) / 1000000
+}
+
+fn native_input_close(n: *NativeInput) {
+    for i in 0..SEAT_DEVICE_LIMIT { native_remove(n, &n.sources[i]) }
+    if n.context != null {
+        n.api.suspend(n.context)
+        n.api.unref(n.context)
+    }
+    if n.udev != null { n.api.free_udev(n.udev) }
+    if n.api.input_lib != null { dynlib_close_pinned(n.api.input_lib) }
+    if n.api.udev_lib != null { dynlib_close_pinned(n.api.udev_lib) }
+    n[0] = NativeInput { fd: -1 }
+}
+
+fn native_connect(n: *NativeInput) -> bool {
+    if !n.session.enabled || n.session.name == null || !native_bind(&n.api) { return false }
+    n.udev = n.api.new_udev()
+    if n.udev == null { return false }
+    n.callbacks = NativeInterface { open: native_restricted_open, close: native_restricted_close }
+    n.context = n.api.create(&n.callbacks, n.session as *void, n.udev)
+    if n.context == null { return false }
+    if n.api.assign(n.context, n.session.name) != 0 { return false }
+    n.fd = n.api.get_fd(n.context) as i64
+    return n.fd >= 0 && native_input_dispatch(n)
+}
+
+fn native_input_open(n: *NativeInput, session: *Seat, s: *Server) -> bool {
+    n[0] = NativeInput { session: session, server: s, fd: -1 }
+    if native_connect(n) { return true }
+    native_input_close(n)
+    return false
+}

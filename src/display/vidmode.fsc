@@ -1,0 +1,233 @@
+// XFree86-VidModeExtension 2.2. Lopix exposes the current RandR mode for
+// inspection. The server grants read permission only and rejects mutations.
+// Wire layouts follow the public xf86vmproto.h and xf86vidmode.xml definitions.
+import std.mem
+import protocol.wire
+import core.model
+import display.monitors as rr
+import display.frameclock
+import display.modes
+
+const VIDMODE_OPCODE: u8 = 146
+const VIDMODE_DISABLED: u8 = 175
+
+struct VidTiming {
+    khz: u32, horizontal: [4]u16, vertical: [4]u16, skew: u16, flags: u32,
+}
+
+fn vidmode_line(s: *Server, index: i64) -> VidTiming {
+    var mode: [32]u8
+    if index < 0 { rr.fill_mode_info(s, mode[..], 0, false) }
+    else { mode_write(&s.monitor.list.entries[index], mode[..], 0, false) }
+
+    var result: VidTiming
+    result.khz = ((read32(mode[..], 8, false) as i64 + 500) / 1000) as u32
+    result.horizontal[0] = read16(mode[..], 4, false)
+    result.vertical[0] = read16(mode[..], 6, false)
+    for i in 0..3 {
+        result.horizontal[i + 1] = read16(mode[..], 12 + 2 * i, false)
+        result.vertical[i + 1] = read16(mode[..], 20 + 2 * i, false)
+    }
+    result.skew = read16(mode[..], 18, false)
+    result.flags = read32(mode[..], 28, false)
+    return result
+}
+
+// GetModeLine uses a 16-bit hskew, while ModeInfo in the list uses 32 bits.
+// Clients without SetClientVersion use the original layout without hskew.
+fn vidmode_encode(mode: *VidTiming, b: []u8, off: i64, big: bool, legacy: bool, list: bool) {
+    write32(b, off, mode.khz, big)
+    var v = off + 12
+    var flags = off + 20
+    if !legacy {
+        if list { write32(b, v, mode.skew as u32, big); v += 4; flags += 8 }
+        else { write16(b, v, mode.skew, big); v += 2; flags += 4 }
+    }
+    for i in 0..4 {
+        write16(b, off + 4 + i * 2, mode.horizontal[i], big)
+        write16(b, v + i * 2, mode.vertical[i], big)
+    }
+    write32(b, flags, mode.flags, big)
+}
+
+fn vidmode_lines(s: *Server, c: *Client, list: bool) {
+    var b: [32 + MAX_MODES * 48]u8
+    let legacy = c.vidmode_major < 2
+    let st = rr.state_init(s)
+    var mode = vidmode_line(s, -1)
+    var length = 52
+    if legacy { length = 36 }
+    if list {
+        var stride = 48
+        if legacy { stride = 28 }
+        var current = st.list.current
+        if current < 0 { current = 0 }
+        vidmode_encode(&mode, b[..], 32, c.big, legacy, true)
+        var count: i64 = 1
+        for i in 0..MAX_MODES {
+            if i == current || !st.list.entries[i].linked { continue }
+            mode = vidmode_line(s, i)
+            vidmode_encode(&mode, b[..], 32 + count * stride, c.big, legacy, true)
+            count += 1
+        }
+        length = 32 + count * stride
+        write32(b[..], 8, count as u32, c.big)
+    } else {
+        vidmode_encode(&mode, b[..], 8, c.big, legacy, false)
+    }
+    reply_header(c, b[..], 0, length - 32)
+    send_bytes(c, b[..length])
+}
+
+fn vidmode_validate(s: *Server, c: *Client, q: []const u8) -> u32 {
+    let st = rr.state_init(s)
+    let status = vidmode_compare(vidmode_line(s, -1), c, q)
+    if status == 0 { return 0 }
+    for i in 0..MAX_MODES {
+        if i == st.list.current || !st.list.entries[i].linked { continue }
+        if vidmode_compare(vidmode_line(s, i), c, q) == 0 { return 0 }
+    }
+    return status
+}
+
+fn vidmode_compare(mode: VidTiming, c: *Client, q: []const u8) -> u32 {
+
+    let legacy = c.vidmode_major < 2
+
+    var flags = 32
+    var private_size = 48
+    var vertical = 22
+    if legacy { flags = 28; private_size = 32; vertical = 20 }
+    // Ignore unused protocol padding and reserved fields.
+    if read32(q, 8, c.big) != mode.khz || read32(q, flags, c.big) != mode.flags ||
+        read32(q, private_size, c.big) != 0 { return 0xfffffffe }
+    if !legacy && read16(q, 20, c.big) != mode.skew { return 1 }
+    for i in 0..4 {
+        if read16(q, 12 + i * 2, c.big) != mode.horizontal[i] { return 1 }
+        if read16(q, vertical + i * 2, c.big) != mode.vertical[i] { return 2 }
+    }
+    return 0
+}
+
+fn vidmode_monitor(s: *Server, c: *Client) {
+    var b: [64]u8
+    let mode = vidmode_line(s, -1)
+    let vendor = "Lopix"
+    let model_name = rr.OUTPUT_NAME
+    b[8] = str_len(vendor) as u8
+    b[9] = str_len(model_name) as u8
+    // Discrete sync rates in hundredths, with equal low and high bounds.
+    let rate = frame_rate(&s.frame_clock)
+    let horizontal = ((mode.vertical[3] as u64 * rate.numerator + 5 * rate.denominator) / (10 * rate.denominator)) as u32
+    let vertical = ((rate.numerator * 100 + rate.denominator / 2) / rate.denominator) as u32
+    var off = 32
+    if horizontal <= 65535 {
+        b[10] = 1
+        write32(b[..], off, horizontal | (horizontal << 16), c.big)
+        off += 4
+    }
+    if vertical <= 65535 {
+        b[11] = 1
+        write32(b[..], off, vertical | (vertical << 16), c.big)
+        off += 4
+    }
+    mem_copy_bytes(&b[off], vendor, b[8] as i64)
+    off += pad4(b[8] as i64)
+    mem_copy_bytes(&b[off], model_name, b[9] as i64)
+    off += pad4(b[9] as i64)
+    reply_header(c, b[..], 0, off - 32)
+    send_bytes(c, b[..off])
+}
+
+fn vidmode_ramp(s: *Server, c: *Client, count: u16) {
+    if count as i64 != rr.GAMMA_SIZE { send_error(c, VIDMODE_OPCODE, 2, count as u32); return }
+    let state = rr.state_init(s)
+    var b: [32 + 6 * rr.GAMMA_SIZE]u8
+    reply_header(c, b[..], 0, 6 * rr.GAMMA_SIZE)
+    write16(b[..], 8, count, c.big)
+    for i in 0..rr.GAMMA_SIZE {
+        write16(b[..], 32 + i * 2, state.gamma_red[i], c.big)
+        write16(b[..], 32 + (rr.GAMMA_SIZE + i) * 2, state.gamma_green[i], c.big)
+        write16(b[..], 32 + (2 * rr.GAMMA_SIZE + i) * 2, state.gamma_blue[i], c.big)
+    }
+    send_bytes(c, b[..])
+}
+
+fn vidmode_size(c: *Client, q: []const u8) -> bool {
+    let legacy = c.vidmode_major < 2
+    match q[1] {
+        0 => { return q.len == 4 }
+        2, 7, 8, 9, 10 => {
+            var base = 52
+            if legacy { base = 36 }
+            if q[1] == 2 { base -= 4 }
+            var len = base
+            if q[1] == 7 {
+                len = 92
+                if legacy { len = 60 }
+            }
+            return q.len >= len && q.len == len + pad4(read32(q, base - 4, c.big) as i64)
+        }
+        12 => { return q.len == 16 }
+        15, 16 => { return q.len == 32 }
+        18 => { return q.len >= 8 && q.len == 8 + 3 * pad4(read16(q, 6, c.big) as i64 * 2) }
+        _ => { return q.len == 8 }
+    }
+}
+
+fn handle_vidmode(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q[0] != VIDMODE_OPCODE { return false }
+    let minor = q[1]
+    c.minor = minor as u16
+    if minor > 20 { send_error(c, VIDMODE_OPCODE, 1, 0); return true }
+    if !vidmode_size(c, q) { send_error(c, VIDMODE_OPCODE, 16, 0); return true }
+    if minor == 14 { c.vidmode_major = read16(q, 4, c.big); return true }
+    if minor != 0 {
+        var screen = read16(q, 4, c.big) as u32
+        if minor == 2 || (minor >= 7 && minor <= 10) { screen = read32(q, 4, c.big) }
+        if screen != 0 { send_error(c, VIDMODE_OPCODE, 2, screen); return true }
+    }
+    var b: [32 + MAX_MODES * 4]u8
+    var length = 32
+    match minor {
+        0 => { write16(b[..], 8, 2, c.big); write16(b[..], 10, 2, c.big) }
+        1, 6 => { vidmode_lines(s, c, minor == 6); return true }
+        4 => { vidmode_monitor(s, c); return true }
+        9 => { write32(b[..], 8, vidmode_validate(s, c, q), c.big) }
+        11 => {
+            write32(b[..], 8, s.monitor.list.x as u32, c.big)
+            write32(b[..], 12, s.monitor.list.y as u32, c.big)
+        }
+        13 => {
+            let st = rr.state_init(s)
+            let timing = vidmode_line(s, -1)
+            write32(b[..], 32, timing.khz, c.big)
+            length = 36
+            for i in 0..MAX_MODES {
+                if i == st.list.current || !st.list.entries[i].linked { continue }
+                let next = vidmode_line(s, i)
+                var duplicate: bool
+                for off in 32..length by 4 {
+                    if read32(b[..], off, c.big) == next.khz { duplicate = true; break }
+                }
+                if duplicate { continue }
+                write32(b[..], length, next.khz, c.big)
+                length += 4
+            }
+            write32(b[..], 12, ((length-32)/4) as u32, c.big)
+            write32(b[..], 16, ((length-32)/4) as u32, c.big)
+        }
+
+        16 => {
+            // No independent scalar correction on top of the RandR ramp.
+            for i in 0..3 { write32(b[..], 8 + i * 4, 10000, c.big) }
+        }
+        17 => { vidmode_ramp(s, c, read16(q, 6, c.big)); return true }
+        19 => { write16(b[..], 8, rr.GAMMA_SIZE as u16, c.big) }
+        20 => { write32(b[..], 8, 1, c.big) }
+        _ => { send_error(c, VIDMODE_OPCODE, VIDMODE_DISABLED, 0); return true }
+    }
+    reply_header(c, b[..], 0, length - 32)
+    send_bytes(c, b[..length])
+    return true
+}
