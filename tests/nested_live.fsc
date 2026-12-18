@@ -30,6 +30,8 @@ extern "libX11.so.6" fn XClearArea(d: *void, win: u64, x: i32, y: i32, w: u32, h
 extern "libX11.so.6" fn XCreateGC(d: *void, id: u64, mask: u64, values: *void) -> *void
 extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, color: u64) -> i32
 extern "libX11.so.6" fn XFillRectangle(d: *void, id: u64, gc: *void, x: i32, y: i32, w: u32, h: u32) -> i32
+struct XRectangle { x: i16, y: i16, width: u16, height: u16 }
+extern "libX11.so.6" fn XFillRectangles(d: *void, id: u64, gc: *void, rects: *XRectangle, count: i32) -> i32
 extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libX11.so.6" fn XGetGeometry(d: *void, id: u64, root: *u64, x: *i32, y: *i32,
@@ -76,6 +78,19 @@ const NESTED_MARKER_COLOR = 0x23c686u64
 const STARTUP_IDLE: i64 = 0
 const STARTUP_EXPOSE: i64 = 1
 const STARTUP_VIEWPORT: i64 = 2
+const SPARSE_W: i32 = 800
+const SPARSE_H: i32 = 600
+const SPARSE_HOST_W: i32 = 1024
+const SPARSE_HOST_H: i32 = 768
+const SPARSE_MARKER_W: i32 = 12
+const SPARSE_MARKER_H: i32 = 10
+const SPARSE_STEPS: i64 = 7
+const SPARSE_GATE_ATTEMPTS: i64 = 4000000
+const SPARSE_COLOR_A = 0xe05a3cu64
+const SPARSE_COLOR_B = 0x2f8bd6u64
+const SPARSE_COLOR_C = 0x49b36au64
+const SPARSE_COLOR_D = 0xd8b23cu64
+const SPARSE_COLOR_E = 0x9a5ce6u64
 
 fn nested_ignore_io_error(d: *void, data: *void) {
     let _ = d
@@ -942,6 +957,430 @@ fn nested_wheel_work(parent: *void, auth: *const u8) {
                 !fs_exists(child_auth), "fresh nested wheel display shuts down cleanly")
 }
 
+struct SparsePoint { x: i32, y: i32 }
+
+fn sparse_rect(x: i32, y: i32, w: i32, h: i32) -> XRectangle {
+    return XRectangle { x: x as i16, y: y as i16, width: w as u16, height: h as u16 }
+}
+
+// Slot order places four corners first, then the two same-row edge pairs and
+// the vertical pair. Slots never overlap and all markers stay below 20x16.
+fn sparse_marker_x(slot: i64) -> i32 {
+    if slot == 0 || slot == 2 || slot == 4 { return 8 }
+    if slot == 1 || slot == 3 || slot == 5 { return SPARSE_W - 8 - SPARSE_MARKER_W }
+    return 400
+}
+
+fn sparse_marker_y(slot: i64) -> i32 {
+    if slot == 0 || slot == 1 { return 8 }
+    if slot == 2 || slot == 3 { return SPARSE_H - 8 - SPARSE_MARKER_H }
+    if slot == 4 || slot == 5 { return 260 }
+    if slot == 6 { return 8 }
+    return SPARSE_H - 8 - SPARSE_MARKER_H
+}
+
+fn sparse_pixel_is(d: *void, window: u64, x: i32, y: i32, color: u64) -> bool {
+    let image = XGetImage(d, window, x, y, 1, 1, 0xffffff, 2)
+    if image == null { return false }
+    let seen = XGetPixel(image, 0, 0) == color
+    XDestroyImage(image)
+    return seen
+}
+
+fn sparse_rect_is(d: *void, window: u64, x: i32, y: i32, w: i32, h: i32, color: u64) -> bool {
+    let image = XGetImage(d, window, x, y, w as u32, h as u32, 0xffffff, 2)
+    if image == null { return false }
+    var ok = true
+    for row in 0..(h as i64) {
+        for col in 0..(w as i64) {
+            if XGetPixel(image, col as i32, row as i32) != color { ok = false }
+        }
+    }
+    XDestroyImage(image)
+    return ok
+}
+
+fn nested_sparse_ready(server: *Process) -> bool {
+    var byte: u8
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { return true }
+    }
+    return false
+}
+
+fn nested_sparse_stop(server: *Process) -> bool {
+    @syscall(62, proc_pid(server), 15)
+    let deadline = os_clock_ns() + 2500000000
+    var ended: bool
+    while os_clock_ns() < deadline {
+        if proc_try_wait(server, null) == 1 { ended = true; break }
+        os_sleep_ms(10)
+    }
+    if !ended {
+        proc_kill(server)
+        let kill_deadline = os_clock_ns() + 1000000000
+        while os_clock_ns() < kill_deadline {
+            if proc_try_wait(server, null) == 1 { ended = true; break }
+            os_sleep_ms(10)
+        }
+    }
+    var status: ProcStatus
+    return proc_wait(server, &status) == 0 && ended &&
+        status.exited && status.exit_code == 0 && status.signal == 0
+}
+
+fn nested_sparse_read_stats(server: *Process, paints: *i64, pixels: *i64, sent: *i64) -> bool {
+    @syscall(62, proc_pid(server), 15)
+    let deadline = os_clock_ns() + 2500000000
+    var ended: bool
+    while os_clock_ns() < deadline {
+        if proc_try_wait(server, null) == 1 { ended = true; break }
+        os_sleep_ms(10)
+    }
+    if !ended {
+        proc_kill(server)
+        let kill_deadline = os_clock_ns() + 1000000000
+        while os_clock_ns() < kill_deadline {
+            if proc_try_wait(server, null) == 1 { ended = true; break }
+            os_sleep_ms(10)
+        }
+    }
+    var data: [2048]u8
+    var n: i64
+    while n < 2047 {
+        let got = proc_read_stdout(server, &data[n], 2047 - n)
+        if got <= 0 { break }
+        n += got
+    }
+    data[n] = 0
+    var status: ProcStatus
+    let reaped = proc_wait(server, &status) == 0
+    let ok = reaped && ended && status.exited && status.exit_code == 0 && status.signal == 0
+    return ok && nested_stat(&data[0], n, "Nested paints ", paints) &&
+        nested_stat(&data[0], n, " visible pixels ", pixels) &&
+        nested_stat(&data[0], n, " uploaded pixels ", sent)
+}
+
+fn nested_sparse_clear(parent: *void, host: u64) -> bool {
+    for attempt in 0..SPARSE_GATE_ATTEMPTS {
+        let image = XGetImage(parent, host, 0, 0, 1, 1, 0xffffff, 2)
+        if image != null {
+            let clear = XGetPixel(image, 0, 0) == 0
+            XDestroyImage(image)
+            if clear { return true }
+        }
+    }
+    return false
+}
+
+fn nested_sparse_phase(child: *void, inner: u64, gc: *void,
+                        parent: *void, host: u64,
+                        slots: *const i64, slot_count: i64,
+                        color: u64, expected: *u64, label: *const u8) -> bool {
+    var rects: [8]XRectangle
+    for i in 0..slot_count {
+        let slot = slots[i]
+        rects[i] = sparse_rect(sparse_marker_x(slot), sparse_marker_y(slot),
+            SPARSE_MARKER_W, SPARSE_MARKER_H)
+        expected[slot] = color
+    }
+    XFillRectangles(child, inner, gc, &rects[0], slot_count as i32)
+    XSync(child, 0)
+    var changed: bool
+    let gate_deadline = os_clock_ns() + 2000000000
+    for attempt in 0..SPARSE_GATE_ATTEMPTS {
+        var ready = true
+        for i in 0..slot_count {
+            let slot = slots[i]
+            if !sparse_pixel_is(parent, host,
+                sparse_marker_x(slot) + SPARSE_MARKER_W / 2,
+                sparse_marker_y(slot) + SPARSE_MARKER_H / 2, color) {
+                ready = false
+                break
+            }
+        }
+        if ready { changed = true; break }
+        if os_clock_ns() >= gate_deadline { break }
+    }
+    var steady = changed
+    if steady {
+        for slot in 0..8 {
+            if !sparse_rect_is(parent, host, sparse_marker_x(slot), sparse_marker_y(slot),
+                SPARSE_MARKER_W, SPARSE_MARKER_H, expected[slot]) {
+                steady = false
+                break
+            }
+        }
+    }
+    if steady {
+        let guards: [28]SparsePoint = [
+            SparsePoint { x: 7, y: 8 }, SparsePoint { x: 8, y: 7 },
+            SparsePoint { x: 20, y: 8 }, SparsePoint { x: 8, y: 18 },
+            SparsePoint { x: 779, y: 8 }, SparsePoint { x: 792, y: 8 },
+            SparsePoint { x: 780, y: 18 }, SparsePoint { x: 791, y: 7 },
+            SparsePoint { x: 7, y: 580 }, SparsePoint { x: 8, y: 592 },
+            SparsePoint { x: 20, y: 580 }, SparsePoint { x: 8, y: 570 },
+            SparsePoint { x: 779, y: 580 }, SparsePoint { x: 792, y: 590 },
+            SparsePoint { x: 780, y: 570 }, SparsePoint { x: 400, y: 300 },
+            SparsePoint { x: 200, y: 265 }, SparsePoint { x: 400, y: 265 },
+            SparsePoint { x: 600, y: 265 }, SparsePoint { x: 405, y: 200 },
+            SparsePoint { x: 405, y: 400 }, SparsePoint { x: 200, y: 20 },
+            SparsePoint { x: 600, y: 20 }, SparsePoint { x: 200, y: 590 },
+            SparsePoint { x: 200, y: 200 }, SparsePoint { x: 600, y: 200 },
+            SparsePoint { x: 200, y: 400 }, SparsePoint { x: 600, y: 400 }
+        ]
+        for i in 0..28 {
+            if !sparse_pixel_is(parent, host, guards[i].x, guards[i].y, 0) {
+                steady = false
+                break
+            }
+        }
+    }
+    test_expect(steady, label)
+    return steady
+}
+
+fn nested_sparse_counters(ok: bool, paints: i64, pixels: i64, sent: i64) {
+    let viewport: i64 = SPARSE_W as i64 * SPARSE_H as i64
+    let want_paints = 1 + SPARSE_STEPS
+    let want_visible = want_paints * viewport
+    let budget = viewport + SPARSE_STEPS * (viewport / 10)
+    var msg: StrBuf
+    strbuf_init(&msg, 384)
+    strbuf_push_cstr(&msg, "sparse nested counters paints=")
+    strbuf_push_i64(&msg, paints)
+    strbuf_push_cstr(&msg, " expected_paints=")
+    strbuf_push_i64(&msg, want_paints)
+    strbuf_push_cstr(&msg, " visible=")
+    strbuf_push_i64(&msg, pixels)
+    strbuf_push_cstr(&msg, " expected_visible=")
+    strbuf_push_i64(&msg, want_visible)
+    strbuf_push_cstr(&msg, " uploaded=")
+    strbuf_push_i64(&msg, sent)
+    strbuf_push_cstr(&msg, " budget=")
+    strbuf_push_i64(&msg, budget)
+    strbuf_push_cstr(&msg, " viewport=")
+    strbuf_push_i64(&msg, viewport)
+    strbuf_push_cstr(&msg, " sparse_steps=")
+    strbuf_push_i64(&msg, SPARSE_STEPS)
+    if !ok { strbuf_push_cstr(&msg, " process=incomplete") }
+    test_expect(ok && paints == want_paints && pixels == want_visible, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+    var bmsg: StrBuf
+    strbuf_init(&bmsg, 384)
+    strbuf_push_cstr(&bmsg, "sparse nested uploaded budget uploaded=")
+    strbuf_push_i64(&bmsg, sent)
+    strbuf_push_cstr(&bmsg, " budget=")
+    strbuf_push_i64(&bmsg, budget)
+    strbuf_push_cstr(&bmsg, " viewport=")
+    strbuf_push_i64(&bmsg, viewport)
+    strbuf_push_cstr(&bmsg, " sparse_steps=")
+    strbuf_push_i64(&bmsg, SPARSE_STEPS)
+    strbuf_push_cstr(&bmsg, " paints=")
+    strbuf_push_i64(&bmsg, paints)
+    strbuf_push_cstr(&bmsg, " visible=")
+    strbuf_push_i64(&bmsg, pixels)
+    if !ok { strbuf_push_cstr(&bmsg, " process=incomplete") }
+    test_expect(ok && sent <= budget, strbuf_cstr(&bmsg))
+    strbuf_free(&bmsg)
+}
+
+// A separate 1024x768 private host keeps the 800x600 nested window fully
+// inside the outer root and lets the pointer rest outside the host window.
+fn nested_sparse_work(auth: *const u8) {
+    var host_name: StrBuf
+    strbuf_init(&host_name, 32)
+    defer strbuf_free(&host_name)
+    strbuf_push_byte(&host_name, 58)
+    strbuf_push_i64(&host_name, 45000 + (@syscall(39) + 523) % 10000)
+    let host_display = strbuf_cstr(&host_name)
+    var host_path: StrBuf
+    strbuf_init(&host_path, 128)
+    defer strbuf_free(&host_path)
+    strbuf_push_cstr(&host_path, auth)
+    strbuf_push_cstr(&host_path, ".nested-sparse-host")
+    let host_auth = strbuf_cstr(&host_path)
+    var child_name: StrBuf
+    strbuf_init(&child_name, 32)
+    defer strbuf_free(&child_name)
+    strbuf_push_byte(&child_name, 58)
+    strbuf_push_i64(&child_name, 45000 + (@syscall(39) + 617) % 10000)
+    let child_display = strbuf_cstr(&child_name)
+    var child_path: StrBuf
+    strbuf_init(&child_path, 128)
+    defer strbuf_free(&child_path)
+    strbuf_push_cstr(&child_path, auth)
+    strbuf_push_cstr(&child_path, ".nested-sparse-child")
+    let child_auth = strbuf_cstr(&child_path)
+
+    let host_args: [10]*const u8 = ["build/lopix-server", host_display, "--headless",
+        "--software", "--width", "1024", "--height", "768", "--auth-out", host_auth]
+    let host_opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let host_server = proc_spawn(host_args[..], &host_opts)
+    if host_server == null { test_expect(false, "start private sparse host display"); return }
+    let host_ready = nested_sparse_ready(host_server) && fs_exists(host_auth)
+    test_expect(host_ready, "private sparse host display ready")
+    var sparse_parent: *void = null
+    if host_ready {
+        env_set("XAUTHORITY", host_auth)
+        sparse_parent = XOpenDisplay(host_display)
+        env_set("XAUTHORITY", auth)
+        if sparse_parent != null { XSetIOErrorExitHandler(sparse_parent, nested_ignore_io_error, null) }
+    }
+    test_expect(sparse_parent != null && str_equal(XServerVendor(sparse_parent), "Lopix"),
+        "connect to private sparse host")
+
+    var child_server: *Process = null
+    var child: *void = null
+    var host: u64
+    var phases_ok: bool
+    var child_ready: bool
+    var stats_ok: bool
+    var paints: i64
+    var pixels: i64
+    var sent: i64
+    if sparse_parent != null {
+        let root = XDefaultRootWindow(sparse_parent)
+        var geo_root: u64
+        var gx: i32
+        var gy: i32
+        var gw: u32
+        var gh: u32
+        var gb: u32
+        var gd: u32
+        let root_ok = XGetGeometry(sparse_parent, root, &geo_root, &gx, &gy,
+            &gw, &gh, &gb, &gd) != 0 &&
+            gw == SPARSE_HOST_W as u32 && gh == SPARSE_HOST_H as u32
+        test_expect(root_ok, "private sparse host measures 1024x768")
+        XTestFakeMotionEvent(sparse_parent, 0, 900, 700, 0)
+        XSync(sparse_parent, 0)
+        var ptr_root: u64
+        var ptr_child: u64
+        var px: i32
+        var py: i32
+        var wx: i32
+        var wy: i32
+        var mask: u32
+        let moved = XQueryPointer(sparse_parent, root, &ptr_root, &ptr_child,
+            &px, &py, &wx, &wy, &mask) != 0
+        test_expect(moved && px == 900 && py == 700,
+            "sparse nested pointer starts outside the host window")
+
+        let child_env: [2]ProcEnvPair = [
+            ProcEnvPair { key: "DISPLAY", val: host_display },
+            ProcEnvPair { key: "XAUTHORITY", val: host_auth }
+        ]
+        let child_args: [11]*const u8 = ["build/lopix-server", child_display, "--nested",
+            "--software", "--stats", "--width", "800", "--height", "600",
+            "--auth-out", child_auth]
+        let child_opts = ProcOpts { env_overrides: child_env[..], stdout_mode: PROC_STDIO_PIPE }
+        child_server = proc_spawn(child_args[..], &child_opts)
+        if child_server == null {
+            test_expect(false, "start sparse nested display")
+        } else {
+            child_ready = nested_sparse_ready(child_server) && fs_exists(child_auth)
+            test_expect(child_ready, "sparse nested display ready")
+            if child_ready {
+                env_set("XAUTHORITY", child_auth)
+                child = XOpenDisplay(child_display)
+                env_set("XAUTHORITY", auth)
+                if child != null { XSetIOErrorExitHandler(child, nested_ignore_io_error, null) }
+            }
+            test_expect(child != null, "connect to sparse nested display")
+        }
+        if child != null {
+            let inner = XDefaultRootWindow(child)
+            host = nested_host_of_size(sparse_parent, SPARSE_W as u32, SPARSE_H as u32)
+            var host_root: u64
+            var hx: i32
+            var hy: i32
+            var hw: u32
+            var hh: u32
+            var hb: u32
+            var hd: u32
+            let host_ok = host != 0 && XGetGeometry(sparse_parent, host, &host_root,
+                &hx, &hy, &hw, &hh, &hb, &hd) != 0 &&
+                hx == 0 && hy == 0 && hw == SPARSE_W as u32 && hh == SPARSE_H as u32
+            test_expect(host_ok, "sparse nested host window fits the outer display")
+            if host_ok {
+                test_expect(nested_sparse_clear(sparse_parent, host),
+                    "idle sparse host shows the clear startup frame")
+                let gc_a = XCreateGC(child, inner, 0, null)
+                let gc_b = XCreateGC(child, inner, 0, null)
+                let gc_c = XCreateGC(child, inner, 0, null)
+                let gc_d = XCreateGC(child, inner, 0, null)
+                let gc_e = XCreateGC(child, inner, 0, null)
+                let gc_erase = XCreateGC(child, inner, 0, null)
+                let gcs = gc_a != null && gc_b != null && gc_c != null &&
+                    gc_d != null && gc_e != null && gc_erase != null
+                test_expect(gcs, "create sparse graphics contexts")
+                if gcs {
+                    XSetForeground(child, gc_a, SPARSE_COLOR_A)
+                    XSetForeground(child, gc_b, SPARSE_COLOR_B)
+                    XSetForeground(child, gc_c, SPARSE_COLOR_C)
+                    XSetForeground(child, gc_d, SPARSE_COLOR_D)
+                    XSetForeground(child, gc_e, SPARSE_COLOR_E)
+                    XSetForeground(child, gc_erase, 0)
+                    var expected: [8]u64 = [0, 0, 0, 0, 0, 0, 0, 0]
+                    var pair_a: [2]i64 = [0, 3]
+                    var pair_b: [2]i64 = [1, 2]
+                    var horizontal: [2]i64 = [4, 5]
+                    var vertical: [2]i64 = [6, 7]
+                    var all_slots: [8]i64 = [0, 1, 2, 3, 4, 5, 6, 7]
+                    phases_ok = true
+                    if !nested_sparse_phase(child, inner, gc_a, sparse_parent, host,
+                        &pair_a[0], 2, SPARSE_COLOR_A, &expected[0],
+                        "sparse phase 1 paints opposite corner markers") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_b, sparse_parent, host,
+                        &pair_b[0], 2, SPARSE_COLOR_B, &expected[0],
+                        "sparse phase 2 alternates the other opposite corners") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_c, sparse_parent, host,
+                        &horizontal[0], 2, SPARSE_COLOR_C, &expected[0],
+                        "sparse phase 3 paints opposite horizontal edges on the same rows") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_d, sparse_parent, host,
+                        &vertical[0], 2, SPARSE_COLOR_D, &expected[0],
+                        "sparse phase 4 paints a distant vertical marker pair") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_erase, sparse_parent, host,
+                        &all_slots[0], 8, 0, &expected[0],
+                        "sparse phase 5 erases all separated markers in one request") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_e, sparse_parent, host,
+                        &pair_a[0], 2, SPARSE_COLOR_E, &expected[0],
+                        "sparse phase 6 recolors the first opposite corner pair") { phases_ok = false }
+                    if !nested_sparse_phase(child, inner, gc_erase, sparse_parent, host,
+                        &pair_a[0], 2, 0, &expected[0],
+                        "sparse phase 7 erases the recolored corner pair") { phases_ok = false }
+                }
+                if gc_a != null { XFreeGC(child, gc_a) }
+                if gc_b != null { XFreeGC(child, gc_b) }
+                if gc_c != null { XFreeGC(child, gc_c) }
+                if gc_d != null { XFreeGC(child, gc_d) }
+                if gc_e != null { XFreeGC(child, gc_e) }
+                if gc_erase != null { XFreeGC(child, gc_erase) }
+            }
+        }
+    }
+    if child != null {
+        XCloseDisplay(child)
+        child = null
+    }
+    if child_server != null {
+        if child_ready {
+            stats_ok = nested_sparse_read_stats(child_server, &paints, &pixels, &sent)
+            nested_sparse_counters(stats_ok && phases_ok, paints, pixels, sent)
+        } else {
+            nested_sparse_stop(child_server)
+        }
+        if child_ready {
+            test_expect(!fs_exists(child_auth), "sparse nested auth removed")
+        }
+    }
+    if sparse_parent != null { XCloseDisplay(sparse_parent) }
+    let host_stopped = nested_sparse_stop(host_server)
+    test_expect(host_stopped, "sparse host display shuts down cleanly")
+    if host_ready { test_expect(!fs_exists(host_auth), "sparse host auth removed") }
+}
+
 fn nested_live(display: *const u8, auth: *const u8) {
     let parent = XOpenDisplay(display)
     if parent == null { test_expect(false, "open parent display"); return }
@@ -985,4 +1424,5 @@ fn nested_live(display: *const u8, auth: *const u8) {
     nested_startup_work(parent, auth)
     nested_cursor_work(parent, display, auth)
     nested_wheel_work(parent, auth)
+    nested_sparse_work(auth)
 }
