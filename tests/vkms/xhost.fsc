@@ -8,6 +8,7 @@ import std.io
 import std.process
 import std.env
 import std.mem
+import std.sync
 import boot as machine
 import guest_devices
 import scroll
@@ -25,6 +26,8 @@ extern "libX11.so.6" fn XPending(d: *void) -> i32
 extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
 extern "libX11.so.6" fn XGetEventData(d: *void, cookie: *void) -> i32
 extern "libX11.so.6" fn XFreeEventData(d: *void, cookie: *void)
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64, children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
 
 struct XHClass { kind: i32, source: i32 }
 struct XHScroll { kind: i32, source: i32, number: i32, scroll_type: i32,
@@ -33,11 +36,34 @@ struct XHValuator { kind: i32, source: i32, number: i32, label: u64,
     min: f64, max: f64, value: f64, resolution: i32, mode: i32 }
 struct XHDevice { id: i32, name: *const u8, role: i32, attachment: i32,
     enabled: i32, class_count: i32, classes: **XHClass }
+struct XHDeviceChanged {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64, device: i32, source: i32, reason: i32,
+    class_count: i32, classes: **XHClass,
+}
+struct XHEventHeader {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64,
+}
 
 struct ParentWheel {
-    id: i32, name: *const u8, h_axis: i32, v_axis: i32,
+    id: i32, h_axis: i32, v_axis: i32,
     h_increment: f64, v_increment: f64,
 }
+
+struct ParentTraceStat {
+    order: i64, device_changed: i64, motion: i64, button: i64,
+    other: i64, bad: i64, truncated: bool,
+}
+
+struct ParentTraceThread {
+    d: *void, root: u64, stop: AtomicI32, selected: [16]u64,
+    selected_count: i64, truncated: bool,
+}
+
+const XH_TRACE_MAX_EVENTS = 4096i64
+const XH_TRACE_MAX_CLASSES = 128i64
+const XH_TRACE_MAX_AXES = 64i64
 
 const XORG_CONFIG = "Section \"ServerLayout\"\n    Identifier \"layout\"\n    Screen 0 \"screen\"\nEndSection\nSection \"Device\"\n    Identifier \"gpu\"\n    Driver \"modesetting\"\n    Option \"kmsdev\" \"/dev/dri/card0\"\n    Option \"AccelMethod\" \"none\"\n    Option \"ShadowFB\" \"on\"\n    Option \"SWcursor\" \"on\"\n    Option \"TearFree\" \"false\"\nEndSection\nSection \"Screen\"\n    Identifier \"screen\"\n    Device \"gpu\"\n    DefaultDepth 24\n    SubSection \"Display\"\n        Depth 24\n        Modes \"1024x768\"\n    EndSubSection\nEndSection\nSection \"InputClass\"\n    Identifier \"guest mouse\"\n    MatchProduct \"Lopix mouse\"\n    Driver \"libinput\"\nEndSection\nSection \"InputClass\"\n    Identifier \"guest keyboard\"\n    MatchProduct \"Lopix keyboard\"\n    Driver \"libinput\"\nEndSection\n"
 
@@ -104,13 +130,14 @@ fn parent_mouse(d: *void) -> ParentWheel {
     var found = ParentWheel {}
     var count: i32
     let devices = XIQueryDevice(d, 0, &count) as *XHDevice
-    if devices == null || count <= 0 { return found }
+    if devices == null { return found }
     defer XIFreeDeviceInfo(devices as *void)
+    if count <= 0 { return found }
     for i in 0..count as i64 {
         let dev = &devices[i]
         if dev.name == null || !str_equal(dev.name, "Lopix mouse") { continue }
         found.id = dev.id
-        found.name = dev.name
+        if dev.class_count <= 0 || dev.classes == null { continue }
         for j in 0..dev.class_count as i64 {
             let item = dev.classes[j]
             if item == null || item.kind != 3 { continue }
@@ -143,70 +170,353 @@ fn stop_xorg(xorg: *Process) -> bool {
     return waited && status.exited && status.exit_code == 0
 }
 
-fn trace_parent_events(d: *void, root: u64, mouse: i64) {
-    var bits: [4]u8 = [0xf2u8, 0x01u8, 0, 0]
-    var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
-    if XISelectEvents(d, root, &mask, 1) != 0 { io_println("Trace could not select XI2"); return }
-    XSync(d, 0)
-    while XPending(d) > 0 {
-        var pre: [24]u64
-        XNextEvent(d, &pre[0])
+fn negotiate_xi21(d: *void) -> bool {
+    var major = 2i32
+    var minor = 1i32
+    if XIQueryVersion(d, &major, &minor) != 0 || major != 2 || minor < 1 { return false }
+    io_print("Guest stock parent XI2 version ")
+    io_print_i64(major as i64)
+    io_print(".")
+    io_print_i64(minor as i64)
+    io_println("")
+    return true
+}
+
+fn trace_print_prefix(order: i64, label: *const u8) {
+    io_print("Parent passive XI2 trace #")
+    io_print_i64(order)
+    io_print(" ")
+    io_print(label)
+}
+
+fn trace_log_device_changed(order: i64, data: *void, stat: *ParentTraceStat) {
+    trace_print_prefix(order, "XI_DeviceChanged")
+    if data == null {
+        io_println(" data unavailable")
+        return
     }
-    io_println("Parent XI2 trace: scroll valuator motion, device changed and emulated buttons")
-    if !wheel_report(mouse, false, 120, 1) { return }
-    for attempt in 0..25 {
-        os_sleep_ms(10)
-        XSync(d, 0)
-        while XPending(d) > 0 {
-            var event: [24]u64
-            XNextEvent(d, &event[0])
-            let kind = event[0] as u32
-            if kind == 4 || kind == 5 {
-                io_print("Parent XI2 core button ")
-                io_print_i64(kind as i64)
-                io_print(" detail ")
-                io_print_i64((event[10] >> 32) as i64)
-                io_println("")
+    let e = data as *XHDeviceChanged
+    io_print(" serial ")
+    io_print_i64(e.serial as i64)
+    io_print(" time ")
+    io_print_i64(e.time as i64)
+    io_print(" device ")
+    io_print_i64(e.device as i64)
+    io_print(" source ")
+    io_print_i64(e.source as i64)
+    io_print(" reason ")
+    io_print_i64(e.reason as i64)
+    io_print(" classes ")
+    io_print_i64(e.class_count as i64)
+    io_println("")
+    if e.class_count <= 0 || e.classes == null { return }
+    var count = e.class_count as i64
+    if count > XH_TRACE_MAX_CLASSES {
+        count = XH_TRACE_MAX_CLASSES
+        stat.truncated = true
+    }
+    for i in 0..count {
+        let item = e.classes[i]
+        if item == null { continue }
+        trace_print_prefix(order, "DeviceChanged class")
+        io_print(" ")
+        io_print_i64(i)
+        io_print(" kind ")
+        io_print_i64(item.kind as i64)
+        io_print(" source ")
+        io_print_i64(item.source as i64)
+        if item.kind == 3 {
+            let sc = item as *XHScroll
+            io_print(" scroll number ")
+            io_print_i64(sc.number as i64)
+            io_print(" type ")
+            io_print_i64(sc.scroll_type as i64)
+            io_print(" increment ")
+            io_print_f64(sc.increment, 3)
+            io_print(" flags ")
+            io_print_i64(sc.flags as i64)
+        } else if item.kind == 2 {
+            let v = item as *XHValuator
+            io_print(" valuator number ")
+            io_print_i64(v.number as i64)
+            io_print(" value ")
+            io_print_f64(v.value, 3)
+            io_print(" min ")
+            io_print_f64(v.min, 3)
+            io_print(" max ")
+            io_print_f64(v.max, 3)
+            io_print(" resolution ")
+            io_print_i64(v.resolution as i64)
+            io_print(" mode ")
+            io_print_i64(v.mode as i64)
+        }
+        io_println("")
+    }
+}
+
+fn trace_log_motion(order: i64, data: *void, stat: *ParentTraceStat) {
+    trace_print_prefix(order, "XI_Motion")
+    if data == null {
+        io_println(" data unavailable")
+        return
+    }
+    let m = data as *WheelMotion
+    io_print(" serial ")
+    io_print_i64(m.serial as i64)
+    io_print(" time ")
+    io_print_i64(m.time as i64)
+    io_print(" device ")
+    io_print_i64(m.device as i64)
+    io_print(" source ")
+    io_print_i64(m.source as i64)
+    io_print(" flags ")
+    io_print_i64(m.flags as i64)
+    io_print(" root ")
+    io_print_f64(m.root_x, 2)
+    io_print(" ")
+    io_print_f64(m.root_y, 2)
+    io_print(" axes ")
+    io_print_i64(m.axes.bytes as i64)
+    io_println("")
+    if m.axes.bytes <= 0 || m.axes.bits == null || m.axes.values == null { return }
+    var bytes = m.axes.bytes as i64
+    if bytes > XH_TRACE_MAX_AXES {
+        bytes = XH_TRACE_MAX_AXES
+        stat.truncated = true
+    }
+    var index: i64
+    var stop: bool
+    for byte in 0..bytes {
+        if stop { break }
+        let mask = m.axes.bits[byte] as u32
+        if mask == 0 { continue }
+        for bit in 0..8 {
+            if stop { break }
+            if (mask & (1u32 << bit)) == 0 { continue }
+            if index >= XH_TRACE_MAX_AXES {
+                stat.truncated = true
+                stop = true
                 continue
             }
-            if kind != 35 { continue }
-            let cookie = (&event[0]) as *WheelCookie
-            if XGetEventData(d, cookie) == 0 { continue }
-            let evtype = cookie.event
-            io_print("Parent XI2 class ")
-            io_print_i64(evtype as i64)
-            if cookie.data != null {
-                if evtype == 6 {
-                    let m = cookie.data as *WheelMotion
-                    io_print(" device ")
-                    io_print_i64(m.device as i64)
-                    io_print(" source ")
-                    io_print_i64(m.source as i64)
-                    io_print(" flags ")
-                    io_print_i64(m.flags as i64)
-                    io_print(" axes ")
-                    io_print_i64(m.axes.bytes as i64)
-                    if m.axes.bytes > 0 && m.axes.bits != null {
-                        io_print(" bits ")
-                        io_print_i64(m.axes.bits[0] as i64)
-                        if m.axes.values != null {
-                            io_print(" value ")
-                            io_print_f64(m.axes.values[0], 3)
-                        }
-                    }
-                } else if evtype == 4 || evtype == 5 {
-                    let m = cookie.data as *WheelMotion
-                    io_print(" device ")
-                    io_print_i64(m.device as i64)
-                    io_print(" flags ")
-                    io_print_i64(m.flags as i64)
-                    io_print(" detail ")
-                    io_print_i64(m.detail as i64)
-                }
-            }
+            trace_print_prefix(order, "XI_Motion axis")
+            io_print(" ")
+            io_print_i64(byte * 8 + bit)
+            io_print(" value ")
+            io_print_f64(m.axes.values[index], 3)
             io_println("")
-            XFreeEventData(d, cookie)
+            index += 1
         }
+    }
+}
+
+fn trace_log_button(order: i64, evtype: i32, data: *void) {
+    var label = "XI_ButtonRelease"
+    if evtype == 4 { label = "XI_ButtonPress" }
+    trace_print_prefix(order, label)
+    if data == null {
+        io_println(" data unavailable")
+        return
+    }
+    let e = data as *WheelMotion
+    io_print(" serial ")
+    io_print_i64(e.serial as i64)
+    io_print(" time ")
+    io_print_i64(e.time as i64)
+    io_print(" device ")
+    io_print_i64(e.device as i64)
+    io_print(" source ")
+    io_print_i64(e.source as i64)
+    io_print(" detail ")
+    io_print_i64(e.detail as i64)
+    io_print(" flags ")
+    io_print_i64(e.flags as i64)
+    io_println("")
+}
+
+fn trace_log_other(order: i64, evtype: i32, data: *void) {
+    trace_print_prefix(order, "XI event")
+    io_print(" type ")
+    io_print_i64(evtype as i64)
+    if data == null {
+        io_println(" data unavailable")
+        return
+    }
+    let e = data as *XHEventHeader
+    io_print(" time ")
+    io_print_i64(e.time as i64)
+    io_println("")
+}
+
+fn trace_parse_event(d: *void, event: *u64, stat: *ParentTraceStat) {
+    if stat.order >= XH_TRACE_MAX_EVENTS {
+        stat.truncated = true
+        return
+    }
+    stat.order += 1
+    let order = stat.order
+    let kind = event[0] as u32
+    if kind == 4 || kind == 5 {
+        stat.button += 1
+        trace_print_prefix(order, "core button")
+        io_print(" ")
+        io_print_i64(kind as i64)
+        io_print(" detail ")
+        io_print_i64((event[10] >> 32) as i64)
+        io_println("")
+        return
+    }
+    if kind != 35 {
+        stat.other += 1
+        trace_print_prefix(order, "event")
+        io_print(" kind ")
+        io_print_i64(kind as i64)
+        io_println("")
+        return
+    }
+    let cookie = event as *WheelCookie
+    if XGetEventData(d, cookie) == 0 {
+        stat.bad += 1
+        trace_print_prefix(order, "XI2 event")
+        io_println(" cookie data unavailable")
+        return
+    }
+    let evtype = cookie.event
+    if evtype == 1 {
+        stat.device_changed += 1
+        trace_log_device_changed(order, cookie.data, stat)
+    } else if evtype == 6 {
+        stat.motion += 1
+        trace_log_motion(order, cookie.data, stat)
+    } else if evtype == 4 || evtype == 5 {
+        stat.button += 1
+        trace_log_button(order, evtype, cookie.data)
+    } else {
+        stat.other += 1
+        trace_log_other(order, evtype, cookie.data)
+    }
+    XFreeEventData(d, cookie)
+}
+
+fn trace_open_parent() -> *void {
+    let d = XOpenDisplay(":74")
+    if d == null {
+        io_eprintln("Parent passive XI2 trace could not connect")
+        return null
+    }
+    var major = 2i32
+    var minor = 1i32
+    if XIQueryVersion(d, &major, &minor) != 0 || major != 2 || minor < 1 {
+        io_eprintln("Parent passive XI2 trace could not negotiate XI2.1")
+        XCloseDisplay(d)
+        return null
+    }
+    var bits: [4]u8 = [0xc2u8, 0x01u8, 0, 0]
+    var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
+    if XISelectEvents(d, XDefaultRootWindow(d), &mask, 1) != 0 {
+        io_eprintln("Parent passive XI2 trace could not select XI2 events")
+        XCloseDisplay(d)
+        return null
+    }
+    XSync(d, 0)
+    io_println("Parent passive XI2 trace active (XHOST_TRACE=1): DeviceChanged, XI_Motion and crossing")
+    return d
+}
+
+fn trace_watch_seen(ctx: *ParentTraceThread, win: u64) -> bool {
+    for i in 0..ctx.selected_count {
+        if ctx.selected[i] == win { return true }
+    }
+    return false
+}
+
+fn trace_watch_children(ctx: *ParentTraceThread) {
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64 = null
+    var count: u32
+    if XQueryTree(ctx.d, ctx.root, &root_ret, &parent_ret, &children, &count) == 0 { return }
+    if children == null { return }
+    var limit = count as i64
+    if limit > 64 {
+        limit = 64
+        ctx.truncated = true
+    }
+    for i in 0..limit {
+        let win = children[i]
+        if win == 0 || trace_watch_seen(ctx, win) { continue }
+        var bits: [4]u8 = [0xc0u8, 0x01u8, 0, 0]
+        var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
+        if XISelectEvents(ctx.d, win, &mask, 1) == 0 {
+            if ctx.selected_count < 16 {
+                ctx.selected[ctx.selected_count] = win
+                ctx.selected_count += 1
+                XSync(ctx.d, 0)
+                io_print("Parent passive XI2 trace followed child window ")
+                io_print_i64(win as i64)
+                io_println("")
+            } else {
+                ctx.truncated = true
+            }
+        }
+    }
+    XFree(children as *void)
+}
+
+fn trace_watch(ctx: *ParentTraceThread) {
+    var rounds: i64
+    while rounds < 12000 && ai32_load(&ctx.stop) == 0 {
+        trace_watch_children(ctx)
+        os_sleep_ms(5)
+        rounds += 1
+    }
+}
+
+fn trace_drain_parent(d: *void) {
+    var stat = ParentTraceStat {}
+    os_sleep_ms(50)
+    XSync(d, 0)
+    for round in 0..8 {
+        if stat.order >= XH_TRACE_MAX_EVENTS {
+            stat.truncated = true
+            break
+        }
+        let pending = XPending(d)
+        if pending <= 0 { break }
+        var left = pending
+        while left > 0 && stat.order < XH_TRACE_MAX_EVENTS {
+            var event: [24]u64
+            XNextEvent(d, &event[0])
+            trace_parse_event(d, &event[0], &stat)
+            left -= 1
+        }
+        if stat.order >= XH_TRACE_MAX_EVENTS {
+            stat.truncated = true
+            break
+        }
+        if left > 0 {
+            stat.truncated = true
+            break
+        }
+        if round < 7 {
+            os_sleep_ms(5)
+            XSync(d, 0)
+        }
+    }
+    io_print("Parent passive XI2 trace summary events ")
+    io_print_i64(stat.order)
+    io_print(" device_changed ")
+    io_print_i64(stat.device_changed)
+    io_print(" motion ")
+    io_print_i64(stat.motion)
+    io_print(" buttons ")
+    io_print_i64(stat.button)
+    io_print(" other ")
+    io_print_i64(stat.other)
+    io_print(" bad ")
+    io_print_i64(stat.bad)
+    io_println("")
+    if stat.truncated {
+        io_println("Parent passive XI2 trace truncated at the bounded limit")
     }
 }
 
@@ -303,6 +613,14 @@ fn run_guest() -> bool {
     }
     io_print("Guest stock parent vendor ")
     io_println(vendor)
+    if !negotiate_xi21(d) {
+        io_eprintln("Guest stock parent did not negotiate XI2.1")
+        XCloseDisplay(d)
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
     let wheel = wait_parent_mouse(d)
     if wheel.id <= 0 || wheel.h_axis == 0 || wheel.v_axis == 0 ||
         wheel.h_increment <= 0.0 || wheel.v_increment <= 0.0 {
@@ -322,21 +640,68 @@ fn run_guest() -> bool {
     io_print(" increment ")
     io_print_f64(wheel.h_increment, 0)
     io_println("")
-    if fs_exists("/check-xhost-trace") {
-        trace_parent_events(d, XDefaultRootWindow(d), mouse)
+    let primed = fs_exists("/check-xhost-prime")
+    let traced = fs_exists("/check-xhost-trace")
+    if primed {
+        io_println("Parent XHOST path primed (XHOST_PRIME=1)")
+    } else {
+        io_println("Parent XHOST path cold (XHOST_PRIME=0, no priming)")
+    }
+    if traced {
+        io_println("Parent XHOST trace passive (XHOST_TRACE=1)")
+    } else {
+        io_println("Parent XHOST trace off (XHOST_TRACE=0)")
+    }
+    var trace_d: *void = null
+    var watch_ctx = ParentTraceThread {}
+    var watch = Thread {}
+    if traced {
+        trace_d = trace_open_parent()
+        if trace_d != null {
+            watch_ctx.d = trace_d
+            watch_ctx.root = XDefaultRootWindow(trace_d)
+            watch = thread_spawn[ParentTraceThread](trace_watch, &watch_ctx)
+            if !thread_valid(watch) {
+                io_eprintln("Parent passive XI2 trace watcher could not start")
+            }
+        }
+    }
+    var prime_ok = true
+    if primed {
+        io_println("Parent priming wheel before nested server start (XHOST_PRIME=1)")
+        if !wheel_report(mouse, false, 120, 1) {
+            io_eprintln("Parent priming wheel write failed")
+            prime_ok = false
+        } else {
+            os_sleep_ms(250)
+            io_println("Parent priming wheel completed (XHOST_PRIME=1)")
+        }
     }
     let root = XDefaultRootWindow(d)
     let passed = scroll.guest_nested_scroll(d, root, mouse)
+    if trace_d != null {
+        ai32_store(&watch_ctx.stop, 1i32)
+        if thread_valid(watch) && !thread_join(&watch) {
+            io_eprintln("Parent passive XI2 trace watcher did not join")
+        }
+        trace_drain_parent(trace_d)
+        if watch_ctx.truncated {
+            io_println("Parent passive XI2 trace watcher reached its bounded limit")
+        }
+        if XCloseDisplay(trace_d) != 0 {
+            io_eprintln("Parent passive XI2 trace connection did not close cleanly")
+        }
+    }
     let closed = XCloseDisplay(d) == 0
     let stopped = stop_xorg(xorg)
     @syscall(62, proc_pid(daemon), 15)
     if !passed {
         io_eprintln("Guest stock Xorg parent nested wheel verification failed")
     }
-    if !closed || !stopped {
+    if !closed || !stopped || !prime_ok {
         io_eprintln("Guest stock Xorg did not stop cleanly")
     }
-    return passed && closed && stopped
+    return passed && closed && stopped && prime_ok
 }
 
 fn main() -> i64 { return machine.boot(run_guest, "XHOST") }

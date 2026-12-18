@@ -1,25 +1,49 @@
-XHOST_DIR = build/xhost
+XHOST_DIR ?= build/xhost
 XHOST_ROOT = $(XHOST_DIR)/root
 XHOST_TRACE ?= 0
-XHOST_XORG_LIBS = /usr/lib/Xorg /usr/bin/xkbcomp \
-	/usr/lib/xorg/modules/xlibre-25/drivers/modesetting_drv.so \
-	/usr/lib/xorg/modules/xlibre-25/input/libinput_drv.so \
-	/usr/lib/xorg/modules/xlibre-25/libexa.so \
-	/usr/lib/xorg/modules/xlibre-25/libshadow.so \
-	/usr/lib/xorg/modules/xlibre-25/libshadowfb.so \
-	/usr/lib/xorg/modules/xlibre-25/libwfb.so
+XHOST_PRIME ?= 0
+XHOST_XORG_MODULES ?= /usr/lib/xorg/modules
+XHOST_XORG_MODULE_DIRS := $(XHOST_XORG_MODULES) $(patsubst %/,%,$(sort $(wildcard $(XHOST_XORG_MODULES)/*/)))
+XHOST_XORG_DETECTED_DIR := $(firstword $(foreach d,$(XHOST_XORG_MODULE_DIRS),$(if $(wildcard $(d)/drivers/modesetting_drv.so $(d)/input/libinput_drv.so),$(d))))
+XHOST_XORG_MODULE_DIR ?= $(if $(XHOST_XORG_DETECTED_DIR),$(XHOST_XORG_DETECTED_DIR),$(XHOST_XORG_MODULES))
+XHOST_XORG_MODULE_FILES = \
+	$(XHOST_XORG_MODULE_DIR)/drivers/modesetting_drv.so \
+	$(XHOST_XORG_MODULE_DIR)/input/libinput_drv.so \
+	$(XHOST_XORG_MODULE_DIR)/libexa.so \
+	$(XHOST_XORG_MODULE_DIR)/libshadow.so \
+	$(XHOST_XORG_MODULE_DIR)/libshadowfb.so \
+	$(XHOST_XORG_MODULE_DIR)/libwfb.so
+XHOST_XORG_LIBS = /usr/lib/Xorg /usr/bin/xkbcomp $(XHOST_XORG_MODULE_FILES)
+XHOST_FIXTURES = /usr/bin/udevadm /usr/share/libinput \
+	/usr/lib/udev/rules.d/60-input-id.rules /usr/lib/xorg/protocol.txt \
+	/usr/share/X11/xkb /usr/share/X11/locale /usr/share/X11/Xcms.txt \
+	/usr/share/X11/XErrorDB $(XHOST_XORG_MODULES)
+
+ifneq ($(filter 0 1,$(XHOST_TRACE)),$(XHOST_TRACE))
+$(error XHOST_TRACE must be 0 or 1)
+endif
+ifneq ($(filter 0 1,$(XHOST_PRIME)),$(XHOST_PRIME))
+$(error XHOST_PRIME must be 0 or 1)
+endif
 
 build/xhost/init: tests/vkms/xhost.fsc tests/vkms/boot.fsc tests/vkms/scroll.fsc tests/vkms/devices.fsc tests/guest_devices.fsc Makefile tests/vkms/xhost.mk | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors tests/vkms/xhost.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
+
+.PHONY: xhost-preflight
+xhost-preflight:
+	@test -n "$(XHOST_XORG_MODULE_DIR)" || { echo "xhost: XHOST_XORG_MODULE_DIR is empty"; exit 1; }
+	@for f in $(XHOST_XORG_LIBS) $(XHOST_FIXTURES); do \
+	  test -e "$$f" || { echo "xhost: missing $$f (check XHOST_XORG_MODULES or XHOST_XORG_MODULE_DIR)"; exit 1; }; \
+	done
+	@echo "xhost: using stock Xorg modules from $(XHOST_XORG_MODULE_DIR)"
 
 # Opt-in diskless guest. The stock Xorg binary, modules and data are copied
 # into its private initramfs and invoked only inside QEMU. The host keeps its
 # own /dev, input devices, display sockets and desktop.
 .PHONY: xhost
 xhost: private VM_DIR = build/xhost
-xhost: $(VM_SERVER) build/xhost/init
-	@test -e $(VKMS_MODULES)/vmlinuz && test -x $(VKMS_QEMU)
+xhost: xhost-preflight $(VM_SERVER) build/xhost/init
 	rm -rf $(XHOST_ROOT)
 	mkdir -p $(addprefix $(XHOST_ROOT)/,bin dev proc sys run tmp usr/bin usr/lib usr/share etc)
 	ln -s usr/lib $(XHOST_ROOT)/lib64
@@ -29,6 +53,9 @@ xhost: $(VM_SERVER) build/xhost/init
 	touch $(XHOST_ROOT)/lopix-vkms-initramfs
 ifeq ($(XHOST_TRACE),1)
 	touch $(XHOST_ROOT)/check-xhost-trace
+endif
+ifeq ($(XHOST_PRIME),1)
+	touch $(XHOST_ROOT)/check-xhost-prime
 endif
 	cp "$(VM_SERVER)" $(XHOST_ROOT)/bin/lopix-server
 	cp $(VKMS_BIN)/busybox $(XHOST_ROOT)/bin/
@@ -41,7 +68,7 @@ endif
 	mkdir -p $(XHOST_ROOT)/usr/lib/xorg $(XHOST_ROOT)/usr/share/X11
 	cp /usr/lib/Xorg $(XHOST_ROOT)/usr/lib/Xorg
 	cp /usr/lib/xorg/protocol.txt $(XHOST_ROOT)/usr/lib/xorg/protocol.txt
-	cp -rL /usr/lib/xorg/modules $(XHOST_ROOT)/usr/lib/xorg/modules
+	cp -rL "$(XHOST_XORG_MODULES)" $(XHOST_ROOT)/usr/lib/xorg/modules
 	cp -rL /usr/share/X11/xkb $(XHOST_ROOT)/usr/share/X11/
 	cp -rL /usr/share/X11/locale $(XHOST_ROOT)/usr/share/X11/
 	cp /usr/share/X11/Xcms.txt /usr/share/X11/XErrorDB $(XHOST_ROOT)/usr/share/X11/
@@ -50,6 +77,7 @@ endif
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(XHOST_ROOT)/uinput.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(XHOST_ROOT)/vkms.ko
 	cd $(XHOST_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
+	@echo "xhost: run $(if $(filter 1,$(XHOST_PRIME)),primed path (XHOST_PRIME=1),cold path (XHOST_PRIME=0)) with $(if $(filter 1,$(XHOST_TRACE)),passive XI2 trace (XHOST_TRACE=1),trace off (XHOST_TRACE=0))"
 	$(VM_RUN) -- timeout -k 2 50 $(VM_QEMU) -m 640M -display none \
 	  > build/xhost/console.log 2>&1 || { \
 	    grep -E '^(Guest|Nested|Parent|raw h/v|LOPIX_XHOST)' build/xhost/console.log | tail -n 80; exit 1; }
