@@ -1,5 +1,5 @@
-// Present 1.2, or 1.4 with DRM timelines. Backends share a 60 Hz monotonic
-// timeline. Queued jobs retain the *object*, even if its XID is reassigned.
+// Present 1.2, or 1.4 with DRM timelines. The output clock supplies UST
+// and MSC. Queued jobs retain the object even if its XID is reassigned.
 import std.mem
 import std.os
 import wire
@@ -10,12 +10,12 @@ import draw
 import composite
 import dri3
 import timeline
+import frameclock
 import transfer
 import pixman
 import regions
 
 const PRESENT_OPCODE: u8 = 144
-const PRESENT_RATE: u64 = 60
 const PRESENT_JOBS = 256
 const PRESENT_LISTENERS = 1024
 const PRESENT_EXTRA = 128
@@ -23,7 +23,7 @@ const PRESENT_EXTRA = 128
 struct PresentNotice { window: u32, serial: u32 }
 struct PresentListener { id: u32, window: u32, slot: i64, mask: u32 }
 struct PresentJob {
-    slot: i64, due: u64, target: PresentNotice,
+    slot: i64, due: u64, ust_target: bool, target: PresentNotice,
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
@@ -95,19 +95,10 @@ fn present_write64(b: []u8, offset: i64, value: u64, big: bool) {
     }
 }
 
-fn present_msc(ust: u64) -> u64 {
-    return ust / 1000000 * PRESENT_RATE + ust % 1000000 * PRESENT_RATE / 1000000
-}
-
-fn present_ust(msc: u64) -> u64 {
-    if msc > 1106804644422572u64 { return 0xffffffffffffffffu64 }
-    return msc / PRESENT_RATE * 1000000 + (msc % PRESENT_RATE * 1000000 + PRESENT_RATE - 1) / PRESENT_RATE
-}
-
 fn present_due(now: u64, target: u64, divisor: u64, remainder: u64, asynchronous: bool) -> u64 {
     if target > now { return target }
     if asynchronous { return now }
-    if divisor == 0 { return now + 1 }
+    if divisor == 0 { return frame_add(now, 1) }
     let base = now - now % divisor
     if base > 0xffffffffffffffffu64 - remainder { return 0xffffffffffffffffu64 }
     let aligned = base + remainder
@@ -116,7 +107,8 @@ fn present_due(now: u64, target: u64, divisor: u64, remainder: u64, asynchronous
     return aligned + divisor
 }
 
-fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job: *PresentJob, ust: u64, mode: u8) {
+fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job: *PresentJob,
+    stamp: *FrameSample, mode: u8) {
     let state = s.present as *PresentState
     if state == null || state.used == 0 || notice.window == 0 { return }
     for i in 0..PRESENT_LISTENERS {
@@ -149,8 +141,8 @@ fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job:
             if job.pixmap == null { b[10] = 1 }
             b[11] = mode
             write32(b[..], 20, notice.serial, c.big)
-            present_write64(b[..], 24, ust, c.big)
-            present_write64(b[..], 32, present_msc(ust), c.big)
+            present_write64(b[..], 24, stamp.ust, c.big)
+            present_write64(b[..], 32, stamp.msc, c.big)
         }
         send_event(c, b[..])
     }
@@ -158,7 +150,7 @@ fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job:
 
 fn present_configure(s: *Server, w: *Window) {
     var notice = PresentNotice { window: w.id }
-    present_event(s, 0, &notice, w, null, 0, 0)
+    present_event(s, 0, &notice, w, null, null, 0)
 }
 
 // Unlink destroyed resources immediately. A client may recycle any XID
@@ -313,16 +305,19 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     let divisor = present_read64(q, offset + 8, c.big)
     let remainder = present_read64(q, offset + 16, c.big)
     if remainder != 0 && remainder >= divisor { send_error(c, PRESENT_OPCODE, 2, remainder as u32); return }
-    let ust = os_clock_ns() as u64 / 1000
-    var now = present_msc(ust)
-    if (options & 4) != 0 { now = ust }
-    var due = present_due(now, target, divisor, remainder, (options & 1) != 0)
-    if (options & 4) == 0 { due = present_ust(due) }
+    let stamp = frame_sample(&s.frame_clock, os_clock_ns() as u64 / 1000)
+    var now = stamp.msc
+    if (options & 4) != 0 { now = stamp.ust }
     let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
     if job == null { send_error(c, PRESENT_OPCODE, 11, window); return }
     job.slot = c.slot
     job.target = PresentNotice { window: window, serial: serial }
-    job.due = due
+    job.ust_target = (options & 4) != 0
+    job.due = present_due(now, target, divisor, remainder, (options & 1) != 0)
+    if job.ust_target && job.due == stamp.ust && (options & 1) != 0 {
+        job.ust_target = false
+        job.due = stamp.msc
+    }
     if pixmap {
         if !present_prepare(s, c, w, q, job) {
             pixman_region32_fini(&job.update)
@@ -387,11 +382,19 @@ fn present_complete(s: *Server, job: *PresentJob) {
     if job.pixmap != null {
         if !present_copy(s, w, job) { mode = 2 }
         if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
-        if job.release == null { present_event(s, 2, &job.target, null, job, 0, 0) }
+        if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
     }
-    let ust = os_clock_ns() as u64 / 1000
-    present_event(s, 1, &job.target, null, job, ust, mode)
-    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, ust, mode) }
+    var stamp = frame_completion(&s.frame_clock, os_clock_ns() as u64 / 1000, job.pixmap != null)
+    present_event(s, 1, &job.target, null, job, &stamp, mode)
+    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
+}
+
+fn present_deadline(clock: *FrameClock, job: *PresentJob, now: FrameSample) -> u64 {
+    // This periodic output does not advertise arbitrary-time scanout.
+    // Select the first refresh at or after the original UST target.
+    if job.ust_target { return frame_at_or_after(clock, job.due) }
+    if job.due <= now.msc { return now.ust }
+    return frame_ust(clock, job.due)
 }
 
 // Return an epoll deadline in ms. Ordinary fences wake through dispatch.
@@ -404,10 +407,11 @@ fn present_tick(s: *Server) -> i64 {
     var progressed: bool
     for i in 0..state.count {
         let job = state.queue[i]
-        let now = os_clock_ns() as u64 / 1000
+        let now = frame_sample(&s.frame_clock, os_clock_ns() as u64 / 1000)
+        let deadline = present_deadline(&s.frame_clock, job, now)
         var wait: i64 = -1
-        if job.due > now {
-            let diff = job.due - now
+        if deadline > now.ust {
+            let diff = deadline - now.ust
             wait = 1000000
             if diff < 1000000000 { wait = ((diff + 999) / 1000) as i64 }
         } else if job.acquire != null && !timeline_ready(job.acquire, job.acquire_point) {

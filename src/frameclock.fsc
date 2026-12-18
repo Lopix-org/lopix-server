@@ -1,0 +1,182 @@
+// Present UST is CLOCK_MONOTONIC in microseconds. MSC is a 64-bit logical
+// refresh count. A zero-initialized clock is the 60 Hz virtual display.
+struct FrameRate { numerator: u64, denominator: u64 }
+
+struct FrameMode {
+    clock: u32, width: u16, h_start: u16, h_end: u16, h_total: u16, h_skew: u16,
+    height: u16, v_start: u16, v_end: u16, v_total: u16, v_scan: u16,
+    refresh: u32, flags: u32,
+}
+
+struct FrameSample { ust: u64, msc: u64 }
+
+struct FrameClock {
+    mode: FrameMode, rate: FrameRate,
+    anchor: FrameSample, last: FrameSample,
+    active: bool, observed: bool, sequence: u32, reported_ust: u64,
+}
+
+const FRAME_MAX = 0xffffffffffffffffu64
+
+fn frame_gcd(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+fn frame_mode_rate(m: *FrameMode) -> FrameRate {
+    // The mode clock is in kHz. vrefresh is rounded and can even be zero.
+    if m.clock != 0 && m.h_total != 0 && m.v_total != 0 &&
+       m.h_total >= m.width && m.v_total >= m.height && (m.flags & 48) == 0 {
+        let n = m.clock as u64 * 1000
+        var d = m.h_total as u64 * m.v_total as u64
+        if m.v_scan > 1 { d *= m.v_scan as u64 }
+        if n >= d && n <= 65535 * d {
+            let gcd = frame_gcd(n, d)
+            return FrameRate { numerator: n / gcd, denominator: d / gcd }
+        }
+    }
+    if m.refresh >= 1 && m.refresh <= 65535 {
+        return FrameRate { numerator: m.refresh as u64, denominator: 1 }
+    }
+    return FrameRate { numerator: 60, denominator: 1 }
+}
+
+fn frame_rate(clock: *FrameClock) -> FrameRate {
+    if clock.rate.numerator == 0 || clock.rate.denominator == 0 {
+        return FrameRate { numerator: 60, denominator: 1 }
+    }
+    return clock.rate
+}
+
+fn frame_hz(clock: *FrameClock) -> u16 {
+    let rate = frame_rate(clock)
+    return ((rate.numerator + rate.denominator / 2) / rate.denominator) as u16
+}
+
+fn frame_add(a: u64, b: u64) -> u64 {
+    if a > FRAME_MAX - b { return FRAME_MAX }
+    return a + b
+}
+
+// Exact value * factor / divisor, optionally rounded up. Quotient and
+// remainder avoid overflowing on far-future 64-bit client deadlines. Only
+// unusually large, coprime mode timings need the bit-at-a-time fallback.
+fn frame_scale(value: u64, factor: u64, divisor: u64, up: bool) -> u64 {
+    if factor == 0 || value == 0 { return 0 }
+    let whole = value / divisor
+    if whole > FRAME_MAX / factor { return FRAME_MAX }
+    let rem = value % divisor
+    var part: u64
+    var residue: u64
+    if rem <= FRAME_MAX / factor {
+        let product = rem * factor
+        part = product / divisor
+        residue = product % divisor
+    } else {
+        for i in 0..64 {
+            part *= 2
+            if residue >= divisor - residue {
+                residue -= divisor - residue
+                part += 1
+            } else { residue *= 2 }
+            if ((factor >> (63 - i)) & 1) != 0 {
+                if residue >= divisor - rem {
+                    residue -= divisor - rem
+                    part += 1
+                } else { residue += rem }
+            }
+        }
+    }
+    if up && residue != 0 { part += 1 }
+    return frame_add(whole * factor, part)
+}
+
+fn frame_elapsed(clock: *FrameClock, us: u64) -> u64 {
+    let rate = frame_rate(clock)
+    return frame_scale(us, rate.numerator, rate.denominator * 1000000, false)
+}
+
+fn frame_msc(clock: *FrameClock, ust: u64) -> u64 {
+    if ust <= clock.anchor.ust { return clock.anchor.msc }
+    return frame_add(clock.anchor.msc, frame_elapsed(clock, ust - clock.anchor.ust))
+}
+
+// Convert an outstanding MSC target on each scheduler pass. A new mode or
+// a measured vblank may shift its deadline after the client submitted it.
+fn frame_ust(clock: *FrameClock, msc: u64) -> u64 {
+    if msc <= clock.anchor.msc { return clock.anchor.ust }
+    let rate = frame_rate(clock)
+    let wait = frame_scale(msc - clock.anchor.msc, rate.denominator * 1000000, rate.numerator, true)
+    return frame_add(clock.anchor.ust, wait)
+}
+
+fn frame_at_or_after(clock: *FrameClock, ust: u64) -> u64 {
+    if ust <= clock.anchor.ust { return clock.anchor.ust }
+    return frame_ust(clock, frame_add(frame_msc(clock, ust - 1), 1))
+}
+
+fn frame_sample(clock: *FrameClock, ust: u64) -> FrameSample {
+    if ust < clock.last.ust { return clock.last }
+    var count = frame_msc(clock, ust)
+    // A late flip may correct the phase behind an estimate already given
+    // to a client. Hold the published count until the next refresh.
+    if count < clock.last.msc { count = clock.last.msc }
+    clock.last = FrameSample { ust: ust, msc: count }
+    return clock.last
+}
+
+// NotifyMSC can report a measured boundary, provided the timestamp has
+// not been superseded. A software copy always reports its own completion
+// time, even if its contents will be scanned out on the next page flip.
+fn frame_completion(clock: *FrameClock, now: u64, copy: bool) -> FrameSample {
+    var sample = frame_sample(clock, now)
+    if !copy && clock.observed && sample.msc == clock.anchor.msc &&
+       clock.anchor.ust >= clock.reported_ust { sample.ust = clock.anchor.ust }
+    clock.reported_ust = sample.ust
+    return sample
+}
+
+fn frame_attach(clock: *FrameClock, mode: *FrameMode, now: u64) {
+    clock.anchor = frame_sample(clock, now)
+    clock.rate = frame_mode_rate(mode)
+    clock.mode = mode[0]
+    clock.active = true
+    clock.observed = false
+}
+
+fn frame_detach(clock: *FrameClock) {
+    // Continue free-running at the last mode's rate while a seat is away.
+    // The next CRTC can start at an unrelated sequence number.
+    clock.active = false
+    clock.observed = false
+}
+
+// Linux reports completed page flips with a 32-bit vblank sequence and a
+// monotonic timestamp. Align the first observation to the logical MSC, then
+// count actual vblanks, including those with no page flip. Ignore timestamps
+// outside the KMS watch interval or in a different clock domain.
+fn frame_observe(clock: *FrameClock, sequence: u32, ust: u64, received: u64) -> bool {
+    if !clock.active || ust == 0 || ust < clock.anchor.ust || ust > received ||
+       received - ust > 2000000 { return false }
+    let elapsed = frame_elapsed(clock, ust - clock.anchor.ust)
+    var step = elapsed
+    if step == 0 { step = 1 }
+    if clock.observed {
+        if ust == clock.anchor.ust || sequence == clock.sequence { return false }
+        let delta = (sequence as u64 + 0x100000000u64 - clock.sequence as u64) & 0xffffffffu64
+        // A reset without a disconnect must not jump forward by 2^32.
+        // Restart the sequence baseline if it disagrees grossly with UST.
+        let tolerance = 4 + elapsed / 8
+        if delta <= elapsed + tolerance && elapsed <= delta + tolerance { step = delta }
+    }
+    clock.anchor = FrameSample { ust: ust, msc: frame_add(clock.anchor.msc, step) }
+    clock.observed = true
+    clock.sequence = sequence
+    return true
+}

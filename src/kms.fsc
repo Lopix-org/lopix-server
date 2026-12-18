@@ -8,6 +8,7 @@ import wire
 import seat
 import model
 import scanout
+import frameclock
 
 struct Mode {
     clock: u32, width: u16, h_start: u16, h_end: u16, h_total: u16, h_skew: u16,
@@ -56,7 +57,15 @@ struct ScanBuffer { handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32 }
 struct Kms {
     fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
     screens: [2]ScanBuffer, front: i64, active: bool, pending: bool, sent_ns: i64,
-    poll_ns: i64, flips: i64,
+    poll_ns: i64, flips: i64, clock: *FrameClock,
+}
+
+fn kms_timing(m: *Mode) -> FrameMode {
+    return FrameMode {
+        clock: m.clock, width: m.width, h_start: m.h_start, h_end: m.h_end,
+        h_total: m.h_total, h_skew: m.h_skew, height: m.height, v_start: m.v_start,
+        v_end: m.v_end, v_total: m.v_total, v_scan: m.v_scan, refresh: m.refresh, flags: m.flags,
+    }
 }
 
 fn primary_path(path: *const u8) -> bool {
@@ -80,11 +89,13 @@ fn mode_index(c: *Connector, width: u16, height: u16) -> i64 {
             m.width as i64 * m.height as i64 > 33554432 { continue }
         if (width != 0 && m.width != width) || (height != 0 && m.height != height) { continue }
         if (m.flags & 48) != 0 { continue } // no interlaced or double-scan modes
-        var delta = m.refresh as i64 - 60
+        var timing = kms_timing(m)
+        let rate = frame_mode_rate(&timing)
+        var delta = ((rate.numerator * 1000 + rate.denominator / 2) / rate.denominator) as i64 - 60000
         if delta < 0 { delta = -delta }
-        if delta > 1000 { delta = 1000 }
-        var score = 1000 - delta
-        if (m.kind & 8) != 0 { score += 2000 }
+        if delta > 1000000 { delta = 1000000 }
+        var score = 1000000 - delta
+        if (m.kind & 8) != 0 { score += 2000000 }
         if score > best { chosen = i; best = score }
     }
     return chosen
@@ -222,7 +233,7 @@ fn kms_open(k: *Kms, session: *Seat, path: *const u8, s: *Server, preferred: boo
     return true
 }
 
-fn kms_events(k: *Kms, events: []const u8) -> bool {
+fn kms_events_at(k: *Kms, events: []const u8, received: u64) -> bool {
     var pos: i64
     while pos < events.len {
         if events.len - pos < 8 { return false }
@@ -231,6 +242,15 @@ fn kms_events(k: *Kms, events: []const u8) -> bool {
         if n < 8 || n > events.len - pos { return false }
         if kind == 2 && k.pending {
             if n < 32 { return false }
+            // drm_event_vblank. Older kernels leave crtc_id at zero.
+            let crtc = read32(events, pos + 28, false)
+            if crtc != 0 && crtc != k.previous.id { pos += n; continue }
+            let sec = read32(events, pos + 16, false)
+            let usec = read32(events, pos + 20, false)
+            let sequence = read32(events, pos + 24, false)
+            if k.clock != null && usec < 1000000 {
+                frame_observe(k.clock, sequence, sec as u64 * 1000000 + usec as u64, received)
+            }
             k.front = 1 - k.front
             k.pending = false
             k.flips += 1
@@ -238,6 +258,10 @@ fn kms_events(k: *Kms, events: []const u8) -> bool {
         pos += n
     }
     return true
+}
+
+fn kms_events(k: *Kms, events: []const u8) -> bool {
+    return kms_events_at(k, events, os_clock_ns() as u64 / 1000)
 }
 
 fn kms_dispatch(k: *Kms) -> bool {

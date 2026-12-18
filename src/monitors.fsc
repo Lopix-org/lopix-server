@@ -2,6 +2,7 @@ import std.mem
 import model
 import wire
 import properties
+import frameclock
 
 const RANDR_MAJOR: u32 = 1
 const RANDR_MINOR: u32 = 5
@@ -15,7 +16,6 @@ const ROTATION_0: u16 = 1
 const ROTATION_SET: u16 = 1
 const SUBPIXEL_UNKNOWN: u8 = 0
 const CONNECTED: u8 = 0
-const RATE: u16 = 60
 const GAMMA_SIZE: i64 = 256
 const MAX_MONITORS: i64 = 8
 const MAX_OUT_PROPS: i64 = 16
@@ -81,6 +81,7 @@ struct MonView {
 
 struct MonState {
     ready: bool,
+    timing: [32]u8,
     timestamp: u32,
     config_timestamp: u32,
     monitor_timestamp: u32,
@@ -107,6 +108,7 @@ fn state_init(s: *Server) -> *MonState {
     mon_state.timestamp = t
     mon_state.config_timestamp = t
     mon_state.monitor_timestamp = t
+    fill_mode_info(s, mon_state.timing[..], 0, false)
     for i in 0..GAMMA_SIZE {
         let v = (i * 257) as u16
         mon_state.gamma_red[i] = v
@@ -171,7 +173,34 @@ fn mode_name_len() -> i64 {
     return str_len(MODE_NAME)
 }
 
-fn fill_mode_info(b: []u8, off: i64, big: bool, w: u16, h: u16) {
+// The modeline is shared by both RandR resource requests and VidMode.
+// A server with no active seat keeps its latest timings across VT changes.
+fn fill_mode_info(s: *Server, b: []u8, off: i64, big: bool) {
+    let w = s.windows[0].width
+    let h = s.windows[0].height
+    write32(b, off, MODE_ID, big)
+    write16(b, off + 4, w, big)
+    write16(b, off + 6, h, big)
+    write16(b, off + 26, mode_name_len() as u16, big)
+    let m = &s.frame_clock.mode
+    if m.clock != 0 && m.width == w && m.height == h &&
+       m.h_total >= w && m.v_total >= h && (m.flags & 48) == 0 {
+        var clock = m.clock as u64 * 1000
+        // RandR has no vscan multiplier. Report an equivalent dot clock.
+        if m.v_scan > 1 { clock = (clock + m.v_scan as u64 / 2) / m.v_scan as u64 }
+        if clock > 0xffffffff { clock = 0xffffffff }
+        write32(b, off + 8, clock as u32, big)
+        write16(b, off + 12, m.h_start, big)
+        write16(b, off + 14, m.h_end, big)
+        write16(b, off + 16, m.h_total, big)
+        write16(b, off + 18, m.h_skew, big)
+        write16(b, off + 20, m.v_start, big)
+        write16(b, off + 22, m.v_end, big)
+        write16(b, off + 24, m.v_total, big)
+        // Only the low 14 flag bits have corresponding RandR meanings.
+        write32(b, off + 28, m.flags & 0x3fff, big)
+        return
+    }
     let hblank = mode_hblank(w)
     let vblank = mode_vblank(h)
     let hsync_start = (w as i64) + hblank / 4
@@ -180,11 +209,9 @@ fn fill_mode_info(b: []u8, off: i64, big: bool, w: u16, h: u16) {
     let vsync_start = (h as i64) + vblank / 4
     let vsync_end = (h as i64) + vblank / 2
     let vtotal = (h as i64) + vblank
-    var clock = htotal * vtotal * (RATE as i64)
+    let rate = frame_rate(&s.frame_clock)
+    var clock = frame_scale((htotal * vtotal) as u64, rate.numerator, rate.denominator, false)
     if clock > 4294967295 { clock = 4294967295 }
-    write32(b, off, MODE_ID, big)
-    write16(b, off + 4, w, big)
-    write16(b, off + 6, h, big)
     write32(b, off + 8, clock as u32, big)
     write16(b, off + 12, hsync_start as u16, big)
     write16(b, off + 14, hsync_end as u16, big)
@@ -193,7 +220,6 @@ fn fill_mode_info(b: []u8, off: i64, big: bool, w: u16, h: u16) {
     write16(b, off + 20, vsync_start as u16, big)
     write16(b, off + 22, vsync_end as u16, big)
     write16(b, off + 24, vtotal as u16, big)
-    write16(b, off + 26, mode_name_len() as u16, big)
     write32(b, off + 28, 0, big)
 }
 
@@ -228,7 +254,54 @@ fn randr_select_input(s: *Server, c: *Client, q: []const u8) {
     let enable = read16(q, 8, c.big)
     if (enable & ~0x7fu16) != 0 { do_randr_error(c, ERR_VALUE, enable as u32); return }
     let window = find_window(s, win)
+    state_init(s)
     window.randr_masks[c.slot] = enable
+}
+
+fn monitor_timing_changed(s: *Server) {
+    let st = &s.monitor
+    if !st.ready { return }
+    var timing: [32]u8
+    fill_mode_info(s, timing[..], 0, false)
+    if mem_cmp_bytes(&timing[0], &st.timing[0], 32) == 0 { return }
+    mem_copy_bytes(&st.timing[0], &timing[0], 32)
+    var time = mon_now()
+    if !time_before(st.config_timestamp, time) { time = st.config_timestamp + 1 }
+    if time == 0 { time = 1 }
+    st.timestamp = time
+    st.config_timestamp = time
+    st.monitor_timestamp = time
+    emit_screen_change(s, st, time)
+    for j in 0..MAX_WINDOWS {
+        let w = &s.windows[j]
+        if w.id == 0 { continue }
+        for i in 0..MAX_CLIENTS {
+            let c = &s.clients[i]
+            let mask = w.randr_masks[i]
+            if !c.active || c.failed || (mask & 66) == 0 { continue }
+            if (mask & 2) != 0 {
+                var crtc: [32]u8
+                crtc[0] = EVENT_BASE + 1
+                write32(crtc[..], 4, time, c.big)
+                write32(crtc[..], 8, w.id, c.big)
+                write32(crtc[..], 12, CRTC_ID, c.big)
+                write32(crtc[..], 16, MODE_ID, c.big)
+                write16(crtc[..], 20, ROTATION_0, c.big)
+                write16(crtc[..], 28, s.windows[0].width, c.big)
+                write16(crtc[..], 30, s.windows[0].height, c.big)
+                send_event(c, crtc[..])
+            }
+            if (mask & 64) != 0 {
+                var resource: [32]u8
+                resource[0] = EVENT_BASE + 1
+                resource[1] = 5
+                write32(resource[..], 4, time, c.big)
+                write32(resource[..], 8, w.id, c.big)
+                send_event(c, resource[..])
+            }
+        }
+    }
+    emit_output_change(s, st, time)
 }
 
 fn emit_screen_change(s: *Server, st: *MonState, timestamp: u32) {
@@ -316,7 +389,7 @@ fn randr_get_screen_info(s: *Server, c: *Client, q: []const u8) {
     write16(b[..], 20, 1, c.big)
     write16(b[..], 22, 0, c.big)
     write16(b[..], 24, ROTATION_0, c.big)
-    write16(b[..], 26, RATE, c.big)
+    write16(b[..], 26, frame_hz(&s.frame_clock), c.big)
     write16(b[..], 28, 2, c.big)
     write16(b[..], 30, 0, c.big)
     write16(b[..], 32, root.width, c.big)
@@ -324,7 +397,7 @@ fn randr_get_screen_info(s: *Server, c: *Client, q: []const u8) {
     write16(b[..], 36, mm_of(root.width), c.big)
     write16(b[..], 38, mm_of(root.height), c.big)
     write16(b[..], 40, 1, c.big)
-    write16(b[..], 42, RATE, c.big)
+    write16(b[..], 42, frame_hz(&s.frame_clock), c.big)
     send_bytes(c, b[..44])
 }
 
@@ -339,7 +412,7 @@ fn randr_set_screen_config(s: *Server, c: *Client, q: []const u8) {
     let rate = read16(q, 20, c.big)
     if size_id != 0 { do_randr_error(c, ERR_VALUE, size_id as u32); return }
     if rotation != ROTATION_0 { do_randr_error(c, ERR_VALUE, rotation as u32); return }
-    if rate != 0 && rate != RATE { do_randr_error(c, ERR_VALUE, rate as u32); return }
+    if rate != 0 && rate != frame_hz(&s.frame_clock) { do_randr_error(c, ERR_VALUE, rate as u32); return }
     let st = state_init(s)
     var status: u8
     if timestamp != 0 && time_before(timestamp, st.timestamp) {
@@ -405,7 +478,6 @@ fn randr_screen_resources(s: *Server, c: *Client, q: []const u8) {
     let win = read32(q, 4, c.big)
     if !window_ok(s, c, 130, win) { return }
     let st = state_init(s)
-    let root = &s.windows[0]
     var b: [128]u8
     let name_len = mode_name_len()
     let total = 72 + pad4(name_len)
@@ -418,7 +490,7 @@ fn randr_screen_resources(s: *Server, c: *Client, q: []const u8) {
     write16(b[..], 22, name_len as u16, c.big)
     write32(b[..], 32, CRTC_ID, c.big)
     write32(b[..], 36, OUTPUT_ID, c.big)
-    fill_mode_info(b[..], 40, c.big, root.width, root.height)
+    fill_mode_info(s, b[..], 40, c.big)
     let _ = str_copy_at(b[..], 72, MODE_NAME)
     send_bytes(c, b[..total])
 }
