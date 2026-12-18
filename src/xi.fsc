@@ -23,6 +23,22 @@ const XI_RAW_TOUCH = 0x01c00000u32
 const XI_SCROLL_H = 2u8
 const XI_SCROLL_V = 3u8
 const XI_EMULATED = 65536u32
+const XI_PROP_BIT = 0x1000u32
+const XI_MAX_PROPERTIES = 1024
+const XI_MAX_PROP_BYTES = 16 * 1024 * 1024
+const XI_MAX_PROP_STORAGE = 16 * 1024 * 1024
+const XI_ENABLED_TYPE = 19u32
+const XI_PROP_DELETED = 0u8
+const XI_PROP_CREATED = 1u8
+const XI_PROP_MODIFIED = 2u8
+
+struct XiProperty {
+    next: *XiProperty,
+    bytes: i64,
+    name: u32,
+    kind: u32,
+    format: u8,
+}
 
 struct XiSelections {
     masks: [MAX_CLIENTS * XI_SLOTS]u32,
@@ -34,6 +50,10 @@ struct XiState {
     scroll: [2]f64,
     pointer_type: u32, keyboard_type: u32, enabled: u32,
     client_pointer: [MAX_CLIENTS]bool, minor: [MAX_CLIENTS]u16,
+    prop_heads: [XI_SLOTS]*XiProperty,
+    prop_counts: [XI_SLOTS]i64,
+    prop_bytes: [XI_SLOTS]i64,
+    prop_watch: [MAX_CLIENTS * XI_SLOTS]i64,
 }
 
 fn xi_init(s: *Server) -> bool {
@@ -64,6 +84,16 @@ fn xi_init(s: *Server) -> bool {
 
 fn xi_free_window(s: *Server, w: *Window) {
     if w.meta.xi != null {
+        if s.xi != null {
+            let state = s.xi as *XiState
+            for slot in 0..MAX_CLIENTS {
+                for d in 2..XI_SLOTS {
+                    if (xi_mask(w, slot, d as u16) & XI_PROP_BIT) != 0 {
+                        state.prop_watch[slot * XI_SLOTS + d] -= 1
+                    }
+                }
+            }
+        }
         heap_free(w.meta.xi as *u8)
         w.meta.xi = null
     }
@@ -72,6 +102,16 @@ fn xi_free_window(s: *Server, w: *Window) {
 fn xi_destroy(s: *Server) {
     if s.xi == null { return }
     for i in 0..MAX_WINDOWS { xi_free_window(s, &s.windows[i]) }
+    let state = s.xi as *XiState
+    for d in 0..XI_SLOTS {
+        var p = state.prop_heads[d]
+        while p != null {
+            let next = p.next
+            heap_free(p as *u8)
+            p = next
+        }
+        state.prop_heads[d] = null
+    }
     heap_free(s.xi as *u8)
     s.xi = null
 }
@@ -81,6 +121,7 @@ fn xi_disconnect(s: *Server, slot: i64) {
     let state = s.xi as *XiState
     state.client_pointer[slot] = false
     state.minor[slot] = 0
+    for d in 0..XI_SLOTS { state.prop_watch[slot * XI_SLOTS + d] = 0 }
     for i in 0..MAX_WINDOWS {
         let selections = s.windows[i].meta.xi
         if selections == null { continue }
@@ -157,12 +198,23 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
             }
         }
     }
+    var old_watch: [XI_SLOTS]bool
+    if w.meta.xi != null {
+        for d in 2..XI_SLOTS { old_watch[d] = (xi_mask(w, c.slot, d as u16) & XI_PROP_BIT) != 0 }
+    }
     if w.meta.xi == null {
         let created = heap_alloc_zeroed(sizeof(XiSelections)) as *XiSelections
         if created == null { send_error(c, XI_OPCODE, 11, 0); return }
         w.meta.xi = created
     }
     for i in 0..XI_SLOTS { w.meta.xi.masks[base + i] = next[i] }
+    let state = s.xi as *XiState
+    for d in 2..XI_SLOTS {
+        let watched = (xi_mask(w, c.slot, d as u16) & XI_PROP_BIT) != 0
+        if watched == old_watch[d] { continue }
+        if watched { state.prop_watch[c.slot * XI_SLOTS + d] += 1 }
+        else { state.prop_watch[c.slot * XI_SLOTS + d] -= 1 }
+    }
 }
 
 fn xi_get_selected(s: *Server, c: *Client, q: []const u8) {
@@ -494,35 +546,226 @@ fn xi_change_cursor(s: *Server, c: *Client, q: []const u8) {
     s.repaint = true
 }
 
-fn xi_property(s: *Server, c: *Client, q: []const u8) {
-    if !xi_device(c, read16(q, 4, c.big), false) { return }
-    let state = s.xi as *XiState
-    var b: [36]u8
-    if q[1] == 56 {
-        reply_header(c, b[..], 0, 4)
-        write16(b[..], 8, 1, c.big)
-        write32(b[..], 32, state.enabled, c.big)
-        send_bytes(c, b[..])
-        return
+fn xi_property_lookup(state: *XiState, device: i64, name: u32) -> **XiProperty {
+    var link = &state.prop_heads[device]
+    while *link != null {
+        let p = *link
+        if p.name == name { break }
+        link = &p.next
     }
+    return link
+}
+
+fn xi_property_release(state: *XiState, device: i64, link: **XiProperty) {
+    let p = *link
+    *link = p.next
+    state.prop_counts[device] -= 1
+    state.prop_bytes[device] -= p.bytes
+    heap_free(p as *u8)
+}
+
+fn xi_property_notify(s: *Server, device: u16, atom: u32, what: u8) {
+    if s.xi == null { return }
+    let state = s.xi as *XiState
+    let time = now_ms()
+    for i in 0..MAX_CLIENTS {
+        let c = &s.clients[i]
+        if !c.active { continue }
+        if state.prop_watch[i * XI_SLOTS + device as i64] == 0 { continue }
+        var b: [32]u8
+        xi_event_header(c, b[..], 12, device, time)
+        write32(b[..], 16, atom, c.big)
+        b[20] = what
+        send_event(c, b[..])
+    }
+}
+
+fn xi_list_properties(s: *Server, c: *Client, q: []const u8) {
+    let id = read16(q, 4, c.big)
+    if !xi_device(c, id, false) { return }
+    let state = s.xi as *XiState
+    let d = id as i64
+    let count = state.prop_counts[d] + 1
+    var b: [32]u8
+    reply_header(c, b[..], 0, count * 4)
+    write16(b[..], 8, count as u16, c.big)
+    send_bytes(c, b[..])
+    var atom_buf: [4]u8
+    write32(atom_buf[..], 0, state.enabled, c.big)
+    send_bytes(c, atom_buf[..])
+    var p = state.prop_heads[d]
+    while p != null && !c.failed {
+        write32(atom_buf[..], 0, p.name, c.big)
+        send_bytes(c, atom_buf[..])
+        p = p.next
+    }
+}
+
+fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
+    if q.len < 20 { send_error(c, XI_OPCODE, 16, 0); return }
+    let id = read16(q, 4, c.big)
+    if !xi_device(c, id, false) { return }
+    let mode = q[6]
+    let format = q[7]
+    if mode > 2 { send_error(c, XI_OPCODE, 2, mode as u32); return }
+    if format != 8 && format != 16 && format != 32 { send_error(c, XI_OPCODE, 2, format as u32); return }
+    let count = read32(q, 16, c.big) as i64
+    let items = count * ((format as i64) / 8)
+    let expected = 20 + pad4(items)
+    if items < 0 || expected < 0 || q.len != expected { send_error(c, XI_OPCODE, 16, 0); return }
     let atom = read32(q, 8, c.big)
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
-    let target = read32(q, 12, c.big)
-    if target != 0 && !valid_atom(s, target) { send_error(c, XI_OPCODE, 5, target); return }
-    if q[6] > 1 { send_error(c, XI_OPCODE, 2, q[6] as u32); return }
-    var extra: i64
-    if atom == state.enabled {
-        write32(b[..], 8, 19, c.big)
-        b[20] = 8
-        if read32(q, 16, c.big) != 0 { send_error(c, XI_OPCODE, 2, 0); return }
-        if (target == 0 || target == 19) && read32(q, 20, c.big) != 0 {
-            write32(b[..], 16, 1, c.big)
-            b[32] = 1
-            extra = 4
-        } else { write32(b[..], 12, 1, c.big) }
+    let kind = read32(q, 12, c.big)
+    if !valid_atom(s, kind) { send_error(c, XI_OPCODE, 5, kind); return }
+    let state = s.xi as *XiState
+    if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
+    if items > XI_MAX_PROP_BYTES { send_error(c, XI_OPCODE, 11, 0); return }
+    let d = id as i64
+    let link = xi_property_lookup(state, d, atom)
+    let old = *link
+    var old_bytes: i64
+    if old != null && mode != 0 { old_bytes = old.bytes }
+    if old != null && mode != 0 && (old.kind != kind || old.format != format) {
+        send_error(c, XI_OPCODE, 8, 0)
+        return
     }
-    reply_header(c, b[..], 0, extra)
-    send_bytes(c, b[..32 + extra])
+    if old == null && state.prop_counts[d] >= XI_MAX_PROPERTIES { send_error(c, XI_OPCODE, 11, 0); return }
+    if items < 0 || items > XI_MAX_PROP_BYTES || old_bytes < 0 ||
+       old_bytes > XI_MAX_PROP_BYTES - items { send_error(c, XI_OPCODE, 11, 0); return }
+    let bytes = items + old_bytes
+    var removed: i64
+    if old != null { removed = old.bytes }
+    if state.prop_bytes[d] - removed > XI_MAX_PROP_STORAGE - bytes { send_error(c, XI_OPCODE, 11, 0); return }
+    let p = heap_alloc(sizeof(XiProperty) + bytes) as *XiProperty
+    if p == null { send_error(c, XI_OPCODE, 11, 0); return }
+    p.next = null
+    p.bytes = bytes
+    p.name = atom
+    p.kind = kind
+    p.format = format
+    let data = (p as *u8) + sizeof(XiProperty)
+    var old_pos: i64
+    var new_pos: i64
+    if mode == 1 { old_pos = items; new_pos = 0 }
+    if mode == 2 { old_pos = 0; new_pos = old_bytes }
+    if old != null && old_bytes > 0 {
+        mem_copy_bytes(data + old_pos, (old as *u8) + sizeof(XiProperty), old_bytes)
+    }
+    if items > 0 { prop_copy(data + new_pos, q.ptr + 20, items, format, c.big) }
+    var what = XI_PROP_CREATED
+    if old != null {
+        what = XI_PROP_MODIFIED
+        *link = old.next
+        state.prop_counts[d] -= 1
+        state.prop_bytes[d] -= old.bytes
+        heap_free(old as *u8)
+    }
+    p.next = state.prop_heads[d]
+    state.prop_heads[d] = p
+    state.prop_counts[d] += 1
+    state.prop_bytes[d] += bytes
+    xi_property_notify(s, id, atom, what)
+}
+
+fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
+    let id = read16(q, 4, c.big)
+    if !xi_device(c, id, false) { return }
+    let atom = read32(q, 8, c.big)
+    if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
+    let state = s.xi as *XiState
+    if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
+    let d = id as i64
+    let link = xi_property_lookup(state, d, atom)
+    if *link == null { return }
+    xi_property_release(state, d, link)
+    xi_property_notify(s, id, atom, XI_PROP_DELETED)
+}
+
+fn xi_get_enabled(c: *Client, q: []const u8, atom: u32, kind: u32, delete_prop: bool) {
+    let matches = kind == 0 || kind == XI_ENABLED_TYPE
+    var reply: [32]u8
+    if !matches {
+        reply_header(c, reply[..], 0, 0)
+        write32(reply[..], 8, XI_ENABLED_TYPE, c.big)
+        write32(reply[..], 12, 1, c.big)
+        write32(reply[..], 16, 0, c.big)
+        reply[20] = 8
+        send_bytes(c, reply[..])
+        return
+    }
+    let offset = read32(q, 16, c.big)
+    let start = (offset as i64) * 4
+    if start > 1 { send_error(c, XI_OPCODE, 2, offset); return }
+    let len = read32(q, 20, c.big) as i64
+    var take = 1 - start
+    let bound = len * 4
+    if bound < take { take = bound }
+    let after = 1 - start - take
+    if delete_prop && after == 0 { send_error(c, XI_OPCODE, 10, atom); return }
+    reply_header(c, reply[..], 0, pad4(take))
+    write32(reply[..], 8, XI_ENABLED_TYPE, c.big)
+    write32(reply[..], 12, after as u32, c.big)
+    write32(reply[..], 16, take as u32, c.big)
+    reply[20] = 8
+    send_bytes(c, reply[..])
+    if take > 0 {
+        var data: [1]u8 = [1]
+        send_property_data(c, &data[0], take, 8)
+    }
+}
+
+fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
+    let id = read16(q, 4, c.big)
+    if !xi_device(c, id, false) { return }
+    if q[6] > 1 { send_error(c, XI_OPCODE, 2, q[6] as u32); return }
+    let atom = read32(q, 8, c.big)
+    if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
+    let kind = read32(q, 12, c.big)
+    if kind != 0 && !valid_atom(s, kind) { send_error(c, XI_OPCODE, 5, kind); return }
+    let state = s.xi as *XiState
+    let delete_prop = q[6] == 1
+    if atom == state.enabled {
+        xi_get_enabled(c, q, atom, kind, delete_prop)
+        return
+    }
+    let d = id as i64
+    let link = xi_property_lookup(state, d, atom)
+    let p = *link
+    var reply: [32]u8
+    if p == null {
+        reply_header(c, reply[..], 0, 0)
+        send_bytes(c, reply[..])
+        return
+    }
+    if kind != 0 && kind != p.kind {
+        reply_header(c, reply[..], 0, 0)
+        write32(reply[..], 8, p.kind, c.big)
+        write32(reply[..], 12, p.bytes as u32, c.big)
+        write32(reply[..], 16, 0, c.big)
+        reply[20] = p.format
+        send_bytes(c, reply[..])
+        return
+    }
+    let offset = read32(q, 16, c.big)
+    let start = (offset as i64) * 4
+    if start > p.bytes { send_error(c, XI_OPCODE, 2, offset); return }
+    let len = read32(q, 20, c.big) as i64
+    let bound = len * 4
+    var take = p.bytes - start
+    if bound < take { take = bound }
+    let after = p.bytes - start - take
+    let stride = (p.format as i64) / 8
+    reply_header(c, reply[..], 0, pad4(take))
+    write32(reply[..], 8, p.kind, c.big)
+    write32(reply[..], 12, after as u32, c.big)
+    write32(reply[..], 16, (take / stride) as u32, c.big)
+    reply[20] = p.format
+    send_bytes(c, reply[..])
+    if take > 0 { send_property_data(c, (p as *u8) + sizeof(XiProperty) + start, take, p.format) }
+    if delete_prop && after == 0 {
+        xi_property_release(state, d, link)
+        xi_property_notify(s, id, atom, XI_PROP_DELETED)
+    }
 }
 
 fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
@@ -532,7 +775,7 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
     match minor {
         2 => { size = 4 }
         3, 4, 45, 47, 48, 50, 56, 60 => { size = 8 }
-        40, 44, 52, 53 => { size = 12 }
+        40, 44, 52, 53, 58 => { size = 12 }
         42, 49 => { size = 16 }
         59 => { size = 24 }
         41 => { size = 36 }
@@ -551,7 +794,10 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
         49, 50 => { xi_focus(s, c, q) }
         51, 52, 53 => { xi_grab(s, c, q) }
         54, 55 => { xi_passive(s, c, q) }
-        56, 59 => { xi_property(s, c, q) }
+        56 => { xi_list_properties(s, c, q) }
+        57 => { xi_change_property(s, c, q) }
+        58 => { xi_delete_property(s, c, q) }
+        59 => { xi_get_property(s, c, q) }
         60 => { xi_get_selected(s, c, q) }
         _ => { send_error(c, XI_OPCODE, 1, 0) }
     }
