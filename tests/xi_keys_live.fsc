@@ -1,0 +1,1564 @@
+// Standalone Xlib/XTest/libXi 2.1 keyboard regression on a fresh private
+// headless Lopix display. A synchronous grab on master keyboard 3 freezes
+// master delivery while an independent observer reads source keyboard 5
+// press/release prior modifier state. No server modules or protocol helpers
+// are imported.
+import std.io
+import std.fmt
+import std.mem
+import std.env
+import std.process
+import std.testing
+import app_display as app
+
+const KEY_PRESS: i32 = 2
+const KEY_RELEASE: i32 = 3
+const BUTTON_PRESS: i32 = 4
+const BUTTON_RELEASE: i32 = 5
+const CORE_KEY_MASK: i64 = 3
+const XI_KEY_MASK_BITS: u8 = 12
+const XI_ASYNC_DEVICE: i32 = 0
+const XI_GRAB_SYNC: i32 = 0
+const XI_GRAB_ASYNC: i32 = 1
+const MASTER_POINTER: i32 = 2
+const MASTER_KEYBOARD: i32 = 3
+const SOURCE_KEYBOARD: i32 = 5
+const SOURCE_POINTER: i32 = 4
+const XI_ALL_DEVICES: i32 = 0
+const MAX_EVENTS: i64 = 32
+const DRAIN_LIMIT: i64 = 128
+
+struct XiMask { device: i32, bytes: i32, bits: *u8 }
+struct XiMods { base: i32, latched: i32, locked: i32, effective: i32 }
+struct XiButtons { bytes: i32, bits: *u8 }
+struct XiValues { bytes: i32, bits: *u8, values: *f64 }
+struct XiCookie {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, cookie: u32, data: *void,
+}
+struct XiDeviceEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    evtype: i32, time: u64, device: i32, source: i32, detail: i32,
+    root: u64, window: u64, child: u64, root_x: f64, root_y: f64,
+    x: f64, y: f64, flags: i32, buttons: XiButtons, valuators: XiValues,
+    mods: XiMods, group: XiMods,
+}
+struct CoreKeyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32,
+}
+struct SeenEvent {
+    count: i64,
+    evtype: [MAX_EVENTS]i32,
+    device: [MAX_EVENTS]i32,
+    source: [MAX_EVENTS]i32,
+    detail: [MAX_EVENTS]i32,
+    flags: [MAX_EVENTS]i32,
+    base: [MAX_EVENTS]i32,
+    latched: [MAX_EVENTS]i32,
+    locked: [MAX_EVENTS]i32,
+    effective: [MAX_EVENTS]i32,
+    gbase: [MAX_EVENTS]i32,
+    glatched: [MAX_EVENTS]i32,
+    glocked: [MAX_EVENTS]i32,
+    geffective: [MAX_EVENTS]i32,
+    root: [MAX_EVENTS]u64,
+    window: [MAX_EVENTS]u64,
+    child: [MAX_EVENTS]u64,
+    blen: [MAX_EVENTS]i32,
+    b0: [MAX_EVENTS]i32,
+    invalid: bool,
+    overflow: bool,
+    mapping: i64,
+}
+struct ExpectedKey {
+    evtype: i32, detail: i32,
+    base: i32, latched: i32, locked: i32, effective: i32,
+}
+struct ExpectedXi {
+    evtype: i32, device: i32, source: i32, detail: i32,
+    base: i32, latched: i32, locked: i32, effective: i32,
+    gbase: i32, glatched: i32, glocked: i32, geffective: i32,
+    blen: i32, b0: i32,
+}
+struct CoreSeen {
+    count: i64,
+    kind: [MAX_EVENTS]i32,
+    code: [MAX_EVENTS]i32,
+    state: [MAX_EVENTS]i32,
+    symbol: [MAX_EVENTS]u64,
+    length: [MAX_EVENTS]i32,
+    byte0: [MAX_EVENTS]i32,
+    invalid: bool,
+    overflow: bool,
+    mapping: i64,
+}
+struct CoreExpect {
+    kind: i32, code: i32, state: i32,
+    check_symbol: i32, symbol: u64, length: i32, byte0: i32,
+}
+struct Connections {
+    grab: *void,
+    obs: *void,
+    inj: *void,
+    probe: *void,
+    root: u64,
+    valid: bool,
+    grabbed: bool,
+    held: [128]bool,
+    held_buttons: [16]bool,
+}
+struct Exercise {
+    control: *void,
+    root: u64,
+    prior_focus: u64,
+    prior_revert: i32,
+    have_focus: bool,
+    focus_set: bool,
+    layout_changed: bool,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, win: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XQueryKeymap(d: *void, keys: *u8) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XLookupString(event: *u64, buf: *u8, length: i32, symbol: *u64, status: *void) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libXi.so.6" fn XIQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
+extern "libXi.so.6" fn XISelectEvents(d: *void, win: u64, masks: *XiMask, count: i32) -> i32
+extern "libXi.so.6" fn XIGrabDevice(d: *void, deviceid: i32, grab_window: u64, time: u64,
+    cursor: u64, grab_mode: i32, paired_device_mode: i32, owner_events: i32,
+    mask: *XiMask) -> i32
+extern "libXi.so.6" fn XIUngrabDevice(d: *void, deviceid: i32, time: u64) -> i32
+extern "libXi.so.6" fn XIAllowEvents(d: *void, deviceid: i32, event_mode: i32, time: u64) -> i32
+extern "libXi.so.6" fn XIQueryPointer(d: *void, id: i32, win: u64, root: *u64, child: *u64,
+    rx: *f64, ry: *f64, x: *f64, y: *f64, buttons: *XiButtons,
+    mods: *XiMods, group: *XiMods) -> i32
+extern "libXi.so.6" fn XGetEventData(d: *void, cookie: *XiCookie) -> i32
+extern "libXi.so.6" fn XFreeEventData(d: *void, cookie: *XiCookie)
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, key: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XkbLockModifiers(d: *void, device: u32, affect: u32, values: u32) -> i32
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbLatchModifiers(d: *void, device: u32, affect: u32, values: u32) -> i32
+extern "libX11.so.6" fn XkbLatchGroup(d: *void, device: u32, group: u32) -> i32
+
+fn expect_label(cond: bool, label: *const u8, what: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 256)
+    defer strbuf_free(&msg)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, ": ")
+    strbuf_push_cstr(&msg, what)
+    test_expect(cond, strbuf_cstr(&msg))
+}
+
+fn print_mods(base: i32, latched: i32, locked: i32, effective: i32) {
+    io_print_i64(base as i64)
+    io_print("/")
+    io_print_i64(latched as i64)
+    io_print("/")
+    io_print_i64(locked as i64)
+    io_print("/")
+    io_print_i64(effective as i64)
+}
+
+fn open_xi_connection(display: *const u8, label: *const u8, what: *const u8) -> *void {
+    let d = XOpenDisplay(display)
+    if d == null {
+        expect_label(false, label, what)
+        return null
+    }
+    if !str_equal(XServerVendor(d), "Lopix") {
+        expect_label(false, label, what)
+        XCloseDisplay(d)
+        return null
+    }
+    var major: i32 = 2
+    var minor: i32 = 1
+    if XIQueryVersion(d, &major, &minor) != 0 || major != 2 || minor != 1 {
+        expect_label(false, label, what)
+        XCloseDisplay(d)
+        return null
+    }
+    return d
+}
+
+fn open_connections(c: *Connections, display: *const u8, label: *const u8) {
+    c.grab = open_xi_connection(display, label,
+        "fresh grab connection names Lopix and negotiates XI 2.1")
+    c.obs = open_xi_connection(display, label,
+        "fresh observer connection names Lopix and negotiates XI 2.1")
+    c.inj = open_xi_connection(display, label,
+        "fresh injector connection names Lopix and negotiates XI 2.1")
+    c.probe = open_xi_connection(display, label,
+        "fresh probe connection names Lopix and negotiates XI 2.1")
+    var all = c.grab != null && c.obs != null && c.inj != null && c.probe != null
+    var root: u64
+    if all {
+        root = XDefaultRootWindow(c.grab)
+        all = root != 0 && XDefaultRootWindow(c.obs) == root &&
+            XDefaultRootWindow(c.inj) == root && XDefaultRootWindow(c.probe) == root
+    }
+    expect_label(all, label, "four fresh independent connections share the private root")
+    if !all { return }
+    XSync(c.grab, 0)
+    XSync(c.obs, 0)
+    XSync(c.inj, 0)
+    XSync(c.probe, 0)
+    c.root = root
+    c.valid = true
+}
+
+fn reset_seen(s: *SeenEvent) {
+    s.count = 0
+    s.invalid = false
+    s.overflow = false
+    s.mapping = 0
+    for i in 0..MAX_EVENTS {
+        s.evtype[i] = 0
+        s.device[i] = 0
+        s.source[i] = 0
+        s.detail[i] = 0
+        s.flags[i] = 0
+        s.base[i] = 0
+        s.latched[i] = 0
+        s.locked[i] = 0
+        s.effective[i] = 0
+        s.gbase[i] = 0
+        s.glatched[i] = 0
+        s.glocked[i] = 0
+        s.geffective[i] = 0
+        s.root[i] = 0
+        s.window[i] = 0
+        s.child[i] = 0
+        s.blen[i] = 0
+        s.b0[i] = 0
+    }
+}
+
+fn observe_xi(d: *void, raw: *u64, s: *SeenEvent) {
+    let kind = raw[0] as u32
+    if kind == 34 { s.mapping += 1; return }
+    if kind != 35 { s.invalid = true; return }
+    let cookie = raw as *XiCookie
+    if XGetEventData(d, cookie) == 0 { s.invalid = true; return }
+    if ((cookie.event == KEY_PRESS || cookie.event == KEY_RELEASE ||
+         cookie.event == BUTTON_PRESS || cookie.event == BUTTON_RELEASE) && cookie.data != null) {
+        let e = cookie.data as *XiDeviceEvent
+        if s.count >= MAX_EVENTS {
+            s.overflow = true
+        } else {
+            let i = s.count
+            s.evtype[i] = cookie.event
+            s.device[i] = e.device
+            s.source[i] = e.source
+            s.detail[i] = e.detail
+            s.flags[i] = e.flags
+            s.base[i] = e.mods.base
+            s.latched[i] = e.mods.latched
+            s.locked[i] = e.mods.locked
+            s.effective[i] = e.mods.effective
+            s.gbase[i] = e.group.base
+            s.glatched[i] = e.group.latched
+            s.glocked[i] = e.group.locked
+            s.geffective[i] = e.group.effective
+            s.root[i] = e.root
+            s.window[i] = e.window
+            s.child[i] = e.child
+            s.blen[i] = e.buttons.bytes
+            s.b0[i] = 0
+            if e.buttons.bytes > 0 && e.buttons.bits != null {
+                s.b0[i] = e.buttons.bits[0] as i32
+            }
+            s.count += 1
+        }
+    } else {
+        s.invalid = true
+    }
+    XFreeEventData(d, cookie)
+}
+
+fn drain_xi(d: *void, s: *SeenEvent) {
+    reset_seen(s)
+    XSync(d, 0)
+    var scanned: i64
+    var raw: [24]u64
+    while scanned < DRAIN_LIMIT && XPending(d) > 0 {
+        XNextEvent(d, &raw[0])
+        observe_xi(d, &raw[0], s)
+        scanned += 1
+    }
+    if XPending(d) > 0 { s.overflow = true }
+}
+
+fn discard_events(d: *void) {
+    XSync(d, 0)
+    var scanned: i64
+    var raw: [24]u64
+    while scanned < DRAIN_LIMIT && XPending(d) > 0 {
+        XNextEvent(d, &raw[0])
+        if (raw[0] as u32) == 35 {
+            let cookie = (&raw[0]) as *XiCookie
+            if XGetEventData(d, cookie) != 0 { XFreeEventData(d, cookie) }
+        }
+        scanned += 1
+    }
+}
+
+fn log_seen(label: *const u8, tag: *const u8, s: *const SeenEvent) {
+    io_print("  xi-keys ")
+    io_print(label)
+    io_print(" ")
+    io_print(tag)
+    io_print(" count=")
+    io_print_i64(s.count)
+    if s.invalid { io_print(" INVALID") }
+    if s.overflow { io_print(" OVERFLOW") }
+    if s.mapping > 0 {
+        io_print(" mapping=")
+        io_print_i64(s.mapping)
+    }
+    io_println("")
+    for i in 0..s.count {
+        io_print("    ")
+        if s.evtype[i] == KEY_PRESS { io_print("press") }
+        else if s.evtype[i] == KEY_RELEASE { io_print("release") }
+        else if s.evtype[i] == BUTTON_PRESS { io_print("button-press") }
+        else if s.evtype[i] == BUTTON_RELEASE { io_print("button-release") }
+        else {
+            io_print("event=")
+            io_print_i64(s.evtype[i] as i64)
+        }
+        io_print(" key=")
+        io_print_i64(s.detail[i] as i64)
+        io_print(" dev=")
+        io_print_i64(s.device[i] as i64)
+        io_print(" src=")
+        io_print_i64(s.source[i] as i64)
+        io_print(" flags=")
+        io_print_i64(s.flags[i] as i64)
+        io_print(" mods=")
+        print_mods(s.base[i], s.latched[i], s.locked[i], s.effective[i])
+        io_print(" group=")
+        print_mods(s.gbase[i], s.glatched[i], s.glocked[i], s.geffective[i])
+        io_print(" buttons=")
+        io_print_i64(s.blen[i] as i64)
+        io_print("/")
+        io_print_i64(s.b0[i] as i64)
+        io_println("")
+    }
+}
+
+fn log_expected(label: *const u8, expected: []const ExpectedKey) {
+    io_print("  xi-keys ")
+    io_print(label)
+    io_print(" expected count=")
+    io_print_i64(expected.len)
+    io_println("")
+    for i in 0..expected.len {
+        let e = expected[i]
+        io_print("    ")
+        if e.evtype == KEY_PRESS { io_print("press") } else { io_print("release") }
+        io_print(" key=")
+        io_print_i64(e.detail as i64)
+        io_print(" mods=")
+        print_mods(e.base, e.latched, e.locked, e.effective)
+        io_println("")
+    }
+}
+
+fn seen_empty(s: *const SeenEvent) -> bool {
+    return !s.invalid && !s.overflow && s.count == 0
+}
+
+fn seen_shape(s: *const SeenEvent, expected: []const ExpectedKey, root: u64,
+              device: i32, source: i32) -> bool {
+    if s.invalid || s.overflow || s.count != expected.len { return false }
+    for i in 0..expected.len {
+        let e = expected[i]
+        if s.evtype[i] != e.evtype || s.detail[i] != e.detail ||
+           s.device[i] != device || s.source[i] != source ||
+           s.root[i] != root || s.window[i] != root || s.child[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn seen_flags_zero(s: *const SeenEvent) -> bool {
+    if s.invalid || s.overflow { return false }
+    for i in 0..s.count {
+        if s.flags[i] != 0 { return false }
+    }
+    return true
+}
+
+fn seen_mods_match(s: *const SeenEvent, expected: []const ExpectedKey) -> bool {
+    if s.invalid || s.overflow || s.count != expected.len { return false }
+    for i in 0..expected.len {
+        let e = expected[i]
+        if s.base[i] != e.base || s.latched[i] != e.latched ||
+           s.locked[i] != e.locked || s.effective[i] != e.effective {
+            return false
+        }
+    }
+    return true
+}
+
+fn seen_group_zero(s: *const SeenEvent) -> bool {
+    if s.invalid || s.overflow { return false }
+    for i in 0..s.count {
+        if s.gbase[i] != 0 || s.glatched[i] != 0 ||
+           s.glocked[i] != 0 || s.geffective[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn seen_xi_full(s: *const SeenEvent, expected: []const ExpectedXi, root: u64) -> bool {
+    if s.invalid || s.overflow || s.count != expected.len { return false }
+    for i in 0..expected.len {
+        let e = expected[i]
+        if s.evtype[i] != e.evtype || s.detail[i] != e.detail ||
+           s.device[i] != e.device || s.source[i] != e.source ||
+           s.root[i] != root || s.window[i] != root || s.child[i] != 0 ||
+           s.flags[i] != 0 {
+            return false
+        }
+        if s.base[i] != e.base || s.latched[i] != e.latched ||
+           s.locked[i] != e.locked || s.effective[i] != e.effective {
+            return false
+        }
+        if s.gbase[i] != e.gbase || s.glatched[i] != e.glatched ||
+           s.glocked[i] != e.glocked || s.geffective[i] != e.geffective {
+            return false
+        }
+        if e.blen != 0 && (s.blen[i] != e.blen || s.b0[i] != e.b0) { return false }
+    }
+    return true
+}
+
+fn log_expected_xi(label: *const u8, expected: []const ExpectedXi) {
+    io_print("  xi-keys ")
+    io_print(label)
+    io_print(" expected count=")
+    io_print_i64(expected.len)
+    io_println("")
+    for i in 0..expected.len {
+        let e = expected[i]
+        io_print("    event=")
+        io_print_i64(e.evtype as i64)
+        io_print(" key=")
+        io_print_i64(e.detail as i64)
+        io_print(" dev=")
+        io_print_i64(e.device as i64)
+        io_print(" src=")
+        io_print_i64(e.source as i64)
+        io_print(" mods=")
+        print_mods(e.base, e.latched, e.locked, e.effective)
+        io_print(" group=")
+        print_mods(e.gbase, e.glatched, e.glocked, e.geffective)
+        if e.blen != 0 {
+            io_print(" buttons=")
+            io_print_i64(e.blen as i64)
+            io_print("/")
+            io_print_i64(e.b0 as i64)
+        }
+        io_println("")
+    }
+}
+
+fn key_state(d: *void, code: u32) -> i32 {
+    var keys: [32]u8
+    if XQueryKeymap(d, &keys[0]) == 0 { return -1 }
+    if (keys[code >> 3] & (1u8 << (code & 7))) != 0 { return 1 }
+    return 0
+}
+
+fn query_mods(d: *void, root: u64, mods: *XiMods, group: *XiMods) -> bool {
+    var root_out: u64
+    var child: u64
+    var rx: f64
+    var ry: f64
+    var x: f64
+    var y: f64
+    var buttons = XiButtons {}
+    var m = XiMods {}
+    var g = XiMods {}
+    let ok = XIQueryPointer(d, MASTER_POINTER, root, &root_out, &child, &rx, &ry,
+        &x, &y, &buttons, &m, &g) != 0 && root_out == root
+    if buttons.bits != null { XFree(buttons.bits as *void) }
+    mods[0] = m
+    group[0] = g
+    return ok
+}
+
+fn state_clear(d: *void, root: u64) -> bool {
+    var mods = XiMods {}
+    var group = XiMods {}
+    if !query_mods(d, root, &mods, &group) { return false }
+    if mods.base != 0 || mods.latched != 0 || mods.locked != 0 || mods.effective != 0 { return false }
+    if group.base != 0 || group.latched != 0 || group.locked != 0 || group.effective != 0 { return false }
+    let codes: [5]u32 = [38, 48, 50, 66, 77]
+    for i in 0..5 {
+        if key_state(d, codes[i]) != 0 { return false }
+    }
+    return true
+}
+
+fn log_state(label: *const u8, tag: *const u8, d: *void, root: u64) {
+    var mods = XiMods {}
+    var group = XiMods {}
+    let ok = query_mods(d, root, &mods, &group)
+    io_print("  xi-keys ")
+    io_print(label)
+    io_print(" ")
+    io_print(tag)
+    io_print(" query=")
+    if ok { io_print("ok") } else { io_print("FAIL") }
+    io_print(" mods=")
+    print_mods(mods.base, mods.latched, mods.locked, mods.effective)
+    io_print(" group=")
+    print_mods(group.base, group.latched, group.locked, group.effective)
+    io_print(" keys=")
+    let codes: [5]u32 = [38, 48, 50, 66, 77]
+    for i in 0..5 {
+        if i > 0 { io_print(",") }
+        io_print_i64(key_state(d, codes[i]) as i64)
+    }
+    io_println("")
+}
+
+fn reset_core(s: *CoreSeen) {
+    s.count = 0
+    s.invalid = false
+    s.overflow = false
+    s.mapping = 0
+    for i in 0..MAX_EVENTS {
+        s.kind[i] = 0
+        s.code[i] = 0
+        s.state[i] = 0
+        s.symbol[i] = 0
+        s.length[i] = 0
+        s.byte0[i] = 0
+    }
+}
+
+fn drain_core(d: *void, s: *CoreSeen) {
+    reset_core(s)
+    XSync(d, 0)
+    var scanned: i64
+    var raw: [24]u64
+    while scanned < DRAIN_LIMIT && XPending(d) > 0 {
+        XNextEvent(d, &raw[0])
+        scanned += 1
+        let kind = raw[0] as u32
+        if kind == 34 { s.mapping += 1; continue }
+        if kind == KEY_PRESS as u32 || kind == KEY_RELEASE as u32 {
+            if s.count >= MAX_EVENTS {
+                s.overflow = true
+                continue
+            }
+            let event = (&raw[0]) as *CoreKeyEvent
+            let i = s.count
+            s.kind[i] = kind as i32
+            s.code[i] = event.code as i32
+            s.state[i] = event.state as i32
+            var buf: [16]u8
+            var symbol: u64
+            let n = XLookupString(&raw[0], &buf[0], 16, &symbol, null)
+            s.symbol[i] = symbol
+            s.length[i] = n
+            if n > 0 { s.byte0[i] = buf[0] as i32 } else { s.byte0[i] = 0 }
+            s.count += 1
+        } else {
+            s.invalid = true
+        }
+    }
+    if XPending(d) > 0 { s.overflow = true }
+}
+
+fn log_core(label: *const u8, tag: *const u8, s: *const CoreSeen) {
+    io_print("  xi-keys ")
+    io_print(label)
+    io_print(" ")
+    io_print(tag)
+    io_print(" count=")
+    io_print_i64(s.count)
+    if s.invalid { io_print(" INVALID") }
+    if s.overflow { io_print(" OVERFLOW") }
+    if s.mapping > 0 {
+        io_print(" mapping=")
+        io_print_i64(s.mapping)
+    }
+    io_println("")
+    for i in 0..s.count {
+        io_print("    ")
+        if s.kind[i] == KEY_PRESS { io_print("press") } else { io_print("release") }
+        io_print(" key=")
+        io_print_i64(s.code[i] as i64)
+        io_print(" state=")
+        io_print_i64(s.state[i] as i64)
+        io_print(" sym=")
+        io_print_hex(s.symbol[i])
+        io_print(" len=")
+        io_print_i64(s.length[i] as i64)
+        io_print(" byte=")
+        io_print_i64(s.byte0[i] as i64)
+        io_println("")
+    }
+}
+
+fn core_shape(s: *const CoreSeen, expected: []const CoreExpect) -> bool {
+    if s.invalid || s.overflow || s.count != expected.len { return false }
+    for i in 0..expected.len {
+        let e = expected[i]
+        if s.kind[i] != e.kind || s.code[i] != e.code || s.state[i] != e.state { return false }
+    }
+    return true
+}
+
+fn core_symbols(s: *const CoreSeen, expected: []const CoreExpect) -> bool {
+    if s.invalid || s.overflow || s.count != expected.len { return false }
+    for i in 0..expected.len {
+        let e = expected[i]
+        if e.check_symbol == 0 { continue }
+        if s.symbol[i] != e.symbol || s.length[i] != e.length || s.byte0[i] != e.byte0 { return false }
+    }
+    return true
+}
+
+fn inject_steps(c: *Connections, steps: []const i32) -> bool {
+    var ok = true
+    for i in 0..steps.len {
+        let step = steps[i]
+        var code = step
+        var down: i32 = 1
+        if step < 0 {
+            code = -step
+            down = 0
+        }
+        let sent = XTestFakeKeyEvent(c.inj, code as u32, down, 0) != 0
+        XSync(c.inj, 0)
+        if sent {
+            c.held[code as i64] = down != 0
+        } else {
+            ok = false
+            c.held[code as i64] = false
+        }
+    }
+    return ok
+}
+
+fn inject_button(c: *Connections, button: i32, down: bool) -> bool {
+    let sent = XTestFakeButtonEvent(c.inj, button as u32, down as i32, 0) != 0
+    XSync(c.inj, 0)
+    if button >= 0 && button < 16 { c.held_buttons[button] = down }
+    return sent
+}
+
+fn clear_xkb_state(d: *void) {
+    if d == null { return }
+    XkbLockModifiers(d, 256, 255, 0)
+    XkbLatchModifiers(d, 256, 255, 0)
+    XkbLockGroup(d, 256, 0)
+    XkbLatchGroup(d, 256, 0)
+    XSync(d, 0)
+}
+
+fn conn_cleanup(c: *Connections) {
+    if c.grab != null && c.grabbed {
+        XIAllowEvents(c.grab, MASTER_KEYBOARD, XI_ASYNC_DEVICE, 0)
+        XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0)
+        XSync(c.grab, 0)
+        c.grabbed = false
+    }
+    if c.inj != null {
+        for code in 0..128 {
+            if c.held[code] {
+                XTestFakeKeyEvent(c.inj, code as u32, 0, 0)
+                c.held[code] = false
+            }
+        }
+        for button in 0..16 {
+            if c.held_buttons[button] {
+                XTestFakeButtonEvent(c.inj, button as u32, 0, 0)
+                c.held_buttons[button] = false
+            }
+        }
+        XSync(c.inj, 0)
+    }
+    if c.grab != null { discard_events(c.grab) }
+    if c.obs != null { discard_events(c.obs) }
+    if c.inj != null { discard_events(c.inj) }
+    if c.probe != null { discard_events(c.probe) }
+    if c.grab != null { XCloseDisplay(c.grab); c.grab = null }
+    if c.obs != null { XCloseDisplay(c.obs); c.obs = null }
+    if c.inj != null { XCloseDisplay(c.inj); c.inj = null }
+    if c.probe != null { XCloseDisplay(c.probe); c.probe = null }
+    c.valid = false
+}
+
+fn explicit_conn_cleanup(c: *Connections) {
+    if c.inj != null { clear_xkb_state(c.inj) }
+    conn_cleanup(c)
+}
+
+fn focus_is_root(c: *Connections, label: *const u8) -> bool {
+    var focus: u64
+    var revert: i32
+    let ok = XGetInputFocus(c.grab, &focus, &revert) != 0 && focus == c.root
+    expect_label(ok, label, "root window has input focus before mutation")
+    return ok
+}
+
+fn check_plain_a(c: *Connections, label: *const u8) -> bool {
+    XSelectInput(c.probe, c.root, CORE_KEY_MASK)
+    XSync(c.probe, 0)
+    discard_events(c.probe)
+    let taps: [2]i32 = [38, -38]
+    let sent = inject_steps(c, taps[..])
+    var seen = CoreSeen {}
+    drain_core(c.probe, &seen)
+    log_core(label, "plain-a", &seen)
+    let ok = sent && !seen.invalid && !seen.overflow && seen.count == 2 &&
+        seen.kind[0] == KEY_PRESS && seen.code[0] == 38 && seen.state[0] == 0 &&
+        seen.symbol[0] == 0x61u64 && seen.length[0] == 1 && seen.byte0[0] == 97 &&
+        seen.kind[1] == KEY_RELEASE && seen.code[1] == 38 && seen.state[1] == 0 &&
+        seen.symbol[1] == 0x61u64 && seen.length[1] == 1 && seen.byte0[1] == 97
+    expect_label(ok, label, "clean subsequent key 38 pair delivers plain a")
+    XSelectInput(c.probe, c.root, 0)
+    XSync(c.probe, 0)
+    let clean = state_clear(c.probe, c.root)
+    log_state(label, "after-plain-a", c.probe, c.root)
+    expect_label(clean, label, "subsequent logical keyboard state stays clean")
+    return ok && clean
+}
+
+fn run_frozen_scenario(display: *const u8, label: *const u8, seldev: i32,
+                       steps: []const i32, expected: []const ExpectedKey) -> bool {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return false }
+    if !focus_is_root(&c, label) { return false }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+
+    var sel_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var sel = XiMask { device: seldev, bytes: 4, bits: &sel_bits }
+    let sel_ok = XISelectEvents(c.obs, c.root, &sel, 1) == 0
+    var grab_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var grab_mask = XiMask { device: MASTER_KEYBOARD, bytes: 4, bits: &grab_bits }
+    let grab_ok = XIGrabDevice(c.grab, MASTER_KEYBOARD, c.root, 0, 0,
+        XI_GRAB_SYNC, XI_GRAB_ASYNC, 0, &grab_mask) == 0
+    if grab_ok { c.grabbed = true }
+    XSync(c.grab, 0)
+    XSync(c.obs, 0)
+    expect_label(sel_ok && grab_ok, label,
+        "observer selects XI key events and synchronous owner-false master keyboard grab succeeds")
+    if !sel_ok || !grab_ok { return false }
+
+    let injected = inject_steps(&c, steps)
+    expect_label(injected, label, "XTest injects the frozen key sequence")
+    if !injected { return false }
+
+    var source = SeenEvent {}
+    drain_xi(c.obs, &source)
+    log_seen(label, "source-frozen", &source)
+    log_expected(label, expected)
+    expect_label(!source.invalid && !source.overflow && source.count == expected.len,
+        label, "source events arrive before master thaw with exact cardinality")
+    expect_label(seen_shape(&source, expected, c.root, SOURCE_KEYBOARD, SOURCE_KEYBOARD),
+        label, "source press/release key sequence targets root from keyboard 5")
+    expect_label(seen_flags_zero(&source), label, "source key events have zero flags")
+    expect_label(seen_mods_match(&source, expected),
+        label, "source key events report prior base/latched/locked/effective modifiers")
+    expect_label(seen_group_zero(&source), label, "source key events report zero group state")
+
+    var frozen_grab = SeenEvent {}
+    drain_xi(c.grab, &frozen_grab)
+    log_seen(label, "grab-frozen", &frozen_grab)
+    expect_label(seen_empty(&frozen_grab), label,
+        "frozen master keyboard delivers no events before thaw")
+    var frozen_probe = SeenEvent {}
+    drain_xi(c.probe, &frozen_probe)
+    log_seen(label, "probe-frozen", &frozen_probe)
+    expect_label(seen_empty(&frozen_probe), label,
+        "independent probe receives no events while frozen")
+
+    log_state(label, "frozen-query", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label,
+        "frozen logical keymap, modifier and group queries stay unchanged")
+
+    let allow_ok = XIAllowEvents(c.grab, MASTER_KEYBOARD, XI_ASYNC_DEVICE, 0) == 0
+    XSync(c.grab, 0)
+    expect_label(allow_ok, label, "XIAllowEvents AsyncDevice thaws the master keyboard")
+
+    var master = SeenEvent {}
+    drain_xi(c.grab, &master)
+    log_seen(label, "master-thaw", &master)
+    expect_label(seen_shape(&master, expected, c.root, MASTER_KEYBOARD, SOURCE_KEYBOARD),
+        label, "thaw delivers exactly one master press/release sequence without duplicates")
+    expect_label(seen_flags_zero(&master), label, "master key events have zero flags")
+    expect_label(seen_mods_match(&master, expected),
+        label, "master key events report the same prior modifier state")
+    expect_label(seen_group_zero(&master), label, "master key events report zero group state")
+
+    var obs_thaw = SeenEvent {}
+    drain_xi(c.obs, &obs_thaw)
+    log_seen(label, "observer-thaw", &obs_thaw)
+    expect_label(seen_empty(&obs_thaw), label,
+        "observer receives no duplicate source events on thaw")
+    var probe_thaw = SeenEvent {}
+    drain_xi(c.probe, &probe_thaw)
+    log_seen(label, "probe-thaw", &probe_thaw)
+    expect_label(seen_empty(&probe_thaw), label,
+        "probe receives no unexpected XI events on thaw")
+
+    log_state(label, "post-thaw", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label,
+        "post-thaw logical keymap, modifier and group state is clean")
+
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    expect_label(ungrab_ok, label, "XIUngrabDevice releases the master keyboard")
+
+    var off_bits: [4]u8 = [0, 0, 0, 0]
+    var off = XiMask { device: seldev, bytes: 4, bits: &off_bits }
+    XISelectEvents(c.obs, c.root, &off, 1)
+    XSync(c.obs, 0)
+    var after_grab = SeenEvent {}
+    drain_xi(c.grab, &after_grab)
+    log_seen(label, "grab-after-ungrab", &after_grab)
+    expect_label(seen_empty(&after_grab), label, "grab connection stays quiet after ungrab")
+
+    let plain = check_plain_a(&c, label)
+    var after_obs = SeenEvent {}
+    drain_xi(c.obs, &after_obs)
+    log_seen(label, "observer-after-ungrab", &after_obs)
+    expect_label(seen_empty(&after_obs), label, "observer stays quiet after ungrab")
+    return plain
+}
+
+fn open_frozen_keyboard(c: *Connections, display: *const u8, label: *const u8) -> bool {
+    open_connections(c, display, label)
+    if !c.valid { return false }
+    if !focus_is_root(c, label) { return false }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+    var sel_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var sel = XiMask { device: XI_ALL_DEVICES, bytes: 4, bits: &sel_bits }
+    let sel_ok = XISelectEvents(c.obs, c.root, &sel, 1) == 0
+    var grab_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var grab_mask = XiMask { device: MASTER_KEYBOARD, bytes: 4, bits: &grab_bits }
+    let grab_ok = XIGrabDevice(c.grab, MASTER_KEYBOARD, c.root, 0, 0,
+        XI_GRAB_SYNC, XI_GRAB_ASYNC, 0, &grab_mask) == 0
+    if grab_ok { c.grabbed = true }
+    XSync(c.grab, 0)
+    XSync(c.obs, 0)
+    expect_label(sel_ok && grab_ok, label,
+        "observer selects XIAllDevices and synchronous owner-false keyboard grab succeeds")
+    return sel_ok && grab_ok
+}
+
+fn run_frozen_explicit_lock(display: *const u8, label: *const u8) -> bool {
+    var c = Connections {}
+    defer explicit_conn_cleanup(&c)
+    if !open_frozen_keyboard(&c, display, label) { return false }
+    let first_steps: [2]i32 = [38, -38]
+    let sent1 = inject_steps(&c, first_steps[..])
+    var first = SeenEvent {}
+    drain_xi(c.obs, &first)
+    log_seen(label, "lock-38-source", &first)
+    let first_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, first_expected[..])
+    expect_label(sent1 && seen_xi_full(&first, first_expected[..], c.root),
+        label, "frozen key 38 pair keeps zero modifiers before explicit lock")
+    let lock_ok = XkbLockModifiers(c.probe, 256, 2, 2) != 0
+    XSync(c.probe, 0)
+    let second_steps: [2]i32 = [39, -39]
+    let sent2 = inject_steps(&c, second_steps[..])
+    var second = SeenEvent {}
+    drain_xi(c.obs, &second)
+    log_seen(label, "lock-39-source", &second)
+    let second_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, second_expected[..])
+    expect_label(lock_ok && sent2 && seen_xi_full(&second, second_expected[..], c.root),
+        label, "frozen source key 39 pair sees explicit locked and effective modifier 2")
+    var qm = XiMods {}
+    var qg = XiMods {}
+    let qok = query_mods(c.probe, c.root, &qm, &qg)
+    log_state(label, "locked-query", c.probe, c.root)
+    expect_label(qok && qm.base == 0 && qm.latched == 0 && qm.locked == 2 &&
+        qm.effective == 2 && qg.base == 0 && qg.latched == 0 && qg.locked == 0 &&
+        qg.effective == 0, label, "frozen master query reports explicit locked modifier")
+    var frozen_grab = SeenEvent {}
+    drain_xi(c.grab, &frozen_grab)
+    expect_label(seen_empty(&frozen_grab), label, "master grab stays empty before thaw")
+    let allow_ok = XIAllowEvents(c.grab, MASTER_KEYBOARD, XI_ASYNC_DEVICE, 0) == 0
+    XSync(c.grab, 0)
+    expect_label(allow_ok, label, "XIAllowEvents AsyncDevice thaws the master keyboard")
+    var master = SeenEvent {}
+    drain_xi(c.grab, &master)
+    log_seen(label, "lock-master", &master)
+    let master_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 2, effective: 2,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, master_expected[..])
+    expect_label(seen_xi_full(&master, master_expected[..], c.root),
+        label, "all four thawed master key events report explicit locked modifier 2")
+    var obs_after = SeenEvent {}
+    drain_xi(c.obs, &obs_after)
+    expect_label(seen_empty(&obs_after), label, "observer gets no duplicate source events on thaw")
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    clear_xkb_state(c.probe)
+    log_state(label, "after", c.probe, c.root)
+    let clean = state_clear(c.probe, c.root)
+    expect_label(ungrab_ok && clean, label,
+        "explicit lock scenario ungrabs and clears logical keyboard state")
+    return lock_ok && ungrab_ok && clean
+}
+
+fn run_frozen_explicit_group_lock(display: *const u8, label: *const u8) -> bool {
+    var c = Connections {}
+    defer explicit_conn_cleanup(&c)
+    if !open_frozen_keyboard(&c, display, label) { return false }
+    let first_steps: [2]i32 = [38, -38]
+    let sent1 = inject_steps(&c, first_steps[..])
+    var first = SeenEvent {}
+    drain_xi(c.obs, &first)
+    log_seen(label, "group-lock-38-source", &first)
+    let first_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, first_expected[..])
+    expect_label(sent1 && seen_xi_full(&first, first_expected[..], c.root),
+        label, "frozen key 38 pair starts in group zero before explicit group lock")
+    let lock_ok = XkbLockGroup(c.probe, 256, 1) != 0
+    XSync(c.probe, 0)
+    let second_steps: [2]i32 = [39, -39]
+    let sent2 = inject_steps(&c, second_steps[..])
+    var second = SeenEvent {}
+    drain_xi(c.obs, &second)
+    log_seen(label, "group-lock-39-source", &second)
+    let second_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+    ]
+    log_expected_xi(label, second_expected[..])
+    expect_label(lock_ok && sent2 && seen_xi_full(&second, second_expected[..], c.root),
+        label, "frozen source key 39 pair sees explicit locked group 1")
+    var qm = XiMods {}
+    var qg = XiMods {}
+    let qok = query_mods(c.probe, c.root, &qm, &qg)
+    log_state(label, "group-locked-query", c.probe, c.root)
+    expect_label(qok && qm.base == 0 && qm.latched == 0 && qm.locked == 0 &&
+        qm.effective == 0 && qg.base == 0 && qg.latched == 0 && qg.locked == 1 &&
+        qg.effective == 1, label, "frozen master query reports explicit locked group 1")
+    let allow_ok = XIAllowEvents(c.grab, MASTER_KEYBOARD, XI_ASYNC_DEVICE, 0) == 0
+    XSync(c.grab, 0)
+    var master = SeenEvent {}
+    drain_xi(c.grab, &master)
+    log_seen(label, "group-lock-master", &master)
+    let master_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 38,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 1, geffective: 1 },
+    ]
+    log_expected_xi(label, master_expected[..])
+    expect_label(allow_ok && seen_xi_full(&master, master_expected[..], c.root),
+        label, "all four thawed master key events report locked and effective group 1")
+    var obs_after = SeenEvent {}
+    drain_xi(c.obs, &obs_after)
+    expect_label(seen_empty(&obs_after), label, "observer gets no duplicate source events on group thaw")
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    clear_xkb_state(c.probe)
+    log_state(label, "after", c.probe, c.root)
+    let clean = state_clear(c.probe, c.root)
+    expect_label(ungrab_ok && clean, label,
+        "explicit group lock scenario ungrabs and clears logical keyboard state")
+    return lock_ok && ungrab_ok && clean
+}
+
+fn run_frozen_explicit_latch(display: *const u8, label: *const u8) -> bool {
+    var c = Connections {}
+    defer explicit_conn_cleanup(&c)
+    if !open_frozen_keyboard(&c, display, label) { return false }
+    let shift_steps: [2]i32 = [50, -50]
+    let sent1 = inject_steps(&c, shift_steps[..])
+    var shift_seen = SeenEvent {}
+    drain_xi(c.obs, &shift_seen)
+    log_seen(label, "latch-shift-source", &shift_seen)
+    let shift_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, shift_expected[..])
+    expect_label(sent1 && seen_xi_full(&shift_seen, shift_expected[..], c.root),
+        label, "frozen Shift pair reports queued base modifier before explicit latches")
+    let latch_ok = XkbLatchModifiers(c.probe, 256, 1, 1) != 0 &&
+        XkbLatchGroup(c.probe, 256, 1) != 0
+    XSync(c.probe, 0)
+    var qm = XiMods {}
+    var qg = XiMods {}
+    let qok = query_mods(c.probe, c.root, &qm, &qg)
+    log_state(label, "latched-query", c.probe, c.root)
+    expect_label(latch_ok && qok && qm.base == 0 && qm.latched == 1 && qm.locked == 0 &&
+        qm.effective == 1 && qg.base == 0 && qg.latched == 1 && qg.locked == 0 &&
+        qg.effective == 1, label, "frozen master query reports explicit latched modifier and group")
+    let key_steps: [2]i32 = [39, -39]
+    let sent2 = inject_steps(&c, key_steps[..])
+    var key_seen = SeenEvent {}
+    drain_xi(c.obs, &key_seen)
+    log_seen(label, "latch-39-source", &key_seen)
+    let key_expected: [2]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 1, locked: 0, effective: 1,
+            gbase: 0, glatched: 1, glocked: 0, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, key_expected[..])
+    expect_label(sent2 && seen_xi_full(&key_seen, key_expected[..], c.root),
+        label, "source key 39 press sees latched modifier and group and release consumes them")
+    let allow_ok = XIAllowEvents(c.grab, MASTER_KEYBOARD, XI_ASYNC_DEVICE, 0) == 0
+    XSync(c.grab, 0)
+    var master = SeenEvent {}
+    drain_xi(c.grab, &master)
+    log_seen(label, "latch-master", &master)
+    let master_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 1, locked: 0, effective: 1,
+            gbase: 0, glatched: 1, glocked: 0, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 1, locked: 0, effective: 1,
+            gbase: 0, glatched: 1, glocked: 0, geffective: 1 },
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 1, locked: 0, effective: 1,
+            gbase: 0, glatched: 1, glocked: 0, geffective: 1 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 39,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0 },
+    ]
+    log_expected_xi(label, master_expected[..])
+    expect_label(allow_ok && seen_xi_full(&master, master_expected[..], c.root),
+        label, "thawed master Shift pair preserves latches and key 39 consumes them")
+    var obs_after = SeenEvent {}
+    drain_xi(c.obs, &obs_after)
+    expect_label(seen_empty(&obs_after), label, "observer gets no duplicate source events on latch thaw")
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    clear_xkb_state(c.probe)
+    log_state(label, "after", c.probe, c.root)
+    let clean = state_clear(c.probe, c.root)
+    expect_label(ungrab_ok && clean, label,
+        "explicit latch scenario ungrabs and clears logical keyboard state")
+    return latch_ok && ungrab_ok && clean
+}
+
+fn run_frozen_pointer_mixed(display: *const u8, label: *const u8) -> bool {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return false }
+    if !focus_is_root(&c, label) { return false }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+    var sel_bits: [4]u8 = [0x3c, 0, 0, 0]
+    var sel = XiMask { device: XI_ALL_DEVICES, bytes: 4, bits: &sel_bits }
+    let sel_ok = XISelectEvents(c.obs, c.root, &sel, 1) == 0
+    var grab_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var grab_mask = XiMask { device: MASTER_KEYBOARD, bytes: 4, bits: &grab_bits }
+    let grab_ok = XIGrabDevice(c.grab, MASTER_KEYBOARD, c.root, 0, 0,
+        XI_GRAB_SYNC, XI_GRAB_SYNC, 0, &grab_mask) == 0
+    if grab_ok { c.grabbed = true }
+    XSync(c.grab, 0)
+    XSync(c.obs, 0)
+    expect_label(sel_ok && grab_ok, label,
+        "observer selects XIAllDevices and synchronous keyboard grab freezes paired pointer")
+    if !sel_ok || !grab_ok { return false }
+    let shift_steps: [1]i32 = [50]
+    let shift_down = inject_steps(&c, shift_steps[..])
+    let button_down = inject_button(&c, 1, true)
+    let button_up = inject_button(&c, 1, false)
+    let shift_release_steps: [1]i32 = [-50]
+    let shift_up = inject_steps(&c, shift_release_steps[..])
+    var source = SeenEvent {}
+    drain_xi(c.obs, &source)
+    log_seen(label, "mixed-source-frozen", &source)
+    let source_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: BUTTON_PRESS, device: SOURCE_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: BUTTON_RELEASE, device: SOURCE_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+    ]
+    log_expected_xi(label, source_expected[..])
+    expect_label(shift_down && button_down && button_up && shift_up &&
+        seen_xi_full(&source, source_expected[..], c.root), label,
+        "source pointer buttons report logical zero modifiers while source keyboard reports queued Shift")
+    var qm = XiMods {}
+    var qg = XiMods {}
+    let qok = query_mods(c.probe, c.root, &qm, &qg)
+    log_state(label, "mixed-frozen-query", c.probe, c.root)
+    expect_label(qok && qm.base == 0 && qm.latched == 0 && qm.locked == 0 &&
+        qm.effective == 0 && qg.base == 0 && qg.latched == 0 && qg.locked == 0 &&
+        qg.effective == 0, label, "frozen logical master keyboard state stays clear")
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    var master = SeenEvent {}
+    drain_xi(c.obs, &master)
+    log_seen(label, "mixed-master-thaw", &master)
+    let master_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: BUTTON_PRESS, device: MASTER_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: BUTTON_RELEASE, device: MASTER_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+    ]
+    log_expected_xi(label, master_expected[..])
+    expect_label(ungrab_ok && seen_xi_full(&master, master_expected[..], c.root), label,
+        "thawed master pointer button events carry Shift while source events are not duplicated")
+    log_state(label, "after", c.probe, c.root)
+    let clean = state_clear(c.probe, c.root)
+    expect_label(clean, label, "mixed frozen pointer scenario ends with clean keyboard state")
+    return ungrab_ok && clean
+}
+
+fn run_frozen_pointer_mixed_reversed(display: *const u8, label: *const u8) -> bool {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return false }
+    if !focus_is_root(&c, label) { return false }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+    var sel_bits: [4]u8 = [0x3c, 0, 0, 0]
+    var sel = XiMask { device: XI_ALL_DEVICES, bytes: 4, bits: &sel_bits }
+    let sel_ok = XISelectEvents(c.obs, c.root, &sel, 1) == 0
+    var grab_bits: [4]u8 = [XI_KEY_MASK_BITS, 0, 0, 0]
+    var grab_mask = XiMask { device: MASTER_KEYBOARD, bytes: 4, bits: &grab_bits }
+    let grab_ok = XIGrabDevice(c.grab, MASTER_KEYBOARD, c.root, 0, 0,
+        XI_GRAB_SYNC, XI_GRAB_SYNC, 0, &grab_mask) == 0
+    if grab_ok { c.grabbed = true }
+    XSync(c.grab, 0)
+    XSync(c.obs, 0)
+    expect_label(sel_ok && grab_ok, label,
+        "observer selects XIAllDevices and synchronous keyboard grab freezes paired pointer")
+    if !sel_ok || !grab_ok { return false }
+    let button_down = inject_button(&c, 1, true)
+    let shift_steps: [1]i32 = [50]
+    let shift_down = inject_steps(&c, shift_steps[..])
+    let shift_release_steps: [1]i32 = [-50]
+    let shift_up = inject_steps(&c, shift_release_steps[..])
+    let button_up = inject_button(&c, 1, false)
+    var source = SeenEvent {}
+    drain_xi(c.obs, &source)
+    log_seen(label, "mixed-reversed-source-frozen", &source)
+    let source_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: BUTTON_PRESS, device: SOURCE_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: KEY_PRESS, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: KEY_RELEASE, device: SOURCE_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: BUTTON_RELEASE, device: SOURCE_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+    ]
+    log_expected_xi(label, source_expected[..])
+    expect_label(button_down && shift_down && shift_up && button_up &&
+        seen_xi_full(&source, source_expected[..], c.root), label,
+        "reversed source keyboard uses logical zero button mask while pointer keeps pre-button state")
+    var qm = XiMods {}
+    var qg = XiMods {}
+    let qok = query_mods(c.probe, c.root, &qm, &qg)
+    log_state(label, "mixed-reversed-frozen-query", c.probe, c.root)
+    expect_label(qok && qm.base == 0 && qm.latched == 0 && qm.locked == 0 &&
+        qm.effective == 0 && qg.base == 0 && qg.latched == 0 && qg.locked == 0 &&
+        qg.effective == 0, label, "frozen logical master keyboard state stays clear")
+    let ungrab_ok = XIUngrabDevice(c.grab, MASTER_KEYBOARD, 0) == 0
+    c.grabbed = false
+    XSync(c.grab, 0)
+    var master = SeenEvent {}
+    drain_xi(c.obs, &master)
+    log_seen(label, "mixed-reversed-master-thaw", &master)
+    let master_expected: [4]ExpectedXi = [
+        ExpectedXi { evtype: BUTTON_PRESS, device: MASTER_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 0 },
+        ExpectedXi { evtype: KEY_PRESS, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+        ExpectedXi { evtype: KEY_RELEASE, device: MASTER_KEYBOARD, source: SOURCE_KEYBOARD, detail: 50,
+            base: 1, latched: 0, locked: 0, effective: 1,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+        ExpectedXi { evtype: BUTTON_RELEASE, device: MASTER_POINTER, source: SOURCE_POINTER, detail: 1,
+            base: 0, latched: 0, locked: 0, effective: 0,
+            gbase: 0, glatched: 0, glocked: 0, geffective: 0, blen: 4, b0: 2 },
+    ]
+    log_expected_xi(label, master_expected[..])
+    expect_label(ungrab_ok && seen_xi_full(&master, master_expected[..], c.root), label,
+        "reversed thaw delivers master-only events with logical button and modifier state")
+    log_state(label, "after", c.probe, c.root)
+    let clean = state_clear(c.probe, c.root)
+    expect_label(clean, label, "reversed mixed frozen pointer scenario ends with clean keyboard state")
+    return ungrab_ok && clean
+}
+
+fn run_normal_us(display: *const u8, label: *const u8) {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return }
+    if !focus_is_root(&c, label) { return }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+
+    XSelectInput(c.probe, c.root, CORE_KEY_MASK)
+    XSync(c.probe, 0)
+    discard_events(c.probe)
+    let steps: [26]i32 = [
+        50, -50, 38, -38,
+        50, 38, -38, -50, 38, -38,
+        66, -66, 38, -38, 66, -66, 38, -38,
+        77, -77, 38, -38, 77, -77, 38, -38,
+    ]
+    let sent = inject_steps(&c, steps[..])
+    var seen = CoreSeen {}
+    drain_core(c.probe, &seen)
+    log_core(label, "unfrozen", &seen)
+    let expected: [26]CoreExpect = [
+        CoreExpect { kind: 2, code: 50, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 50, state: 1, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 2, code: 50, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 1, check_symbol: 1, symbol: 0x41, length: 1, byte0: 65 },
+        CoreExpect { kind: 3, code: 38, state: 1, check_symbol: 1, symbol: 0x41, length: 1, byte0: 65 },
+        CoreExpect { kind: 3, code: 50, state: 1, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 2, code: 66, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 66, state: 2, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 2, check_symbol: 1, symbol: 0x41, length: 1, byte0: 65 },
+        CoreExpect { kind: 3, code: 38, state: 2, check_symbol: 1, symbol: 0x41, length: 1, byte0: 65 },
+        CoreExpect { kind: 2, code: 66, state: 2, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 66, state: 2, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 2, code: 77, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 77, state: 16, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 16, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 16, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 2, code: 77, state: 16, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 77, state: 16, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+    ]
+    expect_label(sent && core_shape(&seen, expected[..]), label,
+        "normal Shift, Caps Lock and Num Lock sequences have exact key/state order")
+    expect_label(core_symbols(&seen, expected[..]), label,
+        "normal Shift, Caps Lock and Num Lock key 38 symbols match")
+    XSelectInput(c.probe, c.root, 0)
+    XSync(c.probe, 0)
+    log_state(label, "after", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "normal sequences end with clean logical state")
+}
+
+fn run_normal_lv(display: *const u8, label: *const u8) {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return }
+    if !focus_is_root(&c, label) { return }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "logical keyboard state starts clear")
+
+    XSelectInput(c.probe, c.root, CORE_KEY_MASK)
+    XSync(c.probe, 0)
+    discard_events(c.probe)
+    let steps: [6]i32 = [48, -48, 38, -38, 38, -38]
+    let sent = inject_steps(&c, steps[..])
+    var seen = CoreSeen {}
+    drain_core(c.probe, &seen)
+    log_core(label, "unfrozen", &seen)
+    let expected: [6]CoreExpect = [
+        CoreExpect { kind: 2, code: 48, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 48, state: 0x80, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0x80, check_symbol: 1, symbol: 0x3e0, length: 0, byte0: 0 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 0, symbol: 0, length: 0, byte0: 0 },
+        CoreExpect { kind: 2, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+        CoreExpect { kind: 3, code: 38, state: 0, check_symbol: 1, symbol: 0x61, length: 1, byte0: 97 },
+    ]
+    expect_label(sent && core_shape(&seen, expected[..]), label,
+        "normal latch key 48 then key 38 sequence has exact key/state order")
+    expect_label(core_symbols(&seen, expected[..]), label,
+        "normal latch produces amacron for the latched key 38 then plain a")
+    XSelectInput(c.probe, c.root, 0)
+    XSync(c.probe, 0)
+    log_state(label, "after", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "normal latch sequence ends with clean state")
+}
+
+fn run_restore_check(display: *const u8, label: *const u8) {
+    var c = Connections {}
+    defer conn_cleanup(&c)
+    open_connections(&c, display, label)
+    if !c.valid { return }
+    if !focus_is_root(&c, label) { return }
+    log_state(label, "before", c.probe, c.root)
+    expect_label(state_clear(c.probe, c.root), label, "restored US logical keyboard state is clear")
+    check_plain_a(&c, label)
+}
+
+fn run_tool(args: []const *const u8) -> bool {
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    var status: ProcStatus
+    return proc_run(args, &opts, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+fn restore_us(e: *Exercise) -> bool {
+    let args: [5]*const u8 = ["timeout", "5", "setxkbmap", "-layout", "us"]
+    let ok = run_tool(args[..])
+    if ok { e.layout_changed = false }
+    return ok
+}
+
+fn exercise_cleanup(e: *Exercise) {
+    if e.layout_changed {
+        if !restore_us(e) {
+            io_eprintln("xi-keys: failed to restore US layout during cleanup")
+        }
+    }
+    if e.control != null {
+        if e.focus_set && e.have_focus && e.prior_focus != 0 {
+            XSetInputFocus(e.control, e.prior_focus, e.prior_revert, 0)
+            XSync(e.control, 0)
+        }
+        discard_events(e.control)
+        XCloseDisplay(e.control)
+        e.control = null
+    }
+}
+
+fn exercise(opts: *ProcOpts, app_display: *void) {
+    let _ = opts
+    var display_buf: [32]u8
+    let n = env_get("DISPLAY", display_buf[..])
+    let vendor_ok = app_display != null && str_equal(XServerVendor(app_display), "Lopix")
+    var private_ok = n >= 2 && n < 32 && display_buf[0] == 58
+    if private_ok {
+        for i in 1..n {
+            if display_buf[i] < 48 || display_buf[i] > 57 { private_ok = false }
+        }
+    }
+    test_expect(vendor_ok, "xi-keys: private display server vendor is Lopix")
+    test_expect(private_ok, "xi-keys: DISPLAY names a private local colon display")
+    if !vendor_ok || !private_ok { return }
+    let display = &display_buf[0] as *const u8
+
+    var e = Exercise {}
+    defer exercise_cleanup(&e)
+    e.control = open_xi_connection(display, "xi-keys",
+        "control connection names Lopix and negotiates XI 2.1")
+    if e.control == null { return }
+    e.root = XDefaultRootWindow(e.control)
+    if e.root == 0 {
+        test_expect(false, "xi-keys: private display has a root window")
+        return
+    }
+    var prior: u64
+    var prior_revert: i32
+    let got_focus = XGetInputFocus(e.control, &prior, &prior_revert) != 0
+    e.prior_focus = prior
+    e.prior_revert = prior_revert
+    e.have_focus = got_focus
+    XSetInputFocus(e.control, e.root, 0, 0)
+    XSync(e.control, 0)
+    var focus_now: u64
+    var revert_now: i32
+    let focus_ok = got_focus && XGetInputFocus(e.control, &focus_now, &revert_now) != 0 &&
+        focus_now == e.root
+    expect_label(focus_ok, "xi-keys", "initial root input focus is established")
+    if !focus_ok { return }
+    e.focus_set = true
+
+    let keymap_ok = XKeysymToKeycode(e.control, 0x61) as i32 == 38 &&
+        XKeysymToKeycode(e.control, 0xffe5) as i32 == 66 &&
+        XKeysymToKeycode(e.control, 0xff7f) as i32 == 77 &&
+        XKeysymToKeycode(e.control, 0xffe1) as i32 == 50
+    expect_label(keymap_ok, "xi-keys", "initial keymap is US layout with evdev keycodes")
+    log_state("xi-keys", "initial", e.control, e.root)
+    let clear0 = state_clear(e.control, e.root)
+    expect_label(clear0, "xi-keys", "initial logical keyboard state is clear")
+    if !keymap_ok || !clear0 { return }
+
+    run_normal_us(display, "normal US")
+
+    let caps_steps: [8]i32 = [66, -66, 38, -38, 66, -66, 38, -38]
+    let caps_expected: [8]ExpectedKey = [
+        ExpectedKey { evtype: 2, detail: 66, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 3, detail: 66, base: 2, latched: 0, locked: 2, effective: 2 },
+        ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 2, effective: 2 },
+        ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 2, effective: 2 },
+        ExpectedKey { evtype: 2, detail: 66, base: 0, latched: 0, locked: 2, effective: 2 },
+        ExpectedKey { evtype: 3, detail: 66, base: 2, latched: 0, locked: 2, effective: 2 },
+        ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+    ]
+    run_frozen_scenario(display, "frozen CapsLk 66", XI_ALL_DEVICES,
+        caps_steps[..], caps_expected[..])
+
+    let num_steps: [8]i32 = [77, -77, 38, -38, 77, -77, 38, -38]
+    let num_expected: [8]ExpectedKey = [
+        ExpectedKey { evtype: 2, detail: 77, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 3, detail: 77, base: 16, latched: 0, locked: 16, effective: 16 },
+        ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 16, effective: 16 },
+        ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 16, effective: 16 },
+        ExpectedKey { evtype: 2, detail: 77, base: 0, latched: 0, locked: 16, effective: 16 },
+        ExpectedKey { evtype: 3, detail: 77, base: 16, latched: 0, locked: 16, effective: 16 },
+        ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+    ]
+    run_frozen_scenario(display, "frozen NumLk 77 source5", SOURCE_KEYBOARD,
+        num_steps[..], num_expected[..])
+
+    let shift_steps: [6]i32 = [50, 38, -38, -50, 38, -38]
+    let shift_expected: [6]ExpectedKey = [
+        ExpectedKey { evtype: 2, detail: 50, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 2, detail: 38, base: 1, latched: 0, locked: 0, effective: 1 },
+        ExpectedKey { evtype: 3, detail: 38, base: 1, latched: 0, locked: 0, effective: 1 },
+        ExpectedKey { evtype: 3, detail: 50, base: 1, latched: 0, locked: 0, effective: 1 },
+        ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+        ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+    ]
+    run_frozen_scenario(display, "frozen Shift 50 control", XI_ALL_DEVICES,
+        shift_steps[..], shift_expected[..])
+
+    e.layout_changed = true
+    let lv_args: [7]*const u8 = [
+        "timeout", "5", "setxkbmap", "-layout", "lv", "-variant", "apostrophe",
+    ]
+    let lv_ok = run_tool(lv_args[..])
+    expect_label(lv_ok, "xi-keys", "setxkbmap loads the lv apostrophe layout")
+    if lv_ok {
+        run_normal_lv(display, "normal lv apostrophe")
+        let lv_steps: [6]i32 = [48, -48, 38, -38, 38, -38]
+        let lv_expected: [6]ExpectedKey = [
+            ExpectedKey { evtype: 2, detail: 48, base: 0, latched: 0, locked: 0, effective: 0 },
+            ExpectedKey { evtype: 3, detail: 48, base: 128, latched: 0, locked: 0, effective: 128 },
+            ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 128, locked: 0, effective: 128 },
+            ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+            ExpectedKey { evtype: 2, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+            ExpectedKey { evtype: 3, detail: 38, base: 0, latched: 0, locked: 0, effective: 0 },
+        ]
+        run_frozen_scenario(display, "frozen lv apostrophe", XI_ALL_DEVICES,
+            lv_steps[..], lv_expected[..])
+        let restored = restore_us(&e)
+        expect_label(restored, "xi-keys", "setxkbmap restores the US layout")
+        if restored { run_restore_check(display, "US restored") }
+    }
+
+    run_frozen_explicit_lock(display, "frozen explicit lock modifiers")
+    run_frozen_pointer_mixed(display, "frozen mixed source modifiers")
+    run_frozen_pointer_mixed_reversed(display, "frozen mixed reversed source modifiers")
+    e.layout_changed = true
+    let ru_args: [5]*const u8 = ["timeout", "5", "setxkbmap", "-layout", "us,ru"]
+    let ru_ok = run_tool(ru_args[..])
+    expect_label(ru_ok, "xi-keys", "setxkbmap loads the us,ru layouts")
+    if ru_ok {
+        run_frozen_explicit_group_lock(display, "frozen explicit lock group")
+        run_frozen_explicit_latch(display, "frozen explicit latches")
+        let restored_ru = restore_us(&e)
+        expect_label(restored_ru, "xi-keys", "setxkbmap restores the US layout after us,ru scenarios")
+        if restored_ru { run_restore_check(display, "US restored after us,ru") }
+    }
+}
+
+fn main() -> i64 {
+    return app.app_display_size(true, false, exercise, "--layout", "us", "960", "640")
+}
