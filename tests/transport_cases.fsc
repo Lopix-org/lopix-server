@@ -1,0 +1,204 @@
+// Transport scheduler cases: request order, bounded quotas, slice yields,
+// incomplete input, grabs and sync/wake blocking without socket I/O.
+import std.mem
+import std.os
+import std.testing
+import model
+import wire
+import transport
+
+fn noop_requests(data: *u8, total: i64) {
+    for i in 0..total {
+        data[i * 4] = 127
+        write16(data[0..total * 4], i * 4 + 2, 1, false)
+    }
+}
+
+fn scheduler_cases() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "transport scheduler display"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let total = 129 * 4
+    let data = heap_alloc_zeroed(total)
+    if data == null { test_expect(false, "transport input storage"); return }
+    c.input = data
+    c.in_cap = total
+    noop_requests(data, 129)
+    c.in_len = 128 * 4
+    c.start = 0
+    var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, c, &budget) == BATCH_QUOTA && c.seq == 128 && c.start == 128 * 4,
+        "bounded quota leaves the next request queued")
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE && c.seq == 128 && c.start == 128 * 4,
+        "empty batch does not consume input")
+    c.in_len = total
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE && c.start == total && c.seq == 129,
+        "continuation preserves request order")
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE, "drained batch is idle")
+
+    c.start = 0
+    c.in_len = 3
+    c.seq = 0
+    budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE && c.start == 0 && c.seq == 0,
+        "partial request waits for more bytes")
+    c.in_len = 4
+    var expired = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() - 1 }
+    test_expect(run_batch(s, c, &expired) == BATCH_EXPIRED && c.start == 0 && c.seq == 0,
+        "expired slice yields before mutating a queued request")
+    var fresh = BatchBudget { started: false, start_ns: 0, deadline_ns: 0 }
+    test_expect(!slice_expired(&fresh) && fresh.started &&
+        fresh.deadline_ns == fresh.start_ns + REQUEST_SLICE_NS,
+        "first request starts the shared elapsed slice")
+    fresh.deadline_ns = fresh.start_ns
+    test_expect(slice_expired(&fresh), "elapsed slice expires")
+
+    c.start = 0
+    c.in_len = 8
+    c.seq = 0
+    data[0] = 127
+    data[1] = 0
+    data[2] = 0
+    data[3] = 0
+    write32(data[0..8], 4, 2, false)
+    c.large = true
+    var wide = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, c, &wide) == BATCH_IDLE && c.start == 8 && c.seq == 1 && !c.failed,
+        "extended length request continues in order")
+
+    let other = &s.clients[1]
+    other.active = true
+    c.large = false
+    c.start = 0
+    c.in_len = 4
+    c.seq = 0
+    noop_requests(data, 1)
+    s.grab = other.slot
+    var grabbed = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, c, &grabbed) == BATCH_IDLE && c.start == 0,
+        "grab blocks another client without consuming input")
+    c.impervious = true
+    test_expect(run_batch(s, c, &grabbed) == BATCH_IDLE && c.start == 4 && c.seq == 1,
+        "impervious client continues during grab")
+    s.grab = -1
+    c.impervious = false
+    c.sync_wait = true
+    c.start = 0
+    c.seq = 0
+    test_expect(run_batch(s, c, &grabbed) == BATCH_IDLE && c.start == 0,
+        "SYNC wait suspends request dispatch")
+    c.sync_wait = false
+    c.wake_ns = os_clock_ns() + 1000000000
+    test_expect(run_batch(s, c, &grabbed) == BATCH_IDLE && c.start == 0,
+        "delayed input wake suspends request dispatch")
+    c.wake_ns = 0
+    c.out_len = MAX_OUTPUT / 2 + 1
+    test_expect(run_batch(s, c, &grabbed) == BATCH_IDLE && c.start == 0,
+        "throttled output suspends request dispatch")
+    c.out_len = 0
+}
+
+fn timed_input(data: *u8, offset: i64, x: i16, delay: u32) {
+    let q = data[offset..offset + 36]
+    q[0] = 129
+    q[1] = 2
+    write16(q, 2, 9, false)
+    q[4] = 6
+    q[5] = 0
+    write32(q, 8, delay, false)
+    write32(q, 12, ROOT, false)
+    write16(q, 24, x as u16, false)
+    write16(q, 26, 7, false)
+}
+
+fn deadline_helpers() {
+    test_expect(deadline_earlier(-1, 50) == 50 && deadline_earlier(50, 20) == 20 &&
+        deadline_earlier(50, -1) == 50, "absolute deadline keeps the earliest candidate")
+    test_expect(delay_deadline_ns(1000, -1) == -1 && delay_deadline_ns(1000, 0) == 1000 &&
+        delay_deadline_ns(1000, 2) == 2001000, "millisecond delays become absolute nanosecond deadlines")
+    test_expect(delay_deadline_ns(TIME_MAX - 100, 1) == TIME_MAX &&
+        delay_deadline_ns(0, TIME_MAX) == TIME_MAX, "delay deadlines saturate on overflow")
+    test_expect(monotonic_from_u64(1234) == 1234 &&
+        monotonic_from_u64(0xffffffffffffffffu64) == TIME_MAX, "absolute u64 deadlines clamp to monotonic i64")
+    test_expect(wait_timeout_ns(1500, 1000) == 500 && wait_timeout_ns(1000, 1000) == 0 &&
+        wait_timeout_ns(999, 1000) == 0 && wait_timeout_ns(-1, 1000) == -1,
+        "nanosecond remaining time recomputes from absolute deadlines")
+    test_expect(wait_timeout_ms(1000, 999) == 1 && wait_timeout_ms(1000001, 0) == 2 &&
+        wait_timeout_ms(1000000, 0) == 1 && wait_timeout_ms(-1, 0) == -1 &&
+        wait_timeout_ms(TIME_MAX, 0) == EPOLL_MS_MAX, "millisecond fallback rounds up and clamps")
+}
+
+fn epoll_ready_case() {
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { test_expect(false, "create epoll descriptor"); return }
+    defer os_close(ep)
+    var fds: [2]i32
+    if @syscall(293, &fds[0], 0x80000) != 0 {
+        test_expect(false, "create epoll test pipe")
+        return
+    }
+    defer os_close(fds[0] as i64)
+    defer os_close(fds[1] as i64)
+    var byte: [1]u8 = [65]
+    if os_write(fds[1] as i64, &byte[0], 1) != 1 { test_expect(false, "fill epoll test pipe"); return }
+    if !watch_fd(ep, 1, fds[0] as i64, 1, 7) { test_expect(false, "watch ready descriptor"); return }
+    var events: [2]PollEvent
+    var precise: bool = true
+    let count = epoll_wait_until(ep, &events[0], 2, os_clock_ns() + 1000000, &precise)
+    test_expect(count == 1 && events[0].token == 7, "nanosecond epoll wait reports ready descriptor")
+}
+
+fn timing_cases() {
+    deadline_helpers()
+    epoll_ready_case()
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "transport timing display"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    var fds: [2]i32
+    if @syscall(293, &fds[0], 0x80000) != 0 {
+        test_expect(false, "transport timing client descriptor")
+        return
+    }
+    os_close(fds[1] as i64)
+    c.fd = fds[0] as i64
+    c.active = true
+    let total = 72
+    let data = heap_alloc_zeroed(total)
+    if data == null { test_expect(false, "transport timing input"); return }
+    c.input = data
+    c.in_cap = total
+    c.in_len = total
+    timed_input(data, 0, 10, 25)
+    timed_input(data, 36, 20, 25)
+    var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    let start = os_clock_ns()
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE && c.start == 36 && c.seq == 1 &&
+        c.wake_ns > start, "delayed input suspends the batch and schedules its wake")
+    test_expect(wake_deadlines(s, -1) == c.wake_ns,
+        "wake created during dispatch is scheduled before sleeping")
+    let other = &s.clients[1]
+    other.active = true
+    s.grab = other.slot
+    test_expect(wake_deadlines(s, -1) == -1, "grab blocks a wake deadline without busy polling")
+    c.impervious = true
+    test_expect(wake_deadlines(s, -1) == c.wake_ns, "impervious client keeps its wake deadline during grab")
+    c.impervious = false
+    s.grab = -1
+    c.sync_wait = true
+    test_expect(wake_deadlines(s, -1) == c.wake_ns, "blocked client still schedules its delayed input wake")
+    c.sync_wait = false
+    c.wake_ns = 0
+    budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, c, &budget) == BATCH_IDLE && c.start == 72 && c.seq == 2 &&
+        c.wake_ns > start && wake_deadlines(s, -1) == c.wake_ns,
+        "delayed sequence schedules each request independently")
+}
+
+fn main() -> i64 {
+    scheduler_cases()
+    timing_cases()
+    return test_finish()
+}
