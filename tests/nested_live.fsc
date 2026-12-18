@@ -40,6 +40,8 @@ extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: 
 extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
 extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
 extern "libX11.so.6" fn XQueryPointer(d: *void, win: u64, root: *u64, child: *u64, rx: *i32, ry: *i32, x: *i32, y: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, source: u64, dest: u64, sx: i32, sy: i32,
+    sw: u32, sh: u32, dx: i32, dy: i32) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
@@ -57,6 +59,15 @@ struct WheelCookie {
 }
 struct WheelButtons { bytes: i32, bits: *u8 }
 struct WheelAxes { bytes: i32, bits: *u8, values: *f64 }
+struct PointerRawEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
+    event: i32, time: u64, device: i32, source: i32, detail: i32, flags: i32,
+    axes: WheelAxes, raw: *f64,
+}
+struct PointerRawLog {
+    motions: i64, presses: i64, releases: i64, bad: i64,
+    dx: [8]f64, dy: [8]f64,
+}
 struct WheelDeviceEvent {
     kind: i32, serial: u64, synthetic: i32, display: *void, opcode: i32,
     event: i32, time: u64, device: i32, source: i32, detail: i32,
@@ -942,6 +953,306 @@ fn nested_wheel_work(parent: *void, auth: *const u8) {
                 !fs_exists(child_auth), "fresh nested wheel display shuts down cleanly")
 }
 
+fn pointer_query(d: *void, win: u64, x: *i32, y: *i32) -> bool {
+    var root: u64
+    var child: u64
+    var rx: i32
+    var ry: i32
+    var wx: i32
+    var wy: i32
+    var mask: u32
+    if XQueryPointer(d, win, &root, &child, &rx, &ry, &wx, &wy, &mask) == 0 { return false }
+    x[0] = rx
+    y[0] = ry
+    return true
+}
+
+fn pointer_wait(d: *void, win: u64, x: i32, y: i32) -> bool {
+    let deadline = os_clock_ns() + 2000000000
+    var px: i32
+    var py: i32
+    loop {
+        if pointer_query(d, win, &px, &py) && px == x && py == y { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(2)
+    }
+}
+
+fn pointer_expect(d: *void, win: u64, x: i32, y: i32, label: *const u8) {
+    var px: i32
+    var py: i32
+    let ok = pointer_query(d, win, &px, &py) && px == x && py == y
+    if ok {
+        test_expect(true, label)
+        return
+    }
+    var msg: StrBuf
+    strbuf_init(&msg, 160)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " got=")
+    strbuf_push_i64(&msg, px as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, py as i64)
+    strbuf_push_cstr(&msg, " want=")
+    strbuf_push_i64(&msg, x as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, y as i64)
+    test_expect(false, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+fn raw_drain(d: *void, log: *PointerRawLog) {
+    while XPending(d) > 0 {
+        var event: [24]u64
+        XNextEvent(d, &event[0])
+        let cookie = (&event[0]) as *WheelCookie
+        if cookie.kind != 35 {
+            log.bad += 1
+            continue
+        }
+        if cookie.event != 15 && cookie.event != 16 && cookie.event != 17 {
+            log.bad += 1
+            continue
+        }
+        if XGetEventData(d, cookie as *void) == 0 {
+            log.bad += 1
+            continue
+        }
+        if cookie.data == null {
+            log.bad += 1
+            XFreeEventData(d, cookie as *void)
+            continue
+        }
+        if cookie.event == 17 {
+            let ev = cookie.data as *PointerRawEvent
+            if log.motions < 8 && ev.raw != null {
+                log.dx[log.motions] = ev.raw[0]
+                log.dy[log.motions] = ev.raw[1]
+            } else if ev.raw == null {
+                log.bad += 1
+            }
+            if ev.device != 2 || ev.axes.bytes <= 0 || ev.axes.bits == null ||
+               ev.axes.values == null || ev.axes.bits[0] != 3 {
+                log.bad += 1
+            }
+            log.motions += 1
+        } else if cookie.event == 15 {
+            let ev = cookie.data as *PointerRawEvent
+            if ev.device != 2 { log.bad += 1 }
+            log.presses += 1
+        } else {
+            let ev = cookie.data as *PointerRawEvent
+            if ev.device != 2 { log.bad += 1 }
+            log.releases += 1
+        }
+        XFreeEventData(d, cookie as *void)
+    }
+}
+
+fn raw_wait_buttons(d: *void, log: *PointerRawLog) -> bool {
+    let deadline = os_clock_ns() + 2000000000
+    loop {
+        XSync(d, 0)
+        raw_drain(d, log)
+        if log.presses >= 1 && log.releases >= 1 { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(2)
+    }
+}
+
+fn raw_expect_delta(log: *PointerRawLog, want_dx: f64, want_dy: f64, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 224)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " motions=")
+    strbuf_push_i64(&msg, log.motions)
+    if log.motions > 0 {
+        strbuf_push_cstr(&msg, " raw=")
+        strbuf_push_i64(&msg, log.dx[0] as i64)
+        strbuf_push_byte(&msg, 44)
+        strbuf_push_i64(&msg, log.dy[0] as i64)
+    }
+    strbuf_push_cstr(&msg, " want=")
+    strbuf_push_i64(&msg, want_dx as i64)
+    strbuf_push_byte(&msg, 44)
+    strbuf_push_i64(&msg, want_dy as i64)
+    strbuf_push_cstr(&msg, " bad=")
+    strbuf_push_i64(&msg, log.bad)
+    let ok = log.motions == 1 && log.bad == 0 &&
+        log.dx[0] == want_dx && log.dy[0] == want_dy
+    test_expect(ok, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+fn raw_expect_no_motion(log: *PointerRawLog, quiet: bool, label: *const u8) {
+    var msg: StrBuf
+    strbuf_init(&msg, 224)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " motions=")
+    strbuf_push_i64(&msg, log.motions)
+    if log.motions > 0 {
+        strbuf_push_cstr(&msg, " raw=")
+        strbuf_push_i64(&msg, log.dx[0] as i64)
+        strbuf_push_byte(&msg, 44)
+        strbuf_push_i64(&msg, log.dy[0] as i64)
+    }
+    strbuf_push_cstr(&msg, " presses=")
+    strbuf_push_i64(&msg, log.presses)
+    strbuf_push_cstr(&msg, " releases=")
+    strbuf_push_i64(&msg, log.releases)
+    strbuf_push_cstr(&msg, " bad=")
+    strbuf_push_i64(&msg, log.bad)
+    var ok = log.motions == 0 && log.bad == 0
+    if quiet { ok = ok && log.presses == 0 && log.releases == 0 }
+    test_expect(ok, strbuf_cstr(&msg))
+    strbuf_free(&msg)
+}
+
+// The nested backend receives absolute host pointer coordinates while the
+// child pointer can be recentered by a client warp. Raw deltas belong to the
+// host motion, not to the child's preceding warp position.
+fn nested_pointer_warp_work(parent: *void, auth: *const u8) {
+    if !str_equal(XServerVendor(parent), "Lopix") {
+        test_expect(false, "nested warp regression requires a private Lopix host")
+        return
+    }
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 45000 + (@syscall(39) + 277) % 10000)
+    let child_display = strbuf_cstr(&name)
+    var path: StrBuf
+    strbuf_init(&path, 128)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, auth)
+    strbuf_push_cstr(&path, ".nested-warp")
+    let child_auth = strbuf_cstr(&path)
+    let args: [10]*const u8 = ["build/lopix-server", child_display, "--nested", "--software",
+        "--width", "320", "--height", "240", "--auth-out", child_auth]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..], &opts)
+    if server == null { test_expect(false, "start nested warp display"); return }
+    var byte: u8
+    var ready: bool
+    for i in 0..512 {
+        if proc_read_stdout(server, &byte, 1) != 1 { break }
+        if byte == 10 { ready = true; break }
+    }
+    test_expect(ready && fs_exists(child_auth), "fresh nested display ready for warp input")
+    if ready {
+        env_set("XAUTHORITY", child_auth)
+        let child = XOpenDisplay(child_display)
+        env_set("XAUTHORITY", auth)
+        let lopix_child = child != null && str_equal(XServerVendor(child), "Lopix")
+        test_expect(lopix_child, "nested warp regression connects to a Lopix inner display")
+        if lopix_child {
+            var major = 2i32
+            var minor = 4i32
+            var selected: bool
+            let inner = XDefaultRootWindow(child)
+            if XIQueryVersion(child, &major, &minor) == 0 && major == 2 && minor == 1 {
+                var bits: [4]u8 = [0, 128, 3, 0]
+                var mask = WheelMask { device: 2, bytes: 4, bits: &bits[0] }
+                selected = XISelectEvents(child, inner, &mask, 1) == 0
+            } else {
+                test_expect(false, "nested warp observer negotiates XI2.1")
+            }
+            test_expect(selected, "nested warp observer selects master raw motion and buttons")
+            if selected {
+                XSync(child, 0)
+                XTestFakeMotionEvent(parent, 0, 400, 300, 0)
+                XSync(parent, 0)
+                XTestFakeMotionEvent(parent, 0, 75, 90, 0)
+                XSync(parent, 0)
+                let entered = pointer_wait(child, inner, 75, 90)
+                var log = PointerRawLog {}
+                raw_drain(child, &log)
+                log = PointerRawLog {}
+                test_expect(entered, "outer move into nested host places pointer at 75,90")
+
+                XTestFakeMotionEvent(parent, 0, 79, 89, 0)
+                XSync(parent, 0)
+                let moved = pointer_wait(child, inner, 79, 89)
+                raw_drain(child, &log)
+                test_expect(moved, "outer motion places inner pointer at 79,89")
+                raw_expect_delta(&log, 4.0, -1.0, "outer entry motion reports raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters pointer to 210,150")
+                raw_drain(child, &log)
+                raw_expect_no_motion(&log, true, "inner warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                XTestFakeMotionEvent(parent, 0, 83, 88, 0)
+                XSync(parent, 0)
+                let followed = pointer_wait(child, inner, 83, 88)
+                raw_drain(child, &log)
+                test_expect(followed, "inner pointer follows outer to 83,88 after warp")
+                raw_expect_delta(&log, 4.0, -1.0, "first post-warp motion emits only raw +4,-1")
+
+                log = PointerRawLog {}
+                XTestFakeMotionEvent(parent, 0, 87, 87, 0)
+                XSync(parent, 0)
+                let followed_next = pointer_wait(child, inner, 87, 87)
+                raw_drain(child, &log)
+                test_expect(followed_next, "inner pointer follows outer to 87,87")
+                raw_expect_delta(&log, 4.0, -1.0, "second post-warp motion emits raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters before stationary button")
+                raw_drain(child, &log)
+                raw_expect_no_motion(&log, true, "stationary button warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                XTestFakeButtonEvent(parent, 1, 1, 0)
+                XTestFakeButtonEvent(parent, 1, 0, 0)
+                XSync(parent, 0)
+                let button_seen = raw_wait_buttons(child, &log)
+                test_expect(button_seen, "stationary outer button reaches inner raw observer")
+                raw_expect_no_motion(&log, false, "stationary button after warp emits no raw motion")
+                pointer_expect(child, inner, 210, 150, "stationary button after warp preserves warped pointer")
+
+                log = PointerRawLog {}
+                XTestFakeMotionEvent(parent, 0, 91, 86, 0)
+                XSync(parent, 0)
+                let after_button = pointer_wait(child, inner, 91, 86)
+                raw_drain(child, &log)
+                test_expect(after_button, "inner pointer follows outer to 91,86 after stationary button")
+                raw_expect_delta(&log, 4.0, -1.0, "motion after stationary button emits raw +4,-1")
+
+                log = PointerRawLog {}
+                XWarpPointer(child, 0, inner, 0, 0, 0, 0, 210, 150)
+                XSync(child, 0)
+                pointer_expect(child, inner, 210, 150, "inner warp recenters before leave and reentry")
+                raw_drain(child, &log)
+                raw_expect_no_motion(&log, true, "reentry setup warp emits no fake raw input")
+
+                log = PointerRawLog {}
+                XTestFakeMotionEvent(parent, 0, 400, 300, 0)
+                XSync(parent, 0)
+                XTestFakeMotionEvent(parent, 0, 91, 86, 0)
+                XSync(parent, 0)
+                XTestFakeMotionEvent(parent, 0, 95, 85, 0)
+                XSync(parent, 0)
+                let after_reentry = pointer_wait(child, inner, 95, 85)
+                raw_drain(child, &log)
+                test_expect(after_reentry, "inner pointer follows outer to 95,85 after leave and reentry")
+                raw_expect_delta(&log, 4.0, -1.0, "leave and reentry adds no raw delta before next +4,-1 motion")
+            }
+        }
+        if child != null { XCloseDisplay(child) }
+    }
+    @syscall(62, proc_pid(server), 15)
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 &&
+                !fs_exists(child_auth), "fresh nested warp display shuts down cleanly")
+}
+
 fn nested_live(display: *const u8, auth: *const u8) {
     let parent = XOpenDisplay(display)
     if parent == null { test_expect(false, "open parent display"); return }
@@ -985,4 +1296,5 @@ fn nested_live(display: *const u8, auth: *const u8) {
     nested_startup_work(parent, auth)
     nested_cursor_work(parent, display, auth)
     nested_wheel_work(parent, auth)
+    nested_pointer_warp_work(parent, auth)
 }
