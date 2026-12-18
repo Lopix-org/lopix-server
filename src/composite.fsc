@@ -493,6 +493,118 @@ fn damage_request(s: *Server, c: *Client, q: []const u8) {
     else { damage_subtract(s, c, d, q) }
 }
 
+const SHM_REQUEST_OPCODE: u8 = 133
+
+fn core_request_target(c: *Client, q: []const u8) -> u32 {
+    if q[0] == 62 || q[0] == 63 { return read32(q, 8, c.big) }
+    return read32(q, 4, c.big)
+}
+
+fn render_request_target_picture(s: *Server, c: *Client, q: []const u8) -> *Picture {
+    var offset: i64
+    match q[1] {
+        8 => { offset = 16 }
+        10, 11, 12, 13, 23, 24, 25 => { offset = 12 }
+        26 => { offset = 8 }
+        32 => { offset = 4 }
+        _ => { return null }
+    }
+    if q.len < offset + 4 { return null }
+    return render_picture(s, read32(q, offset, c.big))
+}
+
+fn drawable_needs_repaint(s: *Server, id: u32) -> bool {
+    let pm = pixmap_lookup(s, id)
+    if pm == null { return true }
+    if pm.backing != null || pm.dma != null { return true }
+    return pm.refs != 1
+}
+
+fn picture_needs_repaint(p: *Picture) -> bool {
+    if p == null { return true }
+    if p.window != null || p.pixmap == null { return true }
+    if p.source != null || p.alpha != null { return true }
+    if p.refs != 1 { return true }
+    let pm = p.pixmap
+    if pm.backing != null || pm.dma != null { return true }
+    var expected: i64 = 1
+    if pm.id != 0 { expected += 1 }
+    return pm.refs != expected
+}
+
+fn core_draw_needs_repaint(s: *Server, c: *Client, q: []const u8) -> bool {
+    if c.request_error { return false }
+    if q[0] == 61 { return true }
+    if q.len < 8 { return true }
+    return drawable_needs_repaint(s, core_request_target(c, q))
+}
+
+fn render_draw_needs_repaint(s: *Server, c: *Client, q: []const u8) -> bool {
+    let minor = q[1]
+    match minor {
+        0, 1, 2, 4, 5, 6, 7, 17, 18, 19, 20, 22, 27, 28, 29, 30, 31, 33, 34, 35, 36 => {
+            return false
+        }
+        _ => {}
+    }
+    var drawing = false
+    match minor {
+        8, 10, 11, 12, 13, 23, 24, 25, 26, 32 => { drawing = true }
+        _ => {}
+    }
+    if !drawing { return true }
+    if c.request_error { return false }
+    return picture_needs_repaint(render_request_target_picture(s, c, q))
+}
+
+fn shm_draw_needs_repaint(s: *Server, c: *Client, q: []const u8) -> bool {
+    let minor = q[1]
+    if minor > 7 { return true }
+    if minor != 3 { return false }
+    if c.request_error { return false }
+    if q.len < 8 { return true }
+    return drawable_needs_repaint(s, read32(q, 4, c.big))
+}
+
+fn regions_update_needs_repaint(c: *Client, q: []const u8) -> bool {
+    let minor = q[1]
+    if q[0] == SHAPE_OPCODE {
+        match minor {
+            0, 5, 6, 7, 8 => { return false }
+            1, 2, 3, 4 => { return !c.request_error }
+            _ => { return true }
+        }
+    }
+    match minor {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 28, 29, 30, 31, 32 => {
+            return false
+        }
+        21, 26, 27 => { return !c.request_error }
+        _ => { return true }
+    }
+}
+
+fn composite_request_repaint(s: *Server, c: *Client, q: []const u8) {
+    let op = q[0]
+    if op <= 13 && op != 3 { s.repaint = true; return }
+    if op >= 61 && op <= 77 && op != 73 {
+        if core_draw_needs_repaint(s, c, q) { s.repaint = true }
+        return
+    }
+    if op == RENDER_OPCODE {
+        if render_draw_needs_repaint(s, c, q) { s.repaint = true }
+        return
+    }
+    if op == SHM_REQUEST_OPCODE {
+        if shm_draw_needs_repaint(s, c, q) { s.repaint = true }
+        return
+    }
+    if op == SHAPE_OPCODE || op == FIXES_OPCODE {
+        if q.len > 1 && regions_update_needs_repaint(c, q) { s.repaint = true }
+        return
+    }
+}
+
 // Damage may conservatively cover more than the changed pixels. Exact bounds
 // for high-volume uploads/copies/fills keep desktop redraws and readback small.
 fn composite_after_request(s: *Server, c: *Client, q: []const u8) {
@@ -500,13 +612,13 @@ fn composite_after_request(s: *Server, c: *Client, q: []const u8) {
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
     let op = q[0]
-    var id = read32(q, 4, c.big)
+    var id = core_request_target(c, q)
     var pos: i64
     var size: i64
     var rects: i64
     match op {
         61 => { pos = 8; size = 12 }
-        62, 63 => { id = read32(q, 8, c.big); pos = 20; size = 24 }
+        62, 63 => { pos = 20; size = 24 }
         70 => { rects = 12 }
         72 => { pos = 16; size = 12 }
         64, 65, 66, 67, 68, 69, 71, 74, 75, 76, 77 => {}
@@ -516,15 +628,13 @@ fn composite_after_request(s: *Server, c: *Client, q: []const u8) {
             size = 20
         }
         RENDER_OPCODE => {
-            var offset: i64
             match q[1] {
-                8 => { offset = 16; pos = 28; size = 32 }
-                10, 11, 12, 13, 23, 24, 25 => { offset = 12 }
-                26 => { offset = 8; rects = 20 }
-                32 => { offset = 4 }
+                8 => { pos = 28; size = 32 }
+                26 => { rects = 20 }
+                10, 11, 12, 13, 23, 24, 25, 32 => {}
                 _ => { return }
             }
-            let p = render_picture(s, read32(q, offset, c.big))
+            let p = render_request_target_picture(s, c, q)
             if p == null { return }
             if p.window != null { id = p.window.id }
             else if p.pixmap != null { id = p.pixmap.id }
