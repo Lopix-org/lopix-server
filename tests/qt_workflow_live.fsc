@@ -12,6 +12,14 @@ import app_display
 import clipboard_live as x
 
 extern "libX11.so.6" fn XResizeWindow(d: *void, window: u64, width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, window: u64, owner_events: i32, event_mask: u32,
+    pointer_mode: i32, keyboard_mode: i32, confine_to: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+
+const QT_CLICK_ORIGINAL = "alpha beta gamma\n"
+const QT_CLICK_SELECTED = "alpha x gamma\n"
 
 struct QtEditor {
     opts: *ProcOpts, d: *void, root: u64, win: u64, original: *const u8, saved: *const u8,
@@ -180,6 +188,169 @@ fn qt_workflow(opts: *ProcOpts, d: *void) {
     test_expect(files, "Save As preserves the original and writes the exact edited UTF-8 bytes")
     if !first || !files { return }
     qt_run(&s, box.args[..box.used], true)
+    qt_clicks(opts, d)
+}
+
+fn qt_focus_named(opts: *ProcOpts, d: *void, root: u64, name: *const u8) -> u64 {
+    let focus: [13]*const u8 = ["timeout", "8", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", "--name", name, "windowfocus", "--sync", "%1"]
+    if !app_command(opts, focus[..]) { return 0 }
+    var win: u64
+    var revert: i32
+    XGetInputFocus(d, &win, &revert)
+    if win <= 1 || win == root { return 0 }
+    return win
+}
+
+// Read the saved document independently of the editor. A double click must
+// replace beta, while separate clicks must leave the caret between two letters
+// of beta. Do not assume a particular font width decides which split occurs.
+fn qt_click_saved(path: *const u8, selected: bool) -> bool {
+    let fd = os_open(path, 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var data: [32]u8
+    let n = os_read(fd, &data[0], 32)
+    if n < 0 || n >= 32 { return false }
+    if selected {
+        return n == str_len(QT_CLICK_SELECTED) as i64 &&
+               mem_cmp_bytes(&data[0], QT_CLICK_SELECTED, n) == 0
+    }
+    return n == 18 &&
+           (mem_cmp_bytes(&data[0], "alpha bxeta gamma\n", 18) == 0 ||
+            mem_cmp_bytes(&data[0], "alpha bexta gamma\n", 18) == 0 ||
+            mem_cmp_bytes(&data[0], "alpha betxa gamma\n", 18) == 0)
+}
+
+fn qt_click_edit(opts: *ProcOpts, d: *void, root: u64, path: *const u8, win: u64,
+                 gap_ms: i64, frozen: bool, selected: bool) -> bool {
+    XResizeWindow(d, win, 520, 360)
+    x.XSync(d, 0)
+    var g: AppGeometry
+    var resized = false
+    for i in 0..100 {
+        if app_geometry(d, win, &g) && g.root == root && g.width == 520 && g.height == 360 {
+            resized = true
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !resized { return false }
+    let title = x.XInternAtom(d, "_NET_WM_NAME", 0)
+    let utf8 = x.XInternAtom(d, "UTF8_STRING", 0)
+    var titled = false
+    for i in 0..150 {
+        if qt_text(d, win, title, utf8, path) { titled = true; break }
+        os_sleep_ms(10)
+    }
+    if !titled { return false }
+    os_sleep_ms(150)
+    var focus_win: u64
+    var revert: i32
+    XGetInputFocus(d, &focus_win, &revert)
+    if focus_win != win || !app_key(opts, "ctrl+Home") { return false }
+    x.XSync(d, 0)
+    // A fresh process and a quiet interval keep the prior round's clicks out
+    // of FeatherPad's double-click history.
+    os_sleep_ms(600)
+    let tx = g.x + 60
+    let ty = g.y + 105
+    var grab_d: *void = null
+    if frozen {
+        grab_d = x.XOpenDisplay(null)
+        if grab_d == null || !str_equal(x.XServerVendor(grab_d), "Lopix") {
+            if grab_d != null { x.XCloseDisplay(grab_d) }
+            return false
+        }
+    }
+    var injected = XTestFakeMotionEvent(d, 0, tx, ty, 0) != 0
+    x.XSync(d, 0)
+    if injected { os_sleep_ms(30) }
+    if injected && frozen {
+        // GrabModeSync (0) freezes pointer processing; GrabModeAsync (1)
+        // keeps the keyboard live.
+        if XGrabPointer(grab_d, root, 0, 12, 0, 1, 0, 0, 0) != 0 { injected = false }
+        x.XSync(grab_d, 0)
+    }
+    if injected {
+        injected = XTestFakeButtonEvent(d, 1, 1, 0) != 0 &&
+                   XTestFakeButtonEvent(d, 1, 0, 0) != 0
+        x.XSync(d, 0)
+    }
+    if injected { os_sleep_ms(gap_ms) }
+    if injected {
+        injected = XTestFakeButtonEvent(d, 1, 1, 0) != 0 &&
+                   XTestFakeButtonEvent(d, 1, 0, 0) != 0
+        x.XSync(d, 0)
+    }
+    if frozen && grab_d != null {
+        XUngrabPointer(grab_d, 0)
+        x.XSync(grab_d, 0)
+        x.XCloseDisplay(grab_d)
+    }
+    if !injected { return false }
+    x.XSync(d, 0)
+    os_sleep_ms(150)
+    if !app_type(opts, "x") || !app_key(opts, "ctrl+s") { return false }
+    for i in 0..150 {
+        if qt_click_saved(path, selected) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn qt_click_round(opts: *ProcOpts, d: *void, root: u64, file: *const u8, name: *const u8,
+                  gap_ms: i64, frozen: bool, selected: bool, message: *const u8) {
+    var path_buf: [128]u8
+    let path = app_path(path_buf[..], opts.cwd, file)
+    if path == null || !app_write_text(path, QT_CLICK_ORIGINAL) {
+        test_expect(false, message)
+        return
+    }
+    // app_identity creates these files exclusively, so replace them for each
+    // fresh editor round in the same disposable profile.
+    var identity_buf: [128]u8
+    let passwd = app_path(identity_buf[..], opts.cwd, "/passwd")
+    if passwd != null && fs_exists(passwd) { fs_unlink(passwd) }
+    let group = app_path(identity_buf[..], opts.cwd, "/group")
+    if group != null && fs_exists(group) { fs_unlink(group) }
+    var box: AppSandbox
+    let cmd: [2]*const u8 = ["/usr/bin/featherpad", path]
+    if !app_sandbox(&box, opts, package_root, cmd[..]) {
+        test_expect(false, message)
+        if fs_exists(path) { fs_unlink(path) }
+        return
+    }
+    let child = proc_spawn(box.args[..box.used], opts)
+    var ok = false
+    var attempted = false
+    if child != null {
+        let win = qt_focus_named(opts, d, root, name)
+        if win != 0 {
+            attempted = true
+            ok = qt_click_edit(opts, d, root, path, win, gap_ms, frozen, selected)
+        }
+        let quit = app_quit_editor(opts, child, attempted)
+        test_expect(quit, "editor and private D-Bus session exit normally after a click round")
+        test_expect(ok, message)
+    } else {
+        test_expect(false, message)
+    }
+    if fs_exists(path) { fs_unlink(path) }
+    test_expect(!fs_exists(path), "remove the dedicated click document after the round")
+}
+
+fn qt_clicks(opts: *ProcOpts, d: *void) {
+    let root = x.XDefaultRootWindow(d)
+    test_expect(str_equal(x.XServerVendor(d), "Lopix"), "click rounds run on the verified private Lopix display")
+    qt_click_round(opts, d, root, "/LopixClickNormalFast.txt", "LopixClickNormalFast.txt", 100, false, true,
+        "normal fast double click selects beta so typing x replaces it")
+    qt_click_round(opts, d, root, "/LopixClickNormalSlow.txt", "LopixClickNormalSlow.txt", 850, false, false,
+        "normal slow clicks leave the caret inside beta so typing x inserts there")
+    qt_click_round(opts, d, root, "/LopixClickFrozenFast.txt", "LopixClickFrozenFast.txt", 100, true, true,
+        "frozen fast double click selects beta after a synchronous pointer grab")
+    qt_click_round(opts, d, root, "/LopixClickFrozenSlow.txt", "LopixClickFrozenSlow.txt", 850, true, false,
+        "frozen slow clicks leave the caret inside beta after a synchronous pointer grab")
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
