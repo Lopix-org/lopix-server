@@ -26,6 +26,7 @@ struct HostKey {
 struct HostDisplay {
     lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
     previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
+    frame_width: u16, frame_height: u16, painted: ScanRect,
     cursor: ScanCursor, inside: bool,
     close_atom: u64, protocols: u64, fd: i64, last_frame_us: u64,
     width: u32, height: u32,
@@ -56,6 +57,11 @@ fn host_close(host: *HostDisplay) {
 }
 
 fn host_size(h: *HostDisplay, width: u32, height: u32) {
+    if h.image != null {
+        if width > h.image.width as u32 { width = h.image.width as u32 }
+        if height > h.image.height as u32 { height = h.image.height as u32 }
+    }
+    if width == 0 || height == 0 { return }
     if h.width == width && h.height == height { return }
     var hints: [20]i32
     hints[0] = 48 // PMinSize | PMaxSize
@@ -215,38 +221,145 @@ fn host_changes(now: *const u32, old: *const u32, pitch: i64, width: i64, height
     return HostArea { x: left, y: top, width: right - left, height: bottom - top }
 }
 
+struct HostViewport {
+    x: u16, y: u16, width: u16, height: u16, enabled: bool,
+}
+
+// The active CRTC rectangle inside the child root framebuffer. Disabled
+// outputs have no viewport. Clamp to retained storage so every later raster
+// and XPutImage rectangle stays inside both source and destination.
+fn host_viewport(s: *Server, h: *HostDisplay) -> HostViewport {
+    let root = &s.windows[0]
+    let list = &s.monitor.list
+    var width: i64 = root.width as i64
+    var height: i64 = root.height as i64
+    var x: i64
+    var y: i64
+    if list.virtual {
+        if list.current < 0 { return HostViewport {} }
+        let m = mode_active(list)
+        if m == null { return HostViewport {} }
+        width = m.width as i64
+        height = m.height as i64
+        x = list.x as i64
+        y = list.y as i64
+    }
+    let max_width = h.image.width as i64 - x
+    let max_height = h.image.height as i64 - y
+    if max_width <= 0 || max_height <= 0 { return HostViewport {} }
+    if width > max_width { width = max_width }
+    if height > max_height { height = max_height }
+    if width <= 0 || height <= 0 { return HostViewport {} }
+    return HostViewport { x: x as u16, y: y as u16, width: width as u16,
+        height: height as u16, enabled: true }
+}
+
+fn host_cursor_rect(s: *Server, h: *HostDisplay, time_ms: u32,
+                    left: i64, top: i64, width: i64, height: i64) -> ScanRect {
+    if !h.inside { return ScanRect {} }
+    return scanout_cursor_rect(s, time_ms, left, top, width, height)
+}
+
+fn host_upload_rect(s: *Server, h: *HostDisplay, pitch: i64, area: ScanRect,
+                    origin_x: u16, origin_y: u16, cursor: bool, time_ms: u32) {
+    if area.width <= 0 || area.height <= 0 || h.image == null || h.previous == null { return }
+    let dest_x = area.x - origin_x as i64
+    let dest_y = area.y - origin_y as i64
+    let image_width = h.image.width as i64
+    let image_height = h.image.height as i64
+    if area.x < 0 || area.y < 0 || area.x + area.width > image_width ||
+        area.y + area.height > image_height || area.x + area.width > pitch ||
+        dest_x < 0 || dest_y < 0 || dest_x + area.width > h.width as i64 ||
+        dest_y + area.height > h.height as i64 { return }
+    let dst = h.pixels + area.y * pitch + area.x
+    scanout_view_at(s, dst, pitch, cursor, area.x as u16, area.y as u16,
+        area.width as u16, area.height as u16, time_ms)
+    h.put(h.dpy, h.window, h.gc, h.image, area.x as i32, area.y as i32,
+        dest_x as i32, dest_y as i32, area.width as u32, area.height as u32)
+    s.nested_sent += area.width * area.height
+    let previous = h.previous + area.y * pitch + area.x
+    for row in 0..area.height {
+        mem_copy_bytes((previous + row * pitch) as *u8, (dst + row * pitch) as *u8, area.width * 4)
+    }
+}
+
+// Only the clipped old and new footprints are repainted and uploaded. The
+// two rectangles stay separate even when the pointer moved far away.
+fn host_paint_cursor(s: *Server, h: *HostDisplay, pitch: i64,
+                     width: u16, height: u16, origin_x: u16, origin_y: u16) {
+    let time = now_ms()
+    let old = h.painted
+    let next = host_cursor_rect(s, h, time, origin_x as i64, origin_y as i64,
+        width as i64, height as i64)
+    if old.width > 0 && old.height > 0 {
+        host_upload_rect(s, h, pitch, old, origin_x, origin_y, h.inside, time)
+    }
+    let same = old.x == next.x && old.y == next.y &&
+               old.width == next.width && old.height == next.height
+    if !same && next.width > 0 && next.height > 0 {
+        host_upload_rect(s, h, pitch, next, origin_x, origin_y, h.inside, time)
+    }
+    h.painted = next
+}
+
 fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
     let root = &s.windows[0]
     let list = &s.monitor.list
     let pitch = h.image.stride as i64 / 4
-    // Retain the initial image and its stride. A mode can cover only
-    // part of the current framebuffer, but never exceed the allocation.
-    if list.virtual && list.current < 0 {
+    let view = host_viewport(s, h)
+    let disabled = list.virtual && list.current < 0
+    // Retain the initial image and its stride. A partial mode can cover
+    // only part of the framebuffer, and the CRTC can start inside it.
+    let same_view = view.enabled && h.valid && h.previous != null &&
+        h.origin_x == view.x && h.origin_y == view.y &&
+        h.width == view.width as u32 && h.height == view.height as u32
+    var cursor_only = !s.repaint && h.cursor.dirty && !disabled &&
+        same_view && h.frame_width == root.width && h.frame_height == root.height &&
+        !(s.saver.active && root.meta.saver == null)
+    if cursor_only {
+        host_paint_cursor(s, h, pitch, view.width, view.height, view.x, view.y)
+    } else if disabled || !view.enabled {
         h.valid = false
-        scanout_solid(h.pixels, h.width as i64, h.height as i64, pitch, 0)
-        h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, h.width, h.height)
-        s.nested_sent += h.width as i64 * h.height as i64
+        h.painted = ScanRect {}
+        h.frame_width = root.width
+        h.frame_height = root.height
+        var width = h.width as i64
+        var height = h.height as i64
+        if width > h.image.width as i64 { width = h.image.width as i64 }
+        if height > h.image.height as i64 { height = h.image.height as i64 }
+        scanout_solid(h.pixels, width, height, pitch, 0)
+        h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, width as u32, height as u32)
+        s.nested_sent += width * height
     } else {
-        var width = root.width
-        var height = root.height
-        if list.virtual {
-            let m = mode_active(list)
-            width = m.width
-            height = m.height
+        host_size(h, view.width as u32, view.height as u32)
+        let offset = view.y as i64 * pitch + view.x as i64
+        let time = now_ms()
+        // Render only the active viewport, in its child-root coordinates.
+        // The XImage retains the startup stride and can hold every mode.
+        scanout_view_at(s, h.pixels + offset, pitch, h.inside, view.x, view.y,
+            view.width, view.height, time)
+        var area = HostArea { width: 0, height: 0 }
+        if same_view {
+            area = host_changes(h.pixels + offset, h.previous + offset, pitch,
+                view.width as i64, view.height as i64)
+        } else {
+            area = HostArea { width: view.width as i64, height: view.height as i64 }
         }
-        let same_view = h.valid && h.origin_x == list.x && h.origin_y == list.y &&
-                        h.width == width as u32 && h.height == height as u32
-        host_size(h, width as u32, height as u32)
-        scanout_paint(s, h.pixels, pitch, h.inside)
-        var area = HostArea { width: width as i64, height: height as i64 }
-        if same_view && h.previous != null {
-            let offset = list.y as i64 * pitch + list.x as i64
-            area = host_changes(h.pixels + offset, h.previous + offset, pitch, width as i64, height as i64)
-        }
-        if area.width > 0 {
-            h.put(h.dpy, h.window, h.gc, h.image, list.x as i32 + area.x as i32, list.y as i32 + area.y as i32,
-                area.x as i32, area.y as i32, area.width as u32, area.height as u32)
-            s.nested_sent += area.width * area.height
+        if area.width > 0 && area.height > 0 {
+            let source_x = view.x as i64 + area.x
+            let source_y = view.y as i64 + area.y
+            let dest_x = area.x
+            let dest_y = area.y
+            if source_x >= 0 && source_y >= 0 &&
+                source_x + area.width <= h.image.width as i64 &&
+                source_y + area.height <= h.image.height as i64 &&
+                dest_x >= 0 && dest_y >= 0 &&
+                dest_x + area.width <= h.width as i64 &&
+                dest_y + area.height <= h.height as i64 {
+                h.put(h.dpy, h.window, h.gc, h.image, source_x as i32, source_y as i32,
+                    dest_x as i32, dest_y as i32, area.width as u32, area.height as u32)
+                s.nested_sent += area.width * area.height
+            }
         }
         // Ordinary XPutImage consumes the client bytes before returning.
         // Rotate storage instead of copying a second full frame.
@@ -256,13 +369,21 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
             h.pixels = scratch
             h.image.data = scratch as *u8
             h.valid = true
-            h.origin_x = list.x
-            h.origin_y = list.y
+            h.origin_x = view.x
+            h.origin_y = view.y
+            h.frame_width = root.width
+            h.frame_height = root.height
+            h.painted = host_cursor_rect(s, h, time, view.x as i64, view.y as i64,
+                view.width as i64, view.height as i64)
+        } else {
+            h.valid = false
+            h.painted = ScanRect {}
         }
     }
     s.nested_paints += 1
     s.nested_pixels += h.width as i64 * h.height as i64
     h.flush(h.dpy)
     s.repaint = false
+    h.cursor.dirty = false
     h.last_frame_us = start_us
 }

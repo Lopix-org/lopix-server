@@ -13,15 +13,26 @@ import dri3
 
 // Backend state only. Keep the frame number, never a pointer into a cursor
 // allocation which a client might free between two event loop iterations.
-struct ScanCursor { x: i16, y: i16, serial: u32, frame: i64, visible: bool }
+struct ScanCursor { x: i16, y: i16, serial: u32, frame: i64, visible: bool, dirty: bool }
+
+struct ScanRect { x: i64, y: i64, width: i64, height: i64 }
+
+struct ScanCursorBox { x: i64, y: i64, width: i64, height: i64, frame: *Item }
+
+// Native scanout still requires a full present. A nested host can upload
+// only the two clipped cursor footprints when nothing else changed.
+fn scanout_cursor_mark(s: *Server, cursor: *ScanCursor) {
+    if s.nested { cursor.dirty = true } else { s.repaint = true }
+}
 
 fn scanout_cursor_tick(s: *Server, old: *ScanCursor, inside: bool) -> i64 {
-    let visible = inside && regions_cursor_visible(s) && (!s.saver.active || s.windows[0].meta.saver != null)
+    let visible = inside && scanout_cursor_shown(s)
     if !visible {
-        if old.visible { s.repaint = true; old.visible = false }
+        if old.visible { old.visible = false; scanout_cursor_mark(s, old) }
         return -1
     }
-    var next = ScanCursor { x: s.pointer_x, y: s.pointer_y, serial: active_serial(s), visible: true }
+    var next = ScanCursor { x: s.pointer_x, y: s.pointer_y, serial: active_serial(s),
+        visible: true, dirty: old.dirty }
     var delay: i64 = -1
     let it = active_cursor_item(s)
     if it != null && it.value == CURSOR_ANIM && it.cursor_bits != null {
@@ -37,10 +48,14 @@ fn scanout_cursor_tick(s: *Server, old: *ScanCursor, inside: bool) -> i64 {
         }
     }
     if !old.visible || old.x != next.x || old.y != next.y || old.serial != next.serial || old.frame != next.frame {
-        s.repaint = true
+        if s.nested { next.dirty = true } else { s.repaint = true }
         old[0] = next
     }
     return delay
+}
+
+fn scanout_cursor_shown(s: *Server) -> bool {
+    return regions_cursor_visible(s) && (!s.saver.active || s.windows[0].meta.saver != null)
 }
 
 fn scanout_over(dst: u32, src: u32) -> u32 {
@@ -58,17 +73,12 @@ fn scanout_over(dst: u32, src: u32) -> u32 {
     return result
 }
 
-fn scanout_cursor(s: *Server, pixels: *u32, pitch: i64) {
-    scanout_cursor_view(s, pixels, pitch, 0, 0, s.windows[0].width, s.windows[0].height)
-}
-
-fn scanout_cursor_view(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16, w: u16, h: u16) {
-    if !regions_cursor_visible(s) { return }
-    let frame = render_cursor_frame(active_cursor_item(s), now_ms())
-    var x = s.pointer_x as i64 - left as i64
-    var y = s.pointer_y as i64 - top as i64
-    var width = 16
-    var height = 16
+fn scanout_cursor_box(s: *Server, time_ms: u32) -> ScanCursorBox {
+    let frame = render_cursor_frame(active_cursor_item(s), time_ms)
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    var width: i64 = 16
+    var height: i64 = 16
     if frame != null {
         if frame.cursor_bits != null {
             width = frame.cursor_width as i64
@@ -80,14 +90,43 @@ fn scanout_cursor_view(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16
             if glyph == 30 || glyph == 34 || glyph == 90 || glyph == 152 { x -= 7; y -= 7 }
         }
     }
-    let right = min_i64(w as i64, x + width)
-    let bottom = min_i64(h as i64, y + height)
+    return ScanCursorBox { x: x, y: y, width: width, height: height, frame: frame }
+}
+
+// The full cursor footprint clipped to a viewport, in root coordinates.
+// Return an empty rectangle when no cursor pixel can be shown there.
+fn scanout_cursor_rect(s: *Server, time_ms: u32, left: i64, top: i64, w: i64, h: i64) -> ScanRect {
+    if w <= 0 || h <= 0 || !scanout_cursor_shown(s) { return ScanRect {} }
+    let box = scanout_cursor_box(s, time_ms)
+    let x1 = max_i64(left, box.x)
+    let y1 = max_i64(top, box.y)
+    let x2 = min_i64(left + w, box.x + box.width)
+    let y2 = min_i64(top + h, box.y + box.height)
+    if x2 <= x1 || y2 <= y1 { return ScanRect {} }
+    return ScanRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+}
+
+fn scanout_cursor(s: *Server, pixels: *u32, pitch: i64) {
+    scanout_cursor_view(s, pixels, pitch, 0, 0, s.windows[0].width, s.windows[0].height)
+}
+
+fn scanout_cursor_view_at(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    if !scanout_cursor_shown(s) { return }
+    let box = scanout_cursor_box(s, time_ms)
+    let x = box.x - left as i64
+    let y = box.y - top as i64
+    let right = min_i64(w as i64, x + box.width)
+    let bottom = min_i64(h as i64, y + box.height)
     for row in max_i64(0, y)..bottom {
         for col in max_i64(0, x)..right {
             let index = row * pitch + col
-            pixels[index] = scanout_over(pixels[index], regions_cursor_pixel(frame, col - x, row - y))
+            pixels[index] = scanout_over(pixels[index], regions_cursor_pixel(box.frame, col - x, row - y))
         }
     }
+}
+
+fn scanout_cursor_view(s: *Server, pixels: *u32, pitch: i64, left: u16, top: u16, w: u16, h: u16) {
+    scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, now_ms())
 }
 
 fn scanout_paint(s: *Server, pixels: *u32, pitch: i64, cursor: bool) {
@@ -98,6 +137,10 @@ fn scanout_paint(s: *Server, pixels: *u32, pitch: i64, cursor: bool) {
 // viewport before the new root drawable is committed.
 fn scanout_view(s: *Server, pixels: *u32, pitch: i64, cursor: bool, left: u16, top: u16, w: u16, h: u16) {
     scanout_render(s, pixels, pitch, null, cursor, left, top, w, h)
+}
+
+fn scanout_view_at(s: *Server, pixels: *u32, pitch: i64, cursor: bool, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    scanout_render_at(s, pixels, pitch, null, cursor, left, top, w, h, time_ms)
 }
 
 // Color correction is the last stage, after the software cursor. Drawable
@@ -117,6 +160,17 @@ fn scanout_correct(s: *Server, dst: *u32, stride: i64, src: *u32, pitch: i64, w:
 
 fn scanout_render(s: *Server, dst: *u32, stride: i64, staging: *u32,
                   cursor: bool, left: u16, top: u16, w: u16, h: u16) {
+    scanout_render_impl(s, dst, stride, staging, cursor, left, top, w, h, 0, false)
+}
+
+fn scanout_render_at(s: *Server, dst: *u32, stride: i64, staging: *u32,
+                     cursor: bool, left: u16, top: u16, w: u16, h: u16, time_ms: u32) {
+    scanout_render_impl(s, dst, stride, staging, cursor, left, top, w, h, time_ms, true)
+}
+
+fn scanout_render_impl(s: *Server, dst: *u32, stride: i64, staging: *u32,
+                       cursor: bool, left: u16, top: u16, w: u16, h: u16,
+                       time_ms: u32, fixed_time: bool) {
     defer dri3_finish(s)
     let root = &s.windows[0]
     let width = w as i64
@@ -149,7 +203,10 @@ fn scanout_render(s: *Server, dst: *u32, stride: i64, staging: *u32,
             }
         }
     }
-    if cursor { scanout_cursor_view(s, pixels, pitch, left, top, w, h) }
+    if cursor {
+        if fixed_time { scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, time_ms) }
+        else { scanout_cursor_view_at(s, pixels, pitch, left, top, w, h, now_ms()) }
+    }
     if s.monitor.correction.active { scanout_correct(s, dst, stride, pixels, pitch, width, height) }
 }
 
