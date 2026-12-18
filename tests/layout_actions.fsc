@@ -1,0 +1,449 @@
+import std.mem
+import std.os
+import std.process
+import std.testing
+import xkb_live as kb
+import app_display as app
+
+const KEY_EVENT_TIMEOUT_NS = 1000000000
+
+extern "libxkbcommon.so.0" fn xkb_state_new(map: *void) -> *void
+extern "libxkbcommon.so.0" fn xkb_state_update_mask(state: *void, depressed: u32, latched: u32, locked: u32,
+    depressed_group: u32, latched_group: u32, locked_group: u32) -> u32
+
+struct ServerState {
+    group: u8,
+    locked_group: u8,
+    mods: u8,
+    base_mods: u8,
+    latched_mods: u8,
+    locked_mods: u8,
+}
+
+struct KeyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32,
+}
+
+struct ExpectedKey {
+    state: u32,
+    sym: u32,
+    utf32: u32,
+}
+
+struct Probe {
+    d: *void,
+    win: u64,
+    model: *void,
+    map: *void,
+    caps: u64,
+}
+
+struct SetupLabels {
+    display: *const u8,
+    context: *const u8,
+    xcb: *const u8,
+    extension: *const u8,
+    device: *const u8,
+    map: *const u8,
+    state: *const u8,
+    window: *const u8,
+}
+
+fn read_server_state(p: *Probe, out: *ServerState) -> bool {
+    var raw: [20]u8
+    if kb.XkbGetState(p.d, 256, &raw[0]) != 0 { return false }
+    out.group = raw[0]
+    out.locked_group = raw[1]
+    out.mods = raw[6]
+    out.base_mods = raw[7]
+    out.latched_mods = raw[8]
+    out.locked_mods = raw[9]
+    return true
+}
+
+fn server_is(p: *Probe, mods: u8, base: u8, latched: u8, locked: u8) -> bool {
+    var st: ServerState
+    if !read_server_state(p, &st) { return false }
+    return st.group == 0 && st.locked_group == 0 && st.mods == mods &&
+        st.base_mods == base && st.latched_mods == latched && st.locked_mods == locked
+}
+
+fn caps_led(p: *Probe, expected: bool) -> bool {
+    var lights: u32
+    var index: i32
+    var on: i32
+    var real: i32
+    if kb.XkbGetIndicatorState(p.d, 256, &lights) != 0 { return false }
+    if kb.XkbGetNamedIndicator(p.d, p.caps, &index, &on, null, &real) == 0 { return false }
+    let numeric = (lights & 1) != 0
+    let named = on != 0
+    return index == 0 && numeric == expected && named == expected
+}
+
+fn press(p: *Probe, code: u32) {
+    kb.XTestFakeKeyEvent(p.d, code, 1, 0)
+    kb.XSync(p.d, 0)
+    kb.xkb_state_update_key(p.model, code, 1)
+}
+
+fn release(p: *Probe, code: u32) {
+    kb.XTestFakeKeyEvent(p.d, code, 0, 0)
+    kb.XSync(p.d, 0)
+    kb.xkb_state_update_key(p.model, code, 0)
+}
+
+fn model_sym(p: *Probe, code: u32) -> u32 {
+    return kb.xkb_state_key_get_one_sym(p.model, code)
+}
+
+fn model_utf32(p: *Probe, code: u32) -> u32 {
+    return kb.xkb_state_key_get_utf32(p.model, code)
+}
+
+fn drain_key_events(p: *Probe) {
+    kb.XSync(p.d, 0)
+    var raw: [24]u64
+    while kb.XCheckTypedWindowEvent(p.d, p.win, 2, &raw[0]) != 0 { }
+    while kb.XCheckTypedWindowEvent(p.d, p.win, 3, &raw[0]) != 0 { }
+}
+
+fn wire_keysym(map: *void, code: u32, state: u32, expected: ExpectedKey) -> bool {
+    let xkb = xkb_state_new(map)
+    if xkb == null { return false }
+    defer kb.xkb_state_unref(xkb)
+    let mods = state & 0xff
+    let group = (state >> 13) & 3
+    xkb_state_update_mask(xkb, mods, 0, 0, group, 0, 0)
+    return kb.xkb_state_key_get_one_sym(xkb, code) == expected.sym &&
+        kb.xkb_state_key_get_utf32(xkb, code) == expected.utf32
+}
+
+fn wait_key_event(p: *Probe, kind: i32, expected: ExpectedKey) -> bool {
+    let deadline = os_clock_ns() + KEY_EVENT_TIMEOUT_NS
+    var raw: [24]u64
+    loop {
+        if kb.XCheckTypedWindowEvent(p.d, p.win, kind, &raw[0]) != 0 {
+            let event = &raw[0] as *KeyEvent
+            return event.code == 24 && event.synthetic == 0 && event.state == expected.state &&
+                wire_keysym(p.map, event.code, event.state, expected)
+        }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(1)
+    }
+}
+
+fn tap24(p: *Probe, state: u32, sym: u32, utf32: u32, label: *const u8) {
+    let expected = ExpectedKey { state: state, sym: sym, utf32: utf32 }
+    drain_key_events(p)
+    press(p, 24)
+    let pressed = wait_key_event(p, 2, expected)
+    release(p, 24)
+    let released = wait_key_event(p, 3, expected)
+    kb.XSync(p.d, 0)
+    var raw: [24]u64
+    let clean = kb.XCheckTypedWindowEvent(p.d, p.win, 2, &raw[0]) == 0 &&
+        kb.XCheckTypedWindowEvent(p.d, p.win, 3, &raw[0]) == 0
+    test_expect(pressed && released && clean, label)
+}
+
+fn probe_window(p: *Probe) -> bool {
+    p.win = kb.XCreateSimpleWindow(p.d, kb.XDefaultRootWindow(p.d), 5, 5, 80, 50, 0, 0, 0)
+    if p.win == 0 { return false }
+    kb.XSelectInput(p.d, p.win, 3)
+    kb.XMapWindow(p.d, p.win)
+    kb.XSetInputFocus(p.d, p.win, 1, 0)
+    kb.XSync(p.d, 1)
+    p.caps = kb.XInternAtom(p.d, "Caps Lock", 0)
+    return p.caps != 0
+}
+
+fn jp_actions(p: *Probe, map: *void) {
+    test_expect(kb.xkb_keymap_key_by_name(map, "AD01") == 24, "JP key name AD01 is 24")
+    test_expect(kb.xkb_keymap_key_by_name(map, "AB01") == 52, "JP key name AB01 is 52")
+    test_expect(kb.xkb_keymap_key_by_name(map, "LFSH") == 50, "JP key name LFSH is 50")
+    test_expect(kb.xkb_keymap_key_by_name(map, "RTSH") == 62, "JP key name RTSH is 62")
+    test_expect(kb.xkb_keymap_key_by_name(map, "CAPS") == 66, "JP key name CAPS is 66")
+    test_expect(kb.xkb_keymap_key_by_name(map, "HENK") == 100, "JP key name HENK is 100")
+    test_expect(kb.xkb_keymap_key_by_name(map, "HKTG") == 101, "JP key name HKTG is 101")
+    test_expect(kb.xkb_keymap_key_by_name(map, "MUHE") == 102, "JP key name MUHE is 102")
+    test_expect(kb.xkb_keymap_key_by_name(map, "ALT") == 204, "JP key name ALT is 204")
+    test_expect(model_utf32(p, 24) == 113 && model_sym(p, 24) == 0x71,
+        "JP starts with q at key 24")
+    test_expect(model_sym(p, 66) == 0xff30, "JP key 66 is Eisu_toggle")
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false),
+        "JP initial server state is clear")
+    tap24(p, 0, 0x71, 113, "JP unlocked key 24 event delivers q")
+
+    press(p, 66)
+    test_expect(server_is(p, 0, 0, 0, 0) && model_utf32(p, 24) == 113,
+        "JP key 66 alone Eisu_toggle has no modifier effect while held")
+    release(p, 66)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) &&
+        model_utf32(p, 24) == 113 && model_sym(p, 24) == 0x71,
+        "JP key 66 alone Eisu_toggle leaves q and clear state")
+    tap24(p, 0, 0x71, 113, "JP after Eisu_toggle key 24 event delivers q")
+
+    press(p, 50)
+    test_expect(server_is(p, 1, 1, 0, 0) && model_utf32(p, 24) == 81,
+        "JP held Shift raises q to Q")
+    tap24(p, 1, 0x51, 81, "JP Shift key 24 event delivers Q")
+    press(p, 66)
+    release(p, 50)
+    release(p, 66)
+    test_expect(server_is(p, 2, 0, 0, 2) && caps_led(p, true),
+        "JP 50+66 locks Caps Lock mask 2 with modifier-first release")
+    test_expect(model_utf32(p, 24) == 81 && model_sym(p, 24) == 0x51,
+        "JP locked Caps Lock makes key 24 Q")
+    tap24(p, 2, 0x51, 81, "JP locked Caps Lock key 24 event delivers Q")
+
+    press(p, 50)
+    test_expect(server_is(p, 3, 1, 0, 2) && model_utf32(p, 24) == 113,
+        "JP Shift with locked Caps Lock makes key 24 q")
+    tap24(p, 3, 0x71, 113, "JP Shift with locked Caps Lock key 24 event delivers q")
+    test_expect(server_is(p, 3, 1, 0, 2) && model_utf32(p, 24) == 113,
+        "JP 50+24 tap keeps q while Shift and Caps Lock are held")
+    release(p, 50)
+    test_expect(server_is(p, 2, 0, 0, 2) && model_utf32(p, 24) == 81,
+        "JP releasing Shift restores Q with Caps Lock still locked")
+    tap24(p, 2, 0x51, 81, "JP after Shift release key 24 event delivers Q")
+
+    press(p, 50)
+    press(p, 66)
+    release(p, 66)
+    release(p, 50)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false),
+        "JP second 50+66 clears Caps Lock with key-first release")
+    test_expect(model_utf32(p, 24) == 113 && model_sym(p, 24) == 0x71,
+        "JP cleared Caps Lock returns key 24 to q")
+    tap24(p, 0, 0x71, 113, "JP cleared Caps Lock key 24 event delivers q")
+
+    press(p, 50)
+    press(p, 66)
+    release(p, 66)
+    release(p, 50)
+    test_expect(server_is(p, 2, 0, 0, 2) && caps_led(p, true) && model_utf32(p, 24) == 81,
+        "JP 50+66 locks Caps Lock with key-first release")
+    tap24(p, 2, 0x51, 81, "JP key-first Caps Lock key 24 event delivers Q")
+    press(p, 50)
+    press(p, 66)
+    release(p, 50)
+    release(p, 66)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) && model_utf32(p, 24) == 113,
+        "JP 50+66 clears Caps Lock with modifier-first release")
+    tap24(p, 0, 0x71, 113, "JP modifier-first cleared Caps Lock key 24 event delivers q")
+
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) &&
+        model_utf32(p, 24) == 113 && model_sym(p, 24) == 0x71 &&
+        model_sym(p, 66) == 0xff30, "JP sequence ends without stuck modifiers")
+}
+
+fn neo_actions(p: *Probe, map: *void) {
+    test_expect(kb.xkb_keymap_key_by_name(map, "AD01") == 24, "de(neo) key name AD01 is 24")
+    test_expect(kb.xkb_keymap_key_by_name(map, "LFSH") == 50, "de(neo) key name LFSH is 50")
+    test_expect(kb.xkb_keymap_key_by_name(map, "RTSH") == 62, "de(neo) key name RTSH is 62")
+    test_expect(kb.xkb_keymap_key_by_name(map, "CAPS") == 66, "de(neo) key name CAPS is 66")
+    test_expect(kb.xkb_keymap_key_by_name(map, "LSGT") == 94, "de(neo) key name LSGT is 94")
+    test_expect(kb.xkb_keymap_key_by_name(map, "RALT") == 108, "de(neo) key name RALT is 108")
+    test_expect(kb.xkb_keymap_key_by_name(map, "ALT") == 204, "de(neo) key name ALT is 204")
+    test_expect(model_utf32(p, 24) == 120 && model_sym(p, 24) == 0x78,
+        "de(neo) starts with x at key 24")
+    test_expect(model_sym(p, 66) == 0xfe03 && model_sym(p, 94) == 0xfe11 &&
+        model_sym(p, 108) == 0xfe11, "de(neo) key 66 is LevelThree and keys 94 and 108 are LevelFive")
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false),
+        "de(neo) initial server state is clear")
+    tap24(p, 0, 0x78, 120, "de(neo) unlocked key 24 event delivers x")
+
+    press(p, 66)
+    test_expect(server_is(p, 0x80, 0x80, 0, 0),
+        "de(neo) key 66 holds LevelThree Mod5 mask 0x80")
+    test_expect(model_sym(p, 24) == 0x0aae && model_utf32(p, 24) == 0x2026,
+        "de(neo) 66+24 yields ellipsis in the downloaded client keymap")
+    tap24(p, 0x80, 0x0aae, 0x2026, "de(neo) LevelThree key 24 event delivers ellipsis")
+    test_expect(server_is(p, 0x80, 0x80, 0, 0),
+        "de(neo) key 24 tap does not disturb held LevelThree")
+    release(p, 66)
+    test_expect(server_is(p, 0, 0, 0, 0) && model_utf32(p, 24) == 120,
+        "de(neo) releasing key 66 restores plain x")
+    tap24(p, 0, 0x78, 120, "de(neo) after LevelThree key 24 event delivers x")
+
+    press(p, 94)
+    test_expect(server_is(p, 0x20, 0x20, 0, 0),
+        "de(neo) key 94 holds LevelFive Mod3 mask 0x20")
+    test_expect(model_sym(p, 24) == 0xff55 && model_utf32(p, 24) == 0,
+        "de(neo) 94+24 yields Prior in the downloaded client keymap")
+    tap24(p, 0x20, 0xff55, 0, "de(neo) key 94 LevelFive key 24 event delivers Prior")
+    test_expect(server_is(p, 0x20, 0x20, 0, 0),
+        "de(neo) key 24 tap does not disturb held LevelFive")
+    release(p, 94)
+    test_expect(server_is(p, 0, 0, 0, 0) && model_utf32(p, 24) == 120,
+        "de(neo) releasing key 94 restores plain x")
+    tap24(p, 0, 0x78, 120, "de(neo) after key 94 LevelFive key 24 event delivers x")
+
+    press(p, 108)
+    test_expect(server_is(p, 0x20, 0x20, 0, 0),
+        "de(neo) key 108 holds LevelFive Mod3 mask 0x20")
+    test_expect(model_sym(p, 24) == 0xff55 && model_utf32(p, 24) == 0,
+        "de(neo) 108+24 yields Prior in the downloaded client keymap")
+    tap24(p, 0x20, 0xff55, 0, "de(neo) key 108 LevelFive key 24 event delivers Prior")
+    test_expect(server_is(p, 0x20, 0x20, 0, 0),
+        "de(neo) key 24 tap does not disturb held LevelFive from key 108")
+    release(p, 108)
+    test_expect(server_is(p, 0, 0, 0, 0) && model_utf32(p, 24) == 120,
+        "de(neo) releasing key 108 restores plain x")
+    tap24(p, 0, 0x78, 120, "de(neo) after key 108 LevelFive key 24 event delivers x")
+
+    press(p, 50)
+    test_expect(server_is(p, 1, 1, 0, 0) && model_utf32(p, 24) == 88,
+        "de(neo) left Shift raises x to X")
+    tap24(p, 1, 0x58, 88, "de(neo) left Shift key 24 event delivers X")
+    release(p, 50)
+    test_expect(server_is(p, 0, 0, 0, 0) && model_utf32(p, 24) == 120,
+        "de(neo) releasing left Shift restores x")
+    tap24(p, 0, 0x78, 120, "de(neo) after left Shift key 24 event delivers x")
+
+    press(p, 50)
+    press(p, 62)
+    release(p, 62)
+    release(p, 50)
+    test_expect(server_is(p, 2, 0, 0, 2) && caps_led(p, true),
+        "de(neo) 50+62 locks Caps Lock mask 2 with key-first release")
+    test_expect(model_utf32(p, 24) == 88 && model_sym(p, 24) == 0x58,
+        "de(neo) locked Caps Lock makes key 24 X")
+    tap24(p, 2, 0x58, 88, "de(neo) locked Caps Lock key 24 event delivers X")
+
+    press(p, 50)
+    press(p, 62)
+    release(p, 50)
+    release(p, 62)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false),
+        "de(neo) second 50+62 clears Caps Lock with modifier-first release")
+    test_expect(model_utf32(p, 24) == 120 && model_sym(p, 24) == 0x78,
+        "de(neo) cleared Caps Lock returns key 24 to x")
+    tap24(p, 0, 0x78, 120, "de(neo) cleared Caps Lock key 24 event delivers x")
+
+    press(p, 50)
+    press(p, 62)
+    release(p, 50)
+    release(p, 62)
+    test_expect(server_is(p, 2, 0, 0, 2) && caps_led(p, true) && model_utf32(p, 24) == 88,
+        "de(neo) 50+62 locks Caps Lock with modifier-first release")
+    tap24(p, 2, 0x58, 88, "de(neo) modifier-first Caps Lock key 24 event delivers X")
+    press(p, 50)
+    press(p, 62)
+    release(p, 62)
+    release(p, 50)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) && model_utf32(p, 24) == 120,
+        "de(neo) 50+62 clears Caps Lock with key-first release")
+    tap24(p, 0, 0x78, 120, "de(neo) key-first cleared Caps Lock key 24 event delivers x")
+
+    press(p, 94)
+    press(p, 108)
+    release(p, 108)
+    release(p, 94)
+    test_expect(server_is(p, 0x10, 0, 0, 0x10) && caps_led(p, false),
+        "de(neo) 94+108 locks LevelFive with Mod2 mask 0x10 and no held modifiers")
+    test_expect(model_sym(p, 24) == 0xff55 && model_utf32(p, 24) == 0,
+        "de(neo) locked LevelFive makes key 24 Prior")
+    tap24(p, 0x10, 0xff55, 0, "de(neo) locked LevelFive key 24 event delivers Prior")
+    test_expect(server_is(p, 0x10, 0, 0, 0x10) && model_sym(p, 24) == 0xff55,
+        "de(neo) key 24 tap preserves locked LevelFive")
+
+    press(p, 108)
+    press(p, 94)
+    release(p, 94)
+    release(p, 108)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false),
+        "de(neo) 108+94 unlocks LevelFive and leaves no held modifiers")
+    test_expect(model_utf32(p, 24) == 120 && model_sym(p, 24) == 0x78,
+        "de(neo) unlocked key 24 returns to x")
+    tap24(p, 0, 0x78, 120, "de(neo) unlocked LevelFive key 24 event delivers x")
+
+    press(p, 94)
+    press(p, 108)
+    release(p, 94)
+    release(p, 108)
+    test_expect(server_is(p, 0x10, 0, 0, 0x10) && model_sym(p, 24) == 0xff55,
+        "de(neo) 94+108 locks LevelFive with reverse release order")
+    tap24(p, 0x10, 0xff55, 0, "de(neo) reverse-order LevelFive key 24 event delivers Prior")
+    press(p, 108)
+    press(p, 94)
+    release(p, 108)
+    release(p, 94)
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) && model_utf32(p, 24) == 120,
+        "de(neo) 108+94 unlocks LevelFive with reverse release order")
+    tap24(p, 0, 0x78, 120, "de(neo) reverse-order unlocked LevelFive key 24 event delivers x")
+
+    test_expect(server_is(p, 0, 0, 0, 0) && caps_led(p, false) &&
+        model_utf32(p, 24) == 120 && model_sym(p, 24) == 0x78,
+        "de(neo) sequence ends without stuck modifiers")
+}
+
+fn run_layout(d: *void, labels: *const SetupLabels, actions: fn(*Probe, *void)) {
+    let valid = d != null && str_equal(kb.XServerVendor(d), "Lopix")
+    test_expect(valid, labels.display)
+    if !valid { return }
+    let ctx = kb.xkb_context_new(0)
+    test_expect(ctx != null, labels.context)
+    if ctx == null { return }
+    defer kb.xkb_context_unref(ctx)
+    let xcb = kb.XGetXCBConnection(d)
+    test_expect(xcb != null, labels.xcb)
+    if xcb == null { return }
+    let setup = kb.xkb_x11_setup_xkb_extension(xcb, 1, 0, 0, null, null, null, null)
+    test_expect(setup != 0, labels.extension)
+    if setup == 0 { return }
+    let id = kb.xkb_x11_get_core_keyboard_device_id(xcb)
+    test_expect(id > 0, labels.device)
+    if id <= 0 { return }
+    let map = kb.xkb_x11_keymap_new_from_device(ctx, xcb, id, 0)
+    test_expect(map != null, labels.map)
+    if map == null { return }
+    defer kb.xkb_keymap_unref(map)
+    let model = kb.xkb_x11_state_new_from_device(map, xcb, id)
+    test_expect(model != null, labels.state)
+    if model == null { return }
+    defer kb.xkb_state_unref(model)
+    var p = Probe { d: d, win: 0, model: model, map: map, caps: 0 }
+    if !probe_window(&p) {
+        test_expect(false, labels.window)
+        return
+    }
+    defer kb.XSetInputFocus(d, 1, 0, 0)
+    actions(&p, map)
+}
+
+fn exercise_jp(opts: *ProcOpts, d: *void) {
+    var labels = SetupLabels {
+        display: "JP private isolated Lopix display",
+        context: "JP XKB client context",
+        xcb: "JP XCB client connection",
+        extension: "JP libxkbcommon negotiates XKB",
+        device: "JP core keyboard device ID",
+        map: "JP downloads keyboard map from X11",
+        state: "JP initial client keyboard state",
+        window: "JP creates and focuses window",
+    }
+    run_layout(d, &labels, jp_actions)
+}
+
+fn exercise_neo(opts: *ProcOpts, d: *void) {
+    var labels = SetupLabels {
+        display: "de(neo) private isolated Lopix display",
+        context: "de(neo) XKB client context",
+        xcb: "de(neo) XCB client connection",
+        extension: "de(neo) libxkbcommon negotiates XKB",
+        device: "de(neo) core keyboard device ID",
+        map: "de(neo) downloads keyboard map from X11",
+        state: "de(neo) initial client keyboard state",
+        window: "de(neo) creates and focuses window",
+    }
+    run_layout(d, &labels, neo_actions)
+}
+
+fn main() -> i64 {
+    let jp = app.with_layout_display("jp", exercise_jp)
+    let neo = app.with_layout_display("de(neo)", exercise_neo)
+    if jp != 0 || neo != 0 { return 1 }
+    return 0
+}

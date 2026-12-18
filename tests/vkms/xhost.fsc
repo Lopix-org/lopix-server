@@ -1,0 +1,342 @@
+// Optional diskless guest check: boot installed stock Xorg on VKMS with
+// software modesetting and a synthetic libinput wheel, then nest the Lopix
+// software display inside it. Xorg and the synthetic devices exist only in
+// this disposable guest; the host is never touched.
+import std.os
+import std.fs
+import std.io
+import std.process
+import std.env
+import std.mem
+import boot as machine
+import guest_devices
+import scroll
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libXi.so.6" fn XIQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
+extern "libXi.so.6" fn XIQueryDevice(d: *void, id: i32, count: *i32) -> *void
+extern "libXi.so.6" fn XIFreeDeviceInfo(info: *void)
+extern "libXi.so.6" fn XISelectEvents(d: *void, w: u64, masks: *void, count: i32) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XGetEventData(d: *void, cookie: *void) -> i32
+extern "libX11.so.6" fn XFreeEventData(d: *void, cookie: *void)
+
+struct XHClass { kind: i32, source: i32 }
+struct XHScroll { kind: i32, source: i32, number: i32, scroll_type: i32,
+    increment: f64, flags: i32 }
+struct XHValuator { kind: i32, source: i32, number: i32, label: u64,
+    min: f64, max: f64, value: f64, resolution: i32, mode: i32 }
+struct XHDevice { id: i32, name: *const u8, role: i32, attachment: i32,
+    enabled: i32, class_count: i32, classes: **XHClass }
+
+struct ParentWheel {
+    id: i32, name: *const u8, h_axis: i32, v_axis: i32,
+    h_increment: f64, v_increment: f64,
+}
+
+const XORG_CONFIG = "Section \"ServerLayout\"\n    Identifier \"layout\"\n    Screen 0 \"screen\"\nEndSection\nSection \"Device\"\n    Identifier \"gpu\"\n    Driver \"modesetting\"\n    Option \"kmsdev\" \"/dev/dri/card0\"\n    Option \"AccelMethod\" \"none\"\n    Option \"ShadowFB\" \"on\"\n    Option \"SWcursor\" \"on\"\n    Option \"TearFree\" \"false\"\nEndSection\nSection \"Screen\"\n    Identifier \"screen\"\n    Device \"gpu\"\n    DefaultDepth 24\n    SubSection \"Display\"\n        Depth 24\n        Modes \"1024x768\"\n    EndSubSection\nEndSection\nSection \"InputClass\"\n    Identifier \"guest mouse\"\n    MatchProduct \"Lopix mouse\"\n    Driver \"libinput\"\nEndSection\nSection \"InputClass\"\n    Identifier \"guest keyboard\"\n    MatchProduct \"Lopix keyboard\"\n    Driver \"libinput\"\nEndSection\n"
+
+fn wait_path(path: *const u8, tries: i64) -> bool {
+    for i in 0..tries {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn write_text(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0x241, 420)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let len = str_len(text)
+    return os_write(fd, text, len) == len
+}
+
+fn file_contains(path: *const u8, needle: *const u8) -> bool {
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var buf: [65536]u8
+    var used: i64
+    while used < 65536 {
+        let got = os_read(fd, &buf[used], 65536 - used)
+        if got <= 0 { break }
+        used += got
+    }
+    let size = str_len(needle)
+    if size <= 0 || used < size { return false }
+    for i in 0..used {
+        if i + size > used { break }
+        if mem_cmp_bytes(&buf[i], needle, size) == 0 { return true }
+    }
+    return false
+}
+
+fn wait_file(path: *const u8, needle: *const u8, tries: i64) -> bool {
+    for i in 0..tries {
+        if file_contains(path, needle) { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn dump_file(path: *const u8) {
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { io_println("missing guest log"); return }
+    defer os_close(fd)
+    var buf: [4096]u8
+    for chunk in 0..32 {
+        let got = os_read(fd, &buf[0], 4096)
+        if got <= 0 { break }
+        io_write_all(1, &buf[0], got)
+    }
+}
+
+// Read the parent's XI2 device classes. The synthetic wheel is identified
+// by the device name created through uinput and must expose signed scroll
+// axes with their increment to the nested server.
+fn parent_mouse(d: *void) -> ParentWheel {
+    var found = ParentWheel {}
+    var count: i32
+    let devices = XIQueryDevice(d, 0, &count) as *XHDevice
+    if devices == null || count <= 0 { return found }
+    defer XIFreeDeviceInfo(devices as *void)
+    for i in 0..count as i64 {
+        let dev = &devices[i]
+        if dev.name == null || !str_equal(dev.name, "Lopix mouse") { continue }
+        found.id = dev.id
+        found.name = dev.name
+        for j in 0..dev.class_count as i64 {
+            let item = dev.classes[j]
+            if item == null || item.kind != 3 { continue }
+            let sc = item as *XHScroll
+            if sc.scroll_type == 2 && found.h_axis == 0 {
+                found.h_axis = sc.number
+                found.h_increment = sc.increment
+            } else if sc.scroll_type == 1 && found.v_axis == 0 {
+                found.v_axis = sc.number
+                found.v_increment = sc.increment
+            }
+        }
+    }
+    return found
+}
+
+fn wait_parent_mouse(d: *void) -> ParentWheel {
+    for attempt in 0..100 {
+        let mouse = parent_mouse(d)
+        if mouse.id > 0 && mouse.h_axis != 0 && mouse.v_axis != 0 { return mouse }
+        os_sleep_ms(20)
+    }
+    return ParentWheel {}
+}
+
+fn stop_xorg(xorg: *Process) -> bool {
+    @syscall(62, proc_pid(xorg), 15)
+    var status: ProcStatus
+    let waited = proc_wait(xorg, &status) == 0
+    return waited && status.exited && status.exit_code == 0
+}
+
+fn trace_parent_events(d: *void, root: u64, mouse: i64) {
+    var bits: [4]u8 = [0xf2u8, 0x01u8, 0, 0]
+    var mask = WheelMask { device: 1, bytes: 4, bits: &bits[0] }
+    if XISelectEvents(d, root, &mask, 1) != 0 { io_println("Trace could not select XI2"); return }
+    XSync(d, 0)
+    while XPending(d) > 0 {
+        var pre: [24]u64
+        XNextEvent(d, &pre[0])
+    }
+    io_println("Parent XI2 trace: scroll valuator motion, device changed and emulated buttons")
+    if !wheel_report(mouse, false, 120, 1) { return }
+    for attempt in 0..25 {
+        os_sleep_ms(10)
+        XSync(d, 0)
+        while XPending(d) > 0 {
+            var event: [24]u64
+            XNextEvent(d, &event[0])
+            let kind = event[0] as u32
+            if kind == 4 || kind == 5 {
+                io_print("Parent XI2 core button ")
+                io_print_i64(kind as i64)
+                io_print(" detail ")
+                io_print_i64((event[10] >> 32) as i64)
+                io_println("")
+                continue
+            }
+            if kind != 35 { continue }
+            let cookie = (&event[0]) as *WheelCookie
+            if XGetEventData(d, cookie) == 0 { continue }
+            let evtype = cookie.event
+            io_print("Parent XI2 class ")
+            io_print_i64(evtype as i64)
+            if cookie.data != null {
+                if evtype == 6 {
+                    let m = cookie.data as *WheelMotion
+                    io_print(" device ")
+                    io_print_i64(m.device as i64)
+                    io_print(" source ")
+                    io_print_i64(m.source as i64)
+                    io_print(" flags ")
+                    io_print_i64(m.flags as i64)
+                    io_print(" axes ")
+                    io_print_i64(m.axes.bytes as i64)
+                    if m.axes.bytes > 0 && m.axes.bits != null {
+                        io_print(" bits ")
+                        io_print_i64(m.axes.bits[0] as i64)
+                        if m.axes.values != null {
+                            io_print(" value ")
+                            io_print_f64(m.axes.values[0], 3)
+                        }
+                    }
+                } else if evtype == 4 || evtype == 5 {
+                    let m = cookie.data as *WheelMotion
+                    io_print(" device ")
+                    io_print_i64(m.device as i64)
+                    io_print(" flags ")
+                    io_print_i64(m.flags as i64)
+                    io_print(" detail ")
+                    io_print_i64(m.detail as i64)
+                }
+            }
+            io_println("")
+            XFreeEventData(d, cookie)
+        }
+    }
+}
+
+fn run_guest() -> bool {
+    env_set("PATH", "/bin")
+    env_set("HOME", "/tmp")
+    env_set("DISPLAY", ":74")
+    env_set("LANG", "C.UTF-8")
+    env_unset("XAUTHORITY")
+    let module: [3]*const u8 = ["/bin/busybox", "insmod", "/vkms.ko"]
+    var status: ProcStatus
+    if proc_run(module[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+        !wait_path("/dev/dri/card0", 100) {
+        io_eprintln("Guest VKMS card missing")
+        return false
+    }
+    let input: [3]*const u8 = ["/bin/busybox", "insmod", "/uinput.ko"]
+    if proc_run(input[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+        !wait_path("/dev/uinput", 100) {
+        io_eprintln("Guest uinput missing")
+        return false
+    }
+    let udev: [2]*const u8 = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !wait_path("/run/udev/control", 200) {
+        io_eprintln("Guest udev not ready")
+        return false
+    }
+    let keys = os_open("/dev/uinput", 0x80801, 0)
+    if keys < 0 { return false }
+    defer os_close(keys)
+    let mouse = os_open("/dev/uinput", 0x80801, 0)
+    if mouse < 0 { return false }
+    defer os_close(mouse)
+    if !configure(keys, true) || !configure(mouse, false) {
+        io_eprintln("Guest synthetic input setup failed")
+        return false
+    }
+    if !wait_path("/dev/input/event0", 100) || !wait_path("/dev/input/event1", 100) {
+        io_eprintln("Guest input event nodes missing")
+        return false
+    }
+    if !write_text("/tmp/xorg.conf", XORG_CONFIG) {
+        io_eprintln("Could not write guest Xorg config")
+        return false
+    }
+    let xargs: [11]*const u8 = ["/usr/lib/Xorg", ":74", "-config", "/tmp/xorg.conf",
+        "-nolisten", "tcp", "-ac", "-extension", "GLX", "-logfile", "/tmp/xorg.log"]
+    let xorg = proc_spawn(xargs[..], null)
+    if xorg == null {
+        io_eprintln("Guest stock Xorg did not spawn")
+        return false
+    }
+    let ready = wait_path("/tmp/.X11-unix/X74", 500) &&
+        wait_file("/tmp/xorg.log", "Input(s) initialized", 250)
+    if !ready {
+        io_eprintln("Guest stock Xorg did not initialize on VKMS")
+        dump_file("/tmp/xorg.log")
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    if !file_contains("/tmp/xorg.log", "modesetting_drv.so") ||
+        !file_contains("/tmp/xorg.log", "glamor disabled") ||
+        !file_contains("/tmp/xorg.log", "ShadowFB") ||
+        !file_contains("/tmp/xorg.log", "Using input driver 'libinput' for 'Lopix mouse'") {
+        io_eprintln("Guest stock Xorg was not software modesetting with libinput wheel")
+        dump_file("/tmp/xorg.log")
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    let d = XOpenDisplay(":74")
+    if d == null {
+        io_eprintln("Could not connect to guest stock Xorg")
+        dump_file("/tmp/xorg.log")
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    let vendor = XServerVendor(d)
+    if vendor == null || str_equal(vendor, "Lopix") {
+        io_eprintln("Guest parent is not a non-Lopix X server")
+        XCloseDisplay(d)
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    io_print("Guest stock parent vendor ")
+    io_println(vendor)
+    let wheel = wait_parent_mouse(d)
+    if wheel.id <= 0 || wheel.h_axis == 0 || wheel.v_axis == 0 ||
+        wheel.h_increment <= 0.0 || wheel.v_increment <= 0.0 {
+        io_eprintln("Guest stock Xorg did not expose synthetic scroll classes")
+        XCloseDisplay(d)
+        proc_kill(xorg)
+        var failed: ProcStatus
+        proc_wait(xorg, &failed)
+        return false
+    }
+    io_print("Guest stock Xorg modesetting software and libinput synthetic mouse ready; device ")
+    io_print_i64(wheel.id as i64)
+    io_print(" horizontal axis ")
+    io_print_i64(wheel.h_axis as i64)
+    io_print(" vertical axis ")
+    io_print_i64(wheel.v_axis as i64)
+    io_print(" increment ")
+    io_print_f64(wheel.h_increment, 0)
+    io_println("")
+    if fs_exists("/check-xhost-trace") {
+        trace_parent_events(d, XDefaultRootWindow(d), mouse)
+    }
+    let root = XDefaultRootWindow(d)
+    let passed = scroll.guest_nested_scroll(d, root, mouse)
+    let closed = XCloseDisplay(d) == 0
+    let stopped = stop_xorg(xorg)
+    @syscall(62, proc_pid(daemon), 15)
+    if !passed {
+        io_eprintln("Guest stock Xorg parent nested wheel verification failed")
+    }
+    if !closed || !stopped {
+        io_eprintln("Guest stock Xorg did not stop cleanly")
+    }
+    return passed && closed && stopped
+}
+
+fn main() -> i64 { return machine.boot(run_guest, "XHOST") }

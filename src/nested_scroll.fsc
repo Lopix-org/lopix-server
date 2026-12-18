@@ -27,18 +27,18 @@ struct HostScrollMask { device: i32, bytes: i32, bits: *u8 }
 
 struct HostScrollClass {
     number: i32, axis: u8, flags: i32, seen: bool,
-    increment: f64, value: f64, valid: bool, carry: f64,
+    increment: f64, value: f64, valid: bool, carry: f64, settle: bool,
 }
 struct HostScrollSource {
     id: i32, seen: bool, count: i64, classes: [SCROLL_CLASSES]HostScrollClass,
 }
 struct HostScrollOut {
     h_delta: f64, v_delta: f64, h_valid: bool, v_valid: bool,
-    h_steps: i64, v_steps: i64,
+    h_steps: i64, v_steps: i64, rebase_dropped: bool,
 }
 struct HostScroll {
     lib: *void, dpy: *void, window: u64, opcode: i32, enabled: bool,
-    rebase_pending: bool,
+    rebase_pending: bool, boundary: u64, boundary_valid: bool,
     sources: [SCROLL_SOURCES]HostScrollSource, source_count: i32,
     query_version: extern fn(*void, *i32, *i32) -> i32,
     query_device: extern fn(*void, i32, *i32) -> *HostScrollDevice,
@@ -46,6 +46,7 @@ struct HostScroll {
     select: extern fn(*void, u64, *HostScrollMask, i32) -> i32,
     get_data: extern fn(*void, *void) -> i32,
     free_data: extern fn(*void, *void),
+    next_request: extern fn(*void) -> u64,
 }
 
 fn host_scroll_init(sc: *HostScroll) {
@@ -55,6 +56,8 @@ fn host_scroll_init(sc: *HostScroll) {
 fn host_scroll_clear(sc: *HostScroll) {
     for i in 0..SCROLL_SOURCES { sc.sources[i] = HostScrollSource {} }
     sc.source_count = 0
+    sc.boundary = 0
+    sc.boundary_valid = false
 }
 
 fn host_scroll_find(sc: *HostScroll, id: i32) -> *HostScrollSource {
@@ -123,7 +126,7 @@ fn host_scroll_add(sc: *HostScroll, source_id: i32, number: i32, axis: u8,
         }
         src.classes[index] = HostScrollClass {
             number: number, axis: axis, flags: flags, seen: true,
-            increment: inc, value: 0.0, valid: false, carry: 0.0,
+            increment: inc, value: 0.0, valid: false, carry: 0.0, settle: false,
         }
     } else {
         let item = &src.classes[index]
@@ -146,18 +149,26 @@ fn host_scroll_baseline(sc: *HostScroll, source_id: i32, number: i32, axis: u8, 
     return true
 }
 
-fn host_scroll_invalidate(sc: *HostScroll) {
+fn host_scroll_reset_entries(sc: *HostScroll, clear_carry: bool) {
     for i in 0..SCROLL_SOURCES {
         if i >= sc.source_count as i64 { break }
         let src = &sc.sources[i]
         src.seen = false
         for j in 0..SCROLL_CLASSES {
             if j >= src.count { break }
-            src.classes[j].valid = false
-            src.classes[j].seen = false
-            src.classes[j].carry = 0.0
+            let item = &src.classes[j]
+            item.valid = false
+            item.seen = false
+            item.settle = false
+            if clear_carry { item.carry = 0.0 }
         }
     }
+}
+
+fn host_scroll_invalidate(sc: *HostScroll) {
+    host_scroll_reset_entries(sc, true)
+    sc.boundary = 0
+    sc.boundary_valid = false
 }
 
 fn host_scroll_has_scroll(sc: *HostScroll) -> bool {
@@ -200,13 +211,10 @@ fn host_scroll_compact(sc: *HostScroll) {
     sc.source_count = write as i32
 }
 
-fn host_scroll_parse(sc: *HostScroll, devices: *HostScrollDevice, total: i64) -> bool {
-    if sc == null { return false }
-    if devices == null || total <= 0 {
-        host_scroll_clear(sc)
-        return false
-    }
-    host_scroll_invalidate(sc)
+fn host_scroll_parse_table(sc: *HostScroll, devices: *HostScrollDevice, total: i64,
+                           clear_carry: bool, compact: bool) -> bool {
+    if sc == null || devices == null || total <= 0 { return false }
+    host_scroll_reset_entries(sc, clear_carry)
     var limit = total
     if limit > SCROLL_MAX_DEVICES { limit = SCROLL_MAX_DEVICES }
     for i in 0..limit {
@@ -251,7 +259,17 @@ fn host_scroll_parse(sc: *HostScroll, devices: *HostScrollDevice, total: i64) ->
             }
         }
     }
-    host_scroll_compact(sc)
+    if compact { host_scroll_compact(sc) }
+    return true
+}
+
+fn host_scroll_parse(sc: *HostScroll, devices: *HostScrollDevice, total: i64) -> bool {
+    if sc == null { return false }
+    if devices == null || total <= 0 {
+        host_scroll_clear(sc)
+        return false
+    }
+    host_scroll_parse_table(sc, devices, total, true, true)
     return !host_scroll_fallback(sc)
 }
 
@@ -273,12 +291,96 @@ fn host_scroll_refresh(sc: *HostScroll) -> bool {
     return !host_scroll_fallback(sc)
 }
 
+fn host_scroll_clear_settle(sc: *HostScroll) {
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        let src = &sc.sources[i]
+        for j in 0..SCROLL_CLASSES {
+            if j >= src.count { break }
+            src.classes[j].settle = false
+        }
+    }
+}
+
+fn host_scroll_arm_settle(sc: *HostScroll) {
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        let src = &sc.sources[i]
+        for j in 0..SCROLL_CLASSES {
+            if j >= src.count { break }
+            src.classes[j].settle = true
+        }
+    }
+}
+
 fn host_scroll_enter(sc: *HostScroll) {
+    host_scroll_clear_settle(sc)
+    sc.boundary = 0
+    sc.boundary_valid = false
     sc.rebase_pending = true
 }
 
 fn host_scroll_leave(sc: *HostScroll) {
     sc.rebase_pending = false
+    sc.boundary = 0
+    sc.boundary_valid = false
+    host_scroll_clear_settle(sc)
+}
+
+fn host_scroll_invalidate_baselines(sc: *HostScroll) {
+    host_scroll_clear_settle(sc)
+    sc.boundary = 0
+    sc.boundary_valid = false
+    for i in 0..SCROLL_SOURCES {
+        if i >= sc.source_count as i64 { break }
+        let src = &sc.sources[i]
+        for j in 0..SCROLL_CLASSES {
+            if j >= src.count { break }
+            src.classes[j].valid = false
+        }
+    }
+}
+
+// Ordinary X hosts have no in-order enter baseline companion. Query the
+// bounded device table on the actual enter instead, keeping existing class
+// metadata and fractional carry while replacing stale baselines. The query
+// request serial is the ordering boundary: events generated before the server
+// processed the query have serial < boundary, later ones have serial >=
+// boundary. Only the first pre-query sample per class is unknowable against
+// the newer query baseline; later pre-query and all post-query fractions keep
+// their exact deltas.
+fn host_scroll_reenter(sc: *HostScroll) -> bool {
+    if sc == null { return false }
+    sc.rebase_pending = false
+    sc.boundary = 0
+    sc.boundary_valid = false
+    if sc.query_device == null || sc.free_device == null || sc.dpy == null ||
+        sc.next_request == null {
+        host_scroll_invalidate_baselines(sc)
+        return false
+    }
+    var count: i32
+    let boundary = sc.next_request(sc.dpy)
+    let devices = sc.query_device(sc.dpy, 0, &count)
+    if devices == null {
+        host_scroll_invalidate_baselines(sc)
+        return false
+    }
+    if count <= 0 {
+        sc.free_device(devices)
+        host_scroll_invalidate_baselines(sc)
+        return false
+    }
+    let ok = host_scroll_parse_table(sc, devices, count as i64, false, false)
+    if ok {
+        sc.boundary = boundary
+        sc.boundary_valid = true
+        host_scroll_arm_settle(sc)
+    } else {
+        host_scroll_invalidate_baselines(sc)
+    }
+    sc.free_device(devices)
+    return ok
 }
 
 fn host_scroll_baseline_mask(src: *HostScrollSource, bits: *const u8, bytes: i32) -> bool {
@@ -332,7 +434,7 @@ fn host_scroll_rebase(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i
                 let item = &src.classes[ci]
                 if item.number != number { continue }
                 host_scroll_baseline(sc, source_id, item.number, item.axis, value)
-                item.carry = 0.0
+                item.settle = false
             }
         }
     }
@@ -373,7 +475,8 @@ fn host_scroll_button(axis: u8, positive: bool) -> u8 {
 }
 
 fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i32,
-                      values: *const f64, flags: u32, out: *HostScrollOut) -> bool {
+                      values: *const f64, flags: u32, serial: u64,
+                      out: *HostScrollOut) -> bool {
     out[0] = HostScrollOut {}
     if sc == null || bits == null || values == null || bytes <= 0 {
         if sc != null { sc.rebase_pending = false }
@@ -386,6 +489,7 @@ fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i
     }
     if host_scroll_rebase(sc, source_id, bits, bytes, values) { return true }
     sc.rebase_pending = false
+    let pre_query = sc.boundary_valid && serial < sc.boundary
     var limit = bytes as i64
     if limit > 64 { limit = 64 }
     var index: i64
@@ -404,6 +508,18 @@ fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i
                 let item = &src.classes[ci]
                 if item.number != number { continue }
                 matched = true
+                if pre_query && item.settle {
+                    // The fresh query baseline can already include this sample
+                    // (the host processed it before answering the query). Its
+                    // absolute value is known, but the first queued fraction
+                    // cannot be reconstructed from the newer baseline. Rebase
+                    // silently so later reconstructable fractions remain exact
+                    // and no legacy buttons are duplicated.
+                    host_scroll_baseline(sc, source_id, item.number, item.axis, value)
+                    item.settle = false
+                    out.rebase_dropped = true
+                    continue
+                }
                 if item.valid && (flags & SCROLL_EMULATED) == 0 {
                     let raw = value - item.value
                     if raw != 0.0 {
@@ -429,6 +545,7 @@ fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i
                     }
                 }
                 host_scroll_baseline(sc, source_id, item.number, item.axis, value)
+                item.settle = false
             }
         }
     }
@@ -437,9 +554,10 @@ fn host_scroll_sample(sc: *HostScroll, source_id: i32, bits: *const u8, bytes: i
 
 fn host_scroll_open(sc: *HostScroll, dpy: *void, window: u64, root: u64, opcode: i32,
                     get_data: extern fn(*void, *void) -> i32,
-                    free_data: extern fn(*void, *void)) -> bool {
+                    free_data: extern fn(*void, *void),
+                    next_request: extern fn(*void) -> u64) -> bool {
     host_scroll_init(sc)
-    if dpy == null || window == 0 || opcode <= 0 { return false }
+    if dpy == null || window == 0 || opcode <= 0 || next_request == null { return false }
     let lib = dynlib_open_pinned("libXi.so.6", DYNLIB_NOW | DYNLIB_LOCAL)
     if lib == null { return false }
     let version = dynlib_sym(lib, "XIQueryVersion") as extern fn(*void, *i32, *i32) -> i32
@@ -468,6 +586,7 @@ fn host_scroll_open(sc: *HostScroll, dpy: *void, window: u64, root: u64, opcode:
     sc.select = select
     sc.get_data = get_data
     sc.free_data = free_data
+    sc.next_request = next_request
     if !host_scroll_refresh(sc) || host_scroll_fallback(sc) {
         sc[0] = HostScroll {}
         sc.lib = lib

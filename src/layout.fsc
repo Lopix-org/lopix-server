@@ -12,6 +12,48 @@ const LAYOUT_GROUPS = 4
 const LAYOUT_ROW = LAYOUT_LEVELS * LAYOUT_GROUPS
 const LAYOUT_TYPES = 32
 const LAYOUT_ENTRIES = 31
+const LAYOUT_ACTION_SET: u8 = 1
+const LAYOUT_ACTION_LATCH: u8 = 2
+const LAYOUT_ACTION_LOCK: u8 = 3
+
+fn layout_action_pack(kind: u8, mask: u8) -> u16 {
+    if kind == 0 || mask == 0 { return 0 }
+    return ((kind as u16) << 8) | mask as u16
+}
+
+fn layout_action_kind(action: u16) -> u8 {
+    return (action >> 8) as u8
+}
+
+fn layout_action_mask(action: u16) -> u8 {
+    return (action & 0xffu16) as u8
+}
+
+fn layout_action_index(key: i64, group: i64, level: i64) -> i64 {
+    return (key * LAYOUT_GROUPS + group) * LAYOUT_LEVELS + level
+}
+
+fn layout_action_at(p: *LayoutProfile, key: i64, group: i64, level: i64) -> u16 {
+    if group < 0 || group >= LAYOUT_GROUPS || level < 0 || level >= LAYOUT_LEVELS { return 0 }
+    return p.actions[layout_action_index(key, group, level)]
+}
+
+fn layout_action_group_mask(p: *LayoutProfile, key: i64, group: i64) -> u8 {
+    if group < 0 || group >= LAYOUT_GROUPS { return 0 }
+    var mask: u8
+    for j in 0..LAYOUT_LEVELS {
+        mask |= layout_action_mask(p.actions[layout_action_index(key, group, j)])
+    }
+    return mask
+}
+
+fn layout_action_mask_all(p: *LayoutProfile, key: i64) -> u8 {
+    var mask: u8
+    for g in 0..LAYOUT_GROUPS {
+        mask |= layout_action_group_mask(p, key, g)
+    }
+    return mask
+}
 
 struct LayoutType {
     width: u8, mask: u8, count: u8, preserved: bool,
@@ -24,7 +66,7 @@ struct LayoutProfile {
     types: [LAYOUT_TYPES]LayoutType,
     // XKB pads all groups of a single key to that key's maximum width.
     width: [256]u8, groups: [256]u8, key_type: [256 * LAYOUT_GROUPS]u8,
-    actions: [256 * LAYOUT_GROUPS]u8,
+    actions: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u16,
 }
 
 struct LayoutName { base: [32]u8, variant: [32]u8 }
@@ -207,8 +249,13 @@ fn layout_core_row(p: *LayoutProfile, key: i64, symbols: *u32, dst: *u32) -> i64
 // Derive shift levels from the library's public state API. Real X11 modifiers
 // form an eight-bit set. Exhausting it also covers unusual combinations such
 // as Shift+Caps+AltGr and Ctrl+Alt on function keys without hardcoded layouts.
-fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u8, profile: *LayoutProfile) -> i64 {
-    if width <= 1 { return 0 }
+fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u8,
+               profile: *LayoutProfile, reps: *i64) -> i64 {
+    for j in 0..LAYOUT_LEVELS { reps[j] = -1 }
+    if width <= 1 {
+        reps[0] = 0
+        return 0
+    }
     var entry = LayoutType { width: width }
     var levels: [256]u8
     var consumed: [256]u8
@@ -217,6 +264,7 @@ fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u
         let level = api.level(keyboard, code, group)
         if level >= width as u32 { return -1 }
         levels[i] = level as u8
+        if reps[level as i64] < 0 { reps[level as i64] = i as i64 }
         consumed[i] = api.consumed(keyboard, code) as u8
         entry.mask |= consumed[i]
     }
@@ -286,9 +334,35 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
             let width = api.levels(map, code, g as u32)
             if width == 0 || width > LAYOUT_LEVELS as u32 { return false }
             if width > profile.width[key] as u32 { profile.width[key] = width as u8 }
-            let index = layout_type(api, keyboard, code, g as u32, width as u8, &profile)
+            var reps: [LAYOUT_LEVELS]i64
+            let index = layout_type(api, keyboard, code, g as u32, width as u8, &profile, &reps[0])
             if index < 0 { return false }
             profile.key_type[key * LAYOUT_GROUPS + g] = index as u8
+            for j in 0..(width as i64) {
+                if reps[j] < 0 { continue }
+                api.update(keyboard, reps[j] as u32, 0, 0, 0, 0, g as u32)
+                api.key(keyboard, code, 0)
+                api.key(keyboard, code, 1)
+                let down = api.modifiers(keyboard, 1) as u8
+                let latched = api.modifiers(keyboard, 2) as u8
+                let locked = api.modifiers(keyboard, 4) as u8
+                api.key(keyboard, code, 0)
+                let up = api.modifiers(keyboard, 1) as u8
+                var mask = down ^ up
+                var kind: u8
+                if mask == 0 {
+                    if (latched | locked) != 0 { mask = latched | locked; kind = LAYOUT_ACTION_LATCH }
+                } else if (latched & mask) != 0 {
+                    kind = LAYOUT_ACTION_LATCH
+                } else if (locked & mask) != 0 {
+                    kind = LAYOUT_ACTION_LOCK
+                } else {
+                    kind = LAYOUT_ACTION_SET
+                }
+                if mask != 0 {
+                    profile.actions[layout_action_index(key, g, j)] = layout_action_pack(kind, mask)
+                }
+            }
         }
         for g in 0..groups {
             let off = key * LAYOUT_ROW + g * profile.width[key] as i64
@@ -298,16 +372,10 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
                 if count < 0 || count > 1 { return false }
                 if count == 1 { rows[off + j] = result[0] }
             }
-            // A physical key can be Alt in one group and AltGr in
-            // another. Derive the action with that group active.
-            api.update(keyboard, 0, 0, 0, 0, 0, g as u32)
-            api.key(keyboard, code, 1)
-            profile.actions[key * LAYOUT_GROUPS + g] = api.modifiers(keyboard, 8) as u8
-            api.key(keyboard, code, 0)
         }
         let columns = layout_core_row(&profile, key, null, null)
         if columns > stride as i64 { stride = columns as u8 }
-        masks[key] = profile.actions[key * LAYOUT_GROUPS]
+        masks[key] = layout_action_mask_all(&profile, key)
         if api.repeats(map, code) != 0 { repeats[key >> 3] |= 1u8 << (key & 7) }
     }
     var counts: [8]u8
