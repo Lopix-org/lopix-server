@@ -1,0 +1,1219 @@
+import std.env
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display as app
+import xkb_live as kb
+
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, prop: u64, offset: i64, length: i64,
+    delete: i32, req_type: u64, actual_type: *u64, actual_format: *i32, nitems: *u64,
+    bytes_after: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libxkbcommon.so.0" fn xkb_keymap_new_from_names(ctx: *void, names: *Rules, flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts(map: *void) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts_for_key(map: *void, key: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_layout_get_name(map: *void, group: u32) -> *const u8
+extern "libxkbcommon.so.0" fn xkb_keymap_key_get_syms_by_level(map: *void, key: u32, group: u32,
+    level: u32, symbols: **const u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_keymap_num_levels_for_key(map: *void, key: u32, layout: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_key_get_mods_for_level(map: *void, key: u32, layout: u32,
+    level: u32, masks_out: *u32, masks_size: u64) -> u64
+extern "libxkbcommon.so.0" fn xkb_state_new(map: *void) -> *void
+extern "libxkbcommon.so.0" fn xkb_state_unref(state: *void)
+extern "libxkbcommon.so.0" fn xkb_state_update_mask(state: *void, depressed: u32, latched: u32,
+    locked: u32, depressed_layout: u32, latched_layout: u32, locked_layout: u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_layout(state: *void, key: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_level(state: *void, key: u32, layout: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_syms(state: *void, key: u32,
+    symbols: **const u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_utf32(state: *void, key: u32) -> u32
+
+const EVDEV_LST = "/usr/share/X11/xkb/rules/evdev.lst"
+const MAX_ENTRIES = 1024
+const MAX_FILTERS = 128
+const NAME_LEN = 64
+const DETAIL_LIMIT = 4
+const EFF_DETAIL_LIMIT = 8
+const EFFECTIVE_SYMS = 4
+const KEYCODE_FIRST = 8
+const KEYCODE_END = 256
+const MODIFIER_MASKS = 256
+const LOCKED_CAPS_NUM: u32 = 0x12
+const INVALID_INDEX: u32 = 0xffffffff
+const DEFAULT_TIMEOUT_S = 300
+const TOOL_TIMEOUT_NS = 5000000000
+const PROPERTY_TRIES = 40
+const PROPERTY_SLEEP_MS = 5
+
+struct Entry {
+    layout: [NAME_LEN]u8,
+    variant: [NAME_LEN]u8,
+}
+
+struct Rules {
+    rules: *const u8,
+    model: *const u8,
+    layout: *const u8,
+    variant: *const u8,
+    options: *const u8,
+}
+
+struct ToolResult {
+    spawned: bool,
+    ok: bool,
+    exited: bool,
+    exit_code: i64,
+    signal: i64,
+    timed_out: bool,
+    stderr_len: i64,
+}
+
+struct MapDiffs {
+    groups: i64,
+    names: i64,
+    key_layouts: i64,
+    levels: i64,
+    symbols: i64,
+    types: i64,
+    total: i64,
+    detailed: i64,
+}
+
+struct EffectiveDetail {
+    mask: u32,
+    key: i64,
+    rlayout: u32,
+    alayout: u32,
+    rlevel: u32,
+    alevel: u32,
+    rcount: i32,
+    acount: i32,
+    rsyms: [EFFECTIVE_SYMS]u32,
+    asyms: [EFFECTIVE_SYMS]u32,
+    rutf32: u32,
+    autf32: u32,
+}
+
+struct EffectiveDiffs {
+    layouts: i64,
+    levels: i64,
+    symbols: i64,
+    utf32: i64,
+    keys: i64,
+    samples: i64,
+    total: i64,
+    detailed: i64,
+    timed_out: bool,
+    setup_failed: bool,
+    details: [EFF_DETAIL_LIMIT]EffectiveDetail,
+}
+
+var g_entries: [MAX_ENTRIES]Entry
+var g_entry_count: i64 = 0
+var g_selected: [MAX_ENTRIES]u8
+var g_selected_count: i64 = 0
+var g_filters: [MAX_FILTERS]*const u8
+var g_filter_hit: [MAX_FILTERS]u8
+var g_filter_count: i64 = 0
+var g_timeout_s: i64 = DEFAULT_TIMEOUT_S
+var g_effective: bool = false
+
+fn usage() {
+    io_println("Usage: build/test-layout_catalogue [--effective] [--timeout SECONDS] [SPEC ...]")
+    io_println("  --effective        also compare decoded keysyms, levels and UTF32 via xkb_state")
+    io_println("  --timeout SECONDS  overall diagnostic budget (default 300, 1..3600)")
+    io_println("  SPEC               layout, layout(variant), or layout(*) for all variants")
+    io_println("  With no SPEC, every stock evdev.lst layout and variant is checked")
+}
+
+fn bytes_equal_cstr(ptr: *const u8, len: i64, text: *const u8) -> bool {
+    let n = str_len(text)
+    return len == n && mem_cmp_bytes(ptr, text, n) == 0
+}
+
+fn copy_name(dst: *u8, src: *const u8) {
+    var n = str_len(src)
+    if n >= NAME_LEN { n = NAME_LEN - 1 }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+}
+
+fn add_entry(layout_ptr: *const u8, layout_len: i64, variant_ptr: *const u8, variant_len: i64) -> bool {
+    if layout_len <= 0 || layout_len >= NAME_LEN || variant_len < 0 || variant_len >= NAME_LEN { return false }
+    if g_entry_count >= MAX_ENTRIES { return false }
+    if bytes_equal_cstr(layout_ptr, layout_len, "custom") { return true }
+    var e: Entry
+    mem_copy_bytes(&e.layout[0], layout_ptr, layout_len)
+    e.layout[layout_len] = 0
+    if variant_len > 0 { mem_copy_bytes(&e.variant[0], variant_ptr, variant_len) }
+    e.variant[variant_len] = 0
+    g_entries[g_entry_count] = e
+    g_entry_count += 1
+    return true
+}
+
+fn parse_layout_line(buf: *const u8, start: i64, end: i64) -> bool {
+    var t0 = start
+    while t0 < end && buf[t0] != 32 && buf[t0] != 9 { t0 += 1 }
+    if t0 == start { return true }
+    return add_entry(buf + start, t0 - start, "", 0)
+}
+
+fn parse_variant_line(buf: *const u8, start: i64, end: i64) -> bool {
+    var t0 = start
+    while t0 < end && buf[t0] != 32 && buf[t0] != 9 { t0 += 1 }
+    if t0 == start { return true }
+    var p = t0
+    while p < end && (buf[p] == 32 || buf[p] == 9) { p += 1 }
+    var colon = p
+    while colon < end && buf[colon] != 58 && buf[colon] != 32 && buf[colon] != 9 { colon += 1 }
+    if colon == p || colon >= end || buf[colon] != 58 { return true }
+    if bytes_equal_cstr(buf + p, colon - p, "custom") { return true }
+    return add_entry(buf + p, colon - p, buf + start, t0 - start)
+}
+
+fn parse_lst(buf: *const u8, size: i64) -> bool {
+    var section: i32 = 0
+    var pos: i64 = 0
+    while pos < size {
+        var end = pos
+        while end < size && buf[end] != 10 { end += 1 }
+        var stop = end
+        if stop > pos && buf[stop - 1] == 13 { stop -= 1 }
+        var start = pos
+        while start < stop && (buf[start] == 32 || buf[start] == 9) { start += 1 }
+        if start < stop {
+            if buf[start] == 33 {
+                if bytes_equal_cstr(buf + start, stop - start, "! layout") {
+                    section = 1
+                } else if bytes_equal_cstr(buf + start, stop - start, "! variant") {
+                    section = 2
+                } else {
+                    section = 0
+                }
+            } else if section == 1 {
+                if !parse_layout_line(buf, start, stop) { return false }
+            } else if section == 2 {
+                if !parse_variant_line(buf, start, stop) { return false }
+            }
+        }
+        pos = end + 1
+    }
+    return g_entry_count > 0
+}
+
+fn load_catalogue() -> bool {
+    if !fs_exists(EVDEV_LST) {
+        io_eprintln("Missing /usr/share/X11/xkb/rules/evdev.lst")
+        return false
+    }
+    var st: FsStat
+    if fs_stat(EVDEV_LST, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > 1000000 {
+        io_eprintln("Cannot read /usr/share/X11/xkb/rules/evdev.lst")
+        return false
+    }
+    let buf = heap_alloc(st.size)
+    if buf == null {
+        io_eprintln("Cannot allocate layout catalogue buffer")
+        return false
+    }
+    defer heap_free(buf)
+    let fd = os_open(EVDEV_LST, 0xa0000, 0)
+    if fd < 0 {
+        io_eprintln("Cannot open /usr/share/X11/xkb/rules/evdev.lst")
+        return false
+    }
+    defer os_close(fd)
+    var total: i64 = 0
+    while total < st.size {
+        let n = os_read(fd, buf + total, st.size - total)
+        if n <= 0 { break }
+        total += n
+    }
+    if total != st.size || !parse_lst(buf, total) {
+        io_eprintln("Malformed /usr/share/X11/xkb/rules/evdev.lst")
+        return false
+    }
+    return true
+}
+
+fn filter_match(e: *const Entry, f: *const u8) -> bool {
+    if str_equal(f, "*") { return true }
+    let n = str_len(f)
+    var open = -1
+    for i in 0..n {
+        if f[i] == 40 {
+            open = i
+            break
+        }
+    }
+    if open < 0 {
+        var base_len: i64 = 0
+        while e.layout[base_len] != 0 { base_len += 1 }
+        return e.variant[0] == 0 && bytes_equal_cstr(&e.layout[0], base_len, f)
+    }
+    if n < open + 2 || f[n - 1] != 41 { return false }
+    let base_len = open
+    var layout_len: i64 = 0
+    while e.layout[layout_len] != 0 { layout_len += 1 }
+    if base_len != layout_len || mem_cmp_bytes(&e.layout[0], f, base_len) != 0 { return false }
+    let inner_ptr = f + open + 1
+    let inner_len = n - open - 2
+    if bytes_equal_cstr(inner_ptr, inner_len, "*") { return true }
+    if inner_len == 0 { return e.variant[0] == 0 }
+    var variant_len: i64 = 0
+    while e.variant[variant_len] != 0 { variant_len += 1 }
+    return inner_len == variant_len && mem_cmp_bytes(&e.variant[0], inner_ptr, inner_len) == 0
+}
+
+fn rules_property_matches(d: *void, layout: *const u8, variant: *const u8) -> bool {
+    let atom = kb.XInternAtom(d, "_XKB_RULES_NAMES", 0)
+    let string_kind = kb.XInternAtom(d, "STRING", 0)
+    if atom == 0 || string_kind == 0 { return false }
+    var expect: [512]u8
+    let fields: [5]*const u8 = ["evdev", "pc105", layout, variant, ""]
+    var pos: i64 = 0
+    for field in fields {
+        let len = str_len(field) + 1
+        if pos + len > 512 { return false }
+        mem_copy_bytes(&expect[pos], field, len)
+        pos += len
+    }
+    var kind: u64
+    var fmt: i32
+    var n: u64
+    var after: u64
+    var data: *u8 = null
+    let rc = XGetWindowProperty(d, kb.XDefaultRootWindow(d), atom, 0, 1024, 0, string_kind,
+        &kind, &fmt, &n, &after, &data)
+    if rc != 0 || data == null {
+        if data != null { XFree(data as *void) }
+        return false
+    }
+    let ok = kind == string_kind && fmt == 8 && after == 0 && n as i64 == pos &&
+             mem_cmp_bytes(data, &expect[0], pos) == 0
+    XFree(data as *void)
+    return ok
+}
+
+fn wait_property(d: *void, layout: *const u8, variant: *const u8) -> bool {
+    var tries: i64 = 0
+    while tries < PROPERTY_TRIES {
+        if rules_property_matches(d, layout, variant) { return true }
+        os_sleep_ms(PROPERTY_SLEEP_MS)
+        tries += 1
+    }
+    return rules_property_matches(d, layout, variant)
+}
+
+fn cstr_equal_opt(a: *const u8, b: *const u8) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return str_equal(a, b)
+}
+
+fn print_opt(text: *const u8) {
+    if text == null {
+        io_print("(null)")
+    } else {
+        io_print(text)
+    }
+}
+
+fn print_hex32(v: u32) {
+    let digits = "0123456789abcdef"
+    io_print("0x")
+    var started = false
+    var shift: i64 = 28
+    while shift >= 0 {
+        let nib = ((v >> shift) & 15u32) as i64
+        if nib != 0 || started || shift == 0 {
+            var ch: [2]u8 = [0, 0]
+            ch[0] = digits[nib]
+            io_print(&ch[0])
+            started = true
+        }
+        shift -= 4
+    }
+}
+
+fn print_sym_list(syms: *const u32, n: i32) {
+    io_print("[")
+    for i in 0..(n as i64) {
+        if i > 0 { io_print(",") }
+        print_hex32(syms[i])
+    }
+    io_print("]")
+}
+
+fn print_last_mask_list(masks: *const u32, n: i64) {
+    io_print("[")
+    var shown: i64 = 0
+    for i in 0..n {
+        if shown >= 8 {
+            io_print(",...")
+            break
+        }
+        if shown > 0 { io_print(",") }
+        print_hex32(masks[i])
+        shown += 1
+    }
+    io_print("]")
+}
+
+fn mods_equal(a: *const u32, na: i64, b: *const u32, nb: i64) -> bool {
+    if na != nb { return false }
+    for i in 0..na {
+        var found = false
+        for j in 0..nb {
+            if a[i] == b[j] { found = true; break }
+        }
+        if !found { return false }
+    }
+    for i in 0..nb {
+        var found = false
+        for j in 0..na {
+            if b[i] == a[j] { found = true; break }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+fn print_spec(layout: *const u8, variant: *const u8) {
+    io_print(layout)
+    if variant[0] != 0 {
+        io_print("(")
+        io_print(variant)
+        io_print(")")
+    }
+}
+
+fn detail_start(out: *MapDiffs, verbose: bool, layout: *const u8, variant: *const u8,
+                tag: *const u8, kind: *const u8, key: i64, group: i64, level: i64) -> bool {
+    if !verbose || out.detailed >= DETAIL_LIMIT { return false }
+    out.detailed += 1
+    print_spec(layout, variant)
+    io_print(" - ")
+    io_print(tag)
+    io_print(" ")
+    io_print(kind)
+    if key >= 0 {
+        io_print(" key=")
+        io_print_i64(key)
+    }
+    if group >= 0 {
+        io_print(" group=")
+        io_print_i64(group)
+    }
+    if level >= 0 {
+        io_print(" level=")
+        io_print_i64(level)
+    }
+    io_print(":")
+    return true
+}
+
+fn compare_maps(ref_map: *void, map: *void, out: *MapDiffs, verbose: bool,
+                layout: *const u8, variant: *const u8, tag: *const u8) {
+    out.groups = 0
+    out.names = 0
+    out.key_layouts = 0
+    out.levels = 0
+    out.symbols = 0
+    out.types = 0
+    out.total = 0
+    out.detailed = 0
+
+    let ref_groups = xkb_keymap_num_layouts(ref_map)
+    let act_groups = xkb_keymap_num_layouts(map)
+    if ref_groups != act_groups {
+        out.groups += 1
+        out.total += 1
+        if detail_start(out, verbose, layout, variant, tag, "groups", -1, -1, -1) {
+            io_print(" expected ")
+            io_print_i64(ref_groups as i64)
+            io_print(" actual ")
+            io_print_i64(act_groups as i64)
+            io_println("")
+        }
+    }
+    var group_max = ref_groups
+    if act_groups > group_max { group_max = act_groups }
+    for g in 0..(group_max as i64) {
+        var rname: *const u8 = null
+        var aname: *const u8 = null
+        if g < ref_groups as i64 { rname = xkb_keymap_layout_get_name(ref_map, g as u32) }
+        if g < act_groups as i64 { aname = xkb_keymap_layout_get_name(map, g as u32) }
+        if !cstr_equal_opt(rname, aname) {
+            out.names += 1
+            out.total += 1
+            if detail_start(out, verbose, layout, variant, tag, "name", -1, g, -1) {
+                io_print(" expected ")
+                print_opt(rname)
+                io_print(" actual ")
+                print_opt(aname)
+                io_println("")
+            }
+        }
+    }
+
+    for key in 8..256 {
+        let ku = key as u32
+        let rkl = xkb_keymap_num_layouts_for_key(ref_map, ku)
+        let akl = xkb_keymap_num_layouts_for_key(map, ku)
+        if rkl != akl {
+            out.key_layouts += 1
+            out.total += 1
+            if detail_start(out, verbose, layout, variant, tag, "key-layouts", key, -1, -1) {
+                io_print(" expected ")
+                io_print_i64(rkl as i64)
+                io_print(" actual ")
+                io_print_i64(akl as i64)
+                io_println("")
+            }
+        }
+        var layout_max = rkl
+        if akl > layout_max { layout_max = akl }
+        for g in 0..(layout_max as i64) {
+            let gu = g as u32
+            let rlev = xkb_keymap_num_levels_for_key(ref_map, ku, gu)
+            let alev = xkb_keymap_num_levels_for_key(map, ku, gu)
+            if rlev != alev {
+                out.levels += 1
+                out.total += 1
+                if detail_start(out, verbose, layout, variant, tag, "levels", key, g, -1) {
+                    io_print(" expected ")
+                    io_print_i64(rlev as i64)
+                    io_print(" actual ")
+                    io_print_i64(alev as i64)
+                    io_println("")
+                }
+            }
+            var level_max = rlev
+            if alev > level_max { level_max = alev }
+            if level_max > 32 {
+                out.levels += 1
+                out.total += 1
+                if detail_start(out, verbose, layout, variant, tag, "level-bound", key, g, -1) {
+                    io_print(" expected ")
+                    io_print_i64(rlev as i64)
+                    io_print(" actual ")
+                    io_print_i64(alev as i64)
+                    io_println("")
+                }
+                level_max = 32
+            }
+            for l in 0..(level_max as i64) {
+                let lu = l as u32
+                var rsyms: *const u32 = null
+                var asyms: *const u32 = null
+                var rn: i32 = 0
+                var an: i32 = 0
+                if l < rlev as i64 { rn = xkb_keymap_key_get_syms_by_level(ref_map, ku, gu, lu, &rsyms) }
+                if l < alev as i64 { an = xkb_keymap_key_get_syms_by_level(map, ku, gu, lu, &asyms) }
+                var syms_bad = false
+                if rn != an {
+                    syms_bad = true
+                } else if rn > 0 {
+                    for s in 0..(rn as i64) {
+                        if rsyms[s] != asyms[s] {
+                            syms_bad = true
+                            break
+                        }
+                    }
+                }
+                if syms_bad {
+                    out.symbols += 1
+                    out.total += 1
+                    if detail_start(out, verbose, layout, variant, tag, "symbols", key, g, l) {
+                        io_print(" expected ")
+                        print_sym_list(rsyms, rn)
+                        io_print(" actual ")
+                        print_sym_list(asyms, an)
+                        io_println("")
+                    }
+                }
+                var rmasks: [64]u32
+                var amasks: [64]u32
+                var rmc: u64 = 0
+                var amc: u64 = 0
+                if l < rlev as i64 {
+                    rmc = xkb_keymap_key_get_mods_for_level(ref_map, ku, gu, lu, &rmasks[0], 64u64)
+                }
+                if l < alev as i64 {
+                    amc = xkb_keymap_key_get_mods_for_level(map, ku, gu, lu, &amasks[0], 64u64)
+                }
+                if !mods_equal(&rmasks[0], rmc as i64, &amasks[0], amc as i64) {
+                    out.types += 1
+                    out.total += 1
+                    if detail_start(out, verbose, layout, variant, tag, "type-mods", key, g, l) {
+                        io_print(" expected ")
+                        print_last_mask_list(&rmasks[0], rmc as i64)
+                        io_print(" actual ")
+                        print_last_mask_list(&amasks[0], amc as i64)
+                        io_println("")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_effective_syms(dst: *u32, src: *const u32, n: i32) {
+    var count = n as i64
+    if count < 0 { count = 0 }
+    if count > EFFECTIVE_SYMS { count = EFFECTIVE_SYMS }
+    for i in 0..count {
+        if src != null { dst[i] = src[i] } else { dst[i] = 0 }
+    }
+}
+
+fn state_syms_equal(a: *const u32, na: i32, b: *const u32, nb: i32) -> bool {
+    if na != nb { return false }
+    if na <= 0 { return true }
+    if a == null || b == null { return false }
+    for i in 0..(na as i64) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn record_effective_detail(out: *EffectiveDiffs, mask: u32, key: i64,
+    rlayout: u32, alayout: u32, rlevel: u32, alevel: u32,
+    rsyms: *const u32, rn: i32, asyms: *const u32, an: i32,
+    rutf32: u32, autf32: u32) {
+    if out.detailed >= EFF_DETAIL_LIMIT { return }
+    let idx = out.detailed
+    out.detailed += 1
+    var d: EffectiveDetail
+    d.mask = mask
+    d.key = key
+    d.rlayout = rlayout
+    d.alayout = alayout
+    d.rlevel = rlevel
+    d.alevel = alevel
+    d.rcount = rn
+    d.acount = an
+    copy_effective_syms(&d.rsyms[0], rsyms, rn)
+    copy_effective_syms(&d.asyms[0], asyms, an)
+    d.rutf32 = rutf32
+    d.autf32 = autf32
+    out.details[idx] = d
+}
+
+fn compare_effective(ref_map: *void, map: *void, out: *EffectiveDiffs, deadline: i64) -> bool {
+    out.layouts = 0
+    out.levels = 0
+    out.symbols = 0
+    out.utf32 = 0
+    out.keys = 0
+    out.samples = 0
+    out.total = 0
+    out.detailed = 0
+    out.timed_out = false
+    out.setup_failed = false
+    let ref_state = xkb_state_new(ref_map)
+    if ref_state == null {
+        out.setup_failed = true
+        return false
+    }
+    defer xkb_state_unref(ref_state)
+    let act_state = xkb_state_new(map)
+    if act_state == null {
+        out.setup_failed = true
+        return false
+    }
+    defer xkb_state_unref(act_state)
+    var key_bad: [KEYCODE_END]u8
+    mem_set_bytes(&key_bad[0], 0, KEYCODE_END)
+    for mask_i in 0..MODIFIER_MASKS {
+        if (mask_i & 15) == 0 && os_clock_ns() >= deadline {
+            out.timed_out = true
+            out.total = out.layouts + out.levels + out.symbols + out.utf32
+            return false
+        }
+        let m = mask_i as u32
+        let locked = m & LOCKED_CAPS_NUM
+        let depressed = m & (~LOCKED_CAPS_NUM)
+        xkb_state_update_mask(ref_state, depressed, 0u32, locked, 0u32, 0u32, 0u32)
+        xkb_state_update_mask(act_state, depressed, 0u32, locked, 0u32, 0u32, 0u32)
+        for key_i in KEYCODE_FIRST..KEYCODE_END {
+            let ku = key_i as u32
+            let rlayout = xkb_state_key_get_layout(ref_state, ku)
+            let alayout = xkb_state_key_get_layout(act_state, ku)
+            var rlevel: u32 = INVALID_INDEX
+            var alevel: u32 = INVALID_INDEX
+            if rlayout != INVALID_INDEX { rlevel = xkb_state_key_get_level(ref_state, ku, rlayout) }
+            if alayout != INVALID_INDEX { alevel = xkb_state_key_get_level(act_state, ku, alayout) }
+            var rsyms: *const u32 = null
+            var asyms: *const u32 = null
+            let rn = xkb_state_key_get_syms(ref_state, ku, &rsyms)
+            let an = xkb_state_key_get_syms(act_state, ku, &asyms)
+            let rutf32 = xkb_state_key_get_utf32(ref_state, ku)
+            let autf32 = xkb_state_key_get_utf32(act_state, ku)
+            var sample_bad = false
+            if rlayout != alayout { out.layouts += 1; sample_bad = true }
+            if rlevel != alevel { out.levels += 1; sample_bad = true }
+            if !state_syms_equal(rsyms, rn, asyms, an) { out.symbols += 1; sample_bad = true }
+            if rutf32 != autf32 { out.utf32 += 1; sample_bad = true }
+            out.samples += 1
+            if sample_bad {
+                if key_bad[key_i as i64] == 0 {
+                    key_bad[key_i as i64] = 1
+                    out.keys += 1
+                }
+                if out.detailed < EFF_DETAIL_LIMIT {
+                    record_effective_detail(out, m, key_i, rlayout, alayout, rlevel, alevel,
+                        rsyms, rn, asyms, an, rutf32, autf32)
+                }
+            }
+        }
+    }
+    out.total = out.layouts + out.levels + out.symbols + out.utf32
+    return true
+}
+
+fn print_effective_syms(syms: *const u32, n: i32) {
+    io_print("[")
+    var count = n as i64
+    if count < 0 { count = 0 }
+    if count > EFFECTIVE_SYMS { count = EFFECTIVE_SYMS }
+    for i in 0..count {
+        if i > 0 { io_print(",") }
+        print_hex32(syms[i])
+    }
+    if n as i64 > EFFECTIVE_SYMS { io_print(",...") }
+    io_print("]")
+}
+
+fn print_effective_detail(layout: *const u8, variant: *const u8, d: *const EffectiveDetail) {
+    print_spec(layout, variant)
+    io_print(" - eff mask=")
+    print_hex32(d.mask)
+    io_print(" key=")
+    io_print_i64(d.key)
+    io_print(" layout=")
+    io_print_i64(d.rlayout as i64)
+    io_print("/")
+    io_print_i64(d.alayout as i64)
+    io_print(" level=")
+    io_print_i64(d.rlevel as i64)
+    io_print("/")
+    io_print_i64(d.alevel as i64)
+    io_print(" syms=")
+    print_effective_syms(&d.rsyms[0], d.rcount)
+    io_print("/")
+    print_effective_syms(&d.asyms[0], d.acount)
+    io_print(" n=")
+    io_print_i64(d.rcount as i64)
+    io_print("/")
+    io_print_i64(d.acount as i64)
+    io_print(" utf32=")
+    print_hex32(d.rutf32)
+    io_print("/")
+    print_hex32(d.autf32)
+    io_println("")
+}
+
+fn trim_error(err: *u8, n: i64) -> i64 {
+    var start: i64 = 0
+    while start < n && (err[start] == 10 || err[start] == 13 || err[start] == 32 || err[start] == 9) { start += 1 }
+    var out: i64 = 0
+    var i = start
+    while i < n && err[i] != 10 && err[i] != 13 {
+        if out < 159 { err[out] = err[i]; out += 1 }
+        i += 1
+    }
+    while out > 0 && (err[out - 1] == 32 || err[out - 1] == 9) { out -= 1 }
+    err[out] = 0
+    return out
+}
+
+fn run_setxkbmap(base_opts: *const ProcOpts, layout: *const u8, variant: *const u8, deadline: i64,
+                 err: *u8, err_cap: i64, out: *ToolResult) {
+    out.spawned = false
+    out.ok = false
+    out.exited = false
+    out.exit_code = 0
+    out.signal = 0
+    out.timed_out = false
+    out.stderr_len = 0
+    if err != null && err_cap > 0 { err[0] = 0 }
+    let args: [11]*const u8 = ["setxkbmap", "-rules", "evdev", "-model", "pc105", "-option", "", "-layout",
+        layout, "-variant", variant]
+    var tool_opts = ProcOpts {
+        cwd: base_opts.cwd,
+        env_overrides: base_opts.env_overrides,
+        clear_env: base_opts.clear_env,
+        stdin_mode: PROC_STDIO_NULL,
+        stdout_mode: PROC_STDIO_NULL,
+        stderr_mode: PROC_STDIO_PIPE,
+    }
+    let child = proc_spawn(args[..], &tool_opts)
+    if child == null { return }
+    out.spawned = true
+    var wait_until = os_clock_ns() + TOOL_TIMEOUT_NS
+    if deadline < wait_until { wait_until = deadline }
+    var finished = false
+    while os_clock_ns() < wait_until {
+        if proc_try_wait(child, null) != 0 {
+            finished = true
+            break
+        }
+        os_sleep_ms(1)
+    }
+    if !finished && proc_try_wait(child, null) != 0 { finished = true }
+    if !finished {
+        out.timed_out = true
+        out.signal = 9
+        proc_kill(child)
+        var killed: ProcStatus
+        proc_wait(child, &killed)
+        return
+    }
+    var n: i64 = 0
+    if err != null && err_cap > 1 {
+        while n < err_cap - 1 {
+            let got = proc_read_stderr(child, err + n, (err_cap - 1) - n)
+            if got <= 0 { break }
+            n += got
+        }
+        n = trim_error(err, n)
+    }
+    out.stderr_len = n
+    var st: ProcStatus
+    let wr = proc_wait(child, &st)
+    if wr != 0 { return }
+    out.exited = st.exited
+    out.exit_code = st.exit_code
+    out.signal = st.signal
+    out.ok = st.exited && st.exit_code == 0
+}
+
+fn print_spec_result_start(layout: *const u8, variant: *const u8, status: *const u8) {
+    print_spec(layout, variant)
+    io_print(" - ")
+    io_print(status)
+}
+
+fn print_map_diffs_summary(d: *MapDiffs) {
+    if d.groups > 0 { io_print(" groups="); io_print_i64(d.groups) }
+    if d.names > 0 { io_print(" names="); io_print_i64(d.names) }
+    if d.key_layouts > 0 { io_print(" key-layouts="); io_print_i64(d.key_layouts) }
+    if d.levels > 0 { io_print(" levels="); io_print_i64(d.levels) }
+    if d.symbols > 0 { io_print(" symbols="); io_print_i64(d.symbols) }
+    if d.types > 0 { io_print(" types="); io_print_i64(d.types) }
+}
+
+fn catalogue_exercise(opts: *ProcOpts, check_display: *void) {
+    var display_buf: [64]u8
+    let dn = env_get("DISPLAY", display_buf[..])
+    if dn <= 0 || dn >= 64 {
+        io_eprintln("Missing private DISPLAY")
+        test_expect(false, "private layout catalogue display")
+        return
+    }
+    let reader = kb.XOpenDisplay(&display_buf[0])
+    if reader == null {
+        test_expect(false, "open live layout reader")
+        return
+    }
+    defer kb.XCloseDisplay(reader)
+    if !str_equal(kb.XServerVendor(reader), "Lopix") {
+        test_expect(false, "private Lopix display for layout catalogue")
+        return
+    }
+    let ctx = kb.xkb_context_new(0)
+    if ctx == null {
+        test_expect(false, "create layout catalogue XKB context")
+        return
+    }
+    defer kb.xkb_context_unref(ctx)
+    let xcb = kb.XGetXCBConnection(reader)
+    if xcb == null || kb.xkb_x11_setup_xkb_extension(xcb, 1, 0, 0, null, null, null, null) == 0 {
+        test_expect(false, "layout catalogue XKB extension")
+        return
+    }
+    let device = kb.xkb_x11_get_core_keyboard_device_id(xcb)
+    if device <= 0 {
+        test_expect(false, "layout catalogue core keyboard")
+        return
+    }
+
+    let started = os_clock_ns()
+    let deadline = started + g_timeout_s * 1000000000
+    var gaps: i64 = 0
+    var loaded: i64 = 0
+    var matched: i64 = 0
+    var rejected: i64 = 0
+    var diff_entries: i64 = 0
+    var property_entries: i64 = 0
+    var retention_fails: i64 = 0
+    var reference_missing: i64 = 0
+    var incomplete: bool = false
+    var done: i64 = 0
+    var total_groups: i64 = 0
+    var total_names: i64 = 0
+    var total_key_layouts: i64 = 0
+    var total_levels: i64 = 0
+    var total_symbols: i64 = 0
+    var total_types: i64 = 0
+    var effective_entries: i64 = 0
+    var effective_state_fails: i64 = 0
+    var total_eff_layouts: i64 = 0
+    var total_eff_levels: i64 = 0
+    var total_eff_symbols: i64 = 0
+    var total_eff_utf32: i64 = 0
+    var total_eff_keys: i64 = 0
+    var total_eff_samples: i64 = 0
+
+    var prev_map: *void = null
+    var prev_valid: bool = false
+    var prev_layout: [NAME_LEN]u8
+    var prev_variant: [NAME_LEN]u8
+    mem_set_bytes(&prev_layout[0], 0, NAME_LEN)
+    mem_set_bytes(&prev_variant[0], 0, NAME_LEN)
+
+    io_print("XKB layout catalogue: ")
+    io_print_i64(g_selected_count)
+    io_print(" selected of ")
+    io_print_i64(g_entry_count)
+    io_print(" stock evdev.lst entries, timeout ")
+    io_print_i64(g_timeout_s)
+    io_println("s")
+    if g_effective {
+        io_println("XKB effective comparison: 248 keycodes x 256 core masks per loaded map, locked Caps/Num (0x12) and depressed physical modifiers via explicit xkb_state_update_mask (synthetic client state, not hardware keystrokes)")
+    }
+
+    var errbuf: [256]u8
+    var base_tr: ToolResult
+    run_setxkbmap(opts, "us", "", deadline, &errbuf[0], 256, &base_tr)
+    if !base_tr.ok {
+        print_spec_result_start("us", "", "baseline failed")
+        if !base_tr.spawned { io_print(" spawn") }
+        else if base_tr.timed_out { io_print(" timeout") }
+        else { io_print(" exit="); io_print_i64(base_tr.exit_code) }
+        if base_tr.stderr_len > 0 { io_print(": "); io_print(&errbuf[0]) }
+        io_println("")
+        gaps += 1
+    } else if !wait_property(reader, "us", "") {
+        print_spec_result_start("us", "", "baseline property mismatch")
+        io_println("")
+        gaps += 1
+    } else {
+        let map = kb.xkb_x11_keymap_new_from_device(ctx, xcb, device, 0)
+        if map == null {
+            print_spec_result_start("us", "", "baseline map download failed")
+            io_println("")
+            gaps += 1
+        } else {
+            prev_map = map
+            prev_valid = true
+            copy_name(&prev_layout[0], "us")
+            copy_name(&prev_variant[0], "")
+        }
+    }
+
+    for idx in 0..g_entry_count {
+        if g_selected[idx] == 0 { continue }
+        if os_clock_ns() >= deadline {
+            io_print("XKB layout catalogue: time budget exhausted after ")
+            io_print_i64(done)
+            io_println(" entries")
+            incomplete = true
+            gaps += 1
+            break
+        }
+        let layout = &g_entries[idx].layout[0]
+        let variant = &g_entries[idx].variant[0]
+        done += 1
+        var rules = Rules { rules: "evdev", model: "pc105", layout: layout, variant: variant, options: "" }
+        let reference = xkb_keymap_new_from_names(ctx, &rules, 0)
+        if reference == null {
+            print_spec_result_start(layout, variant, "no system reference")
+            io_println("")
+            reference_missing += 1
+            gaps += 1
+            continue
+        }
+        var tr: ToolResult
+        run_setxkbmap(opts, layout, variant, deadline, &errbuf[0], 256, &tr)
+        if !tr.ok {
+            if !tr.spawned {
+                print_spec_result_start(layout, variant, "spawn failed")
+            } else if tr.timed_out {
+                print_spec_result_start(layout, variant, "timeout")
+            } else if tr.exited && tr.exit_code != 0 {
+                print_spec_result_start(layout, variant, "reject exit=")
+                io_print_i64(tr.exit_code)
+                if tr.stderr_len > 0 { io_print(": "); io_print(&errbuf[0]) }
+            } else {
+                print_spec_result_start(layout, variant, "reject signal=")
+                io_print_i64(tr.signal)
+            }
+            rejected += 1
+            gaps += 1
+            var retained_prop = false
+            var retained_map = false
+            var have_prev_check = prev_valid && prev_map != null
+            if have_prev_check {
+                retained_prop = rules_property_matches(reader, &prev_layout[0], &prev_variant[0])
+                let current = kb.xkb_x11_keymap_new_from_device(ctx, xcb, device, 0)
+                if current != null {
+                    var rd: MapDiffs
+                    compare_maps(prev_map, current, &rd, false, layout, variant, "retained-diff")
+                    retained_map = rd.total == 0
+                    if !retained_map {
+                        print_spec_result_start(layout, variant, "retention map diff")
+                        print_map_diffs_summary(&rd)
+                    }
+                    kb.xkb_keymap_unref(current)
+                }
+                if retained_prop && retained_map {
+                    io_println("; retained")
+                } else {
+                    io_println("; RETENTION FAILED")
+                    if !retained_prop {
+                        io_println("  retention property: _XKB_RULES_NAMES changed")
+                    }
+                    if !retained_map {
+                        io_println("  retention map: downloaded map changed")
+                    }
+                    retention_fails += 1
+                    gaps += 1
+                }
+            } else {
+                io_println("; retention unverified")
+                retention_fails += 1
+                gaps += 1
+            }
+            kb.xkb_keymap_unref(reference)
+            continue
+        }
+
+        loaded += 1
+        let prop_ok = wait_property(reader, layout, variant)
+        let map = kb.xkb_x11_keymap_new_from_device(ctx, xcb, device, 0)
+        if map == null {
+            print_spec_result_start(layout, variant, "map download failed")
+            io_println("")
+            if !prop_ok { io_println("  property: _XKB_RULES_NAMES mismatch") }
+            if prev_map != null { kb.xkb_keymap_unref(prev_map); prev_map = null }
+            prev_valid = false
+            gaps += 1
+            kb.xkb_keymap_unref(reference)
+            continue
+        }
+        var diffs: MapDiffs
+        compare_maps(reference, map, &diffs, false, layout, variant, "diff")
+        total_groups += diffs.groups
+        total_names += diffs.names
+        total_key_layouts += diffs.key_layouts
+        total_levels += diffs.levels
+        total_symbols += diffs.symbols
+        total_types += diffs.types
+        var eff: EffectiveDiffs
+        var eff_bad = false
+        if g_effective {
+            let eff_complete = compare_effective(reference, map, &eff, deadline)
+            if eff.setup_failed { effective_state_fails += 1 }
+            total_eff_layouts += eff.layouts
+            total_eff_levels += eff.levels
+            total_eff_symbols += eff.symbols
+            total_eff_utf32 += eff.utf32
+            total_eff_keys += eff.keys
+            total_eff_samples += eff.samples
+            eff_bad = eff.total > 0 || eff.setup_failed || eff.timed_out
+            if eff_bad { effective_entries += 1 }
+            if !eff_complete && !eff.timed_out { eff_bad = true }
+        }
+        if diffs.total == 0 && prop_ok && !eff_bad {
+            print_spec_result_start(layout, variant, "ok")
+            io_println("")
+            matched += 1
+        } else {
+            print_spec_result_start(layout, variant, "diff")
+            print_map_diffs_summary(&diffs)
+            if !prop_ok { io_print(" property") }
+            if g_effective && (eff.total > 0 || eff.setup_failed || eff.timed_out) {
+                io_print(" effective-levels=")
+                io_print_i64(eff.levels)
+                io_print(" effective-symbols=")
+                io_print_i64(eff.symbols)
+                io_print(" effective-utf32=")
+                io_print_i64(eff.utf32)
+                io_print(" effective-layouts=")
+                io_print_i64(eff.layouts)
+                io_print(" effective-keys=")
+                io_print_i64(eff.keys)
+                if eff.setup_failed { io_print(" effective-state-failed") }
+                if eff.timed_out { io_print(" effective-timeout") }
+            }
+            io_println("")
+            if diffs.total > 0 {
+                var detail: MapDiffs
+                compare_maps(reference, map, &detail, true, layout, variant, "diff")
+                diff_entries += 1
+            }
+            if !prop_ok {
+                io_println("  property: _XKB_RULES_NAMES mismatch")
+                property_entries += 1
+            }
+            if g_effective && eff.total > 0 {
+                for d in 0..(eff.detailed as i64) {
+                    print_effective_detail(layout, variant, &eff.details[d])
+                }
+            }
+            gaps += 1
+        }
+        kb.xkb_keymap_unref(reference)
+        if g_effective && eff.timed_out {
+            io_println("XKB layout catalogue: time budget exhausted during effective comparison")
+            incomplete = true
+            kb.xkb_keymap_unref(map)
+            if prev_map != null { kb.xkb_keymap_unref(prev_map); prev_map = null }
+            prev_valid = false
+            break
+        }
+        if prev_map != null { kb.xkb_keymap_unref(prev_map) }
+        prev_map = map
+        prev_valid = true
+        copy_name(&prev_layout[0], layout)
+        copy_name(&prev_variant[0], variant)
+    }
+
+    if prev_map != null { kb.xkb_keymap_unref(prev_map) }
+    let elapsed_ms = (os_clock_ns() - started) / 1000000
+    io_print("XKB layout catalogue summary: matched=")
+    io_print_i64(matched)
+    io_print(" loaded=")
+    io_print_i64(loaded)
+    io_print(" rejected=")
+    io_print_i64(rejected)
+    io_print(" map-diff-entries=")
+    io_print_i64(diff_entries)
+    io_print(" property-diff-entries=")
+    io_print_i64(property_entries)
+    io_print(" retention-fails=")
+    io_print_i64(retention_fails)
+    io_print(" reference-missing=")
+    io_print_i64(reference_missing)
+    io_print(" diff-groups=")
+    io_print_i64(total_groups)
+    io_print(" diff-names=")
+    io_print_i64(total_names)
+    io_print(" diff-key-layouts=")
+    io_print_i64(total_key_layouts)
+    io_print(" diff-levels=")
+    io_print_i64(total_levels)
+    io_print(" diff-symbols=")
+    io_print_i64(total_symbols)
+    io_print(" diff-types=")
+    io_print_i64(total_types)
+    if g_effective {
+        io_print(" effective-entries=")
+        io_print_i64(effective_entries)
+        io_print(" effective-state-fails=")
+        io_print_i64(effective_state_fails)
+        io_print(" effective-layouts=")
+        io_print_i64(total_eff_layouts)
+        io_print(" effective-levels=")
+        io_print_i64(total_eff_levels)
+        io_print(" effective-symbols=")
+        io_print_i64(total_eff_symbols)
+        io_print(" effective-utf32=")
+        io_print_i64(total_eff_utf32)
+        io_print(" effective-keys=")
+        io_print_i64(total_eff_keys)
+        io_print(" effective-samples=")
+        io_print_i64(total_eff_samples)
+    }
+    io_print(" elapsed-ms=")
+    io_print_i64(elapsed_ms)
+    if incomplete { io_print(" incomplete") }
+    io_println("")
+    if g_effective {
+        test_expect(gaps == 0 && !incomplete,
+            "stock layout catalogue raw and effective decoding match system libxkbcommon")
+    } else {
+        test_expect(gaps == 0 && !incomplete, "stock layout catalogue matches system libxkbcommon")
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var i: i64 = 1
+    while i < argc {
+        let arg = argv[i]
+        if str_equal(arg, "--help") || str_equal(arg, "-h") {
+            usage()
+            return 0
+        }
+        if str_equal(arg, "--timeout") {
+            if i + 1 >= argc {
+                usage()
+                return 2
+            }
+            var secs: i64 = 0
+            if !fmt_parse_i64(argv[i + 1], &secs) || secs < 1 || secs > 3600 {
+                io_eprintln("--timeout must be an integer from 1 to 3600 seconds")
+                return 2
+            }
+            g_timeout_s = secs
+            i += 2
+            continue
+        }
+        if str_equal(arg, "--effective") {
+            g_effective = true
+            i += 1
+            continue
+        }
+        if arg[0] == 45 {
+            io_eprintln("Unknown option")
+            usage()
+            return 2
+        }
+        if g_filter_count >= MAX_FILTERS {
+            io_eprintln("Too many layout selectors")
+            return 2
+        }
+        g_filters[g_filter_count] = arg
+        g_filter_count += 1
+        i += 1
+    }
+    if !load_catalogue() { return 1 }
+    for idx in 0..g_entry_count {
+        var take = g_filter_count == 0
+        if !take {
+            for f in 0..g_filter_count {
+                if filter_match(&g_entries[idx], g_filters[f]) {
+                    take = true
+                    g_filter_hit[f] = 1
+                }
+            }
+        }
+        if take {
+            g_selected[idx] = 1
+            g_selected_count += 1
+        }
+    }
+    if g_selected_count == 0 {
+        io_eprintln("No matching stock evdev.lst layout or variant")
+        return 2
+    }
+    if g_filter_count > 0 {
+        var missing_filter = false
+        for f in 0..g_filter_count {
+            if g_filter_hit[f] == 0 {
+                io_eprint("No stock evdev.lst entry for ")
+                io_println(g_filters[f])
+                missing_filter = true
+            }
+        }
+        if missing_filter { return 2 }
+    }
+    return app.with_layout_display("us", catalogue_exercise)
+}

@@ -559,6 +559,15 @@ electron: $(BINARY) build/test-electron_live
 	timeout 65 build/test-electron_live
 
 build/test-layout_live build/test-groups_live: tests/xkb_live.fsc
+build/test-layout_catalogue: tests/xkb_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
+LAYOUT_CATALOGUE_MODE ?=
+LAYOUT_CATALOGUE_FILTERS ?=
+LAYOUT_CATALOGUE_ARGS ?=
+LAYOUT_CATALOGUE_TIMEOUT ?= 300
+LAYOUT_CATALOGUE_MODE_ARG = $(if $(LAYOUT_CATALOGUE_MODE),$(if $(filter raw default --raw --default,$(LAYOUT_CATALOGUE_MODE)),,$(if $(filter --%,$(LAYOUT_CATALOGUE_MODE)),$(LAYOUT_CATALOGUE_MODE),--$(LAYOUT_CATALOGUE_MODE))))
+.PHONY: layout-catalogue
+layout-catalogue: $(BINARY) build/test-layout_catalogue
+	$(SOFTWARE_SESSION) timeout $$(( $(LAYOUT_CATALOGUE_TIMEOUT) + 30 )) build/test-layout_catalogue --timeout $(LAYOUT_CATALOGUE_TIMEOUT) $(LAYOUT_CATALOGUE_MODE_ARG) $(foreach spec,$(LAYOUT_CATALOGUE_FILTERS) $(LAYOUT_CATALOGUE_ARGS),"$(spec)")
 build/test-refresh_live: tests/vkms/timing.fsc tests/present_live.fsc tests/app_display.fsc tests/clipboard_live.fsc
 
 .PHONY: applications
