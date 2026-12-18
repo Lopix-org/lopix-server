@@ -83,6 +83,15 @@ zen-software: $(BINARY) build/test-browser_live
 	@test -x /usr/bin/zen-browser && test -x "$(ZEN_ROOT)/zen-bin"
 	@$(SOFTWARE_SESSION) timeout 50 build/test-browser_live zen
 
+# Opt-in video check with ffmpeg-generated local fixtures inside the namespace.
+.PHONY: zen-media
+zen-media: private SOFTWARE_FIXTURES = --ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin
+zen-media: $(BINARY) build/test-zen_media
+	@test -x /usr/bin/zen-browser && test -x "$(ZEN_ROOT)/zen-bin" && test -x /usr/bin/ffmpeg
+	@$(SOFTWARE_SESSION) timeout 100 build/test-zen_media
+
+build/test-zen_media: tests/app_display.fsc tests/clipboard_live.fsc
+
 build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
 build/test-scroll_live: tests/scroll_alpha.fsc
 .PHONY: nested-scroll preview-scroll composited-scroll alpha-scroll
@@ -338,6 +347,10 @@ VIRGL_APP_EXTRA = /usr/lib/chromium/chromium /usr/lib/chromium/libEGL.so /usr/li
 else ifeq ($(VIRGL_APP),firefox)
 VIRGL_APP_EXTRA = /usr/lib/firefox/firefox /usr/lib/firefox/libxul.so /usr/lib/firefox/libmozgtk.so /usr/lib/firefox/libmozavcodec.so
 else ifeq ($(VIRGL_APP),zen)
+# Zen loads a system libavcodec at runtime. Include one installed versioned
+# SONAME when present; override VIRGL_ZEN_LIBAVCODEC or leave it empty to omit.
+VIRGL_ZEN_LIBAVCODEC ?= $(lastword $(shell ls -1 /usr/lib/libavcodec.so.[0-9]* 2>/dev/null | grep -Ex '/usr/lib/libavcodec\.so\.[0-9]+' | sort -V))
+VIRGL_APP_LIBS += $(wildcard $(VIRGL_ZEN_LIBAVCODEC))
 VIRGL_APP_EXTRA = $(addprefix $(ZEN_ROOT)/,zen-bin libxul.so libmozgtk.so libmozavcodec.so)
 else ifeq ($(VIRGL_APP),code)
 VIRGL_RAM = 6144M
