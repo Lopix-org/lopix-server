@@ -33,6 +33,7 @@ build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc t
 build/test-live: tests/damage_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
+build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
