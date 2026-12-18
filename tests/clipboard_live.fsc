@@ -1,0 +1,281 @@
+// Exercise ICCCM selection conversion across independent libX11 connections.
+// Nothing in this client links to server internals. Each event wait is bounded.
+import std.mem
+import std.os
+import std.testing
+
+struct ClipRequest {
+    kind: i32, serial: u64, synthetic: i32, display: *void, owner: u64,
+    requestor: u64, selection: u64, target: u64, property: u64, time: u64,
+}
+struct ClipReply {
+    kind: i32, serial: u64, synthetic: i32, display: *void, requestor: u64,
+    selection: u64, target: u64, property: u64, time: u64,
+}
+struct ClipChange {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    atom: u64, time: u64, state: i32,
+}
+struct ClipClear {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, selection: u64, time: u64,
+}
+struct ClipNotice {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    subtype: i32, owner: u64, selection: u64, time: u64, selection_time: u64,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
+    width: u32, height: u32, border: u32, color: u64, background: u64) -> u64
+extern "libX11.so.6" fn XDestroyWindow(d: *void, window: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, selection: u64, owner: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGetSelectionOwner(d: *void, selection: u64) -> u64
+extern "libX11.so.6" fn XConvertSelection(d: *void, selection: u64, target: u64,
+    property: u64, requestor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, event: *u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d: *void, to: u64, propagate: i32, mask: i64, event: *u64) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, property: u64, kind: u64,
+    format: i32, mode: i32, data: *const u8, count: i32) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, property: u64, offset: i64,
+    len: i64, remove: i32, requested: u64, actual: *u64, format: *i32, count: *u64,
+    remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(ptr: *void) -> i32
+extern "libXfixes.so.3" fn XFixesQueryExtension(d: *void, event: *i32, error: *i32) -> i32
+extern "libXfixes.so.3" fn XFixesSelectSelectionInput(d: *void, w: u64, atom: u64, mask: u64)
+
+const CLIP_PROPERTY_MASK = 0x400000
+struct ClipSession {
+    owner: *void, reader: *void, observer: *void, src: u64, dst: u64, watch: u64,
+    selection: u64, targets: u64, timestamp: u64, utf8: u64, incr: u64, prop: u64,
+    time: u64, fixes: i32,
+}
+
+fn clip_window(d: *void) -> u64 {
+    let w = XCreateSimpleWindow(d, XDefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0)
+    XSelectInput(d, w, CLIP_PROPERTY_MASK)
+    XSync(d, 0)
+    return w
+}
+
+fn clip_wait(d: *void, kind: i32, raw: *u64) -> bool {
+    for i in 0..100 {
+        if XCheckTypedEvent(d, kind, raw) != 0 { return true }
+        os_sleep_ms(1)
+    }
+    test_expect(false, "clipboard event arrived before timeout")
+    return false
+}
+
+fn clip_time(d: *void, w: u64, property: u64) -> u64 {
+    // ICCCM section 2.1 suggests a zero-byte append for server time.
+    XChangeProperty(d, w, property, 31, 8, 2, null, 0)
+    XSync(d, 0)
+    var raw: [24]u64
+    if !clip_wait(d, 28, &raw[0]) { return 0 }
+    let change = &raw[0] as *ClipChange
+    test_expect(change.window == w && change.atom == property && change.state == 0, "property clock")
+    return change.time
+}
+
+fn clip_watch(s: *ClipSession, subtype: i32, owner: u64, timestamp: u64) {
+    var raw: [24]u64
+    if !clip_wait(s.observer, s.fixes, &raw[0]) { return }
+    let notice = &raw[0] as *ClipNotice
+    test_expect(notice.window == s.watch && notice.subtype == subtype &&
+                notice.selection == s.selection && notice.owner == owner &&
+                notice.selection_time == timestamp && notice.synthetic == 0,
+                "XFixes reports cause, owner, selection and ownership timestamp")
+}
+
+fn clip_changed(s: *ClipSession, d: *void, state: i32) -> bool {
+    var raw: [24]u64
+    if !clip_wait(d, 28, &raw[0]) { return false }
+    let change = &raw[0] as *ClipChange
+    let ok = change.window == s.dst && change.atom == s.prop && change.state == state
+    test_expect(ok, "PropertyNotify on transfer window and property")
+    return ok
+}
+
+fn clip_request(s: *ClipSession, target: u64, owned: bool) -> bool {
+    XConvertSelection(s.reader, s.selection, target, s.prop, s.dst, s.time)
+    XSync(s.reader, 0)
+    if !owned { return true }
+    var raw: [24]u64
+    if !clip_wait(s.owner, 30, &raw[0]) { return false }
+    let r = &raw[0] as *ClipRequest
+    let ok = r.owner == s.src && r.requestor == s.dst && r.selection == s.selection &&
+             r.target == target && r.property == s.prop && r.time == s.time && r.synthetic == 0
+    test_expect(ok, "selection owner receives intact conversion request")
+    return ok
+}
+
+fn clip_notify(s: *ClipSession, target: u64, property: u64, owned: bool) {
+    if owned {
+        var response: [24]u64
+        let r = &response[0] as *ClipReply
+        r[0] = ClipReply { kind: 31, display: s.owner, requestor: s.dst, selection: s.selection,
+                           target: target, property: property, time: s.time }
+        test_expect(XSendEvent(s.owner, s.dst, 0, 0, &response[0]) != 0, "send SelectionNotify")
+        XSync(s.owner, 0)
+    }
+    var raw: [24]u64
+    if !clip_wait(s.reader, 31, &raw[0]) { return }
+    let reply = &raw[0] as *ClipReply
+    test_expect(reply.requestor == s.dst && reply.selection == s.selection &&
+                reply.target == target && reply.property == property && reply.time == s.time &&
+                (reply.synthetic != 0) == owned, "reader distinguishes client and server SelectionNotify")
+}
+
+// Format 32 uses an array of native longs in Xlib, including on LP64.
+fn clip_read(s: *ClipSession, kind: u64, format: i32, data: *const u8, count: i64) -> bool {
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var remaining: u64
+    var result: *u8
+    let rc = XGetWindowProperty(s.reader, s.dst, s.prop, 0, 65536, 1, 0, &actual,
+                               &bits, &n, &remaining, &result)
+    var len = count
+    if format == 32 { len *= 8 }
+    let ok = rc == 0 && actual == kind && format == bits && remaining == 0 && n == count as u64 &&
+             (len == 0 || (result != null && mem_cmp_bytes(result, data, len) == 0))
+    test_expect(ok, "XGetWindowProperty returns exact type, format and payload")
+    if result != null { XFree(result as *void) }
+    return ok
+}
+
+fn clip_simple(s: *ClipSession, target: u64, kind: u64, bits: i32, bytes: *const u8, n: i64) {
+    if !clip_request(s, target, true) { return }
+    XChangeProperty(s.owner, s.dst, s.prop, kind, bits, 0, bytes, n as i32)
+    clip_notify(s, target, s.prop, true)
+    if !clip_changed(s, s.reader, 0) || !clip_read(s, kind, bits, bytes, n) { return }
+    clip_changed(s, s.reader, 1)
+}
+
+fn clip_conversions(s: *ClipSession) {
+    let targets: [3]u64 = [s.targets, s.timestamp, s.utf8]
+    clip_simple(s, s.targets, 4, 32, &targets[0] as *const u8, 3)
+    clip_simple(s, s.timestamp, 19, 32, &s.time as *const u8, 1)
+    let text = "Lopix clipboard — café, 茶, 🚆\n"
+    clip_simple(s, s.utf8, s.utf8, 8, text, str_len(text))
+    let other = XInternAtom(s.reader, "application/x-unsupported", 0)
+    if clip_request(s, other, true) { clip_notify(s, other, 0, true) }
+}
+
+fn clip_incremental(s: *ClipSession) {
+    if !clip_request(s, s.utf8, true) { return }
+    // Neither side may start a new chunk until both have observed the prior
+    // deletion. Odd chunk lengths expose any accidental inclusion of X padding.
+    XSelectInput(s.owner, s.dst, CLIP_PROPERTY_MASK)
+    let sizes: [5]i64 = [65539, 65539, 32767, 509, 0]
+    var size: u64
+    for n in sizes { size += n as u64 }
+    XChangeProperty(s.owner, s.dst, s.prop, s.incr, 32, 0, &size as *const u8, 1)
+    clip_notify(s, s.utf8, s.prop, true)
+    if !clip_changed(s, s.owner, 0) || !clip_changed(s, s.reader, 0) { return }
+    if !clip_read(s, s.incr, 32, &size as *const u8, 1) { return }
+    let payload = heap_alloc(65539)
+    if payload == null { test_expect(false, "allocate transfer data"); return }
+    defer heap_free(payload)
+    var transferred: i64
+    for n in sizes {
+        if !clip_changed(s, s.reader, 1) || !clip_changed(s, s.owner, 1) { return }
+        for i in 0..n { payload[i] = (32 + ((transferred + i) % 95)) as u8 }
+        XChangeProperty(s.owner, s.dst, s.prop, s.utf8, 8, 2, payload, n as i32)
+        XSync(s.owner, 0)
+        if !clip_changed(s, s.owner, 0) || !clip_changed(s, s.reader, 0) { return }
+        if !clip_read(s, s.utf8, 8, payload, n) { return }
+        transferred += n
+    }
+    test_expect(clip_changed(s, s.reader, 1) && clip_changed(s, s.owner, 1) &&
+                transferred == size as i64, "INCR completes with an acknowledged empty property")
+    XSelectInput(s.owner, s.dst, 0)
+    XSync(s.owner, 0)
+}
+
+fn clip_change_owner(s: *ClipSession, display: *const u8) {
+    var raw: [24]u64
+    let clock = XInternAtom(s.reader, "_LOPIX_TEST_CLIP_CLOCK", 0)
+    if s.time > 1 {
+        XSetSelectionOwner(s.reader, s.selection, s.dst, s.time - 1)
+        test_expect(XGetSelectionOwner(s.reader, s.selection) == s.src,
+                    "stale timestamp cannot replace clipboard owner")
+        XSync(s.observer, 0)
+        test_expect(XCheckTypedEvent(s.observer, s.fixes, &raw[0]) == 0,
+                    "rejected takeover does not notify XFixes")
+    }
+    let later = clip_time(s.reader, s.dst, clock)
+    XSetSelectionOwner(s.reader, s.selection, s.dst, later)
+    test_expect(XGetSelectionOwner(s.reader, s.selection) == s.dst, "clipboard ownership changes")
+    if clip_wait(s.owner, 29, &raw[0]) {
+        let clear = &raw[0] as *ClipClear
+        test_expect(clear.window == s.src && clear.selection == s.selection && clear.time == later,
+                    "SelectionClear routed to previous owner")
+    }
+    clip_watch(s, 0, s.dst, later)
+    XDestroyWindow(s.reader, s.dst)
+    test_expect(XGetSelectionOwner(s.reader, s.selection) == 0, "owner window destruction releases selection")
+    clip_watch(s, 1, 0, later)
+    let temporary = XOpenDisplay(display)
+    test_expect(temporary != null, "short-lived clipboard owner")
+    if temporary == null { return }
+    let win = clip_window(temporary)
+    let stamp = clip_time(temporary, win, clock)
+    XSetSelectionOwner(temporary, s.selection, win, stamp)
+    XSync(temporary, 0)
+    clip_watch(s, 0, win, stamp)
+    XCloseDisplay(temporary)
+    clip_watch(s, 2, 0, stamp)
+    test_expect(XGetSelectionOwner(s.observer, s.selection) == 0, "closing client releases its selection")
+    XFixesSelectSelectionInput(s.observer, s.watch, s.selection, 0)
+    XSync(s.observer, 0)
+    let t = clip_time(s.owner, s.src, clock)
+    XSetSelectionOwner(s.owner, s.selection, s.src, t)
+    XSync(s.owner, 0)
+    XSync(s.observer, 0)
+    test_expect(XCheckTypedEvent(s.observer, s.fixes, &raw[0]) == 0, "XFixes unsubscription")
+}
+
+fn clipboard_live(display: *const u8) {
+    var s: ClipSession
+    s.owner = XOpenDisplay(display)
+    if s.owner == null { test_expect(false, "open clipboard owner"); return }
+    defer XCloseDisplay(s.owner)
+    if !str_equal(XServerVendor(s.owner), "Lopix") { test_expect(false, "private Lopix required"); return }
+    s.reader = XOpenDisplay(display)
+    if s.reader == null { test_expect(false, "open clipboard reader"); return }
+    defer XCloseDisplay(s.reader)
+    s.observer = XOpenDisplay(display)
+    if s.observer == null { test_expect(false, "open clipboard observer"); return }
+    defer XCloseDisplay(s.observer)
+    s.src = clip_window(s.owner)
+    s.dst = clip_window(s.reader)
+    s.watch = clip_window(s.observer)
+    s.selection = XInternAtom(s.owner, "CLIPBOARD", 0)
+    s.targets = XInternAtom(s.owner, "TARGETS", 0)
+    s.timestamp = XInternAtom(s.owner, "TIMESTAMP", 0)
+    s.utf8 = XInternAtom(s.owner, "UTF8_STRING", 0)
+    s.incr = XInternAtom(s.owner, "INCR", 0)
+    s.prop = XInternAtom(s.reader, "_LOPIX_TEST_CLIP_RESULT", 0)
+    var error: i32
+    let fixes = XFixesQueryExtension(s.observer, &s.fixes, &error) != 0
+    test_expect(fixes, "XFixes available for clipboard observer")
+    if !fixes { return }
+    XFixesSelectSelectionInput(s.observer, s.watch, s.selection, 7)
+    XSync(s.observer, 0)
+    s.time = clip_time(s.owner, s.src, XInternAtom(s.owner, "_LOPIX_TEST_CLIP_CLOCK", 0))
+    test_expect(XGetSelectionOwner(s.reader, s.selection) == 0, "private clipboard starts unowned")
+    if clip_request(&s, s.utf8, false) { clip_notify(&s, s.utf8, 0, false) }
+    XSetSelectionOwner(s.owner, s.selection, s.src, s.time)
+    test_expect(XGetSelectionOwner(s.owner, s.selection) == s.src, "owner acquired clipboard")
+    clip_watch(&s, 0, s.src, s.time)
+    clip_conversions(&s)
+    clip_incremental(&s)
+    clip_change_owner(&s, display)
+}

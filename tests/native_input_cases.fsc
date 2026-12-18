@@ -1,0 +1,281 @@
+// Purely synthetic native backend tests. The fake provider issues eventfds.
+// No seat is acquired, no udev seat is assigned, and no devices are opened.
+import std.os
+import std.testing
+import model
+import input
+import xi
+import wire
+import seat
+import native_input
+
+struct FakeSeat {
+    opened: i32, released: i32, disabled: i32, closed: i32,
+    last_id: i32, dispatches: i32,
+}
+
+fn fake_get_device(handle: *void, path: *const u8, fd: *i32) -> i32 {
+    let fake = handle as *FakeSeat
+    fd[0] = @syscall(290, 0, 0) as i32 // eventfd2
+    if fd[0] < 0 { return -1 }
+    fake.opened += 1
+    return fake.opened + 70
+}
+
+fn fake_put_device(handle: *void, id: i32) -> i32 {
+    let fake = handle as *FakeSeat
+    fake.released += 1
+    fake.last_id = id
+    return 0
+}
+
+fn fake_seat_dispatch(handle: *void, timeout: i32) -> i32 {
+    let fake = handle as *FakeSeat
+    if timeout != 0 { return -1 }
+    fake.dispatches += 1
+    return 1
+}
+
+fn fake_seat_disable(handle: *void) -> i32 {
+    let fake = handle as *FakeSeat
+    if fake.opened != fake.released { return -1 }
+    fake.disabled += 1
+    return 0
+}
+
+fn fake_seat_close(handle: *void) -> i32 {
+    let fake = handle as *FakeSeat
+    fake.closed += 1
+    return 0
+}
+
+fn lease_cases() {
+    var fake: FakeSeat
+    var session = Seat {
+        handle: &fake as *void, get_device: fake_get_device, put_device: fake_put_device,
+        dispatch: fake_seat_dispatch, disable: fake_seat_disable, close: fake_seat_close,
+    }
+    let data = &session as *void
+    test_expect(seat_open_device(&session, "synthetic") < 0 && fake.opened == 0, "inactive seat refuses access")
+    seat_on_enable(session.handle, data)
+    test_expect(session.enabled && seat_dispatch(&session) && fake.dispatches == 1, "nonblocking session dispatch")
+    let kms = seat_open_device(&session, "synthetic-output")
+    let input_fd = native_restricted_open("synthetic-input", 2048, data)
+    test_expect(kms >= 0 && input_fd >= 0 && session.count == 2 &&
+        @syscall(72, kms, 1) == 1 && (@syscall(72, input_fd as i64, 3) & 2048) != 0,
+        "output and libinput share tracked close-on-exec devices with nonblocking input")
+    seat_on_disable(session.handle, data)
+    test_expect(!session.enabled && session.pause_pending && fake.disabled == 0 &&
+        native_restricted_open("paused", 0, data) < 0, "pause defers acknowledgment and denies new devices")
+    native_restricted_close(input_fd, data)
+    test_expect(session.count == 1 && fake.released == 1 && fake.last_id == 72 && @syscall(72, input_fd as i64, 1) < 0,
+        "input close releases backend ID and fd")
+    test_expect(seat_disable(&session) && !session.pause_pending && !session.enabled && session.count == 0 &&
+        fake.disabled == 1 && fake.last_id == 71 && @syscall(72, kms, 1) < 0, "revoke all devices before acknowledgment")
+    seat_on_enable(session.handle, data)
+    let again = seat_open_device(&session, "synthetic-output")
+    test_expect(again >= 0 && session.count == 1 && fake.opened == 3, "resume takes a new lease")
+    seat_on_disable(session.handle, data)
+    seat_on_enable(session.handle, data)
+    test_expect(session.pause_pending && !session.enabled && seat_disable(&session) && session.enabled,
+        "coalesced seat switch releases devices before reenabling")
+    seat_close(&session)
+    seat_close(&session)
+    test_expect(fake.released == 3 && fake.disabled == 2 && fake.closed == 1 && session.fd < 0, "session cleanup is idempotent")
+}
+
+fn keyboard_cases(n: *NativeInput) {
+    let s = n.server
+    let a = native_source(n, 10, true)
+    let b = native_source(n, 20, true)
+    let c = &s.clients[0]
+    let other = &s.clients[1]
+    let xi_client = &s.clients[2]
+    c.active = true
+    other.active = true
+    xi_client.active = true
+    s.windows[0].masks[0] = 3
+    s.windows[0].masks[1] = 3
+    other.xkb_flags = 1
+    var q: [20]u8
+    q[0] = 134
+    q[1] = 46
+    write16(q[..], 2, 5, false)
+    write32(q[..], 4, ROOT, false)
+    write16(q[..], 8, 1, false)
+    write16(q[..], 12, 3, false)
+    write16(q[..], 14, 1, false)
+    write32(q[..], 16, 12, false)
+    handle_xi(s, xi_client, q[..])
+    native_key(n, a, 248, true)
+    native_key(n, a, 0, true)
+    test_expect(c.out_len == 0 && n.repeat_code == 0, "out-of-range evdev keys ignored")
+    native_key(n, a, 42, true)
+    test_expect(input_key_down(s, 50) && s.input_state == 1 && n.repeat_code == 0, "Shift updates modifiers without repeating")
+    native_key(n, b, 42, true)
+    native_key(n, b, 42, true)
+    native_key(n, a, 42, false)
+    test_expect(input_key_down(s, 50) && c.out_len == 32 && n.keys[50] == 1, "two keyboards share a held modifier")
+    native_remove(n, b)
+    test_expect(!input_key_down(s, 50) && s.input_state == 0 && c.out_len == 64 && native_source(n, 20, false) == null,
+        "unplug releases the last held modifier")
+    native_key(n, a, 30, true)
+    let delay = native_input_tick(n)
+    test_expect(n.repeat_code == 38 && delay > 0 && delay <= 500, "evdev A schedules keyboard repeat")
+    c.out_len = 0
+    other.out_len = 0
+    xi_client.out_len = 0
+    n.deadline = os_clock_ns() - 1
+    test_expect(native_input_tick(n) == 33 && input_key_down(s, 38), "repeat timer preserves physical key state")
+    test_expect(c.out_len == 64 && c.output[0] == 3 && c.output[32] == 2 &&
+        read32(c.output[0..64], 4, false) == read32(c.output[0..64], 36, false), "core repeat is a same-time release/press pair")
+    test_expect(other.out_len == 32 && other.output[0] == 2 && other.output[1] == 38, "detectable XKB repeat omits the synthetic release")
+    test_expect(xi_client.out_len == 84 && read16(xi_client.output[0..84], 8, false) == 2 &&
+        read32(xi_client.output[0..84], 56, false) == 65536, "XI2 marks the repeated key press")
+    native_key(n, a, 30, false)
+    test_expect(!input_key_down(s, 38) && native_input_tick(n) == -1 && other.out_len == 64, "real release stops repeats")
+    let state = s.input as *InputState
+    state.control.auto_repeat = 0
+    native_key(n, a, 30, true)
+    test_expect(n.repeat_code == 0, "core AutoRepeatMode controls native input")
+    native_key(n, a, 30, false)
+    state.control.auto_repeat = 1
+}
+
+fn pointer_cases(n: *NativeInput) {
+    let s = n.server
+    let a = native_source(n, 10, false)
+    let b = native_source(n, 20, true)
+    let c = &s.clients[0]
+    s.windows[0].masks[0] = 76
+    c.out_len = 0
+    native_relative(n, a, -0.5, 0.75, -0.25, 0.5)
+    test_expect(c.out_len == 0, "preserve subpixel motion")
+    native_relative(n, a, -0.75, 0.5, -0.5, 0.25)
+    test_expect(c.out_len == 32 && c.output[0] == 6 && s.pointer_x == 319 && s.pointer_y == 241 && s.repaint,
+        "fractional relative motion accumulated in both directions")
+    native_absolute(n, a, 640.0, -1.0)
+    test_expect(s.pointer_x == 639 && s.pointer_y == 0, "absolute motion clipped to root")
+    test_expect(native_button_code(0x110) == 1 && native_button_code(0x111) == 3 && native_button_code(0x112) == 2 &&
+        native_button_code(0x113) == 8 && native_button_code(0x119) == 0, "Linux BTN codes map to physical X buttons")
+    c.out_len = 0
+    native_button(n, a, 1, true)
+    native_button(n, b, 1, true)
+    native_button(n, a, 1, false)
+    test_expect(c.out_len == 32 && s.input_state == 256 && s.pointer_grab == 0, "shared button tracks both mice")
+    native_remove(n, b)
+    test_expect(c.out_len == 64 && c.output[32] == 5 && s.input_state == 0 && s.pointer_grab < 0,
+        "mouse removal ends implicit grab")
+    c.out_len = 0
+    native_scroll(n, a, 0, -0.5)
+    native_scroll(n, a, 0, -0.5)
+    native_scroll(n, a, 1, 2.0)
+    test_expect(c.out_len == 192 && c.output[1] == 4 && c.output[33] == 4 &&
+        c.output[65] == 7 && c.output[129] == 7 && s.input_state == 0, "wheel fractions and two-axis button pairs")
+    native_scroll(n, a, 1, 0.75)
+    native_scroll(n, a, 1, 0.0)
+    native_scroll(n, a, 1, 0.25)
+    test_expect(c.out_len == 192, "finger scroll stop clears fractional carry")
+    native_key(n, a, 29, true)
+    native_button(n, a, 3, true)
+    test_expect(s.input_state == 1028, "Ctrl and right button held before losing the seat")
+}
+
+// Model the libinput queue with in-process callbacks. A full 128-event
+// batch leaves another event pending with no further fd notification.
+struct FakeInput {
+    index: i64, destroyed: i64, suspended: bool, freed: bool, failed: bool,
+}
+
+fn fake_next(context: *void) -> *void {
+    let queue = context as *FakeInput
+    if queue.index == 129 { return null }
+    queue.index += 1
+    return context
+}
+
+fn fake_destroy(event: *void) { (event as *FakeInput).destroyed += 1 }
+fn fake_suspend(context: *void) { (context as *FakeInput).suspended = true }
+fn fake_unref(context: *void) -> *void { (context as *FakeInput).freed = true; return null }
+fn fake_dispatch(context: *void) -> i32 {
+    if (context as *FakeInput).failed { return -5 }
+    return 0
+}
+fn fake_event(event: *void) -> *void { return event }
+fn fake_kind(event: *void) -> i32 {
+    match (event as *FakeInput).index {
+        1 => { return 1 }
+        2 => { return 300 }
+        3 => { return 401 }
+        4 => { return 400 }
+        5 => { return 403 }
+        6, 7 => { return 404 }
+        8 => { return 405 }
+        9 => { return 402 }
+        129 => { return 2 }
+        _ => { return 500 }
+    }
+}
+fn fake_code(event: *void) -> u32 {
+    if (event as *FakeInput).index == 2 { return 42 }
+    return 0x110
+}
+fn fake_pressed(event: *void) -> i32 { return 1 }
+fn fake_delta(event: *void) -> f64 { return -10.0 }
+fn fake_absolute(event: *void, size: u32) -> f64 { return size as f64 / 4.0 }
+fn fake_axis(event: *void, axis: i32) -> i32 {
+    if axis == 0 { return 1 }
+    return 0
+}
+fn fake_wheel(event: *void, axis: i32) -> f64 { return -60.0 }
+fn fake_scroll(event: *void, axis: i32) -> f64 { return 15.0 }
+
+fn dispatch_cases(s: *Server) {
+    var queue: FakeInput
+    var session = Seat { enabled: true }
+    var n = NativeInput { session: &session, context: &queue as *void, server: s }
+    n.api = NativeAPI {
+        dispatch: fake_dispatch, next: fake_next, destroy: fake_destroy, suspend: fake_suspend, unref: fake_unref,
+        kind: fake_kind, device: fake_event, keyboard: fake_event, pointer: fake_event,
+        key: fake_code, button: fake_code, key_state: fake_pressed, button_state: fake_pressed,
+        dx: fake_delta, dy: fake_delta, raw_dx: fake_delta, raw_dy: fake_delta,
+        absolute_x: fake_absolute, absolute_y: fake_absolute,
+        has_axis: fake_axis, wheel: fake_wheel, scroll: fake_scroll,
+    }
+    let c = &s.clients[0]
+    s.windows[0].masks[0] = 12
+    c.out_len = 0
+    test_expect(native_input_dispatch(&n) && n.queued && queue.destroyed == 128,
+        "libinput callback batch is bounded and each event destroyed")
+    test_expect(s.pointer_x == 150 && s.pointer_y == 110 && s.input_state == 257,
+        "dispatch transforms absolute axes and routes relative motion, buttons and Shift")
+    test_expect(c.out_len == 160 && c.output[1] == 4 && c.output[65] == 5 && c.output[129] == 1,
+        "ignore duplicate legacy axis, combine two half steps and translate finger scroll")
+    test_expect(native_input_tick(&n) == -1 && !n.queued && queue.destroyed == 129 && s.input_state == 0,
+        "drain pending hotplug removal without a second epoll edge")
+    queue.failed = true
+    test_expect(!native_input_dispatch(&n), "propagate libinput dispatch failure")
+    native_input_close(&n)
+    test_expect(queue.suspended && queue.freed, "suspend before releasing native context")
+}
+
+fn main() -> i64 {
+    lease_cases()
+    let s = server_new(640, 480)
+    if s == null { return 1 }
+    defer server_free(s)
+    var session: Seat
+    var devices: NativeInput
+    test_expect(!native_input_open(&devices, &session, s) && devices.fd < 0, "no native access on an inactive lease")
+    session.enabled = true
+    devices.session = &session
+    devices.server = s
+    keyboard_cases(&devices)
+    pointer_cases(&devices)
+    seat_on_disable(null, &session as *void)
+    native_input_close(&devices)
+    test_expect(s.input_state == 0 && !input_key_down(s, 37) && s.pointer_grab < 0 &&
+        devices.fd < 0 && native_input_tick(&devices) == -1, "pause clears native keys, buttons, and deadlines")
+    dispatch_cases(s)
+    return test_finish()
+}

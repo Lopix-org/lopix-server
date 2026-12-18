@@ -1,0 +1,133 @@
+// One physical output and the input devices on its seat. A disabled seat
+// keeps serving X clients while holding neither device handles nor buffers.
+import std.os
+import std.io
+import model
+import transport
+import seat
+import native_input
+import kms
+import regions
+import render
+
+const TOKEN_SEAT: u64 = 68
+const TOKEN_INPUT: u64 = 69
+const TOKEN_DRM: u64 = 70
+
+struct NativeDisplay {
+    session: Seat, devices: NativeInput, output: Kms,
+    reconnect: i64, x: i16, y: i16, cursor: u32,
+}
+
+fn release_output(s: *Server, n: *NativeDisplay) {
+    s.native_flips += n.output.flips
+    kms_close(&n.output, &n.session)
+}
+
+fn native_close(s: *Server, n: *NativeDisplay) {
+    native_input_close(&n.devices)
+    release_output(s, n)
+    seat_close(&n.session)
+}
+
+fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
+    if !kms_open(&n.output, &n.session, s.native_path, s, s.preferred) ||
+        !watch_fd(ep, 1, n.output.fd, 1, TOKEN_DRM) {
+        release_output(s, n)
+        return false
+    }
+    // Clients now rely on this root geometry across VT changes and hotplug.
+    s.preferred = false
+    n.reconnect = 0
+    return true
+}
+
+fn native_resume(s: *Server, n: *NativeDisplay, ep: i64, initial: bool) -> bool {
+    if !native_input_open(&n.devices, &n.session, s) || !watch_fd(ep, 1, n.devices.fd, 1, TOKEN_INPUT) {
+        io_eprintln("Unable to initialize libinput on the active seat")
+        return false
+    }
+    if !acquire_output(s, n, ep) {
+        if initial {
+            io_eprintln("No usable KMS output for this seat and mode")
+            return false
+        }
+        n.reconnect = os_clock_ns() + 2000000000
+    }
+    return true
+}
+
+fn native_open(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
+    n.output.fd = -1
+    n.devices.fd = -1
+    if !seat_open(&n.session) || !watch_fd(ep, 1, n.session.fd, 1, TOKEN_SEAT) {
+        io_eprintln("Native output requires libseat and an available active seat")
+        return false
+    }
+    return native_resume(s, n, ep, true)
+}
+
+fn native_event_batch(s: *Server, n: *NativeDisplay, ep: i64, events: []const PollEvent) -> bool {
+    // A pause can be delivered in the same batch as stale input or page
+    // flips. Complete the handoff first and discard old device readiness.
+    for event in events {
+        if event.token != TOKEN_SEAT { continue }
+        if (event.flags & 24) != 0 || !seat_dispatch(&n.session) { return false }
+        if n.session.pause_pending {
+            native_input_close(&n.devices)
+            release_output(s, n)
+            if !seat_disable(&n.session) { return false }
+            if !n.session.enabled { return true }
+        }
+        if n.session.enabled && n.devices.fd < 0 { return native_resume(s, n, ep, false) }
+    }
+    if !n.session.enabled { return true }
+    for event in events {
+        if event.token == TOKEN_INPUT {
+            if (event.flags & 24) != 0 || !native_input_dispatch(&n.devices) { return false }
+        } else if event.token == TOKEN_DRM && n.output.fd >= 0 {
+            if (event.flags & 24) != 0 || !kms_dispatch(&n.output) {
+                release_output(s, n)
+                n.reconnect = os_clock_ns() + 2000000000
+            }
+        }
+    }
+    return true
+}
+
+fn earlier_delay(a: i64, b: i64) -> i64 {
+    if b >= 0 && (a < 0 || b < a) { return b }
+    return a
+}
+
+fn native_tick(s: *Server, n: *NativeDisplay, ep: i64) -> i64 {
+    if !n.session.enabled { return -1 }
+    var delay = native_input_tick(&n.devices)
+    let now = os_clock_ns()
+    let k = &n.output
+    if k.fd < 0 && now >= n.reconnect && !acquire_output(s, n, ep) {
+        n.reconnect = now + 2000000000
+    }
+    if k.fd < 0 { return earlier_delay(delay, (n.reconnect - now + 999999) / 1000000) }
+    let serial = active_serial(s)
+    if s.pointer_x != n.x || s.pointer_y != n.y || serial != n.cursor {
+        n.x = s.pointer_x
+        n.y = s.pointer_y
+        n.cursor = serial
+        s.repaint = true
+    }
+    if now >= k.poll_ns {
+        if !kms_connected(k) || (k.pending && now - k.sent_ns > 2000000000) {
+            release_output(s, n)
+            n.reconnect = now + 1000000000
+            return earlier_delay(delay, 1000)
+        }
+        k.poll_ns = now + 2000000000
+    }
+    if !kms_present(k, s) {
+        release_output(s, n)
+        n.reconnect = now + 1000000000
+        return earlier_delay(delay, 1000)
+    }
+    return earlier_delay(delay, (k.poll_ns - now + 999999) / 1000000)
+}

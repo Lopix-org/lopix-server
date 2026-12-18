@@ -1,0 +1,94 @@
+// Linux uinput devices exist only inside the test VM. Create them while
+// the server runs, so the real udev/libinput hotplug path is exercised.
+import std.mem
+import std.os
+import std.io
+import std.fs
+import std.process
+
+struct DeviceSetup {
+    bus: u16, vendor: u16, product: u16, version: u16, name: [80]u8, ff: u32,
+}
+struct KernelInput { seconds: i64, usec: i64, kind: u16, code: u16, value: i32 }
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, w: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+
+fn configure(fd: i64, keyboard: bool) -> bool {
+    var setup = DeviceSetup { bus: 6, vendor: 1, product: 2, version: 1 }
+    if @syscall(16, fd, 0x40045564, 1) != 0 { return false }
+    if keyboard {
+        setup.product = 1
+        mem_copy_bytes(&setup.name[0], "Lopix keyboard", 14)
+        for i in 1..89 {
+            if @syscall(16, fd, 0x40045565, i) != 0 { return false }
+        }
+    } else {
+        mem_copy_bytes(&setup.name[0], "Lopix mouse", 11)
+        if @syscall(16, fd, 0x40045564, 2) != 0 ||
+            @syscall(16, fd, 0x40045566, 0) != 0 || @syscall(16, fd, 0x40045566, 1) != 0 { return false }
+        for i in 272..275 { if @syscall(16, fd, 0x40045565, i) != 0 { return false } }
+    }
+    return @syscall(16, fd, 0x405c5503, &setup) == 0 && @syscall(16, fd, 0x5501, 0) == 0
+}
+
+fn packet(fd: i64, kind: u16, code: u16, value: i32) -> bool {
+    var report: [2]KernelInput
+    report[0] = KernelInput { kind: kind, code: code, value: value }
+    return os_write(fd, &report[0] as *u8, 48) == 48
+}
+
+fn guest_input(d: *void, root: u64) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    let keys = os_open("/dev/uinput", 0x80801, 0)
+    if keys < 0 { return false }
+    defer os_close(keys)
+    let mouse = os_open("/dev/uinput", 0x80801, 0)
+    if mouse < 0 { return false }
+    defer os_close(mouse)
+    if !configure(keys, true) || !configure(mouse, false) { return false }
+    XSelectInput(d, root, 79)
+    XSetInputFocus(d, root, 0, 0)
+    XSync(d, 1)
+    var mask: u32
+    var event: [24]u64
+    for attempt in 0..25 {
+        os_sleep_ms(70)
+        if !packet(keys, 1, 30, 1) || !packet(keys, 1, 30, 0) ||
+            !packet(mouse, 2, 0, 5) || !packet(mouse, 1, 272, 1) || !packet(mouse, 1, 272, 0) { return false }
+        os_sleep_ms(30)
+        while XPending(d) > 0 {
+            XNextEvent(d, &event[0])
+            let kind = event[0] as u32
+            let code = event[10] >> 32
+            if kind == 2 && code == 38 { mask |= 1 }
+            if kind == 3 && code == 38 { mask |= 2 }
+            if kind == 4 && code == 1 { mask |= 4 }
+            if kind == 5 && code == 1 { mask |= 8 }
+            if kind == 6 { mask |= 16 }
+        }
+        if mask == 31 { break }
+    }
+    io_print("Guest keyboard, button and motion mask ")
+    io_print_i64(mask as i64)
+    io_println("")
+    if mask != 31 { return false }
+    // Unplug with a key depressed. libinput removal must release it.
+    if !packet(keys, 1, 30, 1) { return false }
+    os_sleep_ms(45)
+    if @syscall(16, keys, 0x5502, 0) != 0 { return false }
+    var pressed: bool
+    for attempt in 0..25 {
+        while XPending(d) > 0 {
+            XNextEvent(d, &event[0])
+            if event[10] >> 32 == 38 {
+                if event[0] as u32 == 2 { pressed = true }
+                if event[0] as u32 == 3 && pressed { io_println("Released key on hot unplug"); return true }
+            }
+        }
+        os_sleep_ms(20)
+    }
+    return false
+}

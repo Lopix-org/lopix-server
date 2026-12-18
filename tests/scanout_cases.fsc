@@ -1,0 +1,195 @@
+import std.mem
+import std.testing
+import model
+import draw
+import windows
+import regions
+import pixman
+import composite
+import render
+import scanout
+
+const SCAN_PAD: u32 = 0xabcdefff
+
+fn scanout_reference(s: *Server, pitch: i64) {
+    let root = &s.windows[0]
+    let total = pitch * root.height as i64
+    let storage = heap_alloc((total + 2) * 4) as *u32
+    if storage == null { test_expect(false, "reference scanout storage"); return }
+    defer heap_free(storage as *u8)
+    for i in 0..(total + 2) { storage[i] = SCAN_PAD }
+    let pixels = storage + 1
+    var target = ScanOutput { pixels: pixels, pitch: pitch }
+    test_expect(scanout_tree(root, &target), "optimized scanout succeeded")
+    var matches = true
+    for y in 0..root.height as i64 {
+        for x in 0..root.width as i64 {
+            if pixels[y * pitch + x] != draw_window_pixel(root, x, y) { matches = false }
+        }
+    }
+    test_expect(matches, "optimized scanout matches X11 readback")
+    scanout_paint(s, pixels, pitch, false)
+    var padded = storage[0] == SCAN_PAD && storage[total + 1] == SCAN_PAD
+    for y in 0..root.height as i64 {
+        for x in root.width as i64..pitch {
+            if pixels[y * pitch + x] != SCAN_PAD { padded = false }
+        }
+    }
+    test_expect(padded, "scanout preserves target padding and guard pixels")
+}
+
+fn layer_window(s: *Server, index: i64, parent: *Window, x: i16, y: i16, width: u16, height: u16, border: u16) -> *Window {
+    let w = &s.windows[index]
+    w[0] = Window { id: s.clients[0].base + index as u32, owner: 0, x: x, y: y, width: width,
+        height: height, border: border, mapped: true, depth: 24, visual: VISUAL, colormap: COLORMAP,
+        background: 0x112200 + index as u32 }
+    w.meta.border_pixel = 0x330044 + index as u32
+    w.meta.solid_background = true
+    win_insert(parent, w, parent.meta.top)
+    return w
+}
+
+fn scanout_layers() {
+    let s = server_new(43, 33)
+    if s == null { test_expect(false, "layer test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    scanout_reference(s, 43)
+    root.background = 0x112233
+    scanout_reference(s, 50)
+    var d: Surface
+    if draw_surface(s, ROOT, &d) != 0 { test_expect(false, "root backing"); return }
+    for i in 0..(d.width * d.height) { d.pixels[i] = 0x770000 + i as u32 }
+    scanout_reference(s, 43)
+    let a = layer_window(s, 1, root, -4, 2, 40, 24, 3)
+    let b = layer_window(s, 2, a, 7, -7, 40, 22, 2)
+    let cover = layer_window(s, 3, root, 21, 9, 31, 19, 1)
+    let invisible = layer_window(s, 4, root, 0, 0, 43, 33, 0)
+    invisible.mapped = false
+    let sensor = layer_window(s, 5, root, 0, 0, 43, 33, 0)
+    sensor.input_only = true
+    if draw_surface(s, b.id, &d) != 0 { test_expect(false, "layer backing"); return }
+    for i in 0..(d.width * d.height) { d.pixels[i] = 0x009500 + i as u32 }
+    scanout_reference(s, 48)
+    let tile = draw_allocate_pixmap(s, c, c.base + 64, 3, 4, 24, null)
+    if tile == null { test_expect(false, "tile storage"); return }
+    for i in 0..12 { tile.surface.pixels[i] = 0xccaa00 + i as u32 }
+    tile.refs += 2
+    a.meta.background_pixmap = tile
+    b.meta.border_pixmap = tile
+    let relative = layer_window(s, 6, a, -2, 12, 30, 12, 1)
+    relative.meta.parent_relative = true
+    scanout_reference(s, 51)
+    let upper = shape_ensure(cover)
+    var boxes: [2]PxBox = [PxBox { x1: -1, y1: -1, x2: 9, y2: 12 },
+        PxBox { x1: 5, y1: 9, x2: 22, y2: 19 }]
+    upper.parts[0] = region_from_boxes(&boxes[0], 2)
+    var clip = PxBox { x1: 3, y1: 3, x2: 18, y2: 14 }
+    upper.parts[1] = region_from_boxes(&clip, 1)
+    layer_window(s, 7, cover, -4, 4, 25, 8, 2)
+    scanout_reference(s, 48)
+    redirect_get(cover).manual = 1
+    scanout_reference(s, 48)
+    overlay_request(s, c, true)
+    let overlay = composite_overlay(root)
+    if overlay == null { test_expect(false, "overlay mapped"); return }
+    overlay.background = 0x787878
+    scanout_reference(s, 43)
+    shape_ensure(overlay).parts[0] = region_from_boxes(&boxes[0], 2)
+    scanout_reference(s, 48)
+    overlay_request(s, c, false)
+    scanout_reference(s, 48)
+}
+
+fn scanout_cursor_cases() {
+    let s = server_new(10, 7)
+    if s == null { test_expect(false, "cursor test server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    root.background = 0x0000ff
+    let id = c.base + 10
+    if !new_item(s, c, id, 93, CURSOR_ARGB) { test_expect(false, "cursor allocated"); return }
+    let cursor = find_item(s, id, 93)
+    cursor.cursor_width = 3
+    cursor.cursor_height = 2
+    cursor.hotspot_x = 1
+    cursor.hotspot_y = 1
+    cursor.cursor_bits = heap_alloc_zeroed(24)
+    if cursor.cursor_bits == null { test_expect(false, "cursor pixels"); return }
+    let bits = cursor.cursor_bits as *u32
+    bits[0] = 0xffffffff
+    bits[4] = 0x80800000
+    bits[5] = 0xff00ff00
+    root.meta.cursor = id
+    s.pointer_x = 0
+    s.pointer_y = 0
+    var pixels: [84]u32
+    for i in 0..84 { pixels[i] = SCAN_PAD }
+    scanout_paint(s, &pixels[0], 12, true)
+    test_expect(pixels[0] == 0x80007f && pixels[1] == 0x00ff00 && pixels[2] == 0xff,
+        "premultiplied cursor blends at its hotspot and left edge")
+    test_expect(draw_window_pixel(root, 0, 0) == 0xff, "cursor invisible to X11 readback")
+    s.pointer_x = 9
+    s.pointer_y = 6
+    scanout_paint(s, &pixels[0], 12, true)
+    test_expect(pixels[68] == 0xffffff && pixels[69] == 0xff && pixels[81] == 0x80007f &&
+        pixels[82] == SCAN_PAD, "cursor clips at last row and right edge")
+    scanout_paint(s, &pixels[0], 12, false)
+    test_expect(pixels[81] == 0xff, "nested mode omits software cursor")
+    root.meta.cursor = 0
+    scanout_paint(s, &pixels[0], 12, true)
+    test_expect(pixels[81] == 0xffffff, "default arrow cursor")
+    s.saver.active = true
+    scanout_paint(s, &pixels[0], 12, true)
+    var blank = true
+    for i in 0..84 {
+        if i % 12 < 10 && pixels[i] != 0 { blank = false }
+        if i % 12 >= 10 && pixels[i] != SCAN_PAD { blank = false }
+    }
+    test_expect(blank && draw_window_pixel(root, 0, 0) == 0xff, "screen saver blanks only the visible output")
+}
+
+fn scanout_deep_tree() {
+    let s = server_new(2, 2)
+    if s == null { test_expect(false, "deep tree test server"); return }
+    defer server_free(s)
+    var parent = &s.windows[0]
+    for i in 1..MAX_WINDOWS { parent = layer_window(s, i, parent, 0, 0, 2, 2, 0) }
+    scanout_reference(s, 5)
+}
+
+fn scanout_wide_rows() {
+    let s = server_new(1025, 18)
+    if s == null { test_expect(false, "wide scanout server"); return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    c.active = true
+    let root = &s.windows[0]
+    root.background = 0x843522
+    scanout_reference(s, 1088)
+    let tile = draw_allocate_pixmap(s, c, c.base + 8, 7, 3, 24, null)
+    if tile == null { test_expect(false, "wide tile"); return }
+    for i in 0..21 { tile.surface.pixels[i] = 0x334400 + i as u32 }
+    tile.refs += 1
+    root.meta.background_pixmap = tile
+    let cover = layer_window(s, 1, root, 35, 0, 153, 16, 1)
+    scanout_reference(s, 1030)
+    cover.mapped = false
+    scanout_reference(s, 1025)
+    var pixels: [12]u32
+    pixels[0] = SCAN_PAD
+    scanout_paint(s, &pixels[0], 12, false)
+    test_expect(pixels[0] == SCAN_PAD, "short stride is rejected before any writes")
+}
+
+fn main() -> i64 {
+    scanout_layers()
+    scanout_cursor_cases()
+    scanout_deep_tree()
+    scanout_wide_rows()
+    return test_finish()
+}

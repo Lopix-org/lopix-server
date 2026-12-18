@@ -3,6 +3,7 @@
 import std.mem
 import std.os
 import model
+import saver
 import windows
 import xi
 import wire
@@ -24,12 +25,13 @@ struct PassiveGrab {
 }
 
 struct DeviceEvent {
-    kind: u8, detail: u8, x: i64, y: i64,
+    kind: u8, detail: u8, warp: bool, precise: bool, x: i64, y: i64,
+    dx: f64, dy: f64, raw_dx: f64, raw_dy: f64,
 }
 
 struct KeyboardControl {
     leds: u32, click: u8, bell: u8, pitch: u16, duration: u16,
-    auto_repeat: u8, repeats: [32]u8,
+    auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16,
 }
 
 struct InputState {
@@ -41,6 +43,7 @@ struct InputState {
     last_pointer: u32, last_keyboard: u32,
     buttons: [INPUT_BUTTONS]u8, down: [INPUT_BUTTONS]bool,
     modifiers: [2040]u8, per_modifier: u8,
+    unlock_on_release: [256]u8, latched_group: i16,
     symbols: [256 * INPUT_KEYSYMS]u32, per_code: u8,
     control: KeyboardControl, numerator: u16, denominator: u16, threshold: u16,
 }
@@ -52,8 +55,13 @@ fn input_init(s: *Server) -> bool {
     input_us_layout(state)
     state.numerator = 1
     state.denominator = 1
-    state.control = KeyboardControl { bell: 50, pitch: 400, duration: 100, auto_repeat: 1 }
-    for i in 1..32 { state.control.repeats[i] = 255 }
+    state.control = KeyboardControl {
+        bell: 50, pitch: 400, duration: 100, auto_repeat: 1,
+        repeat_delay: 500, repeat_interval: 33,
+    }
+    for key in 8..256 {
+        if key_modifier(state, key) == 0 { state.control.repeats[key >> 3] |= 1u8 << (key & 7) }
+    }
     for i in 0..INPUT_BUTTONS { state.buttons[i] = (i + 1) as u8 }
     return true
 }
@@ -113,6 +121,10 @@ fn input_us_layout(state: *InputState) {
     for i in 0..10 { state.symbols[(67 + i) * INPUT_KEYSYMS] = 0xffbe + i as u32 }
     state.symbols[95 * INPUT_KEYSYMS] = 0xffc8
     state.symbols[96 * INPUT_KEYSYMS] = 0xffc9
+    state.symbols[94 * INPUT_KEYSYMS] = 60
+    state.symbols[94 * INPUT_KEYSYMS + 1] = 62
+    state.symbols[125 * INPUT_KEYSYMS] = 0xffbd
+    for i in 0..12 { state.symbols[(191 + i) * INPUT_KEYSYMS] = 0xffca + i as u32 }
     let keypad: [11]i64 = [90, 87, 88, 89, 83, 84, 85, 79, 80, 81, 91]
     let arrows: [11]u32 = [0xff9e, 0xff9c, 0xff99, 0xff9b, 0xff96, 0xff9d, 0xff98, 0xff95, 0xff97, 0xff9a, 0xff9f]
     for i in 0..11 {
@@ -225,7 +237,7 @@ fn input_device_map(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
-fn input_keyboard_control(c: *Client, state: *InputState, q: []const u8) {
+fn input_keyboard_control(s: *Server, c: *Client, state: *InputState, q: []const u8) {
     if q.len < 8 { send_error(c, 102, 16, 0); return }
     let mask = read32(q, 4, c.big)
     if mask > 255 { send_error(c, 102, 2, mask); return }
@@ -279,18 +291,20 @@ fn input_keyboard_control(c: *Client, state: *InputState, q: []const u8) {
                 if key == 0 {
                     next.auto_repeat = 1
                     if v == 0 { next.auto_repeat = 0 }
-                } else if v == 0 { next.repeats[key >> 3] &= ~(1u8 << (key & 7)) }
+                } else if v == 0 || (v == 2 && key_modifier(state, key as i64) != 0) {
+                    next.repeats[key >> 3] &= ~(1u8 << (key & 7))
+                }
                 else { next.repeats[key >> 3] |= 1u8 << (key & 7) }
             }
         }
     }
-    state.control = next
+    xkb_apply_control(s, &next, 102, 0)
 }
 
 fn input_controls(s: *Server, c: *Client, q: []const u8) {
     let state = s.input as *InputState
     let op = q[0]
-    if op == 102 { input_keyboard_control(c, state, q); return }
+    if op == 102 { input_keyboard_control(s, c, state, q); return }
     if op == 105 {
         if q.len != 12 { send_error(c, op, 16, 0); return }
         var num = read16(q, 4, c.big) as i16
@@ -712,19 +726,20 @@ fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) {
     }
 }
 
-fn input_recompute_modifiers(s: *Server) {
+fn input_depressed_modifiers(s: *Server) -> u8 {
     let state = s.input as *InputState
     let stride = state.per_modifier as i64
-    s.input_state &= 0xff00
+    var mask: u8
     for index in 0..8 {
         for j in 0..stride {
             let key = state.modifiers[index * stride + j]
             if key != 0 && input_key_down(s, key) {
-                s.input_state |= 1u16 << index
+                mask |= 1u8 << index
                 break
             }
         }
     }
+    return mask
 }
 
 fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
@@ -796,6 +811,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     let kind = event.kind
     if kind < 2 || kind > 6 { return false }
     if kind == 6 && event.detail > 1 { return false }
+    if !event.warp { saver_reset(s) }
     let key = kind == 2 || kind == 3
     if input_frozen(state, key) {
         if state.held_count == 256 { return false }
@@ -807,7 +823,9 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         var x = event.x
         var y = event.y
         if event.detail == 1 { x += s.pointer_x as i64; y += s.pointer_y as i64 }
-        xi_raw(s, 6, 0, x - s.pointer_x as i64, y - s.pointer_y as i64, now_ms())
+        // A program recentering its cursor did not move the physical mouse.
+        // Keep driver axes independent of cursor confinement and screen edges.
+        if !event.warp { xi_raw(s, event, x - s.pointer_x as i64, y - s.pointer_y as i64, now_ms()) }
         input_motion(s, x, y)
         return true
     }
@@ -817,10 +835,13 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         let bit = 1u8 << (code & 7)
         if code < 8 { return false }
         if kind == 3 && !input_key_down(s, code) { return true }
-        xi_raw(s, kind, code, 0, 0, time)
+        if kind == 2 && input_key_down(s, code) {
+            if key_modifier(state, code as i64) == 0 { input_repeat_key(s, code) }
+            return true
+        }
+        xi_raw(s, event, 0, 0, time)
         input_deliver(s, kind, code, time)
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
-        input_recompute_modifiers(s)
         xkb_key_transition(s, code, kind)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true) }
         state.step_keyboard = false
@@ -830,12 +851,13 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         let i = event.detail as i64 - 1
         let logical = state.buttons[i]
         if state.down[i] == (kind == 4) { return true }
-        xi_raw(s, kind, event.detail, 0, 0, time)
+        xi_raw(s, event, 0, 0, time)
         if logical != 0 { input_deliver(s, kind, logical, time) }
         state.down[i] = kind == 4
         if logical >= 1 && logical <= 5 {
             let bit = 1u16 << (logical + 7)
             if kind == 4 { s.input_state |= bit } else { s.input_state &= ~bit }
+            xkb_state_notify(s, 0x2000, logical, kind)
         }
         if kind == 5 && (state.pointer.passive || state.pointer.implicit) {
             var any: bool
@@ -888,7 +910,7 @@ fn input_warp(s: *Server, c: *Client, q: []const u8) {
     if dst != null { window_origin(dst, &x, &y) }
     x += (read16(q, 20, c.big) as i16) as i64
     y += (read16(q, 22, c.big) as i16) as i64
-    var event = DeviceEvent { kind: 6, x: x, y: y }
+    var event = DeviceEvent { kind: 6, warp: true, x: x, y: y }
     if !input_inject(s, &event) { send_error(c, 41, 11, 0) }
 }
 
@@ -985,9 +1007,10 @@ fn input_grab_request(s: *Server, c: *Client, q: []const u8) {
         return
     }
     if time == 0 { time = now }
-    if !key && g.confine != null { input_motion(s, x, y) }
     input_start_grab(s, key, c.slot, &g, time)
+    if !key && g.confine != null { input_motion(s, x, y) }
     input_reply(c, 0)
+    input_drain(s)
 }
 
 fn input_change_grab(s: *Server, c: *Client, q: []const u8) {
