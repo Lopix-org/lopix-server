@@ -433,6 +433,7 @@ soak: $(BINARY) build/test-soak
 
 # Run timing-sensitive probes separately from the application launches.
 qualify-software: test-software applications-software editors native-game raster-arcs
+	$(MAKE) nested-scroll
 	$(MAKE) perf
 	$(MAKE) soak
 

@@ -25,6 +25,7 @@ struct HostKey {
 
 struct HostDisplay {
     lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
+    previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
     cursor: ScanCursor, inside: bool,
     close_atom: u64, protocols: u64, fd: i64, last_frame_us: u64,
     width: u32, height: u32,
@@ -45,6 +46,7 @@ fn host_close(host: *HostDisplay) {
         destroy(host.image)
     }
     if host.pixels != null { heap_free(host.pixels as *u8) }
+    if host.previous != null { heap_free(host.previous as *u8) }
     if host.dpy != null {
         let close = dynlib_sym(host.lib, "XCloseDisplay") as extern fn(*void) -> i32
         close(host.dpy)
@@ -106,8 +108,11 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     if default_depth(d, screen) != 24 { return false }
     let width = s.windows[0].width as u32
     let height = s.windows[0].height as u32
-    h.pixels = heap_alloc_zeroed(width as i64 * height as i64 * 4) as *u32
+    let bytes = width as i64 * height as i64 * 4
+    h.pixels = heap_alloc_zeroed(bytes) as *u32
     if h.pixels == null { return false }
+    // A spare image is optional. Limit the extra allocation on large roots.
+    if bytes <= 64 * 1024 * 1024 { h.previous = heap_alloc_zeroed(bytes) as *u32 }
     h.image = create_image(d, visual(d, screen), 24, 2, 0, h.pixels as *u8, width, height, 32, width as i32 * 4)
     if h.image == null || h.image.bpp != 32 || h.image.order != 0 ||
         h.image.red != 0xff0000 || h.image.green != 0xff00 || h.image.blue != 0xff { return false }
@@ -149,7 +154,7 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
         let kind = key.kind
         if kind == 17 { return false }
         if kind == 33 && data[5] == h.protocols && data[7] == h.close_atom { return false }
-        if kind == 12 { s.repaint = true }
+        if kind == 12 { h.valid = false; s.repaint = true }
         if kind == 10 {
             for code in 8..256 {
                 if !input_key_down(s, code as u8) { continue }
@@ -174,6 +179,38 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
     return true
 }
 
+struct HostArea { x: i64, y: i64, width: i64, height: i64 }
+
+// Both pointers start at the visible origin. Ignore row padding and pixels
+// outside this CRTC. Once a changed edge is known, only test beyond it.
+fn host_changes(now: *const u32, old: *const u32, pitch: i64, width: i64, height: i64) -> HostArea {
+    var top: i64
+    var bottom = height
+    while top < bottom && mem_cmp_bytes((now + top * pitch) as *const u8,
+        (old + top * pitch) as *const u8, width * 4) == 0 { top += 1 }
+    if top == bottom { return HostArea {} }
+    while bottom > top + 1 && mem_cmp_bytes((now + (bottom - 1) * pitch) as *const u8,
+        (old + (bottom - 1) * pitch) as *const u8, width * 4) == 0 { bottom -= 1 }
+    var left = width
+    var right: i64
+    for y in top..bottom {
+        let a = now + y * pitch
+        let b = old + y * pitch
+        if left > 0 && mem_cmp_bytes(a as *const u8, b as *const u8, left * 4) != 0 {
+            var x: i64
+            while x < left && a[x] == b[x] { x += 1 }
+            left = x
+        }
+        if right < width && mem_cmp_bytes((a + right) as *const u8, (b + right) as *const u8, (width - right) * 4) != 0 {
+            var x = width
+            while x > right && a[x - 1] == b[x - 1] { x -= 1 }
+            right = x
+        }
+        if left == 0 && right == width { break }
+    }
+    return HostArea { x: left, y: top, width: right - left, height: bottom - top }
+}
+
 fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
     let root = &s.windows[0]
     let list = &s.monitor.list
@@ -181,8 +218,10 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
     // Retain the initial image and its stride. A mode can cover only
     // part of the current framebuffer, but never exceed the allocation.
     if list.virtual && list.current < 0 {
+        h.valid = false
         scanout_solid(h.pixels, h.width as i64, h.height as i64, pitch, 0)
         h.put(h.dpy, h.window, h.gc, h.image, 0, 0, 0, 0, h.width, h.height)
+        s.nested_sent += h.width as i64 * h.height as i64
     } else {
         var width = root.width
         var height = root.height
@@ -191,11 +230,34 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
             width = m.width
             height = m.height
         }
+        let same_view = h.valid && h.origin_x == list.x && h.origin_y == list.y &&
+                        h.width == width as u32 && h.height == height as u32
         host_size(h, width as u32, height as u32)
         scanout_paint(s, h.pixels, pitch, h.inside)
-        h.put(h.dpy, h.window, h.gc, h.image, list.x as i32, list.y as i32,
-            0, 0, width as u32, height as u32)
+        var area = HostArea { width: width as i64, height: height as i64 }
+        if same_view && h.previous != null {
+            let offset = list.y as i64 * pitch + list.x as i64
+            area = host_changes(h.pixels + offset, h.previous + offset, pitch, width as i64, height as i64)
+        }
+        if area.width > 0 {
+            h.put(h.dpy, h.window, h.gc, h.image, list.x as i32 + area.x as i32, list.y as i32 + area.y as i32,
+                area.x as i32, area.y as i32, area.width as u32, area.height as u32)
+            s.nested_sent += area.width * area.height
+        }
+        // Ordinary XPutImage consumes the client bytes before returning.
+        // Rotate storage instead of copying a second full frame.
+        if h.previous != null {
+            let scratch = h.previous
+            h.previous = h.pixels
+            h.pixels = scratch
+            h.image.data = scratch as *u8
+            h.valid = true
+            h.origin_x = list.x
+            h.origin_y = list.y
+        }
     }
+    s.nested_paints += 1
+    s.nested_pixels += h.width as i64 * h.height as i64
     h.flush(h.dpy)
     s.repaint = false
     h.last_frame_us = start_us
