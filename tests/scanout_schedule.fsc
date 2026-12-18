@@ -1,0 +1,609 @@
+// Deterministic host_paint upload scheduling tests. Fake timestamps exercise
+// the same frame_upload_deadline_ns gate and host_paint path as service.
+import std.mem
+import std.testing
+import core.model
+import core.windows
+import graphics.draw
+import display.frameclock
+import backends.nested.nested as host
+
+const SCHED_W: i64 = 70
+const SCHED_H: i64 = 50
+const SCHED_PAD: u32 = 0xabcdeffe
+const SCHED_LOG = 64
+
+var sched_put_count: i64
+var sched_put_sx: [SCHED_LOG]i64
+var sched_put_sy: [SCHED_LOG]i64
+var sched_put_dx: [SCHED_LOG]i64
+var sched_put_dy: [SCHED_LOG]i64
+var sched_put_w: [SCHED_LOG]i64
+var sched_put_h: [SCHED_LOG]i64
+var sched_target: *u32
+var sched_target_pitch: i64
+var sched_target_width: i64
+var sched_target_height: i64
+var sched_bad: bool
+
+struct SchedCase {
+    s: *Server, h: host.HostDisplay, image: host.HostImage,
+    pixels: *u32, previous: *u32, target: *u32,
+    root_w: i64, root_h: i64, origin_x: i64, origin_y: i64,
+    view_w: i64, view_h: i64,
+}
+
+fn sched_hints(dpy: *void, window: u64, hints: *i32) {
+}
+
+fn sched_resize(dpy: *void, window: u64, width: u32, height: u32) -> i32 {
+    return 0
+}
+
+fn sched_flush(dpy: *void) -> i32 {
+    return 0
+}
+
+// Copy the exact source rectangle XPutImage would display into the synthetic
+// outer window, and retain the call geometry for explicit accounting.
+fn sched_put(dpy: *void, window: u64, gc: *void, image: *host.HostImage,
+             sx: i32, sy: i32, dx: i32, dy: i32, w: u32, h: u32) -> i32 {
+    let n = sched_put_count
+    if n < SCHED_LOG {
+        sched_put_sx[n] = sx as i64
+        sched_put_sy[n] = sy as i64
+        sched_put_dx[n] = dx as i64
+        sched_put_dy[n] = dy as i64
+        sched_put_w[n] = w as i64
+        sched_put_h[n] = h as i64
+    }
+    sched_put_count += 1
+    let sx64 = sx as i64
+    let sy64 = sy as i64
+    let dx64 = dx as i64
+    let dy64 = dy as i64
+    let w64 = w as i64
+    let h64 = h as i64
+    if image == null || image.data == null || sched_target == null ||
+        w64 <= 0 || h64 <= 0 || sx64 < 0 || sy64 < 0 || dx64 < 0 || dy64 < 0 ||
+        sx64 + w64 > image.width as i64 || sy64 + h64 > image.height as i64 ||
+        dx64 + w64 > sched_target_width || dy64 + h64 > sched_target_height {
+        sched_bad = true
+        return 0
+    }
+    let stride = image.stride as i64 / 4
+    if image.stride <= 0 || image.stride % 4 != 0 || stride < image.width as i64 {
+        sched_bad = true
+        return 0
+    }
+    let src = (image.data as *u32) + sy64 * stride + sx64
+    let dst = sched_target + dy64 * sched_target_pitch + dx64
+    for row in 0..h64 {
+        mem_copy_bytes((dst + row * sched_target_pitch) as *u8,
+            (src + row * stride) as *const u8, w64 * 4)
+    }
+    return 0
+}
+
+fn sched_layer(s: *Server, index: i64, x: i16, y: i16, width: u16, height: u16) -> *Window {
+    let w = &s.windows[index]
+    w[0] = Window { id: s.clients[0].base + index as u32, owner: 0, x: x, y: y,
+        width: width, height: height, border: 0, mapped: true, depth: 24,
+        visual: VISUAL, colormap: COLORMAP, background: 0x221100 + index as u32 }
+    w.meta.border_pixel = 0x330044 + index as u32
+    w.meta.solid_background = true
+    win_insert(&s.windows[0], w, s.windows[0].meta.top)
+    return w
+}
+
+fn sched_open(c: *SchedCase, rate_num: u64, rate_den: u64, translated: bool) -> bool {
+    let s = server_new(SCHED_W as u16, SCHED_H as u16)
+    if s == null { return false }
+    c.s = s
+    let cl = &s.clients[0]
+    cl.active = true
+    let root = &s.windows[0]
+    root.background = 0x101010
+    sched_layer(s, 1, 6, 5, 4, 3)
+    sched_layer(s, 2, 60, 40, 3, 2)
+    s.frame_clock.rate = FrameRate { numerator: rate_num, denominator: rate_den }
+    if translated {
+        let list = &s.monitor.list
+        list.virtual = true
+        list.current = 0
+        list.entries[0].width = 60
+        list.entries[0].height = 40
+        list.x = 5
+        list.y = 4
+        c.origin_x = 5
+        c.origin_y = 4
+        c.view_w = 60
+        c.view_h = 40
+    } else {
+        c.origin_x = 0
+        c.origin_y = 0
+        c.view_w = SCHED_W
+        c.view_h = SCHED_H
+    }
+    c.root_w = SCHED_W
+    c.root_h = SCHED_H
+    let count = SCHED_W * SCHED_H
+    let pixels = heap_alloc_zeroed(count * 4) as *u32
+    let previous = heap_alloc_zeroed(count * 4) as *u32
+    let target = heap_alloc_zeroed(count * 4) as *u32
+    if pixels == null || previous == null || target == null {
+        if pixels != null { heap_free(pixels as *u8) }
+        if previous != null { heap_free(previous as *u8) }
+        if target != null { heap_free(target as *u8) }
+        server_free(s)
+        c.s = null
+        return false
+    }
+    for i in 0..count { target[i] = SCHED_PAD }
+    c.pixels = pixels
+    c.previous = previous
+    c.target = target
+    c.image = host.HostImage { width: SCHED_W as i32, height: SCHED_H as i32,
+        stride: (SCHED_W * 4) as i32, data: pixels as *u8 }
+    c.h = host.HostDisplay {
+        image: &c.image, pixels: pixels, previous: previous,
+        hints: sched_hints, resize: sched_resize, put: sched_put, flush: sched_flush,
+    }
+    sched_put_count = 0
+    sched_bad = false
+    sched_target = target
+    sched_target_pitch = SCHED_W
+    sched_target_width = SCHED_W
+    sched_target_height = SCHED_H
+    s.nested_paints = 0
+    s.nested_pixels = 0
+    s.nested_sent = 0
+    s.repaint = true
+    return true
+}
+
+fn sched_close(c: *SchedCase) {
+    if c.s != null { server_free(c.s) }
+    if c.pixels != null { heap_free(c.pixels as *u8) }
+    if c.previous != null { heap_free(c.previous as *u8) }
+    if c.target != null { heap_free(c.target as *u8) }
+    c.s = null
+    c.pixels = null
+    c.previous = null
+    c.target = null
+    sched_target = null
+}
+
+fn sched_eligible(s: *Server, h: *host.HostDisplay, now_us: u64) -> bool {
+    let due = frame_upload_deadline_ns(&s.frame_clock, h.last_frame_us)
+    if due == 0 { return true }
+    return due <= now_us * 1000
+}
+
+fn sched_due_us(s: *Server, h: *host.HostDisplay) -> u64 {
+    let due = frame_upload_deadline_ns(&s.frame_clock, h.last_frame_us)
+    if due == 0 { return 0 }
+    return due / 1000
+}
+
+fn sched_scene_ok(c: *SchedCase) -> bool {
+    if sched_bad { return false }
+    let root = &c.s.windows[0]
+    for y in 0..c.root_h {
+        for x in 0..c.root_w {
+            var expected = SCHED_PAD
+            if x < c.view_w && y < c.view_h {
+                expected = draw_window_pixel(root, c.origin_x + x, c.origin_y + y)
+            }
+            if c.target[y * SCHED_W + x] != expected { return false }
+        }
+    }
+    return true
+}
+
+fn sched_view_ok(c: *SchedCase) -> bool {
+    if sched_bad { return false }
+    let root = &c.s.windows[0]
+    for y in 0..c.view_h {
+        for x in 0..c.view_w {
+            if c.target[y * SCHED_W + x] !=
+                draw_window_pixel(root, c.origin_x + x, c.origin_y + y) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn sched_blank_ok(c: *SchedCase) -> bool {
+    if sched_bad { return false }
+    for y in 0..c.root_h {
+        for x in 0..c.root_w {
+            var expected = SCHED_PAD
+            if x < c.view_w && y < c.view_h { expected = 0 }
+            if c.target[y * SCHED_W + x] != expected { return false }
+        }
+    }
+    return true
+}
+
+fn sched_cursor_copy_ok(c: *SchedCase, sx: i64, sy: i64, dx: i64, dy: i64,
+                        width: i64, height: i64) -> bool {
+    if sched_bad { return false }
+    let root = &c.s.windows[0]
+    var changed = false
+    for row in 0..height {
+        for col in 0..width {
+            let got = c.target[(dy + row) * SCHED_W + dx + col]
+            let buffer = c.h.pixels[(sy + row) * SCHED_W + sx + col]
+            if got != buffer { return false }
+            if got != draw_window_pixel(root, sx + col, sy + row) { changed = true }
+        }
+    }
+    return changed
+}
+
+fn sched_latency_rate(rate_num: u64, rate_den: u64, label: *const u8) {
+    var c = SchedCase {}
+    if !sched_open(&c, rate_num, rate_den, true) {
+        test_expect(false, label)
+        return
+    }
+    defer sched_close(&c)
+    let s = c.s
+    let h = &c.h
+    let left = &s.windows[1]
+    let right = &s.windows[2]
+    let t0: u64 = 1000000
+    s.repaint = true
+    host.host_paint(s, h, t0)
+    test_expect(sched_put_count == 1 &&
+        sched_put_sx[0] == 5 && sched_put_sy[0] == 4 &&
+        sched_put_dx[0] == 0 && sched_put_dy[0] == 0 &&
+        sched_put_w[0] == 60 && sched_put_h[0] == 40 &&
+        s.nested_paints == 1 && s.nested_pixels == 2400 && s.nested_sent == 2400 &&
+        h.last_frame_us == t0 && sched_scene_ok(&c),
+        "initial translated view upload accounting")
+
+    let due0 = sched_due_us(s, h)
+    let t_empty = due0 + 500
+    let first_pixels = h.pixels
+    let empty_eligible = sched_eligible(s, h, t_empty)
+    if empty_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_empty)
+    }
+    test_expect(empty_eligible &&
+        sched_put_count == 1 && s.nested_paints == 2 && s.nested_pixels == 4800 &&
+        s.nested_sent == 2400 && sched_scene_ok(&c) &&
+        h.pixels != first_pixels && h.previous == first_pixels &&
+        h.image != null && h.image.data == h.pixels as *u8,
+        "same-view empty repaint preserves puts, stats, pixels and rotation")
+
+    let t_genuine = t_empty + 2500
+    let genuine_eligible = sched_eligible(s, h, t_genuine)
+    test_expect(genuine_eligible && h.last_frame_us == t0, label)
+
+    let before_genuine_pixels = h.pixels
+    left.background = 0xaa1122
+    if genuine_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_genuine)
+    }
+    test_expect(genuine_eligible &&
+        sched_put_count == 2 &&
+        sched_put_sx[1] == 6 && sched_put_sy[1] == 5 &&
+        sched_put_dx[1] == 1 && sched_put_dy[1] == 1 &&
+        sched_put_w[1] == 4 && sched_put_h[1] == 3 &&
+        c.target[SCHED_W + 1] == 0xaa1122 && sched_scene_ok(&c) &&
+        s.nested_sent == 2412 && s.nested_paints == 3 && s.nested_pixels == 7200 &&
+        h.pixels != before_genuine_pixels && h.previous == before_genuine_pixels &&
+        h.image.data == h.pixels as *u8 && h.last_frame_us == t_genuine,
+        label)
+
+    let due_genuine = frame_upload_deadline_ns(&s.frame_clock, t_genuine) / 1000
+    let t_cap = t_genuine + 2500
+    let cap_blocked = !sched_eligible(s, h, t_cap)
+    let boundary_ok = sched_eligible(s, h, due_genuine) && due_genuine > t_genuine
+    test_expect(cap_blocked && boundary_ok,
+        "actual upload keeps one-frame rate cap and refresh phase")
+
+    if boundary_ok {
+        right.background = 0x1122aa
+        s.repaint = true
+        host.host_paint(s, h, due_genuine)
+    }
+    test_expect(boundary_ok &&
+        sched_put_count == 3 &&
+        sched_put_sx[2] == 60 && sched_put_sy[2] == 40 &&
+        sched_put_dx[2] == 55 && sched_put_dy[2] == 36 &&
+        sched_put_w[2] == 3 && sched_put_h[2] == 2 &&
+        sched_scene_ok(&c) &&
+        s.nested_sent == 2418 && s.nested_paints == 4 && s.nested_pixels == 9600 &&
+        h.last_frame_us == due_genuine,
+        "next refresh boundary accepts the following genuine change")
+}
+
+fn sched_latency_cases() {
+    sched_latency_rate(5000, 1000, "5 Hz idempotent repaint keeps the next genuine paint eligible")
+    sched_latency_rate(120000, 1000, "120 Hz idempotent repaint keeps the next genuine paint eligible")
+}
+
+fn sched_flood_cases() {
+    var c = SchedCase {}
+    if !sched_open(&c, 60000, 1000, true) {
+        test_expect(false, "host paint flood test setup")
+        return
+    }
+    defer sched_close(&c)
+    let s = c.s
+    let h = &c.h
+    let left = &s.windows[1]
+    let t0: u64 = 1000000
+    s.repaint = true
+    host.host_paint(s, h, t0)
+    test_expect(sched_put_count == 1 && s.nested_paints == 1 &&
+        s.nested_pixels == 2400 && s.nested_sent == 2400 && sched_scene_ok(&c),
+        "flood baseline initial upload accounting")
+
+    let t1 = sched_due_us(s, h)
+    let t2 = t1 + 100
+    s.repaint = true
+    if sched_eligible(s, h, t1) { host.host_paint(s, h, t1) }
+    test_expect(sched_put_count == 1 && s.nested_paints == 2 &&
+        s.nested_pixels == 4800 && s.nested_sent == 2400 &&
+        h.last_frame_us == t0 && sched_scene_ok(&c),
+        "first empty frame leaves the upload slot open")
+    s.repaint = true
+    if sched_eligible(s, h, t2) { host.host_paint(s, h, t2) }
+    test_expect(s.nested_paints == 3 && s.nested_pixels == 7200 &&
+        sched_put_count == 1 && h.last_frame_us == t2 &&
+        !sched_eligible(s, h, t2 + 100),
+        "single immediate follow-up is then rate limited")
+
+    let flood_start = t2 + 100
+    let flood_end = t0 + 500000
+    var attempts: i64
+    var scans: i64
+    var bucket_scans: i64
+    var max_bucket: i64
+    var last_bucket: u64
+    var have_bucket: bool
+    var now = flood_start
+    while now <= flood_end {
+        attempts += 1
+        s.repaint = true
+        if sched_eligible(s, h, now) {
+            host.host_paint(s, h, now)
+            scans += 1
+            let bucket = frame_msc(&s.frame_clock, now)
+            if !have_bucket || bucket != last_bucket {
+                have_bucket = true
+                last_bucket = bucket
+                bucket_scans = 0
+            }
+            bucket_scans += 1
+            if bucket_scans > max_bucket { max_bucket = bucket_scans }
+        }
+        now += 100
+    }
+    let span = (frame_msc(&s.frame_clock, flood_end) -
+        frame_msc(&s.frame_clock, flood_start) + 1) as i64
+    test_expect(sched_put_count == 1 && s.nested_sent == 2400 &&
+        s.nested_paints == 3 + scans && s.nested_pixels == (3 + scans) * 2400 &&
+        scans > 0 && scans <= 2 * span && max_bucket <= 2 &&
+        attempts > scans * 16 && sched_scene_ok(&c) &&
+        h.image != null && h.image.data == h.pixels as *u8,
+        "dense unchanged flood stays bounded per refresh interval")
+
+    let before_idle_last = h.last_frame_us
+    let idle_time = flood_end + 500000
+    let idle_eligible = sched_eligible(s, h, idle_time)
+    if idle_eligible {
+        s.repaint = true
+        host.host_paint(s, h, idle_time)
+    }
+    let idle_paints = 3 + scans + 1
+    test_expect(idle_eligible && sched_put_count == 1 &&
+        h.last_frame_us == before_idle_last &&
+        s.nested_paints == idle_paints && s.nested_pixels == idle_paints * 2400 &&
+        sched_scene_ok(&c),
+        "idle empty scan leaves the next upload allowance open")
+
+    let recover_time = idle_time + 2500
+    let recover_eligible = sched_eligible(s, h, recover_time)
+    left.background = 0x44bb66
+    if recover_eligible {
+        s.repaint = true
+        host.host_paint(s, h, recover_time)
+    }
+    test_expect(recover_eligible && sched_put_count == 2 &&
+        sched_put_sx[1] == 6 && sched_put_sy[1] == 5 &&
+        sched_put_dx[1] == 1 && sched_put_dy[1] == 1 &&
+        sched_put_w[1] == 4 && sched_put_h[1] == 3 &&
+        c.target[SCHED_W + 1] == 0x44bb66 && sched_scene_ok(&c) &&
+        s.nested_sent == 2412 && s.nested_paints == idle_paints + 1 &&
+        s.nested_pixels == (idle_paints + 1) * 2400 &&
+        h.last_frame_us == recover_time,
+        "after idle an empty scan lets the next genuine paint update immediately")
+}
+
+fn sched_expose_view_cases() {
+    var c = SchedCase {}
+    if !sched_open(&c, 60000, 1000, true) {
+        test_expect(false, "host paint expose/viewport test setup")
+        return
+    }
+    defer sched_close(&c)
+    let s = c.s
+    let h = &c.h
+    let list = &s.monitor.list
+    let t0: u64 = 1000000
+    s.repaint = true
+    host.host_paint(s, h, t0)
+    let t_empty = sched_due_us(s, h) + 500
+    s.repaint = true
+    if sched_eligible(s, h, t_empty) { host.host_paint(s, h, t_empty) }
+    let t_expose = t_empty + 2500
+    let expose_eligible = sched_eligible(s, h, t_expose)
+    if expose_eligible {
+        h.valid = false
+        s.repaint = true
+        host.host_paint(s, h, t_expose)
+    }
+    test_expect(expose_eligible && sched_put_count == 2 &&
+        sched_put_sx[1] == 5 && sched_put_sy[1] == 4 &&
+        sched_put_dx[1] == 0 && sched_put_dy[1] == 0 &&
+        sched_put_w[1] == 60 && sched_put_h[1] == 40 &&
+        s.nested_sent == 4800 && s.nested_paints == 3 && s.nested_pixels == 7200 &&
+        h.last_frame_us == t_expose && h.valid &&
+        h.image != null && h.image.data == h.pixels as *u8 && sched_scene_ok(&c),
+        "forced Expose after empty scan uploads full translated view and consumes slot")
+
+    let t_view = sched_due_us(s, h)
+    let view_eligible = sched_eligible(s, h, t_view)
+    list.entries[0].width = 50
+    list.entries[0].height = 30
+    list.x = 3
+    list.y = 2
+    c.origin_x = 3
+    c.origin_y = 2
+    c.view_w = 50
+    c.view_h = 30
+    if view_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_view)
+    }
+    test_expect(view_eligible && sched_put_count == 3 &&
+        sched_put_sx[2] == 3 && sched_put_sy[2] == 2 &&
+        sched_put_dx[2] == 0 && sched_put_dy[2] == 0 &&
+        sched_put_w[2] == 50 && sched_put_h[2] == 30 &&
+        s.nested_sent == 6300 && s.nested_paints == 4 && s.nested_pixels == 8700 &&
+        h.last_frame_us == t_view && h.width == 50 && h.height == 30 &&
+        h.origin_x == 3 && h.origin_y == 2 && sched_view_ok(&c),
+        "viewport change uploads the new translated view once")
+}
+
+fn sched_cursor_case() {
+    var c = SchedCase {}
+    if !sched_open(&c, 60000, 1000, true) {
+        test_expect(false, "host paint cursor test setup")
+        return
+    }
+    defer sched_close(&c)
+    let s = c.s
+    let h = &c.h
+    let t0: u64 = 1000000
+    s.repaint = true
+    host.host_paint(s, h, t0)
+    let first_pixels = h.pixels
+    let t_cursor = sched_due_us(s, h)
+    s.pointer_x = 10
+    s.pointer_y = 10
+    h.inside = true
+    h.cursor.dirty = true
+    s.repaint = false
+    let cursor_eligible = sched_eligible(s, h, t_cursor)
+    if cursor_eligible { host.host_paint(s, h, t_cursor) }
+    test_expect(cursor_eligible && sched_put_count == 2 &&
+        sched_put_sx[1] == 10 && sched_put_sy[1] == 10 &&
+        sched_put_dx[1] == 5 && sched_put_dy[1] == 6 &&
+        sched_put_w[1] == 16 && sched_put_h[1] == 16 &&
+        s.nested_sent == 2656 && s.nested_paints == 2 && s.nested_pixels == 4800 &&
+        h.last_frame_us == t_cursor && h.pixels == first_pixels &&
+        h.image != null && h.image.data == first_pixels as *u8 && !h.cursor.dirty &&
+        sched_cursor_copy_ok(&c, 10, 10, 5, 6, 16, 16),
+        "cursor-only upload keeps footprint accounting, rotation and charged slot")
+    test_expect(!sched_eligible(s, h, t_cursor + 2500),
+        "cursor-only upload keeps the one-frame upload cap")
+}
+
+fn sched_disabled_blank_cases() {
+    var c = SchedCase {}
+    if !sched_open(&c, 60000, 1000, true) {
+        test_expect(false, "host paint disabled/blank test setup")
+        return
+    }
+    defer sched_close(&c)
+    let s = c.s
+    let h = &c.h
+    let list = &s.monitor.list
+    let t0: u64 = 1000000
+    s.repaint = true
+    host.host_paint(s, h, t0)
+    let t_disabled = sched_due_us(s, h)
+    list.current = -1
+    let disabled_eligible = sched_eligible(s, h, t_disabled)
+    if disabled_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_disabled)
+    }
+    test_expect(disabled_eligible && sched_put_count == 2 &&
+        sched_put_sx[1] == 0 && sched_put_sy[1] == 0 &&
+        sched_put_dx[1] == 0 && sched_put_dy[1] == 0 &&
+        sched_put_w[1] == 60 && sched_put_h[1] == 40 &&
+        s.nested_sent == 4800 && s.nested_paints == 2 && s.nested_pixels == 4800 &&
+        !h.valid && h.width == 60 && h.height == 40 &&
+        h.last_frame_us == t_disabled && sched_blank_ok(&c),
+        "disabled output blanks full stored image and consumes upload slot")
+
+    let t_reenable = sched_due_us(s, h)
+    let reenable_eligible = sched_eligible(s, h, t_reenable)
+    list.current = 0
+    if reenable_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_reenable)
+    }
+    test_expect(reenable_eligible && sched_put_count == 3 &&
+        sched_put_sx[2] == 5 && sched_put_sy[2] == 4 &&
+        sched_put_dx[2] == 0 && sched_put_dy[2] == 0 &&
+        sched_put_w[2] == 60 && sched_put_h[2] == 40 &&
+        s.nested_sent == 7200 && s.nested_paints == 3 && s.nested_pixels == 7200 &&
+        h.valid && h.last_frame_us == t_reenable && sched_scene_ok(&c),
+        "re-enabled output restores full translated view")
+
+    let t_saver = sched_due_us(s, h)
+    let saver_eligible = sched_eligible(s, h, t_saver)
+    s.saver.active = true
+    if saver_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_saver)
+    }
+    test_expect(saver_eligible && sched_put_count == 4 &&
+        sched_put_sx[3] == 5 && sched_put_sy[3] == 4 &&
+        sched_put_dx[3] == 0 && sched_put_dy[3] == 0 &&
+        sched_put_w[3] == 60 && sched_put_h[3] == 40 &&
+        s.nested_sent == 9600 && s.nested_paints == 4 && s.nested_pixels == 9600 &&
+        h.last_frame_us == t_saver && sched_blank_ok(&c),
+        "screen saver blanking uploads the blank translated view")
+
+    let t_blank_empty = sched_due_us(s, h) + 500
+    let blank_empty_eligible = sched_eligible(s, h, t_blank_empty)
+    if blank_empty_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_blank_empty)
+    }
+    let t_unblank = t_blank_empty + 2500
+    let unblank_eligible = sched_eligible(s, h, t_unblank)
+    s.saver.active = false
+    if unblank_eligible {
+        s.repaint = true
+        host.host_paint(s, h, t_unblank)
+    }
+    test_expect(blank_empty_eligible && unblank_eligible &&
+        sched_put_count == 5 &&
+        sched_put_sx[4] == 5 && sched_put_sy[4] == 4 &&
+        sched_put_dx[4] == 0 && sched_put_dy[4] == 0 &&
+        sched_put_w[4] == 60 && sched_put_h[4] == 40 &&
+        s.nested_sent == 12000 && s.nested_paints == 6 && s.nested_pixels == 14400 &&
+        h.last_frame_us == t_unblank && sched_scene_ok(&c),
+        "idempotent blank scan lets unblank update immediately")
+}
+
+fn schedule_cases() {
+    sched_latency_cases()
+    sched_flood_cases()
+    sched_expose_view_cases()
+    sched_cursor_case()
+    sched_disabled_blank_cases()
+}
