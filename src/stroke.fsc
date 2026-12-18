@@ -1,0 +1,261 @@
+// Wide core lines. Decompose the path into oriented rectangles and joins.
+// Integer pixel centers use the protocol's left and top inclusive rule.
+import std.mem
+import std.math
+import draw
+import model
+import wire
+
+struct StrokePoint { x: f64, y: f64 }
+struct StrokeWord { path: i64, covered: u64 }
+struct Stroke {
+    surface: *Surface, gc: *GraphicsContext, radius: f64,
+    path: i64, mask: *StrokeWord,
+    dash_index: i64, remaining: f64, odd: bool,
+    first: StrokePoint, last: StrokePoint, start: StrokePoint, end: StrokePoint,
+    start_odd: bool, end_odd: bool, segments: i64,
+}
+
+fn stroke_offset(a: StrokePoint, v: StrokePoint, k: f64) -> StrokePoint {
+    return StrokePoint { x: a.x + v.x * k, y: a.y + v.y * k }
+}
+
+fn stroke_ceil(v: f64) -> i64 {
+    // Normalize round-off at vertices exactly on the integer lattice.
+    return -floor_f64(-v + 0.000000001) as i64
+}
+
+fn stroke_span(s: *Stroke, row: i64, left: i64, right: i64, odd: bool) {
+    let d = s.surface
+    for x in max_i64(left, 0)..min_i64(right, d.width) {
+        // One PolyLine is a single filled shape even at intersections and
+        // joins. Independent segments and rectangles have separate epochs.
+        if s.mask != null {
+            let pixel = row * d.width + x
+            let word = &s.mask[pixel >> 6]
+            if word.path != s.path { word.path = s.path; word.covered = 0 }
+            let bit = 1u64 << (pixel & 63)
+            if (word.covered & bit) != 0 { continue }
+            word.covered |= bit
+        }
+        draw_pattern(d, s.gc, x, row, odd)
+    }
+}
+
+fn stroke_polygon(s: *Stroke, v: []const StrokePoint, odd: bool) {
+    var top = s.surface.height
+    var bottom: i64
+    for p in v {
+        let y = stroke_ceil(p.y)
+        top = min_i64(top, y)
+        bottom = max_i64(bottom, y)
+    }
+    for row in max_i64(top, 0)..min_i64(bottom, s.surface.height) {
+        var low = s.surface.width
+        var high: i64
+        var a = v[v.len - 1]
+        for b in v {
+            if (stroke_ceil(a.y) <= row) != (stroke_ceil(b.y) <= row) {
+                let x = stroke_ceil(a.x + (row as f64 - a.y) * (b.x - a.x) / (b.y - a.y))
+                low = min_i64(low, x)
+                high = max_i64(high, x)
+            }
+            a = b
+        }
+        stroke_span(s, row, low, high, odd)
+    }
+}
+
+fn stroke_disk(s: *Stroke, center: StrokePoint, odd: bool) {
+    let r = s.radius
+    let top = max_i64(0, stroke_ceil(center.y - r))
+    let bottom = min_i64(s.surface.height, stroke_ceil(center.y + r))
+    for y in top..bottom {
+        let dist = y as f64 - center.y
+        let span = r*r - dist*dist
+        if span < 0.0 { continue }
+        let dx = @sqrt(span)
+        let left = stroke_ceil(center.x - dx)
+        var right = stroke_ceil(center.x + dx)
+        if dx == 0.0 && center.x == left as f64 { right += 1 }
+        stroke_span(s, y, left, right, odd)
+    }
+}
+
+fn stroke_body(s: *Stroke, a: StrokePoint, b: StrokePoint, unit: StrokePoint, odd: bool) {
+    let normal = StrokePoint { x: -unit.y, y: unit.x }
+    let r = s.radius
+    let corners: [4]StrokePoint = [stroke_offset(a, normal, r), stroke_offset(b, normal, r),
+                                   stroke_offset(b, normal, -r), stroke_offset(a, normal, -r)]
+    stroke_polygon(s, corners[..], odd)
+}
+
+fn stroke_cap(s: *Stroke, p: StrokePoint, unit: StrokePoint, start: bool, odd: bool) {
+    if odd && s.gc.values[5] == 1 { return }
+    let cap = s.gc.values[6]
+    if cap == 2 { stroke_disk(s, p, odd) }
+    if cap == 3 {
+        var length = s.radius
+        if start { length = -length }
+        stroke_body(s, p, stroke_offset(p, unit, length), unit, odd)
+    }
+}
+
+fn stroke_join(s: *Stroke, p: StrokePoint, prev: StrokePoint, next: StrokePoint,
+               before: bool, after: bool) {
+    if s.gc.values[5] == 1 {
+        if before || after {
+            if !before { stroke_cap(s, p, prev, false, false) }
+            if !after { stroke_cap(s, p, next, true, false) }
+            return
+        }
+    }
+    let style = s.gc.values[7]
+    if style == 1 { stroke_disk(s, p, after); return }
+    let turn = prev.x * next.y - prev.y * next.x
+    if abs_f64(turn) < 0.000000000001 { return }
+    var r = s.radius
+    if turn > 0.0 { r = -r }
+    let n1 = StrokePoint { x: -prev.y, y: prev.x }
+    let n2 = StrokePoint { x: -next.y, y: next.x }
+    let a = stroke_offset(p, n1, r)
+    let b = stroke_offset(p, n2, r)
+    let dot = prev.x * next.x + prev.y * next.y
+    // Below an interior angle of 11 degrees a miter becomes a bevel.
+    if style == 0 && dot >= -0.981627183447664 {
+        let bisector = StrokePoint { x: n1.x + n2.x, y: n1.y + n2.y }
+        let m = stroke_offset(p, bisector, r / (1.0 + dot))
+        let corners: [4]StrokePoint = [p, a, m, b]
+        stroke_polygon(s, corners[..], after)
+    } else {
+        let corners: [3]StrokePoint = [p, a, b]
+        stroke_polygon(s, corners[..], after)
+    }
+}
+
+fn stroke_next_dash(s: *Stroke) {
+    let list = s.gc.dashes
+    if list == null { s.remaining = s.gc.values[21] as f64 }
+    else {
+        s.remaining = list.lengths[s.dash_index] as f64
+        s.dash_index += 1
+        if s.dash_index == list.count { s.dash_index = 0 }
+    }
+    s.odd = !s.odd
+}
+
+fn stroke_begin(s: *Stroke, a: StrokePoint) {
+    s.path += 1
+    s.segments = 0
+    s.first = a
+    s.last = a
+    s.odd = false
+    if s.gc.values[5] == 0 { return }
+    s.dash_index = 0
+    s.odd = true
+    stroke_next_dash(s)
+    var offset = s.gc.values[20] as i64
+    if s.gc.dashes != null { offset %= s.gc.dashes.period }
+    else { offset %= 2 * s.gc.values[21] as i64 }
+    while offset >= s.remaining as i64 {
+        offset -= s.remaining as i64
+        stroke_next_dash(s)
+    }
+    s.remaining -= offset as f64
+}
+
+fn stroke_line(s: *Stroke, b: StrokePoint) {
+    let a = s.last
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx == 0.0 && dy == 0.0 { return }
+    let length = @sqrt(dx*dx + dy*dy)
+    let unit = StrokePoint { x: dx / length, y: dy / length }
+    if s.segments == 0 { s.start = unit; s.start_odd = s.odd }
+    else { stroke_join(s, a, s.end, unit, s.end_odd, s.odd) }
+    s.segments += 1
+    s.last = b
+    s.end = unit
+    let style = s.gc.values[5]
+    if style == 0 { stroke_body(s, a, b, unit, false); s.end_odd = false; return }
+    var distance = 0.0
+    while distance < length {
+        let left = stroke_offset(a, unit, distance)
+        let next = distance + s.remaining
+        let inside = next < length - 0.000000001
+        var right = b
+        if inside { right = stroke_offset(a, unit, next) }
+        if !s.odd || style == 2 {
+            stroke_body(s, left, right, unit, s.odd)
+            if style == 1 {
+                if distance > 0.0 { stroke_cap(s, left, unit, true, false) }
+                if inside { stroke_cap(s, right, unit, false, false) }
+            }
+        }
+        s.end_odd = s.odd
+        if !inside {
+            s.remaining = next - length
+            if s.remaining < 0.000000001 { stroke_next_dash(s) }
+            break
+        }
+        distance = next
+        stroke_next_dash(s)
+    }
+}
+
+fn stroke_finish(s: *Stroke) {
+    if s.segments == 0 {
+        let unit = StrokePoint { x: 1.0 }
+        stroke_cap(s, s.first, unit, true, s.odd)
+        if s.gc.values[6] == 3 { stroke_cap(s, s.first, unit, false, s.odd) }
+    } else if s.first.x == s.last.x && s.first.y == s.last.y {
+        stroke_join(s, s.first, s.end, s.start, s.end_odd, s.start_odd)
+    } else {
+        stroke_cap(s, s.first, s.start, true, s.start_odd)
+        stroke_cap(s, s.last, s.end, false, s.end_odd)
+    }
+}
+
+fn draw_wide(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+    if q[0] == 65 && q[1] > 1 { send_error(c, q[0], 2, q[1] as u32); return }
+    if q.len < 20 { return }
+    var s = Stroke { surface: d, gc: gc, radius: gc.values[4] as f64 * 0.5 }
+    // With a single source, idempotent operations don't need scratch space.
+    let op = gc.values[0]
+    if gc.values[5] == 2 || !(op == 0 || op == 1 || op == 3 || op == 5 || op == 7 || op == 15) {
+        let count = (d.width * d.height + 63) / 64
+        s.mask = heap_alloc_zeroed(count * sizeof(StrokeWord)) as *StrokeWord
+        if s.mask == null { send_error(c, q[0], 11, 0); return }
+    }
+    defer heap_free(s.mask as *u8)
+    if q[0] == 65 {
+        for off in 12..q.len by 4 {
+            var p = StrokePoint { x: read16(q, off, c.big) as i16 as f64,
+                                  y: read16(q, off+2, c.big) as i16 as f64 }
+            if off == 12 { stroke_begin(&s, p); continue }
+            if q[1] == 1 { p.x += s.last.x; p.y += s.last.y }
+            stroke_line(&s, p)
+        }
+        stroke_finish(&s)
+        return
+    }
+    for off in 12..q.len by 8 {
+        let a = StrokePoint { x: read16(q, off, c.big) as i16 as f64,
+                              y: read16(q, off+2, c.big) as i16 as f64 }
+        stroke_begin(&s, a)
+        if q[0] == 66 {
+            stroke_line(&s, StrokePoint { x: read16(q, off+4, c.big) as i16 as f64,
+                                         y: read16(q, off+6, c.big) as i16 as f64 })
+        } else {
+            let w = read16(q, off+4, c.big) as f64
+            let h = read16(q, off+6, c.big) as f64
+            if w != 0.0 && h != 0.0 {
+                stroke_line(&s, StrokePoint { x: a.x+w, y: a.y })
+                stroke_line(&s, StrokePoint { x: a.x+w, y: a.y+h })
+                stroke_line(&s, StrokePoint { x: a.x, y: a.y+h })
+                stroke_line(&s, a)
+            } else { stroke_line(&s, StrokePoint { x: a.x+w, y: a.y+h }) }
+        }
+        stroke_finish(&s)
+    }
+}

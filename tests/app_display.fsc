@@ -159,3 +159,191 @@ fn app_run(software: bool, require_dma: bool, exercise: fn(*ProcOpts, *void)) ->
     test_expect(app_command(&opts, remove[..]) && !fs_exists(profile), "remove temporary profile")
     return test_finish()
 }
+
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, window: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, window: u64, root: *u64, px: *i32, py: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XGetTransientForHint(d: *void, window: u64, parent: *u64) -> i32
+
+struct AppMap {
+    kind: i32, serial: u64, synthetic: i32, display: *void,
+    event: u64, window: u64, override_redirect: i32,
+}
+struct AppGeometry {
+    root: u64, x: i32, y: i32, width: u32, height: u32,
+}
+
+fn app_geometry(d: *void, window: u64, g: *AppGeometry) -> bool {
+    var border: u32
+    var depth: u32
+    return XGetGeometry(d, window, &g.root, &g.x, &g.y, &g.width, &g.height, &border, &depth) != 0
+}
+
+fn app_focus(d: *void, window: u64) -> bool {
+    var target: u64
+    var revert: i32
+    XSetInputFocus(d, window, 2, 0)
+    XGetInputFocus(d, &target, &revert)
+    return target == window
+}
+
+// EWMH window types are lists of Xlib longs.
+fn app_window_type(d: *void, window: u64, types: u64, expected: u64) -> bool {
+    var actual: u64
+    var format: i32
+    var count: u64
+    var rest: u64
+    var data: *u8
+    let rc = clip.XGetWindowProperty(d, window, types, 0, 16, 0, 4,
+        &actual, &format, &count, &rest, &data)
+    if data == null { return false }
+    defer clip.XFree(data as *void)
+    if rc != 0 || actual != 4 || format != 32 || count > 16 || rest != 0 { return false }
+    let atoms = data as *u64
+    for i in 0..(count as i64) { if atoms[i] == expected { return true } }
+    return false
+}
+
+// Match real root MapNotify events, including the EWMH type and ICCCM
+// transient parent when supplied. GTK maps a tiny grab window before its menu.
+fn app_mapped(d: *void, root: u64, parent: u64, kind: *const u8, popup: bool) -> u64 {
+    var raw: [24]u64
+    let ev = &raw[0] as *AppMap
+    let types = clip.XInternAtom(d, "_NET_WM_WINDOW_TYPE", 0)
+    var expected: u64
+    var attempts = 700
+    if kind != null { expected = clip.XInternAtom(d, kind, 0); attempts = 200 }
+    for i in 0..attempts {
+        while clip.XCheckTypedEvent(d, 19, &raw[0]) != 0 {
+            if ev.synthetic != 0 || ev.event != root || (ev.override_redirect != 0) != popup { continue }
+            var owner: u64
+            if parent != 0 && (XGetTransientForHint(d, ev.window, &owner) == 0 || owner != parent) { continue }
+            if expected != 0 && !app_window_type(d, ev.window, types, expected) { continue }
+            return ev.window
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn app_unmapped(d: *void, root: u64, window: u64) -> bool {
+    var raw: [24]u64
+    let ev = &raw[0] as *AppMap
+    for i in 0..150 {
+        while clip.XCheckTypedEvent(d, 18, &raw[0]) != 0 {
+            if ev.synthetic == 0 && ev.event == root && ev.window == window { return true }
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn app_key(opts: *ProcOpts, key: *const u8) -> bool {
+    let args: [7]*const u8 = ["timeout", "3", "xdotool", "key", "--delay", "25", key]
+    return app_command(opts, args[..])
+}
+
+fn app_type(opts: *ProcOpts, text: *const u8) -> bool {
+    let args: [7]*const u8 = ["timeout", "3", "xdotool", "type", "--delay", "20", text]
+    return app_command(opts, args[..])
+}
+
+fn app_quit_editor(opts: *ProcOpts, @release_res("process") child: *Process, success: bool) -> bool {
+    var status: ProcStatus
+    var closed: bool
+    if success && app_key(opts, "ctrl+q") {
+        for i in 0..180 {
+            if proc_try_wait(child, &status) == 1 { closed = true; break }
+            os_sleep_ms(20)
+        }
+    }
+    if !closed && proc_try_wait(child, &status) == 0 { proc_kill(child) }
+    return proc_wait(child, &status) == 0 && closed && status.exited && status.exit_code == 0
+}
+
+fn app_write_text(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let n = str_len(text)
+    return os_write(fd, text, n) == n
+}
+
+fn app_document(path: *const u8, text: *const u8, trailing_lf: bool) -> bool {
+    let fd = os_open(path, 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var buf: [256]u8
+    let n = str_len(text)
+    var size = n
+    if trailing_lf { size += 1 }
+    return size < 256 && os_read(fd, &buf[0], 256) == size &&
+           (!trailing_lf || buf[n] == 10) && mem_cmp_bytes(&buf[0], text, n) == 0
+}
+
+// A synthetic identity lets the private bus resolve its UID without exposing
+// the host's passwd or group databases.
+fn app_identity(home: *const u8, passwd: *const u8, group: *const u8) -> bool {
+    var account: StrBuf
+    var groups: StrBuf
+    strbuf_init(&account, 128)
+    strbuf_init(&groups, 48)
+    defer strbuf_free(&account)
+    defer strbuf_free(&groups)
+    strbuf_push_cstr(&account, "lopix:x:")
+    strbuf_push_i64(&account, @syscall(102))
+    strbuf_push_byte(&account, 58)
+    strbuf_push_i64(&account, @syscall(104))
+    strbuf_push_cstr(&account, ":Lopix:")
+    strbuf_push_cstr(&account, home)
+    strbuf_push_cstr(&account, ":/usr/bin/false\n")
+    strbuf_push_cstr(&groups, "lopix:x:")
+    strbuf_push_i64(&groups, @syscall(104))
+    strbuf_push_cstr(&groups, ":\n")
+    return app_write_text(passwd, strbuf_cstr(&account)) && app_write_text(group, strbuf_cstr(&groups))
+}
+
+// These buffers must outlive every use of args, including a second launch.
+struct AppSandbox {
+    args: [64]*const u8, used: i64, socket: [64]u8,
+    passwd: [128]u8, group: [128]u8, usr: [4096]u8,
+}
+
+fn app_sandbox(box: *AppSandbox, opts: *ProcOpts, package_root: *const u8, cmd: []const *const u8) -> bool {
+    var display: [32]u8
+    let n = env_get("DISPLAY", display[..])
+    if n < 2 || n >= 32 || display[0] != 58 || cmd.len < 1 || cmd.len > 16 { return false }
+    for i in 1..n { if display[i] < 48 || display[i] > 57 { return false } }
+    let endpoint = app_path(box.socket[..], "/tmp/.X11-unix/X", &display[1])
+    let pw = app_path(box.passwd[..], opts.cwd, "/passwd")
+    let group = app_path(box.group[..], opts.cwd, "/group")
+    if endpoint == null || pw == null || group == null || !app_identity(opts.cwd, pw, group) { return false }
+    var used: i64
+    let sandbox: [6]*const u8 = [
+        "/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+    ]
+    for arg in sandbox { box.args[used] = arg; used += 1 }
+    if package_root == null {
+        let bind: [3]*const u8 = ["--ro-bind", "/usr", "/usr"]
+        for arg in bind { box.args[used] = arg; used += 1 }
+    } else {
+        let package = app_path(box.usr[..], package_root, "/usr")
+        if package == null { return false }
+        let overlay: [6]*const u8 = ["--overlay-src", "/usr", "--overlay-src", package, "--ro-overlay", "/usr"]
+        for arg in overlay { box.args[used] = arg; used += 1 }
+    }
+    // The only writable host mount is the fresh profile. Each process
+    // gets a private /dev and /tmp, the test X socket and a new D-Bus session.
+    let run: [36]*const u8 = [
+        "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
+        "--ro-bind", "/etc/fonts", "/etc/fonts", "--ro-bind", pw, "/etc/passwd", "--ro-bind", group, "/etc/group",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", endpoint, endpoint,
+        "--bind", opts.cwd, opts.cwd, "--chdir", opts.cwd, "--",
+        "dbus-run-session", "--config-file=session.conf", "--",
+    ]
+    for arg in run { box.args[used] = arg; used += 1 }
+    for arg in cmd { box.args[used] = arg; used += 1 }
+    box.used = used
+    return true
+}

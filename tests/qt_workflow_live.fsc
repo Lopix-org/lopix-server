@@ -1,0 +1,199 @@
+// Optional X11 workflow for the stock Qt 6 FeatherPad editor. Run with no
+// arguments for an installed copy or pass an absolute extracted package
+// root containing usr/bin/featherpad. No desktop or existing session needed.
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import app_display
+import clipboard_live as x
+
+extern "libX11.so.6" fn XResizeWindow(d: *void, window: u64, width: u32, height: u32) -> i32
+
+struct QtEditor {
+    opts: *ProcOpts, d: *void, root: u64, win: u64, original: *const u8, saved: *const u8,
+    suffix: *const u8, expected: *const u8,
+}
+var package_root: *const u8 = null
+
+fn qt_geometry(s: *QtEditor, w: u32, h: u32) -> bool {
+    var g: AppGeometry
+    return app_geometry(s.d, s.win, &g) && g.root == s.root && g.width == w && g.height == h
+}
+
+fn qt_start(s: *QtEditor, reopen: bool) -> bool {
+    let focus: [13]*const u8 = ["timeout", "8", "xdotool", "search", "--sync", "--onlyvisible",
+        "--limit", "1", "--name", "LopixStart.txt", "windowfocus", "--sync", "%1"]
+    if !app_command(s.opts, focus[..]) { return false }
+    var revert: i32
+    XGetInputFocus(s.d, &s.win, &revert)
+    if s.win <= 1 || s.win == s.root { return false }
+    var w: u32 = 742
+    var h: u32 = 466
+    if reopen { w = 817; h = 530 }
+    if qt_geometry(s, w, h) { return false }
+    XResizeWindow(s.d, s.win, w, h)
+    x.XSync(s.d, 0)
+    os_sleep_ms(100)
+    return qt_geometry(s, w, h)
+}
+
+fn qt_text(d: *void, window: u64, property: u64, utf8: u64, expected: *const u8) -> bool {
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var rest: u64
+    var data: *u8
+    let rc = x.XGetWindowProperty(d, window, property, 0, 128, 0, utf8, &actual, &bits, &n, &rest, &data)
+    if data == null { return false }
+    defer x.XFree(data as *void)
+    return rc == 0 && actual == utf8 && bits == 8 && rest == 0 && n == str_len(expected) as u64 &&
+           mem_cmp_bytes(data, expected, n as i64) == 0
+}
+
+// FeatherPad sets its EWMH title to the active document's path. The file
+// chooser can disappear before the edit view switches to the new buffer.
+fn qt_saved_active(s: *QtEditor) -> bool {
+    let title = x.XInternAtom(s.d, "_NET_WM_NAME", 0)
+    let utf8 = x.XInternAtom(s.d, "UTF8_STRING", 0)
+    for i in 0..150 {
+        if qt_text(s.d, s.win, title, utf8, s.saved) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn qt_chooser(s: *QtEditor, reopen: bool) -> bool {
+    x.XSync(s.d, 1)
+    if !app_key(s.opts, "alt+f") { return false }
+    let menu = app_mapped(s.d, s.root, s.win, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", true)
+    test_expect(menu != 0, "File opens a mapped override-redirect dropdown for the editor")
+    if menu == 0 { return false }
+    var mnemonic: *const u8 = "a" // Save As
+    if reopen { mnemonic = "o" }
+    if !app_key(s.opts, mnemonic) || !app_unmapped(s.d, s.root, menu) { return false }
+    let dialog = app_mapped(s.d, s.root, s.win, "_NET_WM_WINDOW_TYPE_DIALOG", false)
+    test_expect(dialog != 0, "File menu selection opens a transient Qt file chooser")
+    if dialog == 0 || !app_focus(s.d, dialog) { return false }
+    os_sleep_ms(120)
+    return app_key(s.opts, "ctrl+a") && app_type(s.opts, "lopixsaved.txt") && app_key(s.opts, "Return") &&
+           app_unmapped(s.d, s.root, dialog) && app_focus(s.d, s.win) && qt_saved_active(s)
+}
+
+// Independently convert the second process's selection. An on-disk match
+// alone does not establish that the editor loaded the saved document.
+fn qt_copied(s: *QtEditor) -> bool {
+    let d = s.d
+    let selection = x.XInternAtom(d, "CLIPBOARD", 0)
+    let utf8 = x.XInternAtom(d, "UTF8_STRING", 0)
+    let property = x.XInternAtom(d, "_LOPIX_QT_TEXT", 0)
+    let reader = x.clip_window(d)
+    defer x.XDestroyWindow(d, reader)
+    if x.XGetSelectionOwner(d, selection) != 0 || !app_key(s.opts, "ctrl+Home") ||
+       !app_key(s.opts, "shift+End") || !app_key(s.opts, "ctrl+c") { return false }
+    var owner: u64
+    for i in 0..100 {
+        owner = x.XGetSelectionOwner(d, selection)
+        if owner != 0 { break }
+        os_sleep_ms(10)
+    }
+    if owner == 0 { return false }
+    x.XConvertSelection(d, selection, utf8, property, reader, 0)
+    x.XSync(d, 0)
+    var event: [24]u64
+    for i in 0..100 {
+        if x.XCheckTypedEvent(d, 31, &event[0]) != 0 { break }
+        os_sleep_ms(10)
+    }
+    let reply = &event[0] as *x.ClipReply
+    if reply.kind != 31 || reply.requestor != reader || reply.property != property ||
+       reply.selection != selection || reply.target != utf8 { return false }
+    return qt_text(d, reader, property, utf8, s.expected)
+}
+
+fn qt_edit(s: *QtEditor, reopen: bool) -> bool {
+    let resized = qt_start(s, reopen)
+    test_expect(resized, "focus and resize the mapped editor to the requested geometry")
+    if !resized { return false }
+    if !reopen && (!app_key(s.opts, "ctrl+Home") || !app_key(s.opts, "End") || !app_type(s.opts, s.suffix)) { return false }
+    let accepted = qt_chooser(s, reopen)
+    if reopen { test_expect(accepted, "accept Open in a new editor process") }
+    else { test_expect(accepted, "accept Save As with a new file name") }
+    if !accepted { return false }
+    if reopen {
+        let copied = qt_copied(s)
+        test_expect(copied, "reopened editor copies the exact UTF-8 line through CLIPBOARD")
+        return copied
+    }
+    for i in 0..150 {
+        if app_document(s.saved, s.expected, true) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn qt_run(s: *QtEditor, cmd: []const *const u8, reopen: bool) -> bool {
+    let editor = proc_spawn(cmd, s.opts)
+    test_expect(editor != null, "launch FeatherPad on its own offline session bus")
+    if editor == null { return false }
+    let ok = qt_edit(s, reopen)
+    let quit = app_quit_editor(s.opts, editor, ok)
+    test_expect(quit, "Ctrl+Q closes the editor and its private bus normally")
+    return ok && quit
+}
+
+fn qt_workflow(opts: *ProcOpts, d: *void) {
+    var original: [128]u8
+    var saved: [128]u8
+    var suffix: StrBuf
+    var expected: StrBuf
+    strbuf_init(&suffix, 48)
+    strbuf_init(&expected, 100)
+    defer strbuf_free(&suffix)
+    defer strbuf_free(&expected)
+    strbuf_push_cstr(&suffix, "qt")
+    strbuf_push_i64(&suffix, @syscall(39))
+    strbuf_push_cstr(&expected, "Lopix café 茶")
+    strbuf_push_cstr(&expected, strbuf_cstr(&suffix))
+    var s = QtEditor {
+        opts: opts, d: d, root: x.XDefaultRootWindow(d),
+        original: app_path(original[..], opts.cwd, "/LopixStart.txt"),
+        saved: app_path(saved[..], opts.cwd, "/lopixsaved.txt"),
+        suffix: strbuf_cstr(&suffix), expected: strbuf_cstr(&expected),
+    }
+    if !app_write_text(s.original, "Lopix café 茶\n") {
+        test_expect(false, "create private Qt profile and document")
+        return
+    }
+    x.XSelectInput(d, s.root, 0x80000) // SubstructureNotifyMask
+    var box: AppSandbox
+    let cmd: [2]*const u8 = ["/usr/bin/featherpad", s.original]
+    if !app_sandbox(&box, opts, package_root, cmd[..]) {
+        test_expect(false, "prepare private Qt application sandbox")
+        return
+    }
+    let first = qt_run(&s, box.args[..box.used], false)
+    let files = app_document(s.original, "Lopix café 茶", true) && app_document(s.saved, s.expected, true)
+    test_expect(files, "Save As preserves the original and writes the exact edited UTF-8 bytes")
+    if !first || !files { return }
+    qt_run(&s, box.args[..box.used], true)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 2 || (argc == 2 && argv[1][0] != 47) {
+        io_eprintln("Usage: build/test-qt_workflow_live [absolute-FeatherPad-package-root]")
+        return 2
+    }
+    var root: *const u8 = ""
+    if argc == 2 { package_root = argv[1]; root = argv[1] }
+    var path: [4096]u8
+    let launcher = app_path(path[..], root, "/usr/bin/featherpad")
+    if launcher == null || !fs_exists(launcher) {
+        io_eprintln("Missing FeatherPad. Supply a package root containing usr/bin/featherpad.")
+        return 2
+    }
+    return with_display(true, qt_workflow)
+}

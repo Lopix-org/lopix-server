@@ -21,7 +21,7 @@ check:
 clean:
 	rm -rf build
 
-UNIT_NAMES := draw prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases
+UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -42,9 +42,10 @@ integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_
 SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \
 	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
-	--tmpfs /tmp --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LANG C.UTF-8 \
 	--setenv LIBGL_ALWAYS_SOFTWARE 1 --tmpfs /work --dir /work/build \
-	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) --chdir /work --
+	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) \
+	$(SOFTWARE_FIXTURES) --chdir /work --
 
 .PHONY: test-software applications-software
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live
@@ -54,6 +55,23 @@ test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_clie
 applications-software: $(BINARY) build/test-toolkit_live build/test-xdnd_live build/test-browser_live build/test-electron_live build/test-wine_live
 	@set -e; for client in toolkit_live xdnd_live 'browser_live firefox' 'browser_live chromium' electron_live wine_live; do \
 	    echo "$$client"; $(SOFTWARE_SESSION) timeout 75 build/test-$$client; done
+
+.PHONY: raster perf editors gtk-editor qt-editor
+build/test-raster_live build/test-gtk_workflow_live build/test-qt_workflow_live: tests/app_display.fsc tests/clipboard_live.fsc
+raster: $(BINARY) build/test-raster_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-raster_live
+
+perf: $(BINARY) build/test-perf_live
+	$(SOFTWARE_SESSION) timeout 75 build/test-perf_live
+
+editors: gtk-editor qt-editor
+gtk-editor: $(BINARY) build/test-gtk_workflow_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-gtk_workflow_live
+
+FEATHERPAD_ROOT ?=
+qt-editor: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
+qt-editor: $(BINARY) build/test-qt_workflow_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-qt_workflow_live $(if $(FEATHERPAD_ROOT),/featherpad)
 
 .PHONY: gpu
 gpu: $(BINARY) build/test-live

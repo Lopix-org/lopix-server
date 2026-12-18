@@ -9,6 +9,7 @@ import regions
 import composite
 import dri3
 import transfer
+import stroke
 
 fn depth_mask(depth: u8) -> u32 {
     if depth == 32 { return 0xffffffff }
@@ -616,6 +617,35 @@ fn image_stride(width: i64, depth: u8) -> i64 {
     return width * 4
 }
 
+// The advertised ZPixmap layout uses little-endian 32-bit words for both
+// TrueColor depths. Row and offset validation stays with each transport.
+fn draw_linear(d: *Surface) -> bool {
+    return d.pixels != null && (d.window == null ||
+        (!has_inferiors(d.window) && d.window.shape == null))
+}
+
+fn draw_replace(d: *Surface, gc: *GraphicsContext) -> bool {
+    let mask = depth_mask(d.depth)
+    return gc.values[0] == 3 && (gc.values[1] & mask) == mask &&
+        gc.clip == null && gc.clip_mask == null && draw_linear(d)
+}
+
+fn draw_word_row(dest: *u32, bytes: *const u8, count: i64, mask: u32) {
+    if mask == 0xffffffff { mem_copy_bytes(dest as *u8, bytes, count * 4); return }
+    if (bytes as u64 & 3) != 0 {
+        let unaligned = bytes[0..count*4]
+        for i in 0..count { dest[i] = read32(unaligned, i*4, false) & mask }
+        return
+    }
+    let words = bytes as *const u32
+    for i in 0..count { dest[i] = words[i] & mask }
+}
+
+fn draw_read_words(d: *Surface, format: u8, x: i64, y: i64, w: i64, h: i64) -> bool {
+    return format == 2 && (d.depth == 24 || d.depth == 32) &&
+        x >= 0 && y >= 0 && x + w <= d.width && y + h <= d.height && draw_linear(d)
+}
+
 fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
     let format = q[1]
     let width = read16(q, 12, c.big) as i64
@@ -638,9 +668,20 @@ fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) 
     if q.len != 24 + layer_size * layers { send_error(c, 72, 16, 0); return }
     let end_y = min_i64(height, d.height - y)
     let end_x = min_i64(width, d.width - x)
+    let start_x = max_i64(0, -x)
+    if start_x >= end_x { return }
+    if (packed_depth == 24 || packed_depth == 32) && draw_replace(d, gc) {
+        let pitch = surface_pitch(d)
+        let mask = depth_mask(d.depth)
+        for j in max_i64(0, -y)..end_y {
+            draw_word_row(d.pixels + (y + j) * pitch + (x + start_x),
+                q.ptr + 24 + j * stride + start_x * 4, end_x - start_x, mask)
+        }
+        return
+    }
     for j in max_i64(0, -y)..end_y {
         let row = 24 + j * stride
-        for i in max_i64(0, -x)..end_x {
+        for i in start_x..end_x {
             var pixel: u32
             if packed_depth == 1 {
                 let off = row + (pad + i) / 8
@@ -704,7 +745,13 @@ fn draw_get_image(c: *Client, q: []const u8, d: *Surface) {
     let b = bytes[0..32 + size]
     reply_header(c, b, d.depth, size)
     write32(b, 8, d.visual, c.big)
-    if format == 1 || d.depth == 1 {
+    if draw_read_words(d, format, x, y, width, height) && size > 0 {
+        let pitch = surface_pitch(d)
+        for j in 0..height {
+            draw_word_row((bytes + 32 + j * stride) as *u32,
+                (d.pixels + (j + y) * pitch + x) as *u8, width, mask)
+        }
+    } else if format == 1 || d.depth == 1 {
         var plane: i64 = 32
         for bit in 0..32 rev {
             let flag = 1u32 << bit
@@ -741,9 +788,7 @@ fn draw_fill_rect(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: 
     if right <= left || bottom <= top { return }
     // Most toolkit fills are unmasked GXcopy. Keep the inner loop a plain store.
     let mask = depth_mask(d.depth)
-    if (d.window == null || (!has_inferiors(d.window) && d.window.shape == null)) &&
-        gc.clip == null && gc.clip_mask == null && gc.values[0] == 3 &&
-        (gc.values[1] & mask) == mask && gc.values[8] == 0 {
+    if draw_replace(d, gc) && gc.values[8] == 0 {
         let pixel = gc.values[2] & mask
         for row in top..bottom {
             let off = row * surface_pitch(d)
@@ -882,11 +927,7 @@ fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *Graphic
         right: min_i64(dest.width, x + width), bottom: min_i64(dest.height, y + height) }
     let valid = DrawBox { left: max_i64(target.left, -dx), top: max_i64(target.top, -dy),
         right: min_i64(target.right, src.width - dx), bottom: min_i64(target.bottom, src.height - dy) }
-    let mask = depth_mask(dest.depth)
-    if plane == 0 && gc.values[0] == 3 && (gc.values[1] & mask) == mask &&
-        gc.clip == null && gc.clip_mask == null &&
-        (src.window == null || (!has_inferiors(src.window) && src.window.shape == null)) &&
-        (dest.window == null || (!has_inferiors(dest.window) && dest.window.shape == null)) {
+    if plane == 0 && draw_replace(dest, gc) && draw_linear(&src) {
         var engine: *Transfer
         if src.window == null && s.dri3 != null {
             let pm = pixmap_lookup(s, id)
@@ -970,8 +1011,8 @@ fn draw_line(d: *Surface, gc: *GraphicsContext, x1: i64, y1: i64, x2: i64, y2: i
             }
         }
         let twice = 2 * error
-        if twice > -dy { x += sx; error -= dy }
-        if twice < dx { y += sy; error += dx }
+        if twice >= -dy { x += sx; error -= dy }
+        if twice <= dx { y += sy; error += dx }
     }
     return next
 }
@@ -1074,6 +1115,7 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
     let gc = draw_gc(s, gc_id)
     if gc == null { send_error(c, op, 13, gc_id); return }
     if gc.depth != dest.depth { send_error(c, op, 8, target); return }
+    if op >= 65 && op <= 67 && gc.values[4] != 0 { draw_wide(c, q, &dest, gc); return }
     match op {
         62, 63 => { draw_copy(s, c, q, &dest, gc) }
         64, 65 => { draw_points(c, q, &dest, gc) }
@@ -1212,46 +1254,131 @@ fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         if a2 == 0 { continue }
         let pad = gc.values[4] as i64
         if x - pad >= d.width || y - pad >= d.height || x + w + pad < 0 || y + h + pad < 0 { continue }
-        let rx = w as f64 * 0.5
-        let ry = h as f64 * 0.5
-        let cx = x as f64 + rx
-        let cy = y as f64 + ry
-        var start = a1 as f64 * MATH_TAU / 23040.0
-        var sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
-        let closed = abs_i64(a2) >= 23040
+        let turn = abs_i64(a2)
+        let closed = turn >= 23040
         if q[0] == 68 {
-            draw_arc_path(d, gc, cx, cy, rx, ry, start, sweep, closed)
+            let rx = w as f64 * 0.5
+            let ry = h as f64 * 0.5
+            let start = a1 as f64 * MATH_TAU / 23040.0
+            let sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
+            draw_arc_path(d, gc, x as f64 + rx, y as f64 + ry, rx, ry, start, sweep, closed)
             continue
         }
         if w == 0 || h == 0 { continue }
-        if sweep < 0.0 { start += sweep; sweep = -sweep }
-        let ax = cos_f64(start)
-        let ay = sin_f64(start)
-        let bx = cos_f64(start + sweep)
-        let by = sin_f64(start + sweep)
-        for row in max_i64(0, y)..min_i64(d.height, y + h) {
-            let v = (cy - row as f64) / ry
-            let edge = rx * @sqrt(1.0 - v * v)
-            let left = -floor_f64(edge - cx) as i64
-            let right = -floor_f64(-edge - cx) as i64
-            if closed {
-                draw_fill_rect(d, gc, left, row, right - left, 1)
-                continue
-            }
-            for col in max_i64(0, left)..min_i64(d.width, right) {
-                let u = (col as f64 - cx) / rx
-                var inside: bool
-                if gc.values[22] == 0 {
-                    // Chord: the arc is right of the directed chord from A to B.
-                    inside = (bx - ax) * (v - ay) <= (by - ay) * (u - ax)
+        // Normalize clockwise requests to the same counterclockwise sector.
+        var begin = a1
+        if a2 < 0 { begin += a2 }
+        begin = (begin % 23040 + 23040) % 23040
+        let pie = gc.values[22] == 1
+        let reflex = !closed && pie && turn > 11520
+        // For an odd height, the scanline immediately above the center
+        // belongs to neither radial edge of a strictly upper-half wedge.
+        let above = pie && begin > 0 && begin + turn < 11520
+        var first: ArcEdge
+        var last: ArcEdge
+        if !closed {
+            let radians = MATH_TAU / 23040.0
+            let a = begin as f64 * radians
+            let b = ((begin + turn) % 23040) as f64 * radians
+            let ax = cos_f64(a) * w as f64
+            let ay = sin_f64(a) * h as f64
+            let bx = cos_f64(b) * w as f64
+            let by = sin_f64(b) * h as f64
+            if pie {
+                // A reflex sector is the complement of the minor wedge.
+                if reflex {
+                    first = arc_edge(ay, -ax, false)
+                    last = arc_edge(-by, bx, false)
                 } else {
-                    let after_a = ax * v >= ay * u
-                    let before_b = u * by >= v * bx
-                    if sweep > MATH_PI { inside = after_a || before_b }
-                    else { inside = after_a && before_b }
+                    first = arc_edge(-ay, ax, false)
+                    last = arc_edge(by, -bx, false)
                 }
-                if inside { draw_pattern(d, gc, col, row, false) }
+            } else {
+                // Split the ellipse along the chord through the midpoint
+                // of the two endpoints. Cardinal endpoints are integral.
+                let exact = begin % 5760 == 0 && turn % 5760 == 0
+                first = arc_chord(ax, ay, bx, by, exact)
+            }
+        }
+        let hh = (h * h) as u64
+        let ww = (w * w) as u64
+        for row in max_i64(0, y)..min_i64(d.height, y + h) {
+            let dy = h - 2 * (row - y)
+            if dy == 1 && above { continue }
+            // Doubled coordinates retain half-pixel centers. Evaluate
+            // dx^2 h^2 <= (h^2 - dy^2) w^2 exactly, even at 65535².
+            let extent = (hh - (dy * dy) as u64) * ww
+            let span = @sqrt((extent / hh) as f64) as i64
+            let left = x + (w - span + 1) / 2
+            var right = x + (w + span) / 2 + 1
+            // Include a tangent at the top, but omit exact right edges.
+            if span != 0 && ((w + span) & 1) == 0 && (span * span) as u64 * hh == extent { right -= 1 }
+            if right <= left { continue }
+            var run = ArcSpan { left: left, right: right }
+            if !closed {
+                arc_clip(&run, &first, 2 * x + w, dy)
+                if pie { arc_clip(&run, &last, 2 * x + w, dy) }
+            }
+            if !reflex {
+                if run.left < run.right { draw_fill_rect(d, gc, run.left, row, run.right - run.left, 1) }
+            } else if run.left >= run.right {
+                draw_fill_rect(d, gc, left, row, right - left, 1)
+            } else {
+                // Disjoint spans ensure XOR and other non-idempotent
+                // operations are applied exactly once at shared edges.
+                if left < run.left { draw_fill_rect(d, gc, left, row, run.left - left, 1) }
+                if run.right < right { draw_fill_rect(d, gc, run.right, row, right - run.right, 1) }
             }
         }
     }
+}
+
+struct ArcSpan { left: i64, right: i64 }
+struct ArcEdge { gx: i64, gy: i64, limit: i64 }
+
+// The interior half-plane has gx*dx + gy*dy >= limit in doubled coordinates
+// with positive y upward. Quantize the direction once at 15 fractional bits.
+// A sample on the edge is owned by the interior to its right, then below.
+fn arc_edge(a: f64, b: f64, exact: bool) -> ArcEdge {
+    var gx = a
+    var gy = b
+    if !exact {
+        var scale = abs_f64(a)
+        if abs_f64(b) > scale { scale = abs_f64(b) }
+        if scale == 0.0 { return ArcEdge { limit: 1 } }
+        gx = a * 32768.0 / scale
+        gy = b * 32768.0 / scale
+    }
+    var edge = ArcEdge { gx: floor_f64(0.5 + gx) as i64, gy: floor_f64(0.5 + gy) as i64 }
+    if edge.gx < 0 || (edge.gx == 0 && edge.gy > 0) { edge.limit = 1 }
+    return edge
+}
+
+fn arc_chord(ax: f64, ay: f64, bx: f64, by: f64, exact: bool) -> ArcEdge {
+    var edge = arc_edge(by - ay, ax - bx, exact)
+    // For a horizontal or vertical edge, retain the first endpoint's
+    // intercept when the slope rounds to zero on a very thin ellipse.
+    var mx = ax
+    var my = ay
+    if edge.gx != 0 && edge.gy != 0 {
+        mx = (ax + bx) * 0.5
+        my = (ay + by) * 0.5
+    }
+    var k = edge.gx as f64 * mx + edge.gy as f64 * my
+    if exact { k = floor_f64(k + 0.5) }
+    if edge.limit == 0 { edge.limit = -floor_f64(-k) as i64 }
+    else { edge.limit = floor_f64(k) as i64 + 1 }
+    return edge
+}
+
+fn arc_floor(n: i64, d: i64) -> i64 {
+    if n < 0 { return -((-n + d - 1) / d) }
+    return n / d
+}
+
+fn arc_clip(run: *ArcSpan, edge: *ArcEdge, center: i64, dy: i64) {
+    let n = edge.limit + edge.gx * center - edge.gy * dy
+    if edge.gx > 0 { run.left = max_i64(run.left, -arc_floor(-n, 2 * edge.gx)) }
+    else if edge.gx < 0 { run.right = min_i64(run.right, arc_floor(-n, -2 * edge.gx) + 1) }
+    else if n > 0 { run.right = run.left }
 }

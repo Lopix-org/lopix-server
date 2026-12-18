@@ -1,0 +1,405 @@
+// Local software X11 benchmark. There are no server imports or throughput
+// requirements. Each drawing latency includes one XSync completion barrier.
+// Generation, warmup, readback and reporting are outside the timed intervals.
+import std.io
+import std.os
+import std.fs
+import std.fmt
+import std.mem
+import std.process
+import std.testing
+import std.env
+
+const WIDTH = 1920
+const HEIGHT = 1080
+const STRIDE = WIDTH * 4
+const BYTES = STRIDE * HEIGHT
+const WARMUP = 4
+const FILL = 0
+const COPY = 1
+const SCROLL = 2
+const PUT = 3
+const SHARED = 4
+
+// Public LP64 Xlib and Xext ABI. Only the leading XImage fields are used.
+struct Image {
+    width: i32, height: i32, xoffset: i32, format: i32, data: *u8,
+    order: i32, unit: i32, bit_order: i32, pad: i32, depth: i32, stride: i32, bpp: i32,
+}
+struct Segment { xid: u64, id: i32, address: *u8, readonly: i32 }
+struct Property {
+    kind: i32, serial: u64, synthetic: i32, display: *void,
+    window: u64, atom: u64, time: u64, state: i32,
+}
+struct Bench {
+    d: *void, root: u64, win: u64, gc: *void, pattern: u64, solid: u64, dest: u64,
+}
+struct Samples { values: [512]i64, count: i64, elapsed: i64 }
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern "libc.so.6" fn mkdtemp(path: *u8) -> *u8
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
+extern "libc.so.6" fn shmget(key: i32, bytes: u64, flags: i32) -> i32
+extern "libc.so.6" fn shmat(id: i32, address: *void, flags: i32) -> *u8
+extern "libc.so.6" fn shmdt(address: *u8) -> i32
+extern "libc.so.6" fn shmctl(id: i32, cmd: i32, info: *void) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDefaultDepth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDefaultVisual(d: *void, screen: i32) -> *void
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, root: u64, x: i32, y: i32, w: u32,
+    h: u32, border: u32, frame: u64, background: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XCreatePixmap(d: *void, w: u64, width: u32, height: u32, depth: u32) -> u64
+extern "libX11.so.6" fn XFreePixmap(d: *void, id: u64) -> i32
+extern "libX11.so.6" fn XCreateGC(d: *void, w: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XSetGraphicsExposures(d: *void, gc: *void, enabled: i32) -> i32
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, pixel: u64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, id: u64, gc: *void, x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XCopyArea(d: *void, src: u64, dst: u64, gc: *void,
+    x: i32, y: i32, w: u32, h: u32, dx: i32, dy: i32) -> i32
+extern "libX11.so.6" fn XCreateImage(d: *void, visual: *void, depth: u32, format: i32,
+    offset: i32, data: *u8, w: u32, h: u32, pad: i32, stride: i32) -> *Image
+extern "libX11.so.6" fn XPutImage(d: *void, id: u64, gc: *void, img: *Image,
+    x: i32, y: i32, dx: i32, dy: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32,
+    mask: u64, format: i32) -> *Image
+extern "libX11.so.6" fn XGetPixel(img: *Image, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(img: *Image) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, win: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, win: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XWindowEvent(d: *void, win: u64, mask: i64, event: *u64) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XChangeProperty(d: *void, win: u64, atom: u64, kind: u64,
+    format: i32, mode: i32, data: *const u8, count: i32) -> i32
+extern "libXext.so.6" fn XShmQueryExtension(d: *void) -> i32
+extern "libXext.so.6" fn XShmAttach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmDetach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmCreateImage(d: *void, visual: *void, depth: u32, format: i32,
+    data: *u8, info: *Segment, w: u32, h: u32) -> *Image
+extern "libXext.so.6" fn XShmPutImage(d: *void, id: u64, gc: *void, img: *Image,
+    x: i32, y: i32, dx: i32, dy: i32, w: u32, h: u32, notify: i32) -> i32
+
+fn measure(group: *Samples, ns: i64) {
+    group.values[group.count] = ns
+    group.count += 1
+    group.elapsed += ns
+}
+
+fn field(label: *const u8, value: i64) {
+    io_print(label)
+    io_print_i64(value)
+}
+
+fn report(name: *const u8, group: *Samples, pixels: i64) {
+    let n = group.count
+    if n == 0 || group.elapsed <= 0 { test_expect(false, "valid monotonic sample clock"); return }
+    for i in 1..n {
+        let next = group.values[i]
+        var j = i
+        while j > 0 && group.values[j - 1] > next {
+            group.values[j] = group.values[j - 1]
+            j -= 1
+        }
+        group.values[j] = next
+    }
+    // Median of the middle pair for even n. Tail quantiles use nearest rank.
+    io_print(name)
+    field(" samples=", n)
+    field(" elapsed_ns=", group.elapsed)
+    field(" median_ns=", (group.values[(n-1)/2] + group.values[n/2]) / 2)
+    field(" p95_ns=", group.values[(95*n+99)/100-1])
+    field(" p99_ns=", group.values[(99*n+99)/100-1])
+    if pixels > 0 { field(" pixels_per_second=", pixels * n * 1000000000 / group.elapsed) }
+    io_println("")
+}
+
+fn latency(s: *Bench) -> bool {
+    var focus: u64
+    var revert: i32
+    var query: Samples
+    for i in 0..(512 + WARMUP) {
+        let start = os_clock_ns()
+        XGetInputFocus(s.d, &focus, &revert)
+        let delta = os_clock_ns() - start
+        if i >= WARMUP { measure(&query, delta) }
+    }
+    report("get_input_focus", &query, 0)
+    let atom = XInternAtom(s.d, "_LOPIX_LATENCY", 0)
+    XSelectInput(s.d, s.win, 0x400000)
+    XSync(s.d, 1)
+    var notifications: Samples
+    var raw: [24]u64
+    for i in 0..(512 + WARMUP) {
+        var value = i as u8
+        let start = os_clock_ns()
+        XChangeProperty(s.d, s.win, atom, 31, 8, 0, &value, 1)
+        XWindowEvent(s.d, s.win, 0x400000, &raw[0])
+        let delta = os_clock_ns() - start
+        let event = &raw[0] as *Property
+        if event.kind != 28 || event.synthetic != 0 || event.window != s.win ||
+           event.atom != atom || event.state != 0 { return false }
+        if i >= WARMUP { measure(&notifications, delta) }
+    }
+    report("property_notify", &notifications, 0)
+    return true
+}
+
+// Each coordinate has a unique RGB value, including the upper and lower
+// rows. Scroll checks therefore detect clobbering from overlapping copies.
+fn pattern(x: i64, y: i64) -> u32 { return (((x + 1) << 12) | (y + 1)) as u32 }
+
+fn color(op: i64, frame: i64) -> u32 { return (0x810000 + op * 0x10000 + frame * 131) as u32 }
+
+fn checkpoint(s: *Bench, op: i64, frame: i64) -> bool {
+    var id = s.root
+    if op == COPY || op == SCROLL { id = s.dest }
+    let xs: [6]i64 = [0, WIDTH-1, 17, WIDTH/2, 0, WIDTH-1]
+    let ys: [6]i64 = [0, 0, 33, HEIGHT/2, HEIGHT-1, HEIGHT-1]
+    for i in 0..6 {
+        let x = xs[i]
+        let y = ys[i]
+        var expected = pattern(x, y)
+        if op == FILL || (op >= PUT && (i == 0 || i == 3 || i == 5)) { expected = color(op, frame) }
+        if op == COPY && (frame & 1) == 1 { expected = 0x2468ac }
+        if op == SCROLL {
+            var source = y - frame - 1
+            if source < 0 { source = 0 }
+            expected = pattern(x, source)
+        }
+        let img = XGetImage(s.d, id, x as i32, y as i32, 1, 1, 0xffffff, 2)
+        if img == null { return false }
+        let pixel = XGetPixel(img, 0, 0) & 0xffffff
+        XDestroyImage(img)
+        if pixel != expected as u64 {
+            io_print("readback mismatch")
+            field(" op=", op)
+            field(" frame=", frame)
+            field(" x=", x)
+            field(" y=", y)
+            field(" pixel=", pixel as i64)
+            field(" expected=", expected as i64)
+            io_println("")
+            return false
+        }
+    }
+    return true
+}
+
+fn drawing(s: *Bench, op: i64, image: *Image) -> bool {
+    let labels: [5]*const u8 = ["fill_window", "copy_pixmap", "scroll_pixmap", "put_image", "shm_put_image"]
+    var area: i64 = WIDTH * HEIGHT
+    if op == SCROLL {
+        XCopyArea(s.d, s.pattern, s.dest, s.gc, 0, 0, WIDTH, HEIGHT, 0, 0)
+        area -= WIDTH
+    }
+    XSync(s.d, 1)
+    var samples: Samples
+    for i in 0..(100 + WARMUP) {
+        let ink = color(op, i)
+        var source = s.pattern
+        if (i & 1) == 1 { source = s.solid }
+        if op == PUT || op == SHARED {
+            let data = image.data as *u32
+            data[0] = ink
+            data[HEIGHT/2 * WIDTH + WIDTH/2] = ink
+            data[WIDTH*HEIGHT - 1] = ink
+        }
+        let start = os_clock_ns()
+        match op {
+            FILL => {
+                XSetForeground(s.d, s.gc, ink as u64)
+                XFillRectangle(s.d, s.win, s.gc, 0, 0, WIDTH, HEIGHT)
+            }
+            COPY => { XCopyArea(s.d, source, s.dest, s.gc, 0, 0, WIDTH, HEIGHT, 0, 0) }
+            SCROLL => { XCopyArea(s.d, s.dest, s.dest, s.gc, 0, 0, WIDTH, (HEIGHT-1) as u32, 0, 1) }
+            PUT => { XPutImage(s.d, s.win, s.gc, image, 0, 0, 0, 0, WIDTH, HEIGHT) }
+            SHARED => {
+                if XShmPutImage(s.d, s.win, s.gc, image, 0, 0, 0, 0, WIDTH, HEIGHT, 0) == 0 { return false }
+            }
+        }
+        XSync(s.d, 0)
+        let delta = os_clock_ns() - start
+        if i >= WARMUP { measure(&samples, delta) }
+        if i == WARMUP - 1 || i == WARMUP || i == WARMUP + 49 {
+            if !checkpoint(s, op, i) { return false }
+        }
+        // A time budget limits slow builds. It never determines pass/fail.
+        if samples.elapsed >= 4000000000 { break }
+    }
+    if !checkpoint(s, op, WARMUP + samples.count - 1) { return false }
+    report(labels[op], &samples, area)
+    return true
+}
+
+fn layout(img: *Image) -> bool {
+    return img != null && img.width == WIDTH && img.height == HEIGHT && img.depth == 24 &&
+           img.bpp == 32 && img.order == 0 && img.stride == STRIDE
+}
+
+fn shared_upload(s: *Bench, pixels: *u8) -> bool {
+    if XShmQueryExtension(s.d) == 0 { return false }
+    var info = Segment { readonly: 1 }
+    info.id = shmget(0, BYTES, 0x380) // IPC_PRIVATE, IPC_CREAT | 0600
+    if info.id < 0 { return false }
+    info.address = shmat(info.id, null, 0)
+    // Linux keeps an attached segment alive until its last detach. Mark it
+    // now so a timeout or a failed X connection cannot leak the allocation.
+    let removed = shmctl(info.id, 0, null) == 0
+    if info.address as i64 == -1 { return false }
+    defer shmdt(info.address)
+    if !removed { return false }
+    let image = XShmCreateImage(s.d, XDefaultVisual(s.d, 0), 24, 2, info.address, &info, WIDTH, HEIGHT)
+    if image == null { return false }
+    defer { image.data = null; XDestroyImage(image) }
+    if !layout(image) || XShmAttach(s.d, &info) == 0 { return false }
+    defer { XShmDetach(s.d, &info); XSync(s.d, 0) }
+    mem_copy_bytes(info.address, pixels, BYTES)
+    return drawing(s, SHARED, image)
+}
+
+fn exercises(d: *void) {
+    var s = Bench { d: d, root: XDefaultRootWindow(d) }
+    s.win = XCreateSimpleWindow(d, s.root, 0, 0, WIDTH, HEIGHT, 0, 0, 0)
+    defer XDestroyWindow(d, s.win)
+    XMapWindow(d, s.win)
+    s.gc = XCreateGC(d, s.win, 0, null)
+    if s.gc == null { test_expect(false, "graphics context"); return }
+    defer XFreeGC(d, s.gc)
+    XSetGraphicsExposures(d, s.gc, 0)
+    s.pattern = XCreatePixmap(d, s.root, WIDTH, HEIGHT, 24)
+    s.solid = XCreatePixmap(d, s.root, WIDTH, HEIGHT, 24)
+    s.dest = XCreatePixmap(d, s.root, WIDTH, HEIGHT, 24)
+    defer XFreePixmap(d, s.pattern)
+    defer XFreePixmap(d, s.solid)
+    defer XFreePixmap(d, s.dest)
+    let data = heap_alloc(BYTES)
+    if data == null { test_expect(false, "image allocation"); return }
+    defer heap_free(data)
+    let img = XCreateImage(d, XDefaultVisual(d, 0), 24, 2, 0, data, WIDTH, HEIGHT, 32, STRIDE)
+    if img == null { test_expect(false, "create native ZPixmap"); return }
+    defer { img.data = null; XDestroyImage(img) }
+    if !layout(img) { test_expect(false, "24-bit ZPixmap with native 32-bit storage"); return }
+    let words = data as *u32
+    for row in 0..HEIGHT {
+        for col in 0..WIDTH { words[row*WIDTH + col] = pattern(col, row) }
+    }
+    XPutImage(d, s.pattern, s.gc, img, 0, 0, 0, 0, WIDTH, HEIGHT)
+    XSetForeground(d, s.gc, 0x2468ac)
+    XFillRectangle(d, s.solid, s.gc, 0, 0, WIDTH, HEIGHT)
+    XSync(d, 1)
+    io_println("Lopix Xlib software 1920x1080 depth=24 warmup=4 barrier=XSync")
+    test_expect(latency(&s), "round trips and ordered property notifications")
+    test_expect(drawing(&s, FILL, img), "window clears visible on the root")
+    test_expect(drawing(&s, COPY, img), "alternate full HD pixmap copies")
+    test_expect(drawing(&s, SCROLL, img), "overlapping scroll preserves source rows")
+    test_expect(drawing(&s, PUT, img), "ordinary image uploads visible on the root")
+    test_expect(shared_upload(&s, data), "MIT-SHM uploads visible on the root")
+}
+
+fn client(display: *const u8) -> i64 {
+    var target: [32]u8
+    var auth: [128]u8
+    let n = env_get("DISPLAY", target[..])
+    let length = env_get("XAUTHORITY", auth[..])
+    let prefix = "/tmp/lopix-perf-"
+    if n < 2 || n >= 32 || !str_equal(&target[0], display) ||
+       length != str_len(prefix) + 6 + str_len("/authority") ||
+       mem_cmp_bytes(&auth[0], prefix, str_len(prefix)) != 0 ||
+       !str_equal(&auth[str_len(prefix)+6], "/authority") {
+        io_eprintln("Expected a performance display and its private authority")
+        return 2
+    }
+    let d = XOpenDisplay(display)
+    if d == null { io_eprintln("Cannot open private performance display"); return 1 }
+    defer XCloseDisplay(d)
+    if !str_equal(XServerVendor(d), "Lopix") || XDisplayWidth(d, 0) != WIDTH ||
+       XDisplayHeight(d, 0) != HEIGHT || XDefaultDepth(d, 0) != 24 {
+        io_eprintln("Expected a private 1920x1080 24-bit Lopix display")
+        return 1
+    }
+    exercises(d)
+    XSync(d, 0)
+    return test_finish()
+}
+
+// Keep a parent outside Xlib so even a blocked synchronous call or an
+// asynchronous X error cannot leave the server running.
+fn bounded_wait(process: *Process, ms: i64) -> bool {
+    let deadline = os_clock_ns() + ms * 1000000
+    var status: ProcStatus
+    var ended: bool
+    while os_clock_ns() < deadline {
+        if proc_try_wait(process, &status) == 1 { ended = true; break }
+        os_sleep_ms(10)
+    }
+    if !ended { proc_kill(process) }
+    return proc_wait(process, &status) == 0 && ended && status.exited && status.exit_code == 0
+}
+
+fn session(home: *const u8, display: *const u8) -> i64 {
+    var path: StrBuf
+    strbuf_init(&path, 96)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, home)
+    strbuf_push_cstr(&path, "/authority")
+    let auth = strbuf_cstr(&path)
+    let env: [5]ProcEnvPair = [
+        ProcEnvPair { key: "PATH", val: "/usr/bin:/bin" },
+        ProcEnvPair { key: "HOME", val: home },
+        ProcEnvPair { key: "DISPLAY", val: display },
+        ProcEnvPair { key: "XAUTHORITY", val: auth },
+        ProcEnvPair { key: "LIBGL_ALWAYS_SOFTWARE", val: "1" },
+    ]
+    var opts = ProcOpts { clear_env: true, env_overrides: env[..],
+        stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE }
+    let start: [10]*const u8 = ["build/lopix-server", display, "--software", "--headless",
+        "--width", "1920", "--height", "1080", "--auth-out", auth]
+    let server = proc_spawn(start[..], &opts)
+    if server == null { io_eprintln("Cannot start private Lopix server"); return 1 }
+    var p = PollFd { fd: server.stdout_fd as i32, events: 1 }
+    var line: [256]u8
+    var ok: bool
+    if poll(&p, 1, 5000) > 0 && proc_read_stdout(server, &line[0], 256) > 0 && fs_exists(auth) {
+        opts.stdout_mode = PROC_STDIO_INHERIT
+        let run: [2]*const u8 = ["/proc/self/exe", "--client"]
+        let worker = proc_spawn(run[..], &opts)
+        if worker != null { ok = bounded_wait(worker, 60000) }
+    }
+    @syscall(62, proc_pid(server), 15)
+    let clean = bounded_wait(server, 3000) && !fs_exists(auth)
+    if !clean { io_eprintln("Performance server failed to shut down cleanly") }
+    if fs_exists(auth) { fs_unlink(auth) }
+    if !ok { io_eprintln("Performance client failed or timed out") }
+    if !ok || !clean { return 1 }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    let worker = argc == 2 && str_equal(argv[1], "--client")
+    if argc != 1 && !worker { io_eprintln("Usage: build/test-perf_live"); return 2 }
+    var pid = @syscall(39)
+    if worker { pid = @syscall(110) } // parent process owns this private display
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 15000 + pid % 30000)
+    let display = strbuf_cstr(&name)
+    if worker { return client(display) }
+    var buf: [64]u8
+    let template = "/tmp/lopix-perf-XXXXXX"
+    mem_copy_bytes(&buf[0], template, str_len(template) + 1)
+    let home = mkdtemp(&buf[0])
+    if home == null { io_eprintln("Cannot create private performance directory"); return 1 }
+    let status = session(home, display)
+    if fs_rmdir(home) != 0 { io_eprintln("Performance directory was not empty"); return 1 }
+    return status
+}
