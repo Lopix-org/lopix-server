@@ -9,6 +9,7 @@ import input.input
 import input.xkb
 import graphics.regions
 import display.modes
+import display.saver
 import backends.nested.nested_scroll
 
 // Public prefixes of the LP64 XImage and XKeyEvent ABI. XMotionEvent and
@@ -65,6 +66,7 @@ struct HostDisplay {
     previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
     frame_width: u16, frame_height: u16, painted: ScanRect,
     cursor: ScanCursor, inside: bool, lopix_host: bool,
+    host_x: f64, host_y: f64, host_abs_x: i64, host_abs_y: i64, host_valid: bool,
     close_atom: u64, protocols: u64, fd: i64, last_frame_us: u64,
     width: u32, height: u32, scroll: HostScroll,
     detectable: extern fn(*void, i32, *i32) -> i32, keys: [32]u8,
@@ -237,12 +239,63 @@ fn host_round(value: f64) -> i64 {
     return (value - 0.5) as i64
 }
 
-fn host_move(s: *Server, h: *HostDisplay, x: f64, y: f64) {
-    if !(x >= -1000000.0 && x <= 1000000.0) || !(y >= -1000000.0 && y <= 1000000.0) { return }
-    var move = DeviceEvent { kind: 6, x: host_round(x) + s.monitor.list.x as i64,
-        y: host_round(y) + s.monitor.list.y as i64 }
+fn host_point_ok(x: f64, y: f64) -> bool {
+    return x >= -1000000.0 && x <= 1000000.0 && y >= -1000000.0 && y <= 1000000.0
+}
+
+// Entry and the first observed position establish both the host root
+// coordinate used for raw displacement and the child absolute position from
+// the event local coordinate plus the RandR offset. Neither reports physical
+// mouse motion.
+fn host_place(s: *Server, h: *HostDisplay, lx: f64, ly: f64, rx: f64, ry: f64) {
+    if !host_point_ok(lx, ly) || !host_point_ok(rx, ry) { return }
+    let ax = host_round(lx) + s.monitor.list.x as i64
+    let ay = host_round(ly) + s.monitor.list.y as i64
+    h.host_x = rx
+    h.host_y = ry
+    h.host_abs_x = ax
+    h.host_abs_y = ay
+    h.host_valid = true
+    saver_reset(s)
+    var move = DeviceEvent { kind: 6, warp: true, x: ax, y: ay }
     input_inject(s, &move)
     regions_cursor_changed(s)
+}
+
+// Raw motion is the change between successive host root positions, so moving
+// the host window under a stationary pointer is not reported as mouse motion.
+// The child position still follows the event local coordinate plus viewport
+// offset. A stationary root with a changed target repositions without raw
+// motion, while an unchanged stationary sample preserves deliberate inner
+// warps and grab clipping.
+fn host_sample(s: *Server, h: *HostDisplay, lx: f64, ly: f64,
+               rx: f64, ry: f64) -> bool {
+    if !host_point_ok(lx, ly) || !host_point_ok(rx, ry) { return false }
+    if !h.host_valid {
+        host_place(s, h, lx, ly, rx, ry)
+        return true
+    }
+    let ax = host_round(lx) + s.monitor.list.x as i64
+    let ay = host_round(ly) + s.monitor.list.y as i64
+    let dx = rx - h.host_x
+    let dy = ry - h.host_y
+    let repositioned = ax != h.host_abs_x || ay != h.host_abs_y
+    h.host_x = rx
+    h.host_y = ry
+    h.host_abs_x = ax
+    h.host_abs_y = ay
+    if dx == 0.0 && dy == 0.0 {
+        if !repositioned { return false }
+        var place = DeviceEvent { kind: 6, warp: true, x: ax, y: ay }
+        input_inject(s, &place)
+        regions_cursor_changed(s)
+        return true
+    }
+    var move = DeviceEvent { kind: 6, precise: true, x: ax, y: ay,
+        dx: dx, dy: dy, raw_dx: dx, raw_dy: dy }
+    input_inject(s, &move)
+    regions_cursor_changed(s)
+    return true
 }
 
 fn host_button(s: *Server, press: bool, detail: u8, emulated: bool) {
@@ -275,12 +328,6 @@ fn host_scroll_events(s: *Server, out: *HostScrollOut) {
     }
 }
 
-fn host_same_position(s: *Server, x: f64, y: f64) -> bool {
-    if !(x >= -1000000.0 && x <= 1000000.0) || !(y >= -1000000.0 && y <= 1000000.0) { return false }
-    return host_round(x) + s.monitor.list.x as i64 == s.pointer_x as i64 &&
-        host_round(y) + s.monitor.list.y as i64 == s.pointer_y as i64
-}
-
 fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
     if cookie.opcode != h.scroll.opcode { return true }
     if h.scroll.get_data == null || h.scroll.free_data == null { return true }
@@ -293,9 +340,13 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
     }
     let payload = cookie.data
     var refresh: bool
-    var moved: bool
+    var place: bool
+    var sample: bool
+    var sample_reenter: bool
     var move_x: f64
     var move_y: f64
+    var move_rx: f64
+    var move_ry: f64
     var has_button: bool
     var button_press: bool
     var button_detail: u8
@@ -317,9 +368,11 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
         } else if evtype == HOST_XI_ENTER {
             let ev = payload as *HostEnterEvent
             h.inside = true
-            moved = true
+            place = true
             move_x = ev.x
             move_y = ev.y
+            move_rx = ev.root_x
+            move_ry = ev.root_y
             if h.scroll.enabled {
                 if h.lopix_host {
                     host_scroll_enter(&h.scroll)
@@ -331,18 +384,18 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
             }
         } else if evtype == HOST_XI_LEAVE {
             h.inside = false
+            h.host_valid = false
             host_scroll_leave(&h.scroll)
         } else if evtype == HOST_XI_BUTTON_PRESS || evtype == HOST_XI_BUTTON_RELEASE {
             let ev = payload as *HostDeviceEvent
             let was_inside = h.inside
             h.inside = true
-            if !host_same_position(s, ev.x, ev.y) {
-                moved = true
-                move_x = ev.x
-                move_y = ev.y
-            } else if !was_inside {
-                regions_cursor_changed(s)
-            }
+            sample = true
+            move_x = ev.x
+            move_y = ev.y
+            move_rx = ev.root_x
+            move_ry = ev.root_y
+            if !was_inside { sample_reenter = true }
             if ev.detail >= 1 && ev.detail <= 255 {
                 has_button = true
                 button_press = evtype == HOST_XI_BUTTON_PRESS
@@ -362,9 +415,11 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
                     ev.flags as u32, cookie.serial, &out)
             }
             if host_scroll_has_xy(bits, bytes) {
-                moved = true
+                sample = true
                 move_x = ev.x
                 move_y = ev.y
+                move_rx = ev.root_x
+                move_ry = ev.root_y
             }
         }
     } else if evtype == HOST_XI_DEVICE_CHANGED || evtype == HOST_XI_HIERARCHY_CHANGED {
@@ -375,7 +430,12 @@ fn host_xi_event(s: *Server, h: *HostDisplay, cookie: *HostCookie) -> bool {
         host_scroll_reenter(&h.scroll)
     }
     if refresh { host_scroll_refresh(&h.scroll) }
-    if moved { host_move(s, h, move_x, move_y) }
+    if place { host_place(s, h, move_x, move_y, move_rx, move_ry) }
+    else if sample {
+        if !host_sample(s, h, move_x, move_y, move_rx, move_ry) && sample_reenter {
+            regions_cursor_changed(s)
+        }
+    }
     if out.h_valid || out.v_valid { host_scroll_events(s, &out) }
     if has_button { host_button(s, button_press, button_detail, button_emulated) }
     return true
@@ -422,19 +482,25 @@ fn host_events(s: *Server, h: *HostDisplay) -> bool {
             if !host_xi_event(s, h, (&data[0]) as *HostCookie) { return false }
             continue
         }
-        if kind == 8 { h.inside = false; continue }
+        if kind == 8 { h.inside = false; h.host_valid = false; continue }
         if kind < 2 || kind > 7 { continue }
-        if kind >= 4 {
+        if kind == 7 {
+            h.inside = true
+            let lx = key.x as f64
+            let ly = key.y as f64
+            let rx = key.root_x as f64
+            let ry = key.root_y as f64
+            host_place(s, h, lx, ly, rx, ry)
+            continue
+        }
+        if kind == 4 || kind == 5 || kind == 6 {
             let was_inside = h.inside
             h.inside = true
-            var move = DeviceEvent { kind: 6, x: key.x as i64 + s.monitor.list.x as i64,
-                y: key.y as i64 + s.monitor.list.y as i64 }
-            var stationary_button = (kind == 4 || kind == 5) &&
-                host_same_position(s, key.x as f64, key.y as f64)
-            if !stationary_button {
-                input_inject(s, &move)
-                regions_cursor_changed(s)
-            } else if !was_inside {
+            let lx = key.x as f64
+            let ly = key.y as f64
+            let rx = key.root_x as f64
+            let ry = key.root_y as f64
+            if !host_sample(s, h, lx, ly, rx, ry) && !was_inside {
                 regions_cursor_changed(s)
             }
         }
