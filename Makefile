@@ -148,7 +148,8 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
 build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/link.fsc tests/guest_devices.fsc
-build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc
+build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gbm.fsc src/timeline.fsc tests/process_stats.fsc
+build/test-soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc Makefile | build
@@ -215,15 +216,16 @@ VIRGL_CLIENT = build/test-virgl_live
 VIRGL_SWAPS ?= 40
 VIRGL_TIMEOUT ?= 120
 VIRGL_GAME ?= 0
-VIRGL_VULKAN ?= 0
 VIRGL_APP ?= none
-VIRGL_APP_DMA ?= 0
+VIRGL_PROTON_SECONDS ?= 0
+VIRGL_VULKAN ?= $(if $(filter proton,$(VIRGL_APP)),1,0)
+VIRGL_APP_DMA ?= $(if $(filter proton,$(VIRGL_APP)),1,0)
 ifneq ($(VIRGL_APP_DMA),0)
 ifneq ($(VIRGL_APP_DMA),1)
 $(error VIRGL_APP_DMA must be 0 or 1)
 endif
 ifeq ($(VIRGL_APP),none)
-$(error VIRGL_APP_DMA=1 requires VIRGL_APP=chromium, firefox, zen or code)
+$(error VIRGL_APP_DMA=1 requires VIRGL_APP=chromium, firefox, zen, code or proton)
 endif
 endif
 VIRGL_RAM = 1792M
@@ -264,8 +266,28 @@ VIRGL_APP_TEST = build/test-electron_live
 VIRGL_APP_TOOLS += /usr/bin/bash /usr/bin/rg /usr/bin/env
 VIRGL_APP_LIBS += /usr/lib/libsecret-1.so.0 /usr/lib/libxkbfile.so.1
 VIRGL_APP_EXTRA = /usr/lib/electron42/electron /usr/lib/electron42/libEGL.so /usr/lib/electron42/libGLESv2.so
+else ifeq ($(VIRGL_APP),proton)
+ifneq ($(VIRGL_VULKAN)$(VIRGL_APP_DMA),11)
+$(error VIRGL_APP=proton requires Vulkan and DMA-BUF)
+endif
+VIRGL_RAM = 6144M
+VIRGL_APP_TEST = build/test-proton_game_live
+VM_PROTON = /usr/share/steam/compatibilitytools.d/proton-cachyos-native
+VM_PYTHON = $(notdir $(realpath /usr/bin/python3))
+VIRGL_APP_TOOLS += /usr/bin/bash /usr/bin/env /usr/bin/bsdtar /usr/bin/$(VM_PYTHON)
+VIRGL_APP_LIBS += $(addprefix /usr/lib/,libXxf86vm.so.1 libgnutls.so.30 libXcursor.so.1 libXinerama.so.1 \
+	libXrandr.so.2 libXcomposite.so.1 libunwind.so.8 libusb-1.0.so.0)
+VIRGL_APP_EXTRA = $(addprefix $(PROTON_ROOT)$(VM_PROTON)/files/bin/,wine wineserver) \
+	$(wildcard $(PROTON_ROOT)$(VM_PROTON)/files/lib/wine/x86_64-unix/*.so /usr/lib/$(VM_PYTHON)/lib-dynload/*.so)
+virgl: check-proton-fixtures
+.PHONY: check-proton-fixtures
+check-proton-fixtures:
+	@test -x "$(PROTON_ROOT)$(VM_PROTON)/proton" && test -f "$(BROGUE_ZIP)" && test -r "$(BROGUE_ZIP)" || \
+	    { echo "Provide PROTON_ROOT and BROGUE_ZIP for the Windows game guest"; exit 1; }
+	@printf '%s\n' "$(VIRGL_PROTON_SECONDS)" | grep -Eq '^[0-9]{1,4}$$' && test "$(VIRGL_PROTON_SECONDS)" -le 3600 || \
+	    { echo "VIRGL_PROTON_SECONDS must be 0 to 3600"; exit 1; }
 else
-$(error VIRGL_APP must be none, chromium, firefox, zen or code)
+$(error VIRGL_APP must be none, chromium, firefox, zen, code or proton)
 endif
 VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_APP_TEST)
 virgl: $(VIRGL_APP_TEST)
@@ -307,7 +329,18 @@ ifneq ($(VIRGL_APP),none)
 	cp /usr/share/hwdata/pci.ids $(VKMS_ROOT)/usr/share/hwdata/
 	cp -rL /usr/share/X11/xkb /usr/share/X11/locale $(VKMS_ROOT)/usr/share/X11/
 	cp /usr/share/glib-2.0/schemas/gschemas.compiled $(VKMS_ROOT)/usr/share/glib-2.0/schemas/
-ifeq ($(VIRGL_APP),zen)
+ifeq ($(VIRGL_APP),proton)
+	mkdir -p "$(VKMS_ROOT)$(VM_PROTON)"
+	cp -a "$(PROTON_ROOT)$(VM_PROTON)/." "$(VKMS_ROOT)$(VM_PROTON)/"
+	install -m 444 "$(BROGUE_ZIP)" $(VKMS_ROOT)/brogue.zip
+	printf '%s' "$(VIRGL_PROTON_SECONDS)" > $(VKMS_ROOT)/proton-seconds
+	tar -C /usr/lib --exclude='*/site-packages' --exclude='*/__pycache__' -cf - $(VM_PYTHON) | tar -C $(VKMS_ROOT)/usr/lib -xf -
+	ln -s $(VM_PYTHON) $(VKMS_ROOT)/usr/bin/python3
+	ln -s python3 $(VKMS_ROOT)/usr/bin/python
+	ln -s ../usr/bin/bash $(VKMS_ROOT)/bin/bash
+	ln -s bash $(VKMS_ROOT)/bin/sh
+	cp -a /usr/share/alsa $(VKMS_ROOT)/usr/share/
+else ifeq ($(VIRGL_APP),zen)
 	mkdir -p $(VKMS_ROOT)/opt
 	cp -a "$(ZEN_ROOT)/." $(VKMS_ROOT)/opt/zen-browser-bin/
 	ln -s /opt/zen-browser-bin/zen-bin $(VKMS_ROOT)/usr/bin/zen-browser
@@ -331,7 +364,11 @@ endif
 	printf '%s' "$(VIRGL_SWAPS)" > $(VKMS_ROOT)/swap-count
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/virtio/virtio_dma_buf.ko.zst > $(VKMS_ROOT)/virtio_dma_buf.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.zst > $(VKMS_ROOT)/virtio-gpu.ko
+ifeq ($(VIRGL_APP),proton)
+	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 | zstd -q -1 -T2 > ../initramfs
+else
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
+endif
 	$(VIRGL_RUN) glxinfo -B > build/virgl/renderer.log
 	grep 'OpenGL renderer string: llvmpipe' build/virgl/renderer.log
 	$(VIRGL_RUN) /monitor $(VIRGL_GAME) $(VIRGL_APP) /usr/bin/timeout -k 2 $(VIRGL_TIMEOUT) $(VM_QEMU) -smp 2 -m $(VIRGL_RAM) \
@@ -342,7 +379,13 @@ endif
 ifneq ($(VIRGL_APP),none)
 	grep -q '^LOPIX_VIRGL_APP_PASS $(VIRGL_APP)' build/virgl/console.log
 	grep -q '^Guest input via libinput passed' build/virgl/console.log
-ifneq ($(VIRGL_APP),code)
+ifeq ($(VIRGL_APP),proton)
+	grep -q '^Virtual monitor saw Brogue title and dungeon' build/virgl/console.log
+	grep -q '^Virtual monitor saw Brogue inventory cycles [1-9]' build/virgl/console.log
+	grep -q '^Guest Brogue DXVK D3D9 swapchain on Venus' build/virgl/console.log
+	grep -q '^Guest Brogue inventory cycles ' build/virgl/console.log
+	grep -q '^Guest game server samples ' build/virgl/console.log
+else ifneq ($(VIRGL_APP),code)
 	grep -q '^Virtual monitor saw navigation, scrolling both ways and keyboard history' build/virgl/console.log
 endif
 endif
@@ -414,7 +457,7 @@ build/test-native_game_live: tests/app_display.fsc tests/clipboard_live.fsc
 native-game: $(BINARY) build/test-native_game_live
 	timeout 45 build/test-native_game_live $(if $(BLOBBY_ROOT),"$(BLOBBY_ROOT)")
 
-build/test-proton_game_live: tests/app_display.fsc tests/clipboard_live.fsc
+build/test-proton_game_live: tests/app_display.fsc tests/clipboard_live.fsc tests/guest_display.fsc tests/guest_devices.fsc
 proton-game: $(BINARY) build/test-proton_game_live
 	timeout 75 build/test-proton_game_live "$(BROGUE_ZIP)" $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 proton-game-radv: $(BINARY) build/test-proton_game_live
@@ -505,19 +548,22 @@ verify-package: package
 
 # Exercise the packaged executable and its matching test sources, even
 # when the working copy has moved on. Retain the console logs only.
+VERIFY_PROTON ?= 0
 verify-virtual-package: verify-package
 	@set -eu; name="$(SNAPSHOT)"; platform="linux-$$(uname -m)"; \
 	 stage=$$(mktemp -d "$$PWD/build/verify-vm.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
 	 tar -xzf "build/$$name.tar.gz" -C "$$stage"; \
 	 tar -xzf "build/$$name-$$platform.tar.gz" -C "$$stage"; \
 	 server="$$stage/usr/bin/lopix-server"; \
-	 for target in vkms virgl; do \
-	   dir=vm; if test "$$target" = virgl; then dir=virgl; fi; \
+	 for probe in vkms virgl $(if $(filter 1,$(VERIFY_PROTON)),proton); do \
+	   target=virgl; dir=virgl; app=chromium; \
+	   if test "$$probe" = vkms; then target=vkms; dir=vm; fi; \
+	   if test "$$probe" = proton; then app=proton; fi; \
 	   image="$$stage/$$name/build/$$dir"; result=0; \
 	   $(MAKE) -C "$$stage/$$name" "$$target" VM_SERVER="$$server" \
 	     VKMS_TOOLS="$(abspath $(VKMS_TOOLS))" VENUS_ROOT="$(abspath $(VENUS_ROOT))" BLOBBY_ROOT="$(abspath $(BLOBBY_ROOT))" \
-	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP=chromium VIRGL_APP_DMA=1 || result=$$?; \
-	   if test -f "$$image/console.log"; then cp "$$image/console.log" "build/$$name-$$target.log"; fi; \
+	     VKMS_VGEM=1 VKMS_SUSPEND=1 VKMS_GROUPS=1 VIRGL_GAME=1 VIRGL_VULKAN=1 VIRGL_APP="$$app" VIRGL_APP_DMA=1 || result=$$?; \
+	   if test -f "$$image/console.log"; then mv "$$image/console.log" "build/$$name-$$probe.log"; fi; \
 	   test "$$result" = 0; cmp "$$server" "$$image/root/bin/lopix-server"; \
 	 done
 
