@@ -2,6 +2,7 @@
 // A native Xlib source sends a drag to a GTK 3 destination on an independent
 // connection. GTK does negotiation, selection conversion and completion.
 import std.env
+import std.fmt
 import std.mem
 import std.os
 import std.process
@@ -10,7 +11,11 @@ import std.testing
 import clipboard_live as x
 
 struct DropTarget { name: *const u8, flags: u32, info: u32 }
-struct DropResult { received: i32, x: i32, y: i32, time: u32, exact: bool }
+struct DropResult {
+    received: i32, x: i32, y: i32, time: u32, exact: bool,
+    uri_received: i32, uri_format: bool, uri_len: i64, uri_time: u32,
+}
+var g_drop_uri: [2048]u8
 struct DropMessage {
     kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
     atom: u64, format: i32, words: [5]u64,
@@ -20,7 +25,7 @@ struct DropPointer {
     root: u64, child: u64, time: u64, x: i32, y: i32, rx: i32, ry: i32, state: u32, button: u32,
 }
 struct DropSource {
-    d: *void, gdk: *void, src: u64, dst: u64, selection: u64, copy: u64, utf8: u64,
+    d: *void, gdk: *void, src: u64, dst: u64, selection: u64, copy: u64, utf8: u64, uri: u64,
     drop_time: u64, pressed: bool,
 }
 const DROP_POINTER_MASK = 76 // ButtonPress, ButtonRelease, PointerMotion
@@ -59,6 +64,18 @@ fn drop_received(w: *void, ctx: *void, px: i32, py: i32, data: *void,
                  info: u32, time: u32, out: *DropResult) {
     var n: i32
     let bytes = gtk_selection_data_get_data_with_length(data, &n)
+    if info == 38 {
+        out.uri_received += 1
+        out.uri_time = time
+        out.uri_len = -1
+        out.uri_format = false
+        if bytes != null && n >= 0 && n <= 2048 && gtk_selection_data_get_format(data) == 8 {
+            mem_copy_bytes(&g_drop_uri[0], bytes, n as i64)
+            out.uri_len = n as i64
+            out.uri_format = true
+        }
+        return
+    }
     out.received += 1
     out.x = px
     out.y = py
@@ -133,7 +150,7 @@ fn drop_release(s: *DropSource) {
     s.pressed = false
 }
 
-fn drop_drag(s: *DropSource, accept: bool) -> bool {
+fn drop_drag(s: *DropSource, accept: bool, drop: bool, advertised: u64) -> bool {
     var raw: [24]u64
     XTestFakeMotionEvent(s.d, 0, 32, 36, 0)
     x.XSync(s.d, 1)
@@ -167,7 +184,7 @@ fn drop_drag(s: *DropSource, accept: bool) -> bool {
     let other = x.XInternAtom(s.d, "application/x-lopix-unsupported", 0)
     if accept {
         // The only compatible type is fourth, forcing a property round-trip.
-        let types: [4]u64 = [other, x.XInternAtom(s.d, "text/html", 0), x.XInternAtom(s.d, "text/csv", 0), s.utf8]
+        let types: [4]u64 = [other, x.XInternAtom(s.d, "text/html", 0), x.XInternAtom(s.d, "text/csv", 0), advertised]
         x.XChangeProperty(s.d, s.src, x.XInternAtom(s.d, "XdndTypeList", 0), 4, 32, 0, &types[0] as *const u8, 4)
         if !drop_send(s, "XdndEnter", 0x05000001, types[0], types[1], types[2]) { return false }
     } else if !drop_send(s, "XdndEnter", 0x05000000, other, 0, 0) { return false }
@@ -178,7 +195,7 @@ fn drop_drag(s: *DropSource, accept: bool) -> bool {
     if !ok { return false }
     drop_release(s)
     if !drop_wait(s, 5, &raw[0]) || pointer.window != s.src || pointer.button != 1 { return false }
-    if !accept {
+    if !accept || !drop {
         if !drop_send(s, "XdndLeave", 0, 0, 0, 0) { return false }
         drop_pump(s)
         gdk_display_sync(s.gdk)
@@ -190,17 +207,17 @@ fn drop_drag(s: *DropSource, accept: bool) -> bool {
     return drop_send(s, "XdndDrop", 0, s.drop_time, 0, 0)
 }
 
-fn drop_convert(s: *DropSource) -> bool {
+fn drop_convert(s: *DropSource, target: u64, payload: *const u8, len: i64,
+                 label: *const u8) -> bool {
     var raw: [24]u64
     if !drop_wait(s, 30, &raw[0]) { return false }
     let req = &raw[0] as *x.ClipRequest
     let valid = req.synthetic == 0 && req.owner == s.src && req.requestor != 0 &&
-                req.requestor != s.src && req.selection == s.selection && req.target == s.utf8 &&
+                req.requestor != s.src && req.selection == s.selection && req.target == target &&
                 req.property != 0 && req.time == s.drop_time
-    test_expect(valid, "GTK requests the fourth advertised type using the drop timestamp")
+    test_expect(valid, label)
     if !valid { return false }
-    let text = drop_text()
-    x.XChangeProperty(s.d, req.requestor, req.property, s.utf8, 8, 0, text, str_len(text) as i32)
+    x.XChangeProperty(s.d, req.requestor, req.property, target, 8, 0, payload, len as i32)
     var reply: [24]u64
     let notify = &reply[0] as *x.ClipReply
     notify[0] = x.ClipReply { kind: 31, display: s.d, requestor: req.requestor,
@@ -210,7 +227,137 @@ fn drop_convert(s: *DropSource) -> bool {
     return drop_reply(s, "XdndFinished", true, 2)
 }
 
-fn xdnd_live(display: *const u8) {
+fn drop_write_file(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let n = str_len(text)
+    return os_write(fd, text, n) == n
+}
+
+fn drop_file_matches(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var buf: [256]u8
+    let n = str_len(text)
+    if n >= 256 { return false }
+    let got = os_read(fd, &buf[0], 256)
+    return got == n && mem_cmp_bytes(&buf[0], text, n) == 0
+}
+
+fn drop_uri_append(out: *StrBuf, path: *const u8) {
+    strbuf_push_cstr(out, "file://")
+    let n = str_len(path)
+    for i in 0..n {
+        let b = path[i]
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+                   b == 45 || b == 46 || b == 95 || b == 126 || b == 47
+        if keep {
+            strbuf_push_byte(out, b)
+        } else {
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            strbuf_push_byte(out, 37)
+            if hi < 10 { strbuf_push_byte(out, (hi + 48) as u8) }
+            else { strbuf_push_byte(out, (hi + 55) as u8) }
+            if lo < 10 { strbuf_push_byte(out, (lo + 48) as u8) }
+            else { strbuf_push_byte(out, (lo + 55) as u8) }
+        }
+    }
+}
+
+fn drop_hex_digit(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48) as i64 }
+    if c >= 65 && c <= 70 { return (c - 55) as i64 }
+    if c >= 97 && c <= 102 { return (c - 87) as i64 }
+    return -1
+}
+
+fn drop_uri_encoded_ok(data: *const u8, len: i64) -> bool {
+    var encoded_space: bool
+    var encoded_unicode: bool
+    for i in 0..len {
+        let b = data[i]
+        if (b < 32 && b != 10 && b != 13) || b >= 127 || b == 32 { return false }
+        if b == 37 && i + 2 < len {
+            let hi = drop_hex_digit(data[i + 1])
+            let lo = drop_hex_digit(data[i + 2])
+            if hi >= 0 && lo >= 0 {
+                let value = (hi << 4) | lo
+                if value == 32 { encoded_space = true }
+                if value >= 128 { encoded_unicode = true }
+            }
+        }
+    }
+    return encoded_space && encoded_unicode
+}
+
+fn drop_uri_decode_line(uri: *const u8, len: i64, out: *u8, cap: i64, out_len: *i64) -> bool {
+    if len < 7 || mem_cmp_bytes(uri, "file://", 7) != 0 { return false }
+    var pos: i64 = 7
+    var o: i64
+    while pos < len {
+        let b = uri[pos]
+        if b < 33 || b > 126 { return false }
+        if b == 37 {
+            if pos + 2 >= len { return false }
+            let hi = drop_hex_digit(uri[pos + 1])
+            let lo = drop_hex_digit(uri[pos + 2])
+            if hi < 0 || lo < 0 || o >= cap - 1 { return false }
+            let value = ((hi << 4) | lo) as u8
+            if value == 0 { return false }
+            out[o] = value
+            o += 1
+            pos += 3
+        } else {
+            if b == 0 || o >= cap - 1 { return false }
+            out[o] = b
+            o += 1
+            pos += 1
+        }
+    }
+    out[o] = 0
+    out_len[0] = o
+    return o > 0
+}
+
+fn drop_uri_validate(data: *const u8, len: i64,
+                      p0: *const u8, d0: *const u8,
+                      p1: *const u8, d1: *const u8,
+                      p2: *const u8, d2: *const u8) -> bool {
+    if len <= 0 { return false }
+    var pos: i64
+    var count: i64
+    var decoded: [512]u8
+    var decoded_len: i64
+    while pos < len {
+        var end = pos
+        while end + 1 < len && !(data[end] == 13 && data[end + 1] == 10) { end += 1 }
+        if end + 1 >= len || data[end] != 13 || data[end + 1] != 10 { return false }
+        let line_len = end - pos
+        if line_len <= 0 || !drop_uri_decode_line(data + pos, line_len, &decoded[0], 512, &decoded_len) {
+            return false
+        }
+        if count == 0 {
+            if str_len(p0) != decoded_len || mem_cmp_bytes(&decoded[0], p0, decoded_len) != 0 ||
+               !drop_file_matches(&decoded[0], d0) { return false }
+        } else if count == 1 {
+            if str_len(p1) != decoded_len || mem_cmp_bytes(&decoded[0], p1, decoded_len) != 0 ||
+               !drop_file_matches(&decoded[0], d1) { return false }
+        } else if count == 2 {
+            if str_len(p2) != decoded_len || mem_cmp_bytes(&decoded[0], p2, decoded_len) != 0 ||
+               !drop_file_matches(&decoded[0], d2) { return false }
+        } else {
+            return false
+        }
+        count += 1
+        pos = end + 2
+    }
+    return count == 3 && pos == len
+}
+
+fn xdnd_live(display: *const u8, profile: *const u8) {
     var s: DropSource
     s.d = x.XOpenDisplay(display)
     test_expect(s.d != null, "Xlib drag source connects")
@@ -236,8 +383,12 @@ fn xdnd_live(display: *const u8) {
     gtk_window_set_default_size(win, 260, 170)
     gtk_window_move(win, 180, 96)
     var result: DropResult
-    var entry = DropTarget { name: "text/plain;charset=utf-8", info: 37 }
-    gtk_drag_dest_set(win, 7, &entry, 1, 2) // GTK_DEST_DEFAULT_ALL, GDK_ACTION_COPY
+    var entry = DropTarget { name: "text/plain;charset=utf-8", flags: 0, info: 37 }
+    var uri_entry = DropTarget { name: "text/uri-list", flags: 0, info: 38 }
+    var entries: [2]DropTarget
+    entries[0] = entry
+    entries[1] = uri_entry
+    gtk_drag_dest_set(win, 7, &entries[0], 2, 2) // GTK_DEST_DEFAULT_ALL, GDK_ACTION_COPY
     let handler = g_signal_connect_data(win, "drag-data-received", drop_received, &result, null, 0)
     test_expect(handler != 0, "observe GTK drag-data-received")
     gtk_widget_show_all(win)
@@ -253,18 +404,81 @@ fn xdnd_live(display: *const u8) {
     s.selection = x.XInternAtom(s.d, "XdndSelection", 0)
     s.copy = x.XInternAtom(s.d, "XdndActionCopy", 0)
     s.utf8 = x.XInternAtom(s.d, entry.name, 0)
-    let refused = drop_drag(&s, false)
+    s.uri = x.XInternAtom(s.d, uri_entry.name, 0)
+    let refused = drop_drag(&s, false, false, s.utf8)
     test_expect(refused && result.received == 0, "unsupported drag leaves without conversion")
     if !refused { return }
-    let accepted = drop_drag(&s, true)
+    let accepted = drop_drag(&s, true, true, s.utf8)
     test_expect(accepted, "GTK accepts a compatible offer after refusal")
     if !accepted { return }
-    test_expect(drop_convert(&s), "XdndFinished reports successful copy to the source")
+    test_expect(drop_convert(&s, s.utf8, drop_text(), str_len(drop_text()),
+        "GTK requests the fourth advertised type using the drop timestamp"),
+        "XdndFinished reports successful copy to the source")
     test_expect(result.received == 1 && result.exact, "GTK receives the exact UTF-8 bytes once")
     test_expect(result.x == 123 && result.y == 84 && result.time == s.drop_time as u32,
         "GTK converts root coordinates to widget coordinates and preserves drop time")
     x.XSetSelectionOwner(s.d, s.selection, 0, 0)
     test_expect(x.XGetSelectionOwner(s.d, s.selection) == 0, "source releases XdndSelection")
+    var path0: StrBuf
+    var path1: StrBuf
+    var path2: StrBuf
+    var uri_list: StrBuf
+    strbuf_init(&path0, 128)
+    strbuf_init(&path1, 128)
+    strbuf_init(&path2, 128)
+    strbuf_init(&uri_list, 1024)
+    defer strbuf_free(&path0)
+    defer strbuf_free(&path1)
+    defer strbuf_free(&path2)
+    defer strbuf_free(&uri_list)
+    strbuf_push_cstr(&path0, profile)
+    strbuf_push_cstr(&path1, profile)
+    strbuf_push_cstr(&path2, profile)
+    strbuf_push_cstr(&path0, "/Lopix café 茶.txt")
+    strbuf_push_cstr(&path1, "/second file 🚆.txt")
+    strbuf_push_cstr(&path2, "/third #hash & 100%.txt")
+    let d0 = "first file: café 茶 🚆\nline two\n"
+    let d1 = "second file bytes — 100% & more\n"
+    let d2 = "third file — trailing newline\n"
+    let created = drop_write_file(strbuf_cstr(&path0), d0) &&
+                  drop_write_file(strbuf_cstr(&path1), d1) &&
+                  drop_write_file(strbuf_cstr(&path2), d2)
+    test_expect(created, "create local temporary URI drop files")
+    if !created { return }
+    drop_uri_append(&uri_list, strbuf_cstr(&path0))
+    strbuf_push_cstr(&uri_list, "\r\n")
+    drop_uri_append(&uri_list, strbuf_cstr(&path1))
+    strbuf_push_cstr(&uri_list, "\r\n")
+    drop_uri_append(&uri_list, strbuf_cstr(&path2))
+    strbuf_push_cstr(&uri_list, "\r\n")
+    let uri_ptr = strbuf_cstr(&uri_list)
+    let uri_len = str_len(uri_ptr)
+    test_expect(drop_uri_encoded_ok(uri_ptr, uri_len),
+        "URI list percent-encodes spaces and Unicode")
+    let cancelled = drop_drag(&s, true, false, s.uri)
+    test_expect(cancelled && result.uri_received == 0 && result.received == 1,
+        "accepted URI drag cancels with XdndLeave without conversion")
+    if !cancelled { return }
+    let uri_drop = drop_drag(&s, true, true, s.uri)
+    test_expect(uri_drop, "GTK accepts a text/uri-list drop after cancellation")
+    if !uri_drop { return }
+    let uri_finished = drop_convert(&s, s.uri, uri_ptr, uri_len,
+        "GTK requests text/uri-list from the property list using the drop timestamp")
+    test_expect(uri_finished, "XdndFinished reports successful URI-list copy to the source")
+    test_expect(result.uri_received == 1 && result.uri_format && result.received == 1 &&
+        drop_uri_validate(&g_drop_uri[0], result.uri_len, strbuf_cstr(&path0), d0,
+            strbuf_cstr(&path1), d1, strbuf_cstr(&path2), d2),
+        "GTK receives the exact ordered percent-encoded text/uri-list")
+    test_expect(result.uri_time == s.drop_time as u32,
+        "URI-list drop preserves the drop timestamp")
+    x.XSetSelectionOwner(s.d, s.selection, 0, 0)
+    test_expect(x.XGetSelectionOwner(s.d, s.selection) == 0,
+        "source releases XdndSelection after URI copy")
+    drop_pump(&s)
+    var tail: [24]u64
+    test_expect(x.XCheckTypedEvent(s.d, 30, &tail[0]) == 0 &&
+                x.XCheckTypedEvent(s.d, 33, &tail[0]) == 0,
+        "URI-list completion leaves no stale drag events")
 }
 
 // GTK runs in this standalone executable. Use the same private directories
@@ -279,7 +493,7 @@ fn drop_session(opts: *ProcOpts, d: *void) {
     var display: [32]u8
     let n = env_get("DISPLAY", display[..])
     if n < 2 || n >= 32 || display[0] != 58 { test_expect(false, "local display required"); return }
-    xdnd_live(&display[0])
+    xdnd_live(&display[0], opts.cwd)
 }
 
 fn main() -> i64 { return with_display(true, drop_session) }
