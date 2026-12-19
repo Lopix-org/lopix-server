@@ -558,10 +558,14 @@ MIXED_BROWSER ?= chromium
 .PHONY: mixed-soak
 mixed-soak: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
 mixed-soak: $(BINARY) build/test-mixed_soak
-	@printf '%s\n' "$(MIXED_SECONDS)" | grep -Eq '^[0-9]{1,5}$$' && \
-	    test "$(MIXED_SECONDS)" -ge 1 && test "$(MIXED_SECONDS)" -le 86400 || \
-	    { echo "MIXED_SECONDS must be 1 to 86400"; exit 1; }
-	$(SOFTWARE_SESSION) timeout $$(( $(MIXED_SECONDS) + 120 )) build/test-mixed_soak --seconds "$(MIXED_SECONDS)" --browser "$(MIXED_BROWSER)" $(if $(FEATHERPAD_ROOT),/featherpad)
+	@set -e; raw='$(MIXED_SECONDS)'; \
+	  case "$$raw" in ''|*[!0-9]*) echo "MIXED_SECONDS must be 1 to 86400"; exit 1;; esac; \
+	  secs=$$(printf '%s\n' "$$raw" | sed 's/^0*//'); \
+	  if [ -z "$$secs" ]; then secs=0; fi; \
+	  if [ $${#secs} -gt 5 ] || [ "$$secs" -lt 1 ] || [ "$$secs" -gt 86400 ]; then \
+	    echo "MIXED_SECONDS must be 1 to 86400"; exit 1; \
+	  fi; \
+	  $(SOFTWARE_SESSION) timeout $$((secs + 120)) build/test-mixed_soak --seconds "$$secs" --browser "$(MIXED_BROWSER)" $(if $(FEATHERPAD_ROOT),/featherpad)
 
 SOAK_SECONDS ?= 8
 SOAK_CLIENTS ?= 4

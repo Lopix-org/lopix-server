@@ -33,6 +33,7 @@ const KEY_RETURN = 0xff0d
 const STRUCTURE_NOTIFY = 0x20000
 const DISCOVERY_MAX_WINDOWS = 256
 const TITLE_MAX_BYTES = 512
+const DRAIN_MAX_EVENTS = 256
 
 const MELD_X: [2]i32 = [24, 48]
 const MELD_Y: [2]i32 = [24, 40]
@@ -113,7 +114,6 @@ extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
 extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root_ret: *u64,
     parent_ret: *u64, children_ret: **u64, count_ret: *u32) -> i32
 extern "libX11.so.6" fn XGetWindowAttributes(d: *void, w: u64, attrs: *WinAttrs) -> i32
-extern "libX11.so.6" fn XFetchName(d: *void, w: u64, name: **u8) -> i32
 extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, prop: u64,
     offset: i64, length: i64, delete: i32, req_type: u64, actual: *u64,
     format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
@@ -255,19 +255,26 @@ fn document_is(path: *const u8, text: *const u8) -> bool {
     return app.app_document(path, text, false)
 }
 
-fn wait_document(path: *const u8, text: *const u8, deadline: i64) -> bool {
+fn wait_document(path: *const u8, text: *const u8, child: *Process,
+                 label: *const u8, deadline: i64, out_exited: *bool) -> bool {
+    out_exited[0] = false
     loop {
         if document_is(path, text) { return true }
+        if child != null && !child_running(child, label) {
+            out_exited[0] = true
+            return false
+        }
         if os_clock_ns() >= deadline { return false }
         os_sleep_ms(5)
     }
 }
 
 fn reset_identity(opts: *ProcOpts) -> bool {
-    var buf: [128]u8
-    let pw = app.app_path(buf[..], opts.cwd, "/passwd")
+    var pw_buf: [128]u8
+    var group_buf: [128]u8
+    let pw = app.app_path(pw_buf[..], opts.cwd, "/passwd")
+    let group = app.app_path(group_buf[..], opts.cwd, "/group")
     if pw != null && fs_exists(pw) { fs_unlink(pw) }
-    let group = app.app_path(buf[..], opts.cwd, "/group")
     if group != null && fs_exists(group) { fs_unlink(group) }
     return pw != null && group != null && !fs_exists(pw) && !fs_exists(group)
 }
@@ -359,13 +366,24 @@ fn kill_process_tree(pid: i64, depth: i64) {
     @syscall(62, pid, 9)
 }
 
-fn child_running(child: *Process) -> bool {
+fn browser_label() -> *const u8 {
+    if g_browser_gecko != null { return "Firefox" }
+    return "Chromium"
+}
+
+fn child_running(child: *Process, label: *const u8) -> bool {
     if child == null { return false }
+    let was_reaped = child.reaped != 0i32
     var status: ProcStatus
     let r = proc_try_wait(child, &status)
     if r == 0 { return true }
-    if r == 1 {
-        io_eprint("mixed-soak app exited unexpectedly exited=")
+    if r == 1 && !was_reaped {
+        io_eprint("mixed-soak ")
+        if label != null {
+            io_eprint(label)
+            io_eprint(" ")
+        }
+        io_eprint("exited unexpectedly exited=")
         if status.exited { io_eprint("1") } else { io_eprint("0") }
         io_eprint(" code=")
         ep_i64(status.exit_code)
@@ -443,27 +461,15 @@ fn wait_tree_clean(d: *void, parent: u64, ids: *const u64, count: i64,
     }
 }
 
-fn bounded_cstr_len(text: *const u8, cap: i64) -> i64 {
-    var i: i64 = 0
-    while i < cap && text[i] != 0u8 { i += 1 }
-    return i
-}
-
-fn window_title_has(d: *void, win: u64, atom: u64, needle: *const u8) -> bool {
-    var name: *u8 = null
-    if XFetchName(d, win, &name) != 0 && name != null {
-        let matched = bytes_contain(name, bounded_cstr_len(name, TITLE_MAX_BYTES), needle)
-        XFree(name as *void)
-        if matched { return true }
-    }
-    if atom == 0 { return false }
+fn property_title_has(d: *void, win: u64, prop: u64, needle: *const u8) -> bool {
+    if prop == 0 { return false }
     var actual: u64 = 0
     var format: i32 = 0
     var count: u64 = 0
     var remaining: u64 = 0
     var data: *u8 = null
-    let rc = XGetWindowProperty(d, win, atom, 0, 128, 0, 0, &actual, &format,
-        &count, &remaining, &data)
+    let rc = XGetWindowProperty(d, win, prop, 0, TITLE_MAX_BYTES / 4, 0, 0,
+        &actual, &format, &count, &remaining, &data)
     if rc != 0 || data == null {
         if data != null { XFree(data as *void) }
         return false
@@ -478,7 +484,41 @@ fn window_title_has(d: *void, win: u64, atom: u64, needle: *const u8) -> bool {
     return matched
 }
 
-fn find_named_locked(d: *void, parent: u64, needle: *const u8, atom: u64) -> u64 {
+fn window_title_has(d: *void, win: u64, wm_atom: u64, net_atom: u64,
+                    needle: *const u8) -> bool {
+    return property_title_has(d, win, wm_atom, needle) ||
+           property_title_has(d, win, net_atom, needle)
+}
+
+fn print_title_property(d: *void, win: u64, prop: u64) -> bool {
+    if prop == 0 { return false }
+    var actual: u64 = 0
+    var format: i32 = 0
+    var count: u64 = 0
+    var remaining: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(d, win, prop, 0, TITLE_MAX_BYTES / 4, 0, 0,
+        &actual, &format, &count, &remaining, &data)
+    if rc != 0 || data == null {
+        if data != null { XFree(data as *void) }
+        return false
+    }
+    var shown = false
+    if format == 8 && count > 0 {
+        var scan = count as i64
+        if scan > TITLE_MAX_BYTES { scan = TITLE_MAX_BYTES }
+        var buf: [513]u8
+        for i in 0..scan { buf[i] = data[i] }
+        buf[scan] = 0u8
+        io_print(&buf[0])
+        shown = true
+    }
+    XFree(data as *void)
+    return shown
+}
+
+fn find_named_locked(d: *void, parent: u64, needle: *const u8, wm_atom: u64,
+                     net_atom: u64) -> u64 {
     if parent == 0 { return 0 }
     var root_ret: u64 = 0
     var parent_ret: u64 = 0
@@ -494,7 +534,7 @@ fn find_named_locked(d: *void, parent: u64, needle: *const u8, atom: u64) -> u64
     if limit > DISCOVERY_MAX_WINDOWS { limit = DISCOVERY_MAX_WINDOWS }
     for i in 0..limit {
         let w = children[i]
-        if window_title_has(d, w, atom, needle) {
+        if window_title_has(d, w, wm_atom, net_atom, needle) {
             var attrs = WinAttrs {}
             if XGetWindowAttributes(d, w, &attrs) != 0 && attrs.map_state == 2 {
                 found = w
@@ -506,10 +546,11 @@ fn find_named_locked(d: *void, parent: u64, needle: *const u8, atom: u64) -> u64
     return found
 }
 
-fn snapshot_named(d: *void, parent: u64, needle: *const u8, atom: u64) -> u64 {
+fn snapshot_named(d: *void, parent: u64, needle: *const u8, wm_atom: u64,
+                  net_atom: u64) -> u64 {
     XSync(d, 0)
     XGrabServer(d)
-    let found = find_named_locked(d, parent, needle, atom)
+    let found = find_named_locked(d, parent, needle, wm_atom, net_atom)
     XUngrabServer(d)
     XSync(d, 0)
     return found
@@ -523,6 +564,8 @@ fn dump_windows(d: *void, parent: u64, depth: i64) {
     var count: u32 = 0
     if XQueryTree(d, parent, &root_ret, &parent_ret, &children, &count) == 0 ||
        children == null { return }
+    let wm_atom = XInternAtom(d, "WM_NAME", 0)
+    let net_atom = XInternAtom(d, "_NET_WM_NAME", 0)
     for i in 0..(count as i64) {
         let w = children[i]
         var attrs = WinAttrs {}
@@ -532,10 +575,8 @@ fn dump_windows(d: *void, parent: u64, depth: i64) {
         io_print(" map=")
         io_print_i64(attrs.map_state as i64)
         io_print(" title=")
-        var name: *u8 = null
-        if XFetchName(d, w, &name) != 0 && name != null {
-            io_print(name)
-            XFree(name as *void)
+        if !print_title_property(d, w, net_atom) {
+            print_title_property(d, w, wm_atom)
         }
         io_println("")
         if got { dump_windows(d, w, depth + 1) }
@@ -543,13 +584,28 @@ fn dump_windows(d: *void, parent: u64, depth: i64) {
     XFree(children as *void)
 }
 
-fn wait_named(d: *void, needle: *const u8, deadline: i64) -> u64 {
+fn wait_named(d: *void, needle: *const u8, deadline: i64, child: *Process,
+              label: *const u8) -> u64 {
     let root = XDefaultRootWindow(d)
-    let atom = XInternAtom(d, "_NET_WM_NAME", 0)
+    let wm_atom = XInternAtom(d, "WM_NAME", 0)
+    let net_atom = XInternAtom(d, "_NET_WM_NAME", 0)
     loop {
-        let w = snapshot_named(d, root, needle, atom)
+        let w = snapshot_named(d, root, needle, wm_atom, net_atom)
         if w != 0 { return w }
-        if os_clock_ns() >= deadline { return 0 }
+        if child != null && !child_running(child, label) {
+            io_eprint("mixed-soak ")
+            io_eprint(label)
+            io_eprint(" window discovery stopped after child exit title=")
+            io_eprintln(needle)
+            return 0
+        }
+        if os_clock_ns() >= deadline {
+            io_eprint("mixed-soak ")
+            io_eprint(label)
+            io_eprint(" window discovery timeout title=")
+            io_eprintln(needle)
+            return 0
+        }
         os_sleep_ms(10)
     }
 }
@@ -571,7 +627,8 @@ fn move_resize_verify(d: *void, win: u64, root: u64, x: i32, y: i32,
     }
 }
 
-fn focus_until(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
+fn focus_until_checked(d: *void, win: u64, deadline: i64, out_ns: *i64,
+                       child: *Process, label: *const u8) -> bool {
     let start = os_clock_ns()
     if XSetInputFocus(d, win, 2, 0) == 0 { return false }
     loop {
@@ -583,16 +640,22 @@ fn focus_until(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
             out_ns[0] = os_clock_ns() - start
             return true
         }
+        if child != null && !child_running(child, label) { return false }
         if os_clock_ns() >= deadline { return false }
         os_sleep_ms(2)
     }
 }
 
-fn raise_and_focus(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
+fn focus_until(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
+    return focus_until_checked(d, win, deadline, out_ns, null, null)
+}
+
+fn raise_and_focus(d: *void, win: u64, deadline: i64, out_ns: *i64,
+                   child: *Process, label: *const u8) -> bool {
     if win == 0 { return false }
     XRaiseWindow(d, win)
     XSync(d, 0)
-    return focus_until(d, win, deadline, out_ns)
+    return focus_until_checked(d, win, deadline, out_ns, child, label)
 }
 
 fn key_send(d: *void, code: u32, down: bool) -> bool {
@@ -673,9 +736,16 @@ fn landmark_matches(d: *void, root: u64, x: i32, y: i32, color: u64) -> bool {
     return ok
 }
 
-fn wait_landmark(d: *void, root: u64, x: i32, y: i32, color: u64, deadline: i64) -> bool {
+fn wait_landmark(d: *void, root: u64, x: i32, y: i32, color: u64,
+                 child: *Process, label: *const u8, deadline: i64,
+                 out_exited: *bool) -> bool {
+    out_exited[0] = false
     loop {
         if landmark_matches(d, root, x, y, color) { return true }
+        if child != null && !child_running(child, label) {
+            out_exited[0] = true
+            return false
+        }
         if os_clock_ns() >= deadline { return false }
         os_sleep_ms(5)
     }
@@ -695,13 +765,18 @@ fn clipboard_matches(d: *void, expected: *const u8, deadline: i64) -> bool {
         os_sleep_ms(5)
     }
     var raw: [24]u64
-    while XCheckTypedEvent(d, 31, &raw[0]) != 0 {}
+    var stale: i64 = 0
+    while stale < DRAIN_MAX_EVENTS && XCheckTypedEvent(d, 31, &raw[0]) != 0 {
+        stale += 1
+    }
     if XConvertSelection(d, selection, target, prop, reader, 0) == 0 { return false }
     XSync(d, 0)
     var notified = false
     var reply_prop: u64 = 0
     loop {
-        while XCheckTypedEvent(d, 31, &raw[0]) != 0 {
+        var checked: i64 = 0
+        while checked < DRAIN_MAX_EVENTS && XCheckTypedEvent(d, 31, &raw[0]) != 0 {
+            checked += 1
             let reply = (&raw[0]) as *x.ClipReply
             if reply.kind == 31 && reply.requestor == reader && reply.selection == selection &&
                reply.target == target {
@@ -732,7 +807,8 @@ fn clipboard_matches(d: *void, expected: *const u8, deadline: i64) -> bool {
     return ok
 }
 
-fn capture_line(d: *void, win: u64, lx: i32, ly: i32, expected: *const u8, deadline: i64) -> bool {
+fn capture_line(d: *void, win: u64, lx: i32, ly: i32, expected: *const u8,
+                child: *Process, label: *const u8, deadline: i64) -> bool {
     let selection = XInternAtom(d, "CLIPBOARD", 0)
     loop {
         if XSetSelectionOwner(d, selection, 0, 0) == 0 { return false }
@@ -744,6 +820,12 @@ fn capture_line(d: *void, win: u64, lx: i32, ly: i32, expected: *const u8, deadl
         var slice = os_clock_ns() + 750000000
         if slice > deadline { slice = deadline }
         if clipboard_matches(d, expected, slice) { return true }
+        if child != null && !child_running(child, label) {
+            io_eprint("mixed-soak ")
+            io_eprint(label)
+            io_eprintln(" content wait aborted after child exit")
+            return false
+        }
         if os_clock_ns() >= deadline { return false }
         os_sleep_ms(15)
     }
@@ -845,7 +927,9 @@ fn short_lived_client(display: *const u8, obs: *void, root: u64, iteration: i64)
     let map_deadline = os_clock_ns() + 3000000000
     loop {
         var raw: [24]u64
-        while XCheckTypedEvent(d, 19, &raw[0]) != 0 {
+        var drained: i64 = 0
+        while drained < DRAIN_MAX_EVENTS && XCheckTypedEvent(d, 19, &raw[0]) != 0 {
+            drained += 1
             let ev = (&raw[0]) as *AnyEvent
             if ev.kind == 19 && ev.window == w { mapped = true; break }
         }
@@ -914,7 +998,7 @@ fn edit_meld(m: *Mixed, round: i64) -> bool {
     let start = os_clock_ns()
     let deadline = start + OP_DEADLINE_MS * 1000000
     var focus_ns: i64 = 0
-    if !raise_and_focus(m.ctl, m.meld_win, deadline, &focus_ns) {
+    if !raise_and_focus(m.ctl, m.meld_win, deadline, &focus_ns, m.meld, "Meld") {
         io_println("mixed-soak meld focus failure")
         return false
     }
@@ -925,8 +1009,11 @@ fn edit_meld(m: *Mixed, round: i64) -> bool {
         return false
     }
     XSync(m.ctl, 0)
-    if !wait_document(m.meld_path, strbuf_cstr(&expected), deadline) {
-        io_eprint("mixed-soak meld save timeout round=")
+    var exited = false
+    if !wait_document(m.meld_path, strbuf_cstr(&expected), m.meld, "Meld", deadline, &exited) {
+        io_eprint("mixed-soak meld save ")
+        if exited { io_eprint("wait aborted after child exit round=") }
+        else { io_eprint("timeout round=") }
         ep_i64(round)
         io_eprintln("")
         return false
@@ -950,7 +1037,7 @@ fn edit_qt(m: *Mixed, round: i64) -> bool {
     let start = os_clock_ns()
     let deadline = start + OP_DEADLINE_MS * 1000000
     var focus_ns: i64 = 0
-    if !raise_and_focus(m.ctl, m.qt_win, deadline, &focus_ns) {
+    if !raise_and_focus(m.ctl, m.qt_win, deadline, &focus_ns, m.qt, "FeatherPad") {
         io_println("mixed-soak qt focus failure")
         return false
     }
@@ -963,8 +1050,11 @@ fn edit_qt(m: *Mixed, round: i64) -> bool {
         return false
     }
     XSync(m.ctl, 0)
-    if !wait_document(m.qt_path, strbuf_cstr(&expected), deadline) {
-        io_eprint("mixed-soak qt save timeout round=")
+    var exited = false
+    if !wait_document(m.qt_path, strbuf_cstr(&expected), m.qt, "FeatherPad", deadline, &exited) {
+        io_eprint("mixed-soak qt save ")
+        if exited { io_eprint("wait aborted after child exit round=") }
+        else { io_eprint("timeout round=") }
         ep_i64(round)
         io_eprintln("")
         return false
@@ -995,7 +1085,8 @@ fn browser_exercise(m: *Mixed, round: i64) -> bool {
     let sy = gy + ((gh as i64 * 72) / 100) as i32
     let deadline = os_clock_ns() + OP_DEADLINE_MS * 1000000
     var focus_ns: i64 = 0
-    if !raise_and_focus(m.ctl, m.browser_win, deadline, &focus_ns) {
+    if !raise_and_focus(m.ctl, m.browser_win, deadline, &focus_ns,
+        m.browser, browser_label()) {
         io_println("mixed-soak browser focus failure")
         return false
     }
@@ -1018,14 +1109,20 @@ fn browser_exercise(m: *Mixed, round: i64) -> bool {
         return false
     }
     let ready_deadline = os_clock_ns() + OP_DEADLINE_MS * 1000000
-    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, ready_deadline) {
-        io_println("mixed-soak browser upper landmark not ready")
+    var exited = false
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, m.browser,
+        browser_label(), ready_deadline, &exited) {
+        if exited { io_println("mixed-soak browser upper landmark wait aborted after child exit") }
+        else { io_println("mixed-soak browser upper landmark not ready") }
         return false
     }
     let start_down = os_clock_ns()
     if !wheel_burst(m.ctl, 5) { return false }
-    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_LOWER, start_down + OP_DEADLINE_MS * 1000000) {
-        io_eprint("mixed-soak browser wheel down timeout round=")
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_LOWER, m.browser,
+        browser_label(), start_down + OP_DEADLINE_MS * 1000000, &exited) {
+        io_eprint("mixed-soak browser wheel down ")
+        if exited { io_eprint("aborted after child exit round=") }
+        else { io_eprint("timeout round=") }
         ep_i64(round)
         io_eprintln("")
         return false
@@ -1033,8 +1130,11 @@ fn browser_exercise(m: *Mixed, round: i64) -> bool {
     let down_ns = os_clock_ns() - start_down
     let start_up = os_clock_ns()
     if !wheel_burst(m.ctl, 4) { return false }
-    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, start_up + OP_DEADLINE_MS * 1000000) {
-        io_eprint("mixed-soak browser wheel up timeout round=")
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, m.browser,
+        browser_label(), start_up + OP_DEADLINE_MS * 1000000, &exited) {
+        io_eprint("mixed-soak browser wheel up ")
+        if exited { io_eprint("aborted after child exit round=") }
+        else { io_eprint("timeout round=") }
         ep_i64(round)
         io_eprintln("")
         return false
@@ -1046,10 +1146,10 @@ fn browser_exercise(m: *Mixed, round: i64) -> bool {
     return true
 }
 
-fn record_focus(m: *Mixed, win: u64) -> bool {
+fn record_focus(m: *Mixed, win: u64, child: *Process, label: *const u8) -> bool {
     let deadline = os_clock_ns() + FOCUS_DEADLINE_MS * 1000000
     var ns: i64 = 0
-    if !raise_and_focus(m.ctl, win, deadline, &ns) {
+    if !raise_and_focus(m.ctl, win, deadline, &ns, child, label) {
         io_println("mixed-soak focus change timeout")
         return false
     }
@@ -1058,7 +1158,10 @@ fn record_focus(m: *Mixed, win: u64) -> bool {
 }
 
 fn run_round(m: *Mixed, round: i64) -> bool {
-    if !child_running(m.meld) || !child_running(m.qt) || !child_running(m.browser) {
+    let meld_up = child_running(m.meld, "Meld")
+    let qt_up = child_running(m.qt, "FeatherPad")
+    let browser_up = child_running(m.browser, browser_label())
+    if !meld_up || !qt_up || !browser_up {
         io_print("mixed-soak app not running at round=")
         io_print_i64(round)
         io_println("")
@@ -1084,17 +1187,32 @@ fn run_round(m: *Mixed, round: i64) -> bool {
     for k in 0..3 {
         let which = (k + (round % 3)) % 3
         var win: u64
-        if which == 0 { win = m.meld_win }
-        else if which == 1 { win = m.qt_win }
-        else { win = m.browser_win }
-        if !record_focus(m, win) { return false }
+        var child: *Process
+        var label: *const u8
+        if which == 0 {
+            win = m.meld_win
+            child = m.meld
+            label = "Meld"
+        } else if which == 1 {
+            win = m.qt_win
+            child = m.qt
+            label = "FeatherPad"
+        } else {
+            win = m.browser_win
+            child = m.browser
+            label = browser_label()
+        }
+        if !record_focus(m, win, child, label) { return false }
     }
     if !edit_meld(m, round) { return false }
     if !edit_qt(m, round) { return false }
     if !browser_exercise(m, round) { return false }
     if !short_lived_client(m.display, m.obs, m.root, round) { return false }
     m.short_clients += 1
-    if !child_running(m.meld) || !child_running(m.qt) || !child_running(m.browser) {
+    let meld_after = child_running(m.meld, "Meld")
+    let qt_after = child_running(m.qt, "FeatherPad")
+    let browser_after = child_running(m.browser, browser_label())
+    if !meld_after || !qt_after || !browser_after {
         io_print("mixed-soak app stopped during round=")
         io_print_i64(round)
         io_println("")
@@ -1299,170 +1417,213 @@ fn mixed_workflow(opts: *ProcOpts, d: *void) {
     test_expect(baseline_ok, "private root starts with no child windows")
     m.baseline_children = baseline_count
 
-    var launched = false
-    var start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+    var lm = false
+    var lq = false
+    var lb = false
     if files_ok && baseline_ok {
-        var lm = launch_meld(&m)
-        if !lm { test_expect(false, "launch GTK Meld in its private sandbox") }
+        lm = launch_meld(&m)
         if lm {
-            m.meld_win = wait_named(m.ctl, "Meld", start_deadline)
-            if m.meld_win == 0 { lm = false }
+            let meld_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            m.meld_win = wait_named(m.ctl, "Meld", meld_deadline, m.meld, "Meld")
         }
-        var lq = lm && launch_qt(&m)
-        if lm && !lq { test_expect(false, "launch Qt FeatherPad in its private sandbox") }
+        lq = launch_qt(&m)
         if lq {
-            start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
-            m.qt_win = wait_named(m.ctl, "qt-doc.txt", start_deadline)
-            if m.qt_win == 0 { lq = false }
+            let qt_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            m.qt_win = wait_named(m.ctl, "qt-doc.txt", qt_deadline, m.qt, "FeatherPad")
         }
-        var lb = lq && launch_browser(&m)
-        if lq && !lb { test_expect(false, "launch isolated Chromium or Firefox browser") }
+        lb = launch_browser(&m)
         if lb {
-            start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
-            m.browser_win = wait_named(m.ctl, "LopixMixed", start_deadline)
-            if m.browser_win == 0 { lb = false }
+            let browser_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            m.browser_win = wait_named(m.ctl, "LopixMixed", browser_deadline,
+                m.browser, browser_label())
         }
-        launched = lm && lq && lb
     }
-    if launched {
-        let wins_ok = m.meld_win != 0 && m.qt_win != 0 && m.browser_win != 0
-        test_expect(wins_ok, "all three unmodified application windows map on one display")
-        if !wins_ok {
-            io_print("mixed-soak windows meld=")
-            io_print_i64(m.meld_win as i64)
-            io_print(" qt=")
-            io_print_i64(m.qt_win as i64)
-            io_print(" browser=")
-            io_print_i64(m.browser_win as i64)
-            io_println("")
-            dump_windows(m.obs, m.root, 0)
-        }
-        var ready = wins_ok
-        if ready {
-            let ready_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
-            let geom_deadline = ready_deadline
-            let g0_ok = move_resize_verify(m.ctl, m.meld_win, m.root, MELD_X[0], MELD_Y[0],
-                    MELD_W[0], MELD_H[0], geom_deadline) &&
-                move_resize_verify(m.ctl, m.qt_win, m.root, QT_X[0], QT_Y[0],
-                    QT_W[0], QT_H[0], geom_deadline) &&
-                move_resize_verify(m.ctl, m.browser_win, m.root, WEB_X[0], WEB_Y[0],
-                    WEB_W[0], WEB_H[0], geom_deadline)
-            test_expect(g0_ok, "initial move and resize applies to all three windows")
-            if !g0_ok { ready = false }
-            var fns: i64 = 0
-            if ready && !raise_and_focus(m.ctl, m.meld_win, ready_deadline, &fns) {
-                ready = false
-            }
-            if ready && !capture_line(m.ctl, m.meld_win, 150, 260,
-                "meld seed" as *const u8, ready_deadline) {
-                test_expect(false, "Meld loads its private document before editing")
-                ready = false
-            }
-            if ready && !raise_and_focus(m.ctl, m.qt_win, ready_deadline, &fns) {
-                ready = false
-            }
-            if ready {
-                var qg = app.AppGeometry {}
-                if !app.app_geometry(m.ctl, m.qt_win, &qg) ||
-                   !capture_line(m.ctl, m.qt_win, (qg.width as i32) / 2,
-                       (qg.height as i32) / 2, "qt seed" as *const u8, ready_deadline) {
-                    test_expect(false, "FeatherPad loads its private document before editing")
-                    ready = false
-                }
-            }
-            if ready && !raise_and_focus(m.ctl, m.browser_win, ready_deadline, &fns) {
-                ready = false
-            }
-            if ready {
-                let sx = WEB_X[0] + (WEB_W[0] as i32) / 2
-                let sy = WEB_Y[0] + ((WEB_H[0] as i64 * 72) / 100) as i32
-                if XTestFakeMotionEvent(m.ctl, 0, sx, sy, 0) == 0 ||
-                   !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, ready_deadline) {
-                    test_expect(false, "browser paints the first page landmark before scrolling")
-                    ready = false
-                }
-            }
-            if ready {
-                // The first interaction proves content is loaded; the soak
-                // starts from the first completed warm-up round.
-                test_expect(true, "all three applications ready on the private display")
-            }
-        }
-        if ready {
-            let load_start = os_clock_ns()
-            let deadline = load_start + g_seconds * 1000000000
-            var failed = false
-            var warm_target: i64 = WARMUP_ROUNDS
-            if g_seconds < 10 { warm_target = 1 }
-            var warm_done: i64 = 0
-            while warm_done < warm_target {
-                if !run_round(&m, m.rounds) { failed = true; break }
-                m.rounds += 1
-                warm_done += 1
-            }
-            test_expect(m.rounds >= warm_target, "soak completed its warm-up rounds before the deadline")
-            var warm = Metrics {}
-            collect_metrics(&warm, &m, load_start)
-            print_metrics("warmup", &warm)
-            print_delays("warmup", &m)
-            test_expect(warm.server_ok, "server RSS and descriptors readable at warm-up")
-            test_expect(warm.client_ok, "test client RSS and descriptors readable at warm-up")
-            if warm.server_ok && warm.client_ok && !failed {
-                var last_report = os_clock_ns()
-                loop {
-                    let now = os_clock_ns()
-                    if now >= deadline { break }
-                    if !run_round(&m, m.rounds) { failed = true; break }
-                    m.rounds += 1
-                    let after = os_clock_ns()
-                    if after - last_report >= REPORT_INTERVAL_NS {
-                        last_report = after
-                        var progress = Metrics {}
-                        collect_metrics(&progress, &m, load_start)
-                        print_metrics("progress", &progress)
-                        print_delays("progress", &m)
-                    }
-                }
-            }
-            var exitm = Metrics {}
-            collect_metrics(&exitm, &m, load_start)
-            print_metrics("exit", &exitm)
-            print_delays("exit", &m)
-            test_expect(exitm.server_ok, "server RSS and descriptors readable at exit")
-            test_expect(exitm.client_ok, "test client RSS and descriptors readable at exit")
-            let complete = !failed && m.rounds >= 1 &&
-                m.meld_responsive == m.rounds && m.qt_responsive == m.rounds &&
-                m.browser_responsive == m.rounds
-            test_expect(complete, "Meld, FeatherPad and browser responsive in every round without timeout")
-            test_expect(m.short_clients == m.rounds, "short-lived Xlib clients completed in every round")
-            test_expect(m.meld_max_ns <= OP_DEADLINE_MS * 1000000 &&
-                m.qt_max_ns <= OP_DEADLINE_MS * 1000000 &&
-                m.browser_max_ns <= OP_DEADLINE_MS * 1000000 &&
-                m.focus_max_ns <= FOCUS_DEADLINE_MS * 1000000,
-                "recorded application and focus response delays stay within bounds")
-            if warm.server_ok && exitm.server_ok && warm.client_ok && exitm.client_ok {
-                io_print("mixed-soak growth server_rss_kb_delta=")
-                io_print_i64(exitm.server_rss_kb - warm.server_rss_kb)
-                io_print(" server_fds_delta=")
-                io_print_i64(exitm.server_fds - warm.server_fds)
-                io_print(" client_rss_kb_delta=")
-                io_print_i64(exitm.client_rss_kb - warm.client_rss_kb)
-                io_print(" client_fds_delta=")
-                io_print_i64(exitm.client_fds - warm.client_fds)
-                io_println("")
-                test_expect(exitm.server_fds <= warm.server_fds + 4,
-                    "server descriptors stay bounded after warm-up")
-                test_expect(exitm.server_rss_kb <= warm.server_rss_kb + 65536,
-                    "server RSS growth stays bounded after warm-up")
-                test_expect(exitm.client_fds <= warm.client_fds + 4,
-                    "test client descriptors stay bounded after warm-up")
-                test_expect(exitm.client_rss_kb <= warm.client_rss_kb + 16384,
-                    "test client RSS growth stays bounded after warm-up")
-            }
-        }
+    test_expect(lm, "launch GTK Meld in its private sandbox")
+    test_expect(lq, "launch Qt FeatherPad in its private sandbox")
+    test_expect(lb, "launch isolated Chromium or Firefox browser")
+    let meld_mapped = m.meld_win != 0
+    let qt_mapped = m.qt_win != 0
+    let browser_mapped = m.browser_win != 0
+    test_expect(meld_mapped, "Meld window maps on the private display")
+    test_expect(qt_mapped, "FeatherPad window maps on the private display")
+    test_expect(browser_mapped, "isolated browser window maps on the private display")
+    let wins_ok = meld_mapped && qt_mapped && browser_mapped
+    test_expect(wins_ok, "all three unmodified application windows map on one display")
+    if !wins_ok {
+        io_print("mixed-soak windows meld=")
+        io_print_i64(m.meld_win as i64)
+        io_print(" qt=")
+        io_print_i64(m.qt_win as i64)
+        io_print(" browser=")
+        io_print_i64(m.browser_win as i64)
+        io_println("")
+        if m.obs != null && m.root != 0 { dump_windows(m.obs, m.root, 0) }
     }
 
-    let expect_clean = launched
+    let ready_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+    var g0_ok = false
+    if wins_ok {
+        let geom_deadline = ready_deadline
+        g0_ok = move_resize_verify(m.ctl, m.meld_win, m.root, MELD_X[0], MELD_Y[0],
+                MELD_W[0], MELD_H[0], geom_deadline) &&
+            move_resize_verify(m.ctl, m.qt_win, m.root, QT_X[0], QT_Y[0],
+                QT_W[0], QT_H[0], geom_deadline) &&
+            move_resize_verify(m.ctl, m.browser_win, m.root, WEB_X[0], WEB_Y[0],
+                WEB_W[0], WEB_H[0], geom_deadline)
+    }
+    test_expect(g0_ok, "initial move and resize applies to all three windows")
+    var fns: i64 = 0
+    var meld_alive = meld_mapped && child_running(m.meld, "Meld")
+    var meld_focus_ok = false
+    if meld_alive {
+        let focus_deadline = os_clock_ns() + FOCUS_DEADLINE_MS * 1000000
+        meld_focus_ok = raise_and_focus(m.ctl, m.meld_win, focus_deadline, &fns,
+            m.meld, "Meld")
+        if !meld_focus_ok {
+            io_println("mixed-soak Meld readiness focus failure")
+            meld_alive = child_running(m.meld, "Meld")
+        }
+    }
+    test_expect(meld_focus_ok, "Meld takes input focus during readiness")
+    var meld_content_ok = false
+    if meld_alive {
+        meld_content_ok = capture_line(m.ctl, m.meld_win, 150, 260,
+            "meld seed" as *const u8, m.meld, "Meld", ready_deadline)
+        if !meld_content_ok { io_println("mixed-soak Meld content readiness failure") }
+    }
+    test_expect(meld_content_ok, "Meld loads its private document before editing")
+
+    var qt_alive = qt_mapped && child_running(m.qt, "FeatherPad")
+    var qt_focus_ok = false
+    if qt_alive {
+        let focus_deadline = os_clock_ns() + FOCUS_DEADLINE_MS * 1000000
+        qt_focus_ok = raise_and_focus(m.ctl, m.qt_win, focus_deadline, &fns,
+            m.qt, "FeatherPad")
+        if !qt_focus_ok {
+            io_println("mixed-soak FeatherPad readiness focus failure")
+            qt_alive = child_running(m.qt, "FeatherPad")
+        }
+    }
+    test_expect(qt_focus_ok, "FeatherPad takes input focus during readiness")
+    var qt_content_ok = false
+    if qt_alive {
+        var qg = app.AppGeometry {}
+        qt_content_ok = app.app_geometry(m.ctl, m.qt_win, &qg) &&
+            capture_line(m.ctl, m.qt_win, (qg.width as i32) / 2,
+                (qg.height as i32) / 2, "qt seed" as *const u8, m.qt,
+                "FeatherPad", ready_deadline)
+        if !qt_content_ok { io_println("mixed-soak FeatherPad content readiness failure") }
+    }
+    test_expect(qt_content_ok, "FeatherPad loads its private document before editing")
+
+    let b_label = browser_label()
+    var browser_alive = browser_mapped && child_running(m.browser, b_label)
+    var browser_focus_ok = false
+    if browser_alive {
+        let focus_deadline = os_clock_ns() + FOCUS_DEADLINE_MS * 1000000
+        browser_focus_ok = raise_and_focus(m.ctl, m.browser_win, focus_deadline, &fns,
+            m.browser, b_label)
+        if !browser_focus_ok {
+            io_println("mixed-soak browser readiness focus failure")
+            browser_alive = child_running(m.browser, b_label)
+        }
+    }
+    test_expect(browser_focus_ok, "browser takes input focus during readiness")
+    var browser_content_ok = false
+    if browser_alive {
+        let sx = WEB_X[0] + (WEB_W[0] as i32) / 2
+        let sy = WEB_Y[0] + ((WEB_H[0] as i64 * 72) / 100) as i32
+        var b_exited = false
+        if XTestFakeMotionEvent(m.ctl, 0, sx, sy, 0) != 0 {
+            browser_content_ok = wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER,
+                m.browser, b_label, ready_deadline, &b_exited)
+        }
+        if !browser_content_ok {
+            if b_exited { io_println("mixed-soak browser content readiness aborted after child exit") }
+            else { io_println("mixed-soak browser content readiness failure") }
+        }
+    }
+    test_expect(browser_content_ok, "browser paints the first page landmark before scrolling")
+    let ready = wins_ok && g0_ok && meld_focus_ok && meld_content_ok &&
+        qt_focus_ok && qt_content_ok && browser_focus_ok && browser_content_ok
+    test_expect(ready, "all three applications ready on the private display")
+
+    let load_start = os_clock_ns()
+    let deadline = load_start + g_seconds * 1000000000
+    var failed = false
+    var warm_target: i64 = WARMUP_ROUNDS
+    if g_seconds < 10 { warm_target = 1 }
+    var warm_done: i64 = 0
+    if ready {
+        while warm_done < warm_target {
+            if !run_round(&m, m.rounds) { failed = true; break }
+            m.rounds += 1
+            warm_done += 1
+        }
+    }
+    test_expect(m.rounds >= warm_target, "soak completed its warm-up rounds before the deadline")
+    var warm = Metrics {}
+    collect_metrics(&warm, &m, load_start)
+    print_metrics("warmup", &warm)
+    print_delays("warmup", &m)
+    test_expect(warm.server_ok, "server RSS and descriptors readable at warm-up")
+    test_expect(warm.client_ok, "test client RSS and descriptors readable at warm-up")
+    if ready && warm.server_ok && warm.client_ok && !failed {
+        var last_report = os_clock_ns()
+        loop {
+            let now = os_clock_ns()
+            if now >= deadline { break }
+            if !run_round(&m, m.rounds) { failed = true; break }
+            m.rounds += 1
+            let after = os_clock_ns()
+            if after - last_report >= REPORT_INTERVAL_NS {
+                last_report = after
+                var progress = Metrics {}
+                collect_metrics(&progress, &m, load_start)
+                print_metrics("progress", &progress)
+                print_delays("progress", &m)
+            }
+        }
+    }
+    var exitm = Metrics {}
+    collect_metrics(&exitm, &m, load_start)
+    print_metrics("exit", &exitm)
+    print_delays("exit", &m)
+    test_expect(exitm.server_ok, "server RSS and descriptors readable at exit")
+    test_expect(exitm.client_ok, "test client RSS and descriptors readable at exit")
+    let complete = ready && !failed && m.rounds >= 1 &&
+        m.meld_responsive == m.rounds && m.qt_responsive == m.rounds &&
+        m.browser_responsive == m.rounds
+    test_expect(complete, "Meld, FeatherPad and browser responsive in every round without timeout")
+    let short_complete = ready && m.rounds >= 1 && m.short_clients == m.rounds
+    test_expect(short_complete, "short-lived Xlib clients completed in every round")
+    test_expect(m.rounds >= 1, "soak completed at least one real complete round")
+    test_expect(m.meld_max_ns <= OP_DEADLINE_MS * 1000000 &&
+        m.qt_max_ns <= OP_DEADLINE_MS * 1000000 &&
+        m.browser_max_ns <= OP_DEADLINE_MS * 1000000 &&
+        m.focus_max_ns <= FOCUS_DEADLINE_MS * 1000000,
+        "recorded application and focus response delays stay within bounds")
+    if warm.server_ok && exitm.server_ok && warm.client_ok && exitm.client_ok {
+        io_print("mixed-soak growth server_rss_kb_delta=")
+        io_print_i64(exitm.server_rss_kb - warm.server_rss_kb)
+        io_print(" server_fds_delta=")
+        io_print_i64(exitm.server_fds - warm.server_fds)
+        io_print(" client_rss_kb_delta=")
+        io_print_i64(exitm.client_rss_kb - warm.client_rss_kb)
+        io_print(" client_fds_delta=")
+        io_print_i64(exitm.client_fds - warm.client_fds)
+        io_println("")
+        test_expect(exitm.server_fds <= warm.server_fds + 4,
+            "server descriptors stay bounded after warm-up")
+        test_expect(exitm.server_rss_kb <= warm.server_rss_kb + 65536,
+            "server RSS growth stays bounded after warm-up")
+        test_expect(exitm.client_fds <= warm.client_fds + 4,
+            "test client descriptors stay bounded after warm-up")
+        test_expect(exitm.client_rss_kb <= warm.client_rss_kb + 16384,
+            "test client RSS growth stays bounded after warm-up")
+    }
+
+    let expect_clean = true
     if m.meld != null {
         stop_process(m.meld, m.ctl, m.meld_win, 113, false, m.obs, m.root,
             m.baseline_children, expect_clean, "Meld exits normally")
@@ -1488,11 +1649,9 @@ fn mixed_workflow(opts: *ProcOpts, d: *void) {
     if m.obs != null && m.root != 0 {
         let cleanup_deadline = os_clock_ns() + 5000 * 1000000
         var ids: [3]u64 = [m.meld_win, m.qt_win, m.browser_win]
-        if launched {
-            test_expect(wait_tree_clean(m.obs, m.root, &ids[0], 3,
-                    m.baseline_children, cleanup_deadline),
-                "all application and short-lived windows removed after cleanup")
-        }
+        test_expect(wait_tree_clean(m.obs, m.root, &ids[0], 3,
+                m.baseline_children, cleanup_deadline),
+            "all application and short-lived windows removed after cleanup")
         var final_count: i64 = -1
         tree_count(m.obs, m.root, &final_count)
         io_print("mixed-soak cleanup root_children=")
