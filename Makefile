@@ -589,6 +589,48 @@ proton-game: $(BINARY) build/test-proton_game_live
 proton-game-radv: $(BINARY) build/test-proton_game_live
 	timeout 75 build/test-proton_game_live --radv "$(BROGUE_ZIP)" $(if $(PROTON_ROOT),"$(PROTON_ROOT)")
 
+# Opt-in software CPU renderer proof through unmodified Proton. The whole
+# server, game and prefix run in one all-private Bubblewrap with no host
+# display, home, device, render node or network. Each driver gets a fresh
+# namespace, server, home and prefix. Set PROTON_ROOT and BROGUE_ZIP to
+# absolute paths; startup covers a cold prefix under pressure.
+PROTON_RENDER_SECONDS ?= 30
+PROTON_RENDER_STARTUP ?= 120
+PROTON_RENDER_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearenv \
+	--overlay-src /usr --overlay-src "$(PROTON_ROOT)/usr" --ro-overlay /usr \
+	--symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+	--dir /etc --ro-bind /etc/fonts /etc/fonts --dev /dev --proc /proc \
+	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /home --tmpfs /home/lopix \
+	--setenv PATH /usr/bin:/bin --setenv HOME /home/lopix --setenv USER lopix \
+	--setenv LOGNAME lopix --setenv LANG C.UTF-8 --setenv LOPIX_PROTON_PRIVATE_RENDERER 1 \
+	--tmpfs /work --dir /work/build \
+	--ro-bind "$(CURDIR)/$(BINARY)" /work/$(BINARY) \
+	--ro-bind "$(CURDIR)/build/test-proton_game_live" /work/build/test-proton_game_live \
+	--ro-bind "$(abspath $(BROGUE_ZIP))" /game.zip --chdir /work --
+.PHONY: check-proton-renderers proton-renderers
+check-proton-renderers:
+	@test -n "$(PROTON_ROOT)" && case "$(PROTON_ROOT)" in /*) true;; *) false;; esac && \
+	    test -x "$(PROTON_ROOT)/usr/share/steam/compatibilitytools.d/proton-cachyos-native/proton" || \
+	    { echo "Set PROTON_ROOT to the absolute extracted proton-cachyos-native package root"; exit 1; }
+	@test -n "$(BROGUE_ZIP)" && case "$(BROGUE_ZIP)" in /*) true;; *) false;; esac && \
+	    test -f "$(BROGUE_ZIP)" && test -r "$(BROGUE_ZIP)" || \
+	    { echo "Set BROGUE_ZIP to the absolute readable BrogueCE-v1.16-windows-x86_64.zip path"; exit 1; }
+	@printf '%s\n' "$(PROTON_RENDER_SECONDS)" | grep -Eq '^[0-9]{1,4}$$' && \
+	    test "$(PROTON_RENDER_SECONDS)" -ge 1 && test "$(PROTON_RENDER_SECONDS)" -le 3600 || \
+	    { echo "PROTON_RENDER_SECONDS must be 1 to 3600"; exit 1; }
+	@printf '%s\n' "$(PROTON_RENDER_STARTUP)" | grep -Eq '^[0-9]{1,4}$$' && \
+	    test "$(PROTON_RENDER_STARTUP)" -ge 30 && test "$(PROTON_RENDER_STARTUP)" -le 600 || \
+	    { echo "PROTON_RENDER_STARTUP must be 30 to 600"; exit 1; }
+proton-renderers: check-proton-renderers $(BINARY) build/test-proton_game_live
+	@set -e; \
+	echo "Proton renderer negative log controls"; \
+	$(PROTON_RENDER_SESSION) /usr/bin/timeout -k 2 60 build/test-proton_game_live --private-renderer-negative; \
+	for driver in direct3d direct3d11 direct3d12; do \
+	    echo "Proton renderer $$driver"; \
+	    $(PROTON_RENDER_SESSION) /usr/bin/timeout -k 2 $$(( $(PROTON_RENDER_STARTUP) + $(PROTON_RENDER_SECONDS) + 180 )) \
+	        build/test-proton_game_live --private-renderer "$$driver" "$(PROTON_RENDER_SECONDS)" "$(PROTON_RENDER_STARTUP)"; \
+	done
+
 STEAM_LIB32 ?= /usr/lib32
 .PHONY: steam-bootstrap
 build/test-steam_bootstrap: tests/app_display.fsc tests/clipboard_live.fsc
