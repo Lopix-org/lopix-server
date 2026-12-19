@@ -30,6 +30,13 @@ const FRAME_TITLE: i32 = 30
 const FRAME_TITLE_RGB: u64 = 0x146c60
 const FRAME_BORDER_RGB: u64 = 0x25374a
 const FRAME_DESKTOP_RGB: u64 = 0x285c87
+const RESTACK_MAIN_X: i32 = 180
+const RESTACK_MAIN_Y: i32 = 120
+const RESTACK_MAIN_W: u32 = 360
+const RESTACK_MAIN_H: u32 = 240
+const RESTACK_MAIN_RGB: u64 = 0x00d060
+const RESTACK_POPUP_RGB: u64 = 0xcc33cc
+const RESTACK_MARKER_RGB: u64 = 0x2266ee
 
 struct AlphaWindowAttributes {
     bg_pixmap: u64,
@@ -156,6 +163,7 @@ struct FramedWindowEntry {
     y: i32,
     w: i32,
     h: i32,
+    stack_rank: i64,
 }
 
 struct FramedManager {
@@ -163,7 +171,20 @@ struct FramedManager {
     root: u64,
     active: u64,
     wm_state: u64,
+    background: u64,
+    next_rank: i64,
     entries: [32]FramedWindowEntry,
+}
+
+struct FramedRestackState {
+    client: u64,
+    frame: u64,
+    popup: u64,
+    marker: u64,
+    sample_x: i32,
+    sample_y: i32,
+    title_x: i32,
+    title_y: i32,
 }
 
 struct FramedDestroyEvent {
@@ -389,13 +410,86 @@ fn framed_redraw(d: *void, frame: u64, depth: i32, width: i32, height: i32) {
     }
 }
 
+fn window_directly_above(d: *void, root: u64, window: u64, sibling: u64) -> bool {
+    if window == 0 || sibling == 0 || window == sibling { return false }
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64
+    var count: u32
+    if XQueryTree(d, root, &root_ret, &parent_ret, &children, &count) == 0 { return false }
+    var found = false
+    var previous: u64 = 0
+    if children != null {
+        for i in 0..(count as i64) {
+            let child = children[i]
+            if child == window {
+                found = previous == sibling
+                break
+            }
+            previous = child
+        }
+        XFree(children as *void)
+    }
+    return found
+}
+
+fn window_is_above(d: *void, root: u64, window: u64, below: u64) -> bool {
+    if window == 0 || below == 0 || window == below { return false }
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64
+    var count: u32
+    if XQueryTree(d, root, &root_ret, &parent_ret, &children, &count) == 0 { return false }
+    var window_index: i64 = -1
+    var below_index: i64 = -1
+    if children != null {
+        for i in 0..(count as i64) {
+            if children[i] == window { window_index = i }
+            if children[i] == below { below_index = i }
+        }
+        XFree(children as *void)
+    }
+    return window_index >= 0 && below_index >= 0 && window_index > below_index
+}
+
+fn framed_top_other(m: *FramedManager, frame: u64) -> u64 {
+    var best: u64 = 0
+    var best_rank: i64 = -1
+    for i in 0..32 {
+        if m.entries[i].client != 0 && m.entries[i].frame != 0 &&
+           m.entries[i].frame != frame && m.entries[i].stack_rank > best_rank {
+            best = m.entries[i].frame
+            best_rank = m.entries[i].stack_rank
+        }
+    }
+    return best
+}
+
+// Stack a managed frame directly above the topmost other managed frame, or
+// above the manager's stable desktop when it is the only frame. Never use
+// XRaiseWindow or an unmanaged sibling: xcompmgr processes ConfigureNotify
+// and DestroyNotify in separate steps, and a frame raised above a transient
+// root sibling that disappears first is subtracted as desktop-covered.
+fn framed_stack_managed(m: *FramedManager, frame: u64) {
+    if frame == 0 { return }
+    let idx = framed_entry_find_frame(m, frame)
+    if idx < 0 { return }
+    var anchor = framed_top_other(m, frame)
+    if anchor == 0 { anchor = m.background }
+    if anchor == 0 { return }
+    if !window_directly_above(m.d, m.root, frame, anchor) {
+        var changes = AlphaWindowChanges { sibling: anchor, stack_mode: 0 }
+        if XConfigureWindow(m.d, frame, (32 | 64) as u32, &changes) == 0 { return }
+    }
+    m.entries[idx].stack_rank = m.next_rank
+    m.next_rank += 1
+}
+
 fn framed_focus_client(m: *FramedManager, client: u64) {
     if client == 0 { return }
     let idx = framed_entry_find_client(m, client)
     if idx >= 0 && m.entries[idx].frame != 0 {
-        XRaiseWindow(m.d, m.entries[idx].frame)
-    } else {
-        XRaiseWindow(m.d, client)
+        framed_stack_managed(m, m.entries[idx].frame)
     }
     XChangeProperty(m.d, m.root, m.active, 33, 32, 0, (&client) as *const u8, 1)
     XSetInputFocus(m.d, client, 2, 0)
@@ -436,6 +530,7 @@ fn framed_create_entry(m: *FramedManager, client: u64, attr: *FramedWindowAttrib
     m.entries[slot].y = fy
     m.entries[slot].w = cw
     m.entries[slot].h = ch
+    m.entries[slot].stack_rank = 0
     XSelectInput(m.d, frame, MASK_FRAME)
     XReparentWindow(m.d, client, frame, FRAME_BORDER, FRAME_TITLE)
     var normal: [2]u64 = [1, 0]
@@ -506,7 +601,7 @@ fn framed_configure_request(m: *FramedManager, e: *AlphaConfigureRequest) {
     XMoveResizeWindow(m.d, e.window, FRAME_BORDER, FRAME_TITLE, cw as u32, ch as u32)
     framed_redraw(m.d, frame, depth, fw, fh)
     if (e.value_mask & 64u64) != 0 && e.detail == 0 {
-        XRaiseWindow(m.d, frame)
+        framed_stack_managed(m, frame)
     }
     XFlush(m.d)
 }
@@ -531,6 +626,7 @@ fn framed_cleanup_window(m: *FramedManager, win: u64) {
         m.entries[idx].y = 0
         m.entries[idx].w = 0
         m.entries[idx].h = 0
+        m.entries[idx].stack_rank = 0
         if frame != 0 { XDestroyWindow(m.d, frame) }
         if cmap != 0 { XFreeColormap(m.d, cmap) }
         XFlush(m.d)
@@ -542,6 +638,7 @@ fn framed_cleanup_window(m: *FramedManager, win: u64) {
         m.entries[fidx].client = 0
         m.entries[fidx].frame = 0
         m.entries[fidx].cmap = 0
+        m.entries[fidx].stack_rank = 0
         if cmap != 0 { XFreeColormap(m.d, cmap) }
         XFlush(m.d)
     }
@@ -601,7 +698,8 @@ fn framed_manager() -> i64 {
     }
     XSendEvent(d, root, 0, ALPHA_ROOT_MASK, &raw[0])
     XFlush(d)
-    var mgr = FramedManager { d: d, root: root, active: active, wm_state: wm_state }
+    var mgr = FramedManager { d: d, root: root, active: active, wm_state: wm_state,
+        background: background, next_rank: 1 }
     var batch: [1536]u64
     loop {
         XNextEvent(d, &batch[0])
@@ -1216,4 +1314,209 @@ fn verify_framed_cleanup(canvas: *void, outer: *void) -> bool {
     io_print_i64(bg_ok as i64)
     io_println("")
     return gone && bg_ok
+}
+
+fn framed_restack_cleanup(canvas: *void, outer: *void, state: *FramedRestackState) -> bool {
+    if canvas == null || state == null { return false }
+    let root = XDefaultRootWindow(canvas)
+    if state.marker != 0 {
+        XDestroyWindow(canvas, state.marker)
+        state.marker = 0
+    }
+    if state.popup != 0 {
+        XDestroyWindow(canvas, state.popup)
+        state.popup = 0
+    }
+    let frame = state.frame
+    if state.client != 0 {
+        XDestroyWindow(canvas, state.client)
+        state.client = 0
+        state.frame = 0
+    }
+    XSync(canvas, 0)
+    var gone = frame == 0
+    if frame != 0 {
+        for attempt in 0..250 {
+            if !framed_tree_has_child(canvas, root, frame) { gone = true; break }
+            os_sleep_ms(8)
+        }
+    }
+    let restored = outer != null &&
+        wait_outer(outer, state.sample_x, state.sample_y, ALPHA_BG, 250) &&
+        wait_outer(outer, state.title_x, state.title_y, ALPHA_BG, 250)
+    return gone && restored
+}
+
+// Deterministic private transient/restacking challenge. The caller stops the
+// compositor between setup and queue, so a short-lived override-redirect root
+// popup is mapped, the stable managed main is asked to focus/restack, and the
+// popup is destroyed before xcompmgr processes any of those events. A frame
+// raised above the popup becomes desktop-covered in xcompmgr; a frame stacked
+// only above a stable managed sibling/desktop stays visible.
+fn framed_restack_setup(canvas: *void, outer: *void, state: *FramedRestackState) -> bool {
+    if canvas == null || outer == null || state == null { return false }
+    state[0] = FramedRestackState {
+        sample_x: RESTACK_MAIN_X + FRAME_BORDER + 60,
+        sample_y: RESTACK_MAIN_Y + FRAME_TITLE + 60,
+        title_x: RESTACK_MAIN_X + 100,
+        title_y: RESTACK_MAIN_Y + 15,
+    }
+    let root = XDefaultRootWindow(canvas)
+    let client = XCreateSimpleWindow(canvas, root, RESTACK_MAIN_X, RESTACK_MAIN_Y,
+        RESTACK_MAIN_W, RESTACK_MAIN_H, 0, 0, RESTACK_MAIN_RGB)
+    if client == 0 { return false }
+    state.client = client
+    XMapWindow(canvas, client)
+    XSync(canvas, 0)
+    var frame: u64 = 0
+    for attempt in 0..250 {
+        let parent = framed_child_parent(canvas, client)
+        if parent != 0 && parent != root { frame = parent; break }
+        os_sleep_ms(8)
+    }
+    state.frame = frame
+    let inner_ok = wait_outer(outer, state.sample_x, state.sample_y, RESTACK_MAIN_RGB, 250)
+    let title_ok = wait_outer(outer, state.title_x, state.title_y, FRAME_TITLE_RGB, 250)
+    let framed_ok = frame != 0 && framed_child_parent(canvas, frame) == root
+    io_print("Framed restack setup framed=")
+    io_print_i64(framed_ok as i64)
+    io_print(" inner=")
+    io_print_i64(inner_ok as i64)
+    io_print(" title=")
+    io_print_i64(title_ok as i64)
+    io_println("")
+    if !(framed_ok && inner_ok && title_ok) {
+        framed_restack_cleanup(canvas, outer, state)
+        return false
+    }
+    return true
+}
+
+// The compositor must already be stopped before this runs.
+fn framed_restack_queue(canvas: *void, state: *FramedRestackState) -> bool {
+    if canvas == null || state == null || state.client == 0 || state.frame == 0 { return false }
+    let root = XDefaultRootWindow(canvas)
+    var root_attr: FramedWindowAttributes
+    if XGetWindowAttributes(canvas, root, &root_attr) == 0 { return false }
+    var popup_attrs = AlphaWindowAttributes {
+        bg_pixel: RESTACK_POPUP_RGB, border_pixel: 0, override: 1,
+        colormap: root_attr.colormap,
+    }
+    let popup = XCreateWindow(canvas, root,
+        RESTACK_MAIN_X - 30, RESTACK_MAIN_Y - 30,
+        RESTACK_MAIN_W + 60,
+        RESTACK_MAIN_H + (FRAME_TITLE + FRAME_BORDER) as u32 + 60,
+        0, root_attr.depth, 1, root_attr.visual,
+        (2 | 8 | 512 | 8192) as u64, (&popup_attrs) as *void)
+    if popup == 0 { return false }
+    state.popup = popup
+    XMapWindow(canvas, popup)
+    XSync(canvas, 0)
+    let popup_above = window_is_above(canvas, root, popup, state.frame)
+    XSetInputFocus(canvas, root, 2, 0)
+    XSync(canvas, 0)
+    let active = XInternAtom(canvas, "_NET_ACTIVE_WINDOW", 0)
+    var raw: [24]u64
+    let msg = (&raw[0]) as *AlphaClientMessage
+    msg[0] = AlphaClientMessage {
+        kind: EV_CLIENT_MESSAGE, display: canvas, window: state.client, format: 32,
+        message_type: active, data0: 2, data1: 0, data2: 0,
+    }
+    let sent = active != 0 && XSendEvent(canvas, root, 0, ALPHA_ROOT_MASK, &raw[0]) != 0
+    XFlush(canvas)
+    var focused = false
+    if sent {
+        for attempt in 0..250 {
+            var focus: u64
+            var revert: i32
+            if XGetInputFocus(canvas, &focus, &revert) != 0 && focus == state.client {
+                focused = true
+                break
+            }
+            os_sleep_ms(4)
+        }
+    }
+    XSync(canvas, 0)
+    var destroyed = false
+    if state.popup != 0 {
+        destroyed = XDestroyWindow(canvas, state.popup) != 0
+        state.popup = 0
+    }
+    XSync(canvas, 0)
+    io_print("Framed restack queued popup_above=")
+    io_print_i64(popup_above as i64)
+    io_print(" sent=")
+    io_print_i64(sent as i64)
+    io_print(" focused=")
+    io_print_i64(focused as i64)
+    io_print(" destroyed=")
+    io_print_i64(destroyed as i64)
+    io_println("")
+    return popup_above && sent && focused && destroyed
+}
+
+// The compositor must have been resumed before this runs. Map a separate
+// marker and wait for it on the outer display so xcompmgr has consumed all
+// earlier queued events before sampling the stable frame.
+fn framed_restack_finish(canvas: *void, outer: *void, state: *FramedRestackState) -> bool {
+    if canvas == null || outer == null || state == null ||
+       state.client == 0 || state.frame == 0 { return false }
+    let root = XDefaultRootWindow(canvas)
+    var root_attr: FramedWindowAttributes
+    if XGetWindowAttributes(canvas, root, &root_attr) == 0 { return false }
+    let mx: i32 = 900
+    let my: i32 = 520
+    var marker_attrs = AlphaWindowAttributes {
+        bg_pixel: RESTACK_MARKER_RGB, border_pixel: 0, override: 1,
+        colormap: root_attr.colormap,
+    }
+    let marker = XCreateWindow(canvas, root, mx, my, 80, 80, 0,
+        root_attr.depth, 1, root_attr.visual,
+        (2 | 8 | 512 | 8192) as u64, (&marker_attrs) as *void)
+    var probe = false
+    if marker != 0 {
+        state.marker = marker
+        XMapWindow(canvas, marker)
+        XSync(canvas, 0)
+        probe = wait_outer(outer, mx + 30, my + 30, RESTACK_MARKER_RGB, 500)
+    }
+    let inner_ok = wait_outer(outer, state.sample_x, state.sample_y, RESTACK_MAIN_RGB, 250)
+    let title_ok = wait_outer(outer, state.title_x, state.title_y, FRAME_TITLE_RGB, 250)
+    let frame_ok = framed_tree_has_child(canvas, root, state.frame)
+    let frame = state.frame
+    if state.marker != 0 {
+        XDestroyWindow(canvas, state.marker)
+        state.marker = 0
+    }
+    XDestroyWindow(canvas, state.client)
+    state.client = 0
+    state.frame = 0
+    XSync(canvas, 0)
+    var gone = false
+    for attempt in 0..250 {
+        if !framed_tree_has_child(canvas, root, frame) { gone = true; break }
+        os_sleep_ms(8)
+    }
+    let restored_marker = wait_outer(outer, mx + 30, my + 30, ALPHA_BG, 250)
+    let restored_inner = wait_outer(outer, state.sample_x, state.sample_y, ALPHA_BG, 250)
+    let restored_title = wait_outer(outer, state.title_x, state.title_y, ALPHA_BG, 250)
+    io_print("Framed restack finish probe=")
+    io_print_i64(probe as i64)
+    io_print(" inner=")
+    io_print_i64(inner_ok as i64)
+    io_print(" title=")
+    io_print_i64(title_ok as i64)
+    io_print(" frame=")
+    io_print_i64(frame_ok as i64)
+    io_print(" gone=")
+    io_print_i64(gone as i64)
+    io_print(" restored_marker=")
+    io_print_i64(restored_marker as i64)
+    io_print(" restored_inner=")
+    io_print_i64(restored_inner as i64)
+    io_print(" restored_title=")
+    io_print_i64(restored_title as i64)
+    io_println("")
+    return probe && inner_ok && title_ok && frame_ok && gone &&
+        restored_marker && restored_inner && restored_title
 }
