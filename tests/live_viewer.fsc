@@ -1,0 +1,712 @@
+// Minimal unprivileged live viewer for QEMU's RFB 3.8 Unix display socket.
+// Public interfaces: RFB 3.8, Xlib, Linux AF_UNIX/poll and std heap.
+// No clipboard, audio, grabs, focus changes, TCP or server imports.
+import std.io
+import std.mem
+import std.os
+
+const FRAME_W = 1024
+const FRAME_H = 768
+const FRAME_STRIDE = FRAME_W * 4
+const FRAME_BYTES = FRAME_STRIDE * FRAME_H
+const MAX_RECTS = 4096
+const MAX_NAME = 4096
+const MAX_CUT = 1048576
+const MAX_COLOURS = 1024
+const OUT_CAP = 8192
+
+const ST_VERSION = 1
+const ST_SEC_TYPE = 2
+const ST_SEC_LIST = 3
+const ST_SEC_RESULT = 4
+const ST_INIT_HDR = 5
+const ST_SKIP = 6
+const ST_MSG_TYPE = 7
+const ST_FU_HDR = 8
+const ST_RECT_HDR = 9
+const ST_RAW = 10
+const ST_COLOUR_HDR = 11
+const ST_CUT_HDR = 12
+const ST_INIT_READY = 13
+
+const STEP_WAIT = 0
+const STEP_OK = 1
+const STEP_EOF = -1
+const STEP_IO = -2
+const STEP_BAD = -3
+
+const POLLIN = 1i16
+const POLLOUT = 4i16
+const POLLERR = 8i16
+const POLLHUP = 16i16
+const POLLNVAL = 32i16
+
+const KEY_PRESS = 2
+const KEY_RELEASE = 3
+const BUTTON_PRESS = 4
+const BUTTON_RELEASE = 5
+const MOTION_NOTIFY = 6
+const FOCUS_OUT = 10
+const EXPOSE = 12
+const DESTROY_NOTIFY = 17
+const CLIENT_MESSAGE = 33
+
+const EVENT_MASK = 0x200001 | 0x8000 | 0x1f | 0x40 | 0x20000
+
+struct PollFd { fd: i32, events: i16, revents: i16 }
+struct Image {
+    width: i32, height: i32, xoffset: i32, format: i32, data: *u8,
+    order: i32, unit: i32, bit_order: i32, pad: i32, depth: i32,
+    stride: i32, bpp: i32, red: u64, green: u64, blue: u64,
+}
+struct CoreEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32,
+    state: u32, detail: u32, same: i32,
+}
+struct FocusEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    mode: i32, detail: i32,
+}
+struct ExposeEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    x: i32, y: i32, width: i32, height: i32, count: i32,
+}
+struct DestroyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, event: u64, window: u64,
+}
+struct ClientEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
+    message_type: u64, format: i32, data0: u64,
+}
+struct XColor {
+    pixel: u64, red: u16, green: u16, blue: u16, flags: u8, pad: u8,
+}
+struct Rfb {
+    fd: i32, state: i32, got: i32, need: i32, after: i32,
+    remain: i64, rect_left: i32, rect_x: i32, rect_y: i32, rect_w: i32, rect_h: i32,
+    row: i32, row_pos: i32, row_bytes: i32,
+    ready: bool, failed: bool, peer_gone: bool, dirty: bool,
+    dx0: i32, dy0: i32, dx1: i32, dy1: i32,
+    outlen: i64, frame: *u8,
+    buf: [256]u8, out: [8192]u8,
+}
+struct Viewer {
+    d: *void, win: u64, gc: *void, img: *Image, rfb: *Rfb,
+    wm_protocols: u64, wm_delete: u64, full_paint: bool,
+    buttons: u32, px: u16, py: u16, held: [256]u64,
+}
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultDepth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDefaultVisual(d: *void, screen: i32) -> *void
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
+    w: u32, h: u32, border: u32, frame: u64, color: u64) -> u64
+extern "libX11.so.6" fn XCreateGC(d: *void, drawable: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XCreateImage(d: *void, visual: *void, depth: u32, format: i32,
+    offset: i32, data: *u8, w: u32, h: u32, pad: i32, stride: i32) -> *Image
+extern "libX11.so.6" fn XDestroyImage(img: *Image) -> i32
+extern "libX11.so.6" fn XPutImage(d: *void, id: u64, gc: *void, img: *Image,
+    x: i32, y: i32, dx: i32, dy: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XStoreName(d: *void, w: u64, name: *const u8) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSetWMProtocols(d: *void, w: u64, protocols: *u64, count: i32) -> i32
+extern "libX11.so.6" fn XSetWMNormalHints(d: *void, w: u64, hints: *i32) -> i32
+extern "libX11.so.6" fn XCreateBitmapFromData(d: *void, drawable: u64,
+    data: *const u8, w: u32, h: u32) -> u64
+extern "libX11.so.6" fn XCreatePixmapCursor(d: *void, source: u64, mask: u64,
+    fg: *XColor, bg: *XColor, x: u32, y: u32) -> u64
+extern "libX11.so.6" fn XDefineCursor(d: *void, w: u64, cursor: u64) -> i32
+extern "libX11.so.6" fn XFreePixmap(d: *void, p: u64) -> i32
+extern "libX11.so.6" fn XLookupString(event: *u64, buf: *u8, length: i32,
+    symbol: *u64, status: *void) -> i32
+extern "libX11.so.6" fn XkbKeycodeToKeysym(d: *void, code: u8, group: i32, level: i32) -> u64
+
+fn be16(p: *const u8) -> i64 {
+    return ((p[0] as i64) << 8) | p[1] as i64
+}
+
+fn be32(p: *const u8) -> i64 {
+    return ((p[0] as i64) << 24) | ((p[1] as i64) << 16) |
+           ((p[2] as i64) << 8) | p[3] as i64
+}
+
+fn rfb_write(r: *Rfb, ptr: *const u8, len: i64) -> i64 {
+    when arch == "aarch64" {
+        return @syscall(206, r.fd, ptr, len, 0x4000, null, 0)
+    } else {
+        return @syscall(44, r.fd, ptr, len, 0x4000, null, 0)
+    }
+}
+
+fn rfb_flush(r: *Rfb) -> bool {
+    while r.outlen > 0 {
+        let n = rfb_write(r, &r.out[0], r.outlen)
+        if n == -4 { continue }
+        if n == -11 { return true }
+        if n == -32 || n == -104 { r.peer_gone = true; return false }
+        if n <= 0 { r.failed = true; return false }
+        let rem = r.outlen - n
+        if rem > 0 { mem_move_bytes(&r.out[0], &r.out[n as i64], rem) }
+        r.outlen = rem
+    }
+    return true
+}
+
+fn rfb_queue(r: *Rfb, ptr: *const u8, len: i64) -> bool {
+    if len <= 0 || len > OUT_CAP { r.failed = true; return false }
+    if r.outlen + len > OUT_CAP {
+        if !rfb_flush(r) { return false }
+        if r.outlen + len > OUT_CAP { r.failed = true; return false }
+    }
+    mem_copy_bytes(&r.out[r.outlen], ptr, len)
+    r.outlen += len
+    return true
+}
+
+fn rfb_enter(r: *Rfb, state: i32) {
+    r.state = state
+    r.got = 0
+    r.need = 0
+    if state == ST_VERSION { r.need = 12 }
+    else if state == ST_SEC_TYPE { r.need = 1 }
+    else if state == ST_SEC_RESULT { r.need = 4 }
+    else if state == ST_INIT_HDR { r.need = 24 }
+    else if state == ST_MSG_TYPE { r.need = 1 }
+    else if state == ST_FU_HDR { r.need = 3 }
+    else if state == ST_RECT_HDR { r.need = 12 }
+    else if state == ST_COLOUR_HDR { r.need = 5 }
+    else if state == ST_CUT_HDR { r.need = 7 }
+}
+
+fn rfb_request(r: *Rfb, incremental: bool) -> bool {
+    var msg: [10]u8
+    msg[0] = 3
+    msg[1] = 0
+    if incremental { msg[1] = 1 }
+    msg[2] = 0
+    msg[3] = 0
+    msg[4] = 0
+    msg[5] = 0
+    msg[6] = (FRAME_W >> 8) as u8
+    msg[7] = (FRAME_W & 255) as u8
+    msg[8] = (FRAME_H >> 8) as u8
+    msg[9] = (FRAME_H & 255) as u8
+    return rfb_queue(r, &msg[0], 10)
+}
+
+fn rfb_mark_dirty(r: *Rfb, x: i32, y: i32, w: i32, h: i32) {
+    if !r.dirty {
+        r.dx0 = x
+        r.dy0 = y
+        r.dx1 = x + w
+        r.dy1 = y + h
+        r.dirty = true
+        return
+    }
+    if x < r.dx0 { r.dx0 = x }
+    if y < r.dy0 { r.dy0 = y }
+    if x + w > r.dx1 { r.dx1 = x + w }
+    if y + h > r.dy1 { r.dy1 = y + h }
+}
+
+fn rfb_update_done(r: *Rfb) -> i64 {
+    if !rfb_request(r, true) { return STEP_BAD }
+    rfb_enter(r, ST_MSG_TYPE)
+    return STEP_OK
+}
+
+fn rfb_ready(r: *Rfb) -> bool {
+    var msg: [20]u8
+    msg[0] = 0
+    msg[1] = 0
+    msg[2] = 0
+    msg[3] = 0
+    let pf: [16]u8 = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]
+    mem_copy_bytes(&msg[4], &pf[0], 16)
+    if !rfb_queue(r, &msg[0], 20) { return false }
+    let enc: [8]u8 = [2, 0, 0, 1, 0, 0, 0, 0]
+    if !rfb_queue(r, &enc[0], 8) { return false }
+    if !rfb_request(r, false) { return false }
+    r.ready = true
+    return true
+}
+
+fn rfb_try(r: *Rfb, dst: *u8, len: i64) -> i64 {
+    while true {
+        let n = os_read(r.fd as i64, dst, len)
+        if n == -4 { continue }
+        if n == -11 { return 0 }
+        if n == 0 || n == -104 || n == -32 { return -1 }
+        if n < 0 { return -2 }
+        return n
+    }
+    return -2
+}
+
+fn rfb_step(r: *Rfb) -> i64 {
+    if r.state == ST_RAW {
+        let row_rem = r.row_bytes - r.row_pos
+        let off = ((r.rect_y + r.row) as i64 * FRAME_W + r.rect_x as i64) * 4 + r.row_pos as i64
+        let n = rfb_try(r, r.frame + off, row_rem as i64)
+        if n > 0 {
+            r.row_pos += n as i32
+            if r.row_pos == r.row_bytes {
+                r.row_pos = 0
+                r.row += 1
+                if r.row == r.rect_h {
+                    rfb_mark_dirty(r, r.rect_x, r.rect_y, r.rect_w, r.rect_h)
+                    r.rect_left -= 1
+                    if r.rect_left > 0 { rfb_enter(r, ST_RECT_HDR) }
+                    else { return rfb_update_done(r) }
+                }
+            }
+            return STEP_OK
+        }
+        if n == 0 { return STEP_WAIT }
+        if n == -1 { return STEP_EOF }
+        return STEP_IO
+    }
+    if r.state == ST_SKIP {
+        var want = r.remain
+        if want > 256 { want = 256 }
+        let n = rfb_try(r, &r.buf[0], want)
+        if n > 0 {
+            r.remain -= n
+            if r.remain == 0 {
+                if r.after == ST_INIT_READY {
+                    if !rfb_ready(r) { return STEP_BAD }
+                    rfb_enter(r, ST_MSG_TYPE)
+                } else {
+                    rfb_enter(r, r.after)
+                }
+            }
+            return STEP_OK
+        }
+        if n == 0 { return STEP_WAIT }
+        if n == -1 { return STEP_EOF }
+        return STEP_IO
+    }
+    if r.got < r.need {
+        let n = rfb_try(r, &r.buf[r.got as i64], (r.need - r.got) as i64)
+        if n > 0 {
+            r.got += n as i32
+            if r.got < r.need { return STEP_OK }
+        } else if n == 0 { return STEP_WAIT }
+        else if n == -1 { return STEP_EOF }
+        else { return STEP_IO }
+    }
+    if r.state == ST_VERSION {
+        if mem_cmp_bytes(&r.buf[0], "RFB 003.008\n", 12) != 0 { return STEP_BAD }
+        if !rfb_queue(r, "RFB 003.008\n", 12) { return STEP_BAD }
+        rfb_enter(r, ST_SEC_TYPE)
+        return STEP_OK
+    }
+    if r.state == ST_SEC_TYPE {
+        let n = r.buf[0] as i32
+        if n <= 0 { return STEP_BAD }
+        r.state = ST_SEC_LIST
+        r.need = n
+        r.got = 0
+        return STEP_OK
+    }
+    if r.state == ST_SEC_LIST {
+        var found = false
+        for i in 0..(r.need as i64) {
+            if r.buf[i] == 1 { found = true }
+        }
+        if !found { return STEP_BAD }
+        var one: u8 = 1
+        if !rfb_queue(r, &one, 1) { return STEP_BAD }
+        rfb_enter(r, ST_SEC_RESULT)
+        return STEP_OK
+    }
+    if r.state == ST_SEC_RESULT {
+        if be32(&r.buf[0]) != 0 { return STEP_BAD }
+        var shared: u8 = 1
+        if !rfb_queue(r, &shared, 1) { return STEP_BAD }
+        rfb_enter(r, ST_INIT_HDR)
+        return STEP_OK
+    }
+    if r.state == ST_INIT_HDR {
+        if be16(&r.buf[0]) != FRAME_W || be16(&r.buf[2]) != FRAME_H { return STEP_BAD }
+        let name_len = be32(&r.buf[20])
+        if name_len > MAX_NAME { return STEP_BAD }
+        if name_len == 0 {
+            if !rfb_ready(r) { return STEP_BAD }
+            rfb_enter(r, ST_MSG_TYPE)
+            return STEP_OK
+        }
+        r.remain = name_len
+        r.after = ST_INIT_READY
+        r.state = ST_SKIP
+        return STEP_OK
+    }
+    if r.state == ST_MSG_TYPE {
+        let kind = r.buf[0]
+        if kind == 0 { rfb_enter(r, ST_FU_HDR) }
+        else if kind == 1 { rfb_enter(r, ST_COLOUR_HDR) }
+        else if kind == 2 { rfb_enter(r, ST_MSG_TYPE) }
+        else if kind == 3 { rfb_enter(r, ST_CUT_HDR) }
+        else { return STEP_BAD }
+        return STEP_OK
+    }
+    if r.state == ST_FU_HDR {
+        let count = be16(&r.buf[1])
+        if count < 0 || count > MAX_RECTS { return STEP_BAD }
+        if count == 0 { return rfb_update_done(r) }
+        r.rect_left = count as i32
+        rfb_enter(r, ST_RECT_HDR)
+        return STEP_OK
+    }
+    if r.state == ST_RECT_HDR {
+        let x = be16(&r.buf[0])
+        let y = be16(&r.buf[2])
+        let w = be16(&r.buf[4])
+        let h = be16(&r.buf[6])
+        if w <= 0 || h <= 0 || x < 0 || y < 0 ||
+           x + w > FRAME_W || y + h > FRAME_H || w * h > FRAME_W * FRAME_H || be32(&r.buf[8]) != 0 {
+            return STEP_BAD
+        }
+        r.rect_x = x as i32
+        r.rect_y = y as i32
+        r.rect_w = w as i32
+        r.rect_h = h as i32
+        r.row = 0
+        r.row_pos = 0
+        r.row_bytes = (w as i32) * 4
+        r.state = ST_RAW
+        return STEP_OK
+    }
+    if r.state == ST_COLOUR_HDR {
+        let count = be16(&r.buf[3])
+        if count < 0 || count > MAX_COLOURS { return STEP_BAD }
+        if count == 0 { rfb_enter(r, ST_MSG_TYPE); return STEP_OK }
+        r.remain = count * 6
+        r.after = ST_MSG_TYPE
+        r.state = ST_SKIP
+        return STEP_OK
+    }
+    if r.state == ST_CUT_HDR {
+        let len = be32(&r.buf[3])
+        if len < 0 || len > MAX_CUT { return STEP_BAD }
+        if len == 0 { rfb_enter(r, ST_MSG_TYPE); return STEP_OK }
+        r.remain = len
+        r.after = ST_MSG_TYPE
+        r.state = ST_SKIP
+        return STEP_OK
+    }
+    return STEP_BAD
+}
+
+fn rfb_process(r: *Rfb) -> i64 {
+    while true {
+        let step = rfb_step(r)
+        if step == STEP_WAIT { return 0 }
+        if step == STEP_OK { continue }
+        if step == STEP_EOF {
+            if r.ready { return 1 }
+            return -1
+        }
+        return -1
+    }
+    return -1
+}
+
+fn send_key(v: *Viewer, sym: u64, down: bool) {
+    var msg: [8]u8
+    msg[0] = 4
+    msg[1] = 0
+    if down { msg[1] = 1 }
+    msg[2] = 0
+    msg[3] = 0
+    msg[4] = ((sym >> 24) & 255) as u8
+    msg[5] = ((sym >> 16) & 255) as u8
+    msg[6] = ((sym >> 8) & 255) as u8
+    msg[7] = (sym & 255) as u8
+    rfb_queue(v.rfb, &msg[0], 8)
+}
+
+fn send_pointer(v: *Viewer, mask: u32) {
+    var msg: [6]u8
+    msg[0] = 5
+    msg[1] = (mask & 255) as u8
+    msg[2] = ((v.px >> 8) & 255) as u8
+    msg[3] = (v.px & 255) as u8
+    msg[4] = ((v.py >> 8) & 255) as u8
+    msg[5] = (v.py & 255) as u8
+    rfb_queue(v.rfb, &msg[0], 6)
+}
+
+fn release_all(v: *Viewer) {
+    if v.rfb.ready {
+        for kc in 0..256 {
+            if v.held[kc] != 0 {
+                send_key(v, v.held[kc], false)
+                v.held[kc] = 0
+            }
+        }
+        if v.buttons != 0 {
+            v.buttons = 0
+            send_pointer(v, 0)
+        }
+    } else {
+        for kc in 0..256 { v.held[kc] = 0 }
+        v.buttons = 0
+    }
+}
+
+fn set_pos(v: *Viewer, x: i32, y: i32) {
+    var cx = x
+    var cy = y
+    if cx < 0 { cx = 0 }
+    if cy < 0 { cy = 0 }
+    if cx >= FRAME_W as i32 { cx = FRAME_W as i32 - 1 }
+    if cy >= FRAME_H as i32 { cy = FRAME_H as i32 - 1 }
+    v.px = cx as u16
+    v.py = cy as u16
+}
+
+fn handle_key(v: *Viewer, raw: *u64, press: bool) {
+    let e = raw as *CoreEvent
+    let kc = e.detail
+    if kc == 0 || kc > 255 { return }
+    let idx = kc as i64
+    if press {
+        var sym: u64 = 0
+        var buf: [16]u8
+        XLookupString(raw, &buf[0], 16, &sym, null)
+        if sym == 0 { sym = XkbKeycodeToKeysym(v.d, kc as u8, 0, 0) }
+        if sym == 0 { return }
+        v.held[idx] = sym
+        send_key(v, sym, true)
+    } else {
+        var sym = v.held[idx]
+        if sym == 0 {
+            var buf: [16]u8
+            XLookupString(raw, &buf[0], 16, &sym, null)
+        }
+        v.held[idx] = 0
+        if sym != 0 { send_key(v, sym, false) }
+    }
+}
+
+fn handle_button(v: *Viewer, raw: *u64, press: bool) {
+    let e = raw as *CoreEvent
+    set_pos(v, e.x, e.y)
+    let button = e.detail
+    if button >= 4 && button <= 7 {
+        if press {
+            let bit = (1u32 << ((button - 1) as u32)) & 255u32
+            send_pointer(v, v.buttons | bit)
+            send_pointer(v, v.buttons)
+        }
+        return
+    }
+    if button < 1 || button > 3 { return }
+    let bit = 1u32 << ((button - 1) as u32)
+    if press { v.buttons |= bit } else { v.buttons &= ~bit }
+    send_pointer(v, v.buttons)
+}
+
+fn handle_x(v: *Viewer, raw: *u64) -> bool {
+    let kind = raw[0] as u32
+    if kind == EXPOSE {
+        let e = raw as *ExposeEvent
+        if e.window == v.win { v.full_paint = true }
+        return true
+    }
+    if kind == CLIENT_MESSAGE {
+        let e = raw as *ClientEvent
+        if e.window == v.win && e.message_type == v.wm_protocols && e.data0 == v.wm_delete {
+            return false
+        }
+        return true
+    }
+    if kind == DESTROY_NOTIFY {
+        let e = raw as *DestroyEvent
+        if e.window == v.win { return false }
+        return true
+    }
+    if kind == FOCUS_OUT {
+        let e = raw as *FocusEvent
+        if e.window == v.win { release_all(v) }
+        return true
+    }
+    if !v.rfb.ready { return true }
+    if kind == KEY_PRESS { handle_key(v, raw, true) }
+    else if kind == KEY_RELEASE { handle_key(v, raw, false) }
+    else if kind == BUTTON_PRESS { handle_button(v, raw, true) }
+    else if kind == BUTTON_RELEASE { handle_button(v, raw, false) }
+    else if kind == MOTION_NOTIFY {
+        let e = raw as *CoreEvent
+        set_pos(v, e.x, e.y)
+        send_pointer(v, v.buttons)
+    }
+    return true
+}
+
+fn paint_rect(v: *Viewer, x: i32, y: i32, w: i32, h: i32) {
+    if w <= 0 || h <= 0 { return }
+    if x < 0 || y < 0 || x + w > FRAME_W as i32 || y + h > FRAME_H as i32 { return }
+    XPutImage(v.d, v.win, v.gc, v.img, x, y, x, y, w as u32, h as u32)
+    XFlush(v.d)
+}
+
+fn hide_cursor(d: *void, win: u64) {
+    var bit: u8 = 0
+    let shape = XCreateBitmapFromData(d, win, &bit, 1, 1)
+    if shape == 0 { return }
+    var fg = XColor { pixel: 0, red: 0, green: 0, blue: 0, flags: 0, pad: 0 }
+    var bg = XColor { pixel: 0, red: 0, green: 0, blue: 0, flags: 0, pad: 0 }
+    let cursor = XCreatePixmapCursor(d, shape, shape, &fg, &bg, 0, 0)
+    XFreePixmap(d, shape)
+    if cursor != 0 { XDefineCursor(d, win, cursor) }
+}
+
+fn connect_display(path: *const u8) -> i32 {
+    var addr: [110]u8
+    for i in 0..110 { addr[i] = 0 }
+    addr[0] = 1
+    let n = str_len(path)
+    mem_copy_bytes(&addr[2], path, n + 1)
+    let fd = @syscall(41, 1, 0x80001, 0)
+    if fd < 0 { return -1 }
+    if @syscall(42, fd, &addr[0], n + 3) != 0 {
+        os_close(fd)
+        return -1
+    }
+    let flags = @syscall(72, fd, 3, 0)
+    if flags < 0 || @syscall(72, fd, 4, flags | 0x800) != 0 {
+        os_close(fd)
+        return -1
+    }
+    return fd as i32
+}
+
+fn run_viewer(path: *const u8) -> i64 {
+    let fd = connect_display(path)
+    if fd < 0 { io_eprintln("Lopix Live: cannot connect to display socket"); return 1 }
+    defer os_close(fd as i64)
+    let frame = heap_alloc_zeroed(FRAME_BYTES)
+    if frame == null { io_eprintln("Lopix Live: framebuffer allocation failed"); return 1 }
+    defer heap_free(frame)
+    let d = XOpenDisplay(null)
+    if d == null { io_eprintln("Lopix Live: cannot open X display"); return 1 }
+    defer XCloseDisplay(d)
+    if XDefaultDepth(d, 0) != 24 { io_eprintln("Lopix Live: 24-bit X display required"); return 1 }
+    let root = XDefaultRootWindow(d)
+    let win = XCreateSimpleWindow(d, root, 0, 0, FRAME_W, FRAME_H, 0, 0, 0)
+    if win == 0 { io_eprintln("Lopix Live: cannot create window"); return 1 }
+    let gc = XCreateGC(d, win, 0, null)
+    if gc == null { io_eprintln("Lopix Live: cannot create graphics context"); return 1 }
+    defer XFreeGC(d, gc)
+    let img = XCreateImage(d, XDefaultVisual(d, 0), 24, 2, 0, frame, FRAME_W, FRAME_H, 32, FRAME_STRIDE)
+    if img == null { io_eprintln("Lopix Live: cannot create image"); return 1 }
+    defer { img.data = null; XDestroyImage(img) }
+    if img.width != FRAME_W || img.height != FRAME_H || img.depth != 24 || img.bpp != 32 ||
+       img.order != 0 || img.stride != FRAME_STRIDE ||
+       img.red != 0xff0000 || img.green != 0xff00 || img.blue != 0xff {
+        io_eprintln("Lopix Live: unsupported X pixel layout")
+        return 1
+    }
+    var rfb = Rfb { fd: fd, state: ST_VERSION, need: 12, frame: frame }
+    var v = Viewer { d: d, win: win, gc: gc, img: img, rfb: &rfb, px: 512, py: 384, full_paint: true }
+    v.wm_protocols = XInternAtom(d, "WM_PROTOCOLS", 0)
+    v.wm_delete = XInternAtom(d, "WM_DELETE_WINDOW", 0)
+    XStoreName(d, win, "Lopix Live")
+    XSelectInput(d, win, EVENT_MASK)
+    var hints: [20]i32
+    for i in 0..20 { hints[i] = 0 }
+    hints[0] = 48
+    hints[6] = FRAME_W as i32
+    hints[7] = FRAME_H as i32
+    hints[8] = FRAME_W as i32
+    hints[9] = FRAME_H as i32
+    XSetWMNormalHints(d, win, &hints[0])
+    if v.wm_protocols != 0 && v.wm_delete != 0 {
+        XSetWMProtocols(d, win, &v.wm_delete, 1)
+    }
+    hide_cursor(d, win)
+    XMapWindow(d, win)
+    XFlush(d)
+    var running = true
+    var failed = false
+    var closed = false
+    var raw: [24]u64
+    while running && !failed {
+        while XPending(d) > 0 {
+            XNextEvent(d, &raw[0])
+            if !handle_x(&v, &raw[0]) { running = false; break }
+            if rfb.failed { failed = true; break }
+        }
+        if !running || failed { break }
+        if rfb.outlen > 0 && !rfb_flush(&rfb) {
+            if rfb.peer_gone && rfb.ready { closed = true } else { failed = true }
+            break
+        }
+        let res = rfb_process(&rfb)
+        if res < 0 { failed = true; break }
+        if res > 0 { closed = true; break }
+        if rfb.outlen > 0 && !rfb_flush(&rfb) {
+            if rfb.peer_gone && rfb.ready { closed = true } else { failed = true }
+            break
+        }
+        if rfb.failed { failed = true; break }
+        if rfb.dirty {
+            paint_rect(&v, rfb.dx0, rfb.dy0, rfb.dx1 - rfb.dx0, rfb.dy1 - rfb.dy0)
+            rfb.dirty = false
+        }
+        if v.full_paint {
+            paint_rect(&v, 0, 0, FRAME_W, FRAME_H)
+            v.full_paint = false
+        }
+        if XPending(d) > 0 { continue }
+        var fds: [2]PollFd
+        fds[0] = PollFd { fd: XConnectionNumber(d), events: POLLIN, revents: 0 }
+        var events: i16 = POLLIN
+        if rfb.outlen > 0 { events = POLLIN | POLLOUT }
+        fds[1] = PollFd { fd: rfb.fd, events: events, revents: 0 }
+        let pr = poll(&fds[0], 2, -1)
+        if pr < 0 { failed = true; break }
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0i16 {
+            failed = true
+            break
+        }
+        if (fds[1].revents & POLLNVAL) != 0i16 {
+            failed = true
+            break
+        }
+    }
+    if !failed && !closed && rfb.ready {
+        release_all(&v)
+        var i = 0
+        while i < 8 && rfb.outlen > 0 {
+            if !rfb_flush(&rfb) { break }
+            i += 1
+        }
+    }
+    if failed { return 1 }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 { io_eprintln("Usage: build/test-live_viewer /absolute/path/to/display.sock"); return 2 }
+    let path = argv[1]
+    let n = str_len(path)
+    if n < 2 || n > 107 || path[0] != 47 {
+        io_eprintln("Usage: build/test-live_viewer /absolute/path/to/display.sock")
+        return 2
+    }
+    return run_viewer(path)
+}
