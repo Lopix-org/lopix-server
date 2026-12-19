@@ -58,6 +58,11 @@ fn layout_action_mask_all(p: *LayoutProfile, key: i64) -> u8 {
     return mask
 }
 
+fn layout_action_bound_at(p: *LayoutProfile, key: i64, group: i64, level: i64) -> bool {
+    if group < 0 || group >= LAYOUT_GROUPS || level < 0 || level >= LAYOUT_LEVELS { return false }
+    return p.bound[layout_action_index(key, group, level)] != 0
+}
+
 fn layout_group_action_pack(kind: u8, flags: u8, group: i64) -> u16 {
     if kind < LAYOUT_GROUP_SET || kind > LAYOUT_GROUP_LOCK { return 0 }
     return ((kind as u16) << 12) | (((flags & 0x0f) as u16) << 8) | ((group & 0xff) as u16)
@@ -112,6 +117,8 @@ struct LayoutProfile {
     width: [256]u8, groups: [256]u8, key_type: [256 * LAYOUT_GROUPS]u8,
     actions: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u16,
     group_actions: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u16,
+    bound: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u8,
+    declared: [256]u8,
 }
 
 struct LayoutName { base: [32]u8, variant: [32]u8 }
@@ -139,6 +146,10 @@ struct LayoutAPI {
     mods_for_level: extern fn(*void, u32, u32, u32, *u32, u64) -> u64,
     num_mods: extern fn(*void) -> u32, mod_name: extern fn(*void, u32) -> *const u8,
     mod_mask: extern fn(*void, *const u8) -> u32,
+    get_string: extern fn(*void, i32) -> *const u8,
+    from_string: extern fn(*void, *const u8, i32, i32) -> *void,
+    free_string: extern fn(*void),
+    key_by_name: extern fn(*void, *const u8) -> u32,
 }
 
 fn layout_bind_mod_mask(api: *LayoutAPI, sym: *void) {
@@ -182,7 +193,7 @@ fn layout_vmod_real(api: *LayoutAPI, map: *void, keyboard: *void, name: *const u
 }
 
 fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
-    let names: [24]*const u8 = [
+    let names: [27]*const u8 = [
         "xkb_context_new", "xkb_context_unref", "xkb_context_include_path_append", "xkb_context_set_log_level",
         "xkb_keymap_new_from_names", "xkb_keymap_unref", "xkb_keymap_num_layouts", "xkb_keymap_layout_get_name",
         "xkb_keymap_num_levels_for_key", "xkb_keymap_key_get_syms_by_level", "xkb_keymap_key_repeats",
@@ -190,9 +201,10 @@ fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
         "xkb_state_serialize_mods", "xkb_state_key_get_level", "xkb_state_key_get_consumed_mods",
         "xkb_keymap_num_layouts_for_key", "xkb_keymap_key_get_mods_for_level",
         "xkb_keymap_num_mods", "xkb_keymap_mod_get_name", "xkb_keymap_mod_get_mask",
-        "xkb_state_serialize_layout",
+        "xkb_state_serialize_layout", "xkb_keymap_get_as_string", "xkb_keymap_new_from_string",
+        "xkb_keymap_key_by_name",
     ]
-    for i in 0..24 {
+    for i in 0..27 {
         if i == 22 { continue }
         if dynlib_sym(lib, names[i]) == null { return false }
     }
@@ -220,6 +232,12 @@ fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
     api.mod_name = dynlib_sym(lib, names[21]) as extern fn(*void, u32) -> *const u8
     layout_bind_mod_mask(api, dynlib_sym(lib, names[22]))
     api.serialize_layout = dynlib_sym(lib, names[23]) as extern fn(*void, u32) -> u32
+    api.get_string = dynlib_sym(lib, names[24]) as extern fn(*void, i32) -> *const u8
+    api.from_string = dynlib_sym(lib, names[25]) as extern fn(*void, *const u8, i32, i32) -> *void
+    api.key_by_name = dynlib_sym(lib, names[26]) as extern fn(*void, *const u8) -> u32
+    let free_ptr = dynlib_sym(dynlib_self(), "free")
+    if free_ptr == null { return false }
+    api.free_string = free_ptr as extern fn(*void)
     return true
 }
 
@@ -482,6 +500,135 @@ fn layout_type(api: *LayoutAPI, map: *void, keyboard: *void, code: u32, group: u
     return profile.count - 1
 }
 
+fn layout_token_at(text: *const u8, at: i64, len: i64, token: *const u8) -> bool {
+    let n = str_len(token)
+    if at + n > len { return false }
+    for j in 0..n {
+        if text[at + j] != token[j] { return false }
+    }
+    if at > 0 {
+        let prev = text[at - 1]
+        if (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) ||
+           (prev >= 48 && prev <= 57) || prev == 95 { return false }
+    }
+    if at + n < len {
+        let next = text[at + n]
+        if (next >= 65 && next <= 90) || (next >= 97 && next <= 122) ||
+           (next >= 48 && next <= 57) || next == 95 { return false }
+    }
+    return true
+}
+
+// Remove modifier_map statements from a serialized keymap so the same
+// layout can be probed with no core modifier bindings. Levels whose
+// actions change are bound to the live core modifier map; fixed actions
+// stay unchanged.
+fn layout_strip_modmaps(text: *const u8, len: i64, dst: *u8) -> i64 {
+    var i: i64
+    var o: i64
+    while i < len {
+        if layout_token_at(text, i, len, "modifier_map") {
+            while i < len && text[i] != 59 { i += 1 }
+            if i < len { i += 1 }
+            dst[o] = 32
+            o += 1
+            continue
+        }
+        dst[o] = text[i]
+        o += 1
+        i += 1
+    }
+    dst[o] = 0
+    return o
+}
+
+fn layout_is_space(ch: u8) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn layout_span_equal(p: *const u8, n: i64, token: *const u8) -> bool {
+    let t = str_len(token)
+    if n != t { return false }
+    for i in 0..t {
+        if p[i] != token[i] { return false }
+    }
+    return true
+}
+
+fn layout_mod_bits(p: *const u8, n: i64) -> i64 {
+    if layout_span_equal(p, n, "Shift") { return 1 }
+    if layout_span_equal(p, n, "Lock") { return 2 }
+    if layout_span_equal(p, n, "Control") { return 4 }
+    if layout_span_equal(p, n, "Mod1") { return 8 }
+    if layout_span_equal(p, n, "Mod2") { return 16 }
+    if layout_span_equal(p, n, "Mod3") { return 32 }
+    if layout_span_equal(p, n, "Mod4") { return 64 }
+    if layout_span_equal(p, n, "Mod5") { return 128 }
+    if layout_span_equal(p, n, "None") { return 0 }
+    return -1
+}
+
+// Parse the final canonical modifier_map declarations from the serialized
+// keymap. Keys may legitimately appear under more than one modifier.
+fn layout_parse_modmaps(text: *const u8, len: i64, api: *LayoutAPI, map: *void,
+                        dst: *u8) -> bool {
+    let token: *const u8 = "modifier_map"
+    let tlen = str_len(token)
+    var i: i64
+    while i < len {
+        if !layout_token_at(text, i, len, token) { i += 1; continue }
+        i += tlen
+        while i < len && layout_is_space(text[i]) { i += 1 }
+        let name_start = i
+        while i < len && !layout_is_space(text[i]) && text[i] != 123 && text[i] != 59 { i += 1 }
+        let name_len = i - name_start
+        if name_len <= 0 || name_len > 16 { return false }
+        let bits = layout_mod_bits(text + name_start, name_len)
+        if bits < 0 { return false }
+        while i < len && layout_is_space(text[i]) { i += 1 }
+        if i >= len || text[i] != 123 { return false }
+        i += 1
+        var closed: bool
+        while i < len {
+            while i < len && (layout_is_space(text[i]) || text[i] == 44) { i += 1 }
+            if i >= len { return false }
+            if text[i] == 125 {
+                i += 1
+                closed = true
+                break
+            }
+            if text[i] != 60 { return false }
+            i += 1
+            let key_start = i
+            while i < len && text[i] != 62 {
+                if i - key_start >= 63 || text[i] < 33 || text[i] > 126 ||
+                   text[i] == 60 || text[i] == 123 || text[i] == 125 { return false }
+                i += 1
+            }
+            if i >= len || text[i] != 62 || i == key_start { return false }
+            let key_len = i - key_start
+            i += 1
+            var keyname: [64]u8
+            mem_copy_bytes(&keyname[0], text + key_start, key_len)
+            keyname[key_len] = 0
+            let code = api.key_by_name(map, &keyname[0])
+            if code == 0xffffffffu32 { return false }
+            let key = code as i64
+            if key >= 0 && key < 256 { dst[key] |= bits as u8 }
+        }
+        if !closed { return false }
+        while i < len && layout_is_space(text[i]) { i += 1 }
+        if i >= len || text[i] != 59 { return false }
+        i += 1
+    }
+    return true
+}
+
+@allow(mem_indirect_call)
+fn layout_from_nomod(api: *LayoutAPI, ctx: *void, stripped: *u8) -> *void {
+    return api.from_string(ctx, stripped, 1, 0)
+}
+
 fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_text: *const u8) -> bool {
     // NO_DEFAULT_INCLUDES and NO_ENVIRONMENT_NAMES. Only the system data
     // directory is available, irrespective of the invoking user's environment.
@@ -497,12 +644,25 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     if map == null { return false }
     defer api.free_map(map)
     if api.layouts(map) != name.count as u32 { return false }
+    let map_text = api.get_string(map, 1)
+    if map_text == null { return false }
+    defer api.free_string(map_text as *void)
+    let text_len = str_len(map_text)
+    if text_len <= 0 || text_len > 1048576 { return false }
+    let stripped = heap_alloc(text_len + 1)
+    if stripped == null { return false }
+    defer heap_free(stripped)
+    var profile = LayoutProfile { count: 4, num_groups: name.count }
+    if !layout_parse_modmaps(map_text, text_len, api, map, &profile.declared[0]) { return false }
+    let stripped_len = layout_strip_modmaps(map_text, text_len, stripped)
+    if stripped_len <= 0 { return false }
+    let map_nomod = layout_from_nomod(api, ctx, stripped)
+    if map_nomod == null { return false }
+    defer api.free_map(map_nomod)
     let keyboard = api.create(map)
     if keyboard == null { return false }
     defer api.destroy(keyboard)
-    var profile = LayoutProfile { count: 4, num_groups: name.count }
     var rows: [256 * LAYOUT_ROW]u32
-    var masks: [256]u8
     var repeats: [32]u8
     var stride: u8 = 2
     for key in 8..256 {
@@ -531,6 +691,7 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
                 let group_lock_before = api.serialize_layout(probe, 64)
                 api.key(probe, code, 1)
                 let down = api.modifiers(probe, 1) as u8
+                let latched_down = api.modifiers(probe, 2) as u8
                 let locked_down = api.modifiers(probe, 4) as u8
                 let group_dep_down = api.serialize_layout(probe, 16)
                 let group_latch_down = api.serialize_layout(probe, 32)
@@ -561,8 +722,29 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
                     mask = locked_up | locked_down
                     kind = LAYOUT_ACTION_LOCK
                 }
+                var bound: bool
+                if mask != 0 {
+                    let fixed = api.create(map_nomod)
+                    if fixed == null { return false }
+                    api.update(fixed, reps[j] as u32, 0, 0, 0, 0, g as u32)
+                    api.key(fixed, code, 1)
+                    let fdown = api.modifiers(fixed, 1) as u8
+                    let flatched_down = api.modifiers(fixed, 2) as u8
+                    let flocked_down = api.modifiers(fixed, 4) as u8
+                    api.key(fixed, code, 0)
+                    let fup = api.modifiers(fixed, 1) as u8
+                    let flatched_up = api.modifiers(fixed, 2) as u8
+                    let flocked_up = api.modifiers(fixed, 4) as u8
+                    api.destroy(fixed)
+                    if fdown != down || flatched_down != latched_down ||
+                       flocked_down != locked_down || fup != up ||
+                       flatched_up != latched_up || flocked_up != locked_up {
+                        bound = true
+                    }
+                }
                 if mask != 0 {
                     profile.actions[layout_action_index(key, g, j)] = layout_action_pack(kind, mask)
+                    if bound { profile.bound[layout_action_index(key, g, j)] = 1 }
                 } else if group_lock_down != group_lock_before &&
                           group_dep_down == group_dep_before && group_latch_down == group_latch_before &&
                           group_dep_up == group_dep_before && group_latch_up == group_latch_before &&
@@ -591,7 +773,6 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
         }
         let columns = layout_core_row(&profile, key, null, null)
         if columns > stride as i64 { stride = columns as u8 }
-        masks[key] = layout_action_mask_all(&profile, key)
         if api.repeats(map, code) != 0 { repeats[key >> 3] |= 1u8 << (key & 7) }
     }
     let vmod_names: [4]*const u8 = ["NumLock", "Alt", "Super", "LevelThree"]
@@ -600,11 +781,28 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
         let seen = (profile.vmod_seen & (1u8 << i)) != 0
         profile.vmod_real[i] = layout_vmod_real(api, map, keyboard, vmod_names[i], vmod_fallback[i], seen)
     }
+    for key in 8..256 {
+        let groups = profile.groups[key] as i64
+        for g in 0..groups {
+            for j in 0..LAYOUT_LEVELS {
+                let idx = layout_action_index(key, g, j)
+                if profile.bound[idx] != 0 {
+                    let action = profile.actions[idx]
+                    if action == 0 || layout_action_mask(action) != profile.declared[key] {
+                        profile.bound[idx] = 0
+                    }
+                }
+                if profile.actions[idx] == 0 && profile.group_actions[idx] == 0 {
+                    profile.bound[idx] = 1
+                }
+            }
+        }
+    }
     var counts: [8]u8
     var per: u8
     for key in 8..256 {
         for mod in 0..8 {
-            if (masks[key] & (1u8 << mod)) == 0 { continue }
+            if (profile.declared[key] & (1u8 << mod)) == 0 { continue }
             counts[mod] += 1
             if counts[mod] > per { per = counts[mod] }
         }
@@ -636,7 +834,7 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     for mod in 0..8 {
         var pos = mod * per as i64
         for key in 8..256 {
-            if (masks[key] & (1u8 << mod)) == 0 { continue }
+            if (profile.declared[key] & (1u8 << mod)) == 0 { continue }
             state.modifiers[pos] = key as u8
             pos += 1
         }

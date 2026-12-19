@@ -37,6 +37,9 @@ struct Probe {
 struct Expected {
     lock: u32, latch: u32, held: u32, latched_mods: u32, locked_mods: u32,
 }
+struct XModifierKeymap {
+    max_keypermod: i32, modifiermap: *u8,
+}
 
 extern "libc.so.6" fn mkdtemp(template: *u8) -> *u8
 extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
@@ -51,6 +54,11 @@ extern "libX11.so.6" fn XkbSelectEventDetails(d: *void, device: u32, kind: u32, 
 extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
 extern "libX11.so.6" fn XkbLatchGroup(d: *void, device: u32, group: u32) -> i32
 extern "libX11.so.6" fn XkbKeycodeToKeysym(d: *void, code: u8, group: i32, level: i32) -> u64
+extern "libX11.so.6" fn XGetModifierMapping(d: *void) -> *void
+extern "libX11.so.6" fn XFreeModifiermap(m: *void) -> i32
+extern "libX11.so.6" fn XDeleteModifiermapEntry(m: *void, key: u8, mod: i32) -> *void
+extern "libX11.so.6" fn XInsertModifiermapEntry(m: *void, key: u8, mod: i32) -> *void
+extern "libX11.so.6" fn XSetModifierMapping(d: *void, m: *void) -> i32
 extern "libxkbcommon.so.0" fn xkb_keymap_new_from_names(ctx: *void, names: *Rules, flags: u32) -> *void
 extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts(map: *void) -> u32
 extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts_for_key(map: *void, key: u32) -> u32
@@ -610,6 +618,153 @@ fn xkbcomp_roundtrip(display: *const u8, label: *const u8) {
     test_expect(removed && !fs_exists(tmp), "stock xkbcomp export leaves no temporary files")
 }
 
+fn text_count(text: *const u8, len: i64, needle: *const u8) -> i64 {
+    let n = str_len(needle)
+    if n <= 0 || len < n { return 0 }
+    var count: i64
+    var i: i64
+    while i + n <= len {
+        var ok = true
+        for j in 0..n {
+            if text[i + j] != needle[j] { ok = false }
+        }
+        if ok {
+            count += 1
+            i += n
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+fn run_tool_capture(args: []const *const u8, status_out: *ProcStatus,
+                    err_out: *u8, err_cap: i64) -> i64 {
+    let opts = ProcOpts {
+        stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_PIPE,
+    }
+    let child = proc_spawn(args, &opts)
+    if child == null { if err_cap > 0 { err_out[0] = 0 }; return -1 }
+    let start = os_clock_ns()
+    loop {
+        let r = proc_try_wait(child, null)
+        if r == 1 { break }
+        if r < 0 || os_clock_ns() - start >= XKBCOMP_TIMEOUT_NS {
+            proc_kill(child)
+            var ignored: ProcStatus
+            proc_wait(child, &ignored)
+            if err_cap > 0 { err_out[0] = 0 }
+            return -1
+        }
+        os_sleep_ms(5)
+    }
+    var n: i64
+    if err_cap > 0 {
+        while n < err_cap - 1 {
+            let got = proc_read_stderr(child, err_out + n, err_cap - 1 - n)
+            if got <= 0 { break }
+            n += got
+        }
+        err_out[n] = 0
+    }
+    var st: ProcStatus
+    if proc_wait(child, &st) != 0 { return -1 }
+    status_out[0] = st
+    return n
+}
+
+fn setxkbmap_capture(layout: *const u8, variant: *const u8,
+                     status_out: *ProcStatus, err_out: *u8, err_cap: i64) -> i64 {
+    if str_len(variant) > 0 {
+        let args: [7]*const u8 = ["setxkbmap", "-layout", layout, "-variant", variant, "-option", ""]
+        return run_tool_capture(args[..], status_out, err_out, err_cap)
+    }
+    let args: [5]*const u8 = ["setxkbmap", "-layout", layout, "-option", ""]
+    return run_tool_capture(args[..], status_out, err_out, err_cap)
+}
+
+fn modifier_map_live_case(display: *const u8, reader: *void, tmp: *const u8,
+                          map: *const u8, xkm: *const u8,
+                          layout: *const u8, variant: *const u8,
+                          key1: u8, mask1: u8, key2: u8, mask2: u8,
+                          key3: u8, mask3: u8,
+                          dup_msg: *const u8, dup_count: i64) -> bool {
+    var status: ProcStatus
+    var diags: [2048]u8
+    let load_err = setxkbmap_capture(layout, variant, &status, &diags[0], 2048)
+    if load_err < 0 || !status.exited || status.exit_code != 0 { return false }
+    kb.XSync(reader, 0)
+    if x_mod_mask(reader, key1) != mask1 { return false }
+    if key2 != 0 && x_mod_mask(reader, key2) != mask2 { return false }
+    if key3 != 0 && x_mod_mask(reader, key3) != mask3 { return false }
+    if fs_exists(map) { fs_unlink(map) }
+    if fs_exists(xkm) { fs_unlink(xkm) }
+    var total: i64
+    let export_args: [6]*const u8 = ["/usr/bin/xkbcomp", "-w", "0", "-xkb", display, map]
+    let exported = run_tool_capture(export_args[..], &status, &diags[total], 2048 - total)
+    if exported < 0 || !status.exited || status.exit_code != 0 || !fs_exists(map) { return false }
+    total += exported
+    let compile_args: [6]*const u8 = ["/usr/bin/xkbcomp", "-w", "0", "-xkm", map, xkm]
+    let compiled = run_tool_capture(compile_args[..], &status, &diags[total], 2048 - total)
+    if compiled < 0 || !status.exited || status.exit_code != 0 || !fs_exists(xkm) { return false }
+    total += compiled
+    diags[total] = 0
+    var st: FsStat
+    if fs_stat(xkm, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 { return false }
+    let phrase = "added to map for multiple modifiers"
+    let count = text_count(&diags[0], total, phrase)
+    if dup_count == 0 {
+        if count != 0 { return false }
+    } else {
+        if count != dup_count || text_count(&diags[0], total, dup_msg) != dup_count { return false }
+    }
+    return true
+}
+
+fn modifier_map_live_clients(display: *const u8, reader: *void) {
+    if !fs_exists("/usr/bin/xkbcomp") {
+        io_println("Skipping stock xkbcomp duplicate diagnostics: /usr/bin/xkbcomp is not installed")
+        return
+    }
+    var dir: [64]u8
+    let pattern = "/tmp/lopix-modmap-XXXXXX"
+    mem_copy_bytes(&dir[0], pattern, str_len(pattern) + 1)
+    let tmp = mkdtemp(&dir[0])
+    if tmp == null { test_expect(false, "modifier_map diagnostic temporary directory"); return }
+    defer fs_rmdir(tmp)
+    var map_path: StrBuf
+    var xkm_path: StrBuf
+    strbuf_init(&map_path, 80)
+    strbuf_init(&xkm_path, 80)
+    defer strbuf_free(&map_path)
+    defer strbuf_free(&xkm_path)
+    strbuf_push_cstr(&map_path, tmp)
+    strbuf_push_cstr(&map_path, "/map.xkb")
+    strbuf_push_cstr(&xkm_path, tmp)
+    strbuf_push_cstr(&xkm_path, "/map.xkm")
+    let map = strbuf_cstr(&map_path)
+    let xkm = strbuf_cstr(&xkm_path)
+    let lfsh = "Key <LFSH> added to map for multiple modifiers"
+    let ralt = "Key <RALT> added to map for multiple modifiers"
+    test_expect(modifier_map_live_case(display, reader, tmp, map, xkm, "us,de", "",
+            108, 8, 92, 0x80, 50, 1, "", 0),
+        "us,de exports RALT only on Mod1 without duplicate diagnostics")
+    test_expect(modifier_map_live_case(display, reader, tmp, map, xkm, "de", "",
+            108, 0, 92, 0x80, 66, 2, "", 0),
+        "de exports no RALT modifier binding and keeps LVL3 Mod5 without duplicates")
+    test_expect(modifier_map_live_case(display, reader, tmp, map, xkm, "de,us", "",
+            108, 0, 92, 0x80, 50, 1, "", 0),
+        "de,us exports no RALT modifier binding and keeps LVL3 Mod5 without duplicates")
+    test_expect(modifier_map_live_case(display, reader, tmp, map, xkm, "de", "neo",
+            50, 3, 62, 1, 66, 0, lfsh, 1),
+        "de(neo) roundtrips the legitimate LFSH Shift+Lock duplicate diagnostic")
+    test_expect(modifier_map_live_case(display, reader, tmp, map, xkm, "us,nz", ",mao",
+            108, 0x88, 92, 0x80, 203, 0x20, ralt, 1),
+        "us,nz(mao) roundtrips the legitimate RALT Mod1+Mod5 duplicate diagnostic")
+    if fs_exists(map) { fs_unlink(map) }
+    if fs_exists(xkm) { fs_unlink(xkm) }
+}
+
 fn option_syms_match(ref: *void, map: *void, code: u32, group: u32, level: u32) -> bool {
     var rs: *const u32
     var ms: *const u32
@@ -922,6 +1077,7 @@ fn map_clients(display: *const u8) {
         kb.xkb_keymap_unref(tilde_map)
     }
     option_clients(reader, &p, ctx)
+    modifier_map_live_clients(display, reader)
 }
 
 fn group_state_is(d: *void, group: u8, locked: u8, held: u8, locked_mods: u8) -> bool {
@@ -944,6 +1100,81 @@ fn group_expect_state(d: *void, group: u8, locked: u8, held: u8, locked_mods: u8
     let ok = group_state_is(d, group, locked, held, locked_mods)
     test_expect(ok, label)
     return ok
+}
+
+
+fn x_mod_slot_has(d: *void, code: u8, mod: i64) -> bool {
+    let m = XGetModifierMapping(d)
+    if m == null { return false }
+    let mm = m as *XModifierKeymap
+    let per = mm.max_keypermod as i64
+    var found: bool
+    if per > 0 && per <= 16 && mm.modifiermap != null {
+        for j in 0..per {
+            if mm.modifiermap[mod * per + j] == code { found = true }
+        }
+    }
+    XFreeModifiermap(m)
+    return found
+}
+
+fn x_mod_mask(d: *void, code: u8) -> u8 {
+    let m = XGetModifierMapping(d)
+    if m == null { return 0 }
+    let mm = m as *XModifierKeymap
+    let per = mm.max_keypermod as i64
+    var mask: u8
+    if per > 0 && per <= 16 && mm.modifiermap != null {
+        for mod in 0..8 {
+            for j in 0..per {
+                if mm.modifiermap[mod * per + j] == code { mask |= 1u8 << mod }
+            }
+        }
+    }
+    XFreeModifiermap(m)
+    return mask
+}
+
+fn x_mod_only_mod3(d: *void, code: u8) -> bool {
+    let m = XGetModifierMapping(d)
+    if m == null { return false }
+    let mm = m as *XModifierKeymap
+    let per = mm.max_keypermod as i64
+    var count: i64
+    var bad: bool
+    if per > 0 && per <= 16 && mm.modifiermap != null {
+        for mod in 0..8 {
+            for j in 0..per {
+                if mm.modifiermap[mod * per + j] != code { continue }
+                if mod != 5 { bad = true }
+                count += 1
+            }
+        }
+    }
+    XFreeModifiermap(m)
+    return !bad && count == 1
+}
+
+fn x_mod_move_to_mod3(d: *void, code: u8) -> bool {
+    let m = XGetModifierMapping(d)
+    if m == null { return false }
+    var i: i32 = 0
+    while i < 8 {
+        XDeleteModifiermapEntry(m, code, i)
+        i += 1
+    }
+    let inserted = XInsertModifiermapEntry(m, code, 5)
+    var rc: i32 = 1
+    if inserted != null { rc = XSetModifierMapping(d, m) }
+    XFreeModifiermap(m)
+    kb.XSync(d, 0)
+    return inserted != null && rc == 0
+}
+
+fn group_reset(d: *void) {
+    XkbLockGroup(d, CORE_KBD, 0)
+    kb.XkbLockModifiers(d, CORE_KBD, 18, 0)
+    kb.XSync(d, 0)
 }
 
 fn option_group_clients(reader: *void, p: *Probe, ctx: *void) {
@@ -1195,6 +1426,172 @@ fn option_group_clients(reader: *void, p: *Probe, ctx: *void) {
         "key-conflicting group option keeps the active map, group state and typing")
 }
 
+
+fn option_group_remap_clients(reader: *void, p: *Probe, ctx: *void) {
+    p.groups = 4
+    let load_menu4 = ["setxkbmap", "-layout", "us,ru,de,fr", "-option", "", "-option", "grp:menu_toggle"]
+    test_expect(run_map_tool(load_menu4[..], true),
+        "stock setxkbmap loads four-layout menu_toggle for remap")
+    verify_loaded_map_options(reader, p, ctx, "us,ru,de,fr", "", "grp:menu_toggle", 4,
+        "four-layout menu_toggle map downloads before remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 135) && x_mod_only_mod3(reader, 135) &&
+        x_mod_slot_has(reader, 50, 0) && x_mod_slot_has(reader, 133, 6),
+        "Xlib moves Menu into Mod3 while preserving other modifier bindings")
+    group_xkey(reader, 135, true)
+    group_expect_state(reader, 1, 1, 0, 0,
+        "remapped Menu alone switches group without extra Mod3")
+    group_xkey(reader, 135, false)
+    group_expect_state(reader, 1, 1, 0, 0, "remapped Menu release preserves group one")
+    group_xkey(reader, 135, true)
+    group_xkey(reader, 135, false)
+    group_expect_state(reader, 2, 2, 0, 0, "second remapped Menu advances to group two")
+    group_reset(reader)
+    drain_key_events(reader, p.window)
+    group_xkey(reader, 50, true)
+    group_xkey(reader, 135, true)
+    group_expect_state(reader, 0, 0, 0x21, 0,
+        "Shift+remapped Menu holds Shift+Mod3 without switching groups")
+    group_xkey(reader, 135, false)
+    group_xkey(reader, 50, false)
+    group_expect_state(reader, 0, 0, 0, 0, "Shift+remapped Menu release clears state")
+
+    p.groups = 3
+    let load_caps = ["setxkbmap", "-layout", "us,ru,de", "-option", "", "-option", "grp:caps_toggle"]
+    test_expect(run_map_tool(load_caps[..], true),
+        "stock setxkbmap loads caps_toggle for remap")
+    verify_loaded_map_options(reader, p, ctx, "us,ru,de", "", "grp:caps_toggle", 3,
+        "caps_toggle map downloads before remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 66) && x_mod_only_mod3(reader, 66) &&
+        !x_mod_slot_has(reader, 66, 1) && x_mod_slot_has(reader, 50, 0),
+        "Xlib moves Caps into Mod3 and leaves its Lock slot and Shift intact")
+    group_xkey(reader, 66, true)
+    group_expect_state(reader, 1, 1, 0, 0,
+        "remapped Caps alone switches group without Mod3")
+    group_xkey(reader, 66, false)
+    group_expect_state(reader, 1, 1, 0, 0, "remapped Caps release preserves group one")
+    group_reset(reader)
+    drain_key_events(reader, p.window)
+    group_xkey(reader, 50, true)
+    group_xkey(reader, 66, true)
+    group_expect_state(reader, 0, 0, 3, 2,
+        "remapped Shift+Caps still locks Caps Lock without Mod3 or switching")
+    group_xkey(reader, 66, false)
+    group_expect_state(reader, 0, 0, 1, 2, "remapped Shift+Caps release preserves Caps Lock")
+    group_xkey(reader, 50, false)
+    group_expect_state(reader, 0, 0, 0, 2, "remapped Shift release leaves only Caps Lock")
+    group_xkey(reader, 50, true)
+    group_xkey(reader, 66, true)
+    group_expect_state(reader, 0, 0, 3, 2,
+        "second remapped Shift+Caps arms Caps unlock")
+    group_xkey(reader, 66, false)
+    group_expect_state(reader, 0, 0, 1, 0,
+        "second remapped Shift+Caps clears Caps Lock on release")
+    group_xkey(reader, 50, false)
+    group_expect_state(reader, 0, 0, 0, 0, "remapped Caps unlock sequence ends clean")
+
+    let load_win = ["setxkbmap", "-layout", "us,ru,de", "-option", "", "-option", "grp:win_space_toggle"]
+    test_expect(run_map_tool(load_win[..], true),
+        "stock setxkbmap loads win_space_toggle for remap")
+    verify_loaded_map_options(reader, p, ctx, "us,ru,de", "", "grp:win_space_toggle", 3,
+        "win_space_toggle map downloads before remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 65) && x_mod_only_mod3(reader, 65) &&
+        x_mod_slot_has(reader, 133, 6),
+        "Xlib moves Space into Mod3 while preserving Super")
+    group_xkey(reader, 133, true)
+    group_xkey(reader, 65, true)
+    group_expect_state(reader, 1, 1, 0x40, 0,
+        "Super+remapped Space switches only the group with no extra Mod3")
+    group_xkey(reader, 65, false)
+    group_xkey(reader, 133, false)
+    group_expect_state(reader, 1, 1, 0, 0, "Super+remapped Space release preserves group one")
+    group_reset(reader)
+    drain_key_events(reader, p.window)
+    group_xkey(reader, 65, true)
+    group_expect_state(reader, 0, 0, 0x20, 0,
+        "plain remapped Space keeps its non-group Mod3 binding")
+    group_xkey(reader, 65, false)
+    group_expect_state(reader, 0, 0, 0, 0, "plain remapped Space release clears Mod3")
+
+    let load_alt = ["setxkbmap", "-layout", "us,ru,de", "-option", "", "-option", "grp:alt_shift_toggle"]
+    test_expect(run_map_tool(load_alt[..], true),
+        "stock setxkbmap loads alt_shift_toggle for remap")
+    verify_loaded_map_options(reader, p, ctx, "us,ru,de", "", "grp:alt_shift_toggle", 3,
+        "alt_shift_toggle map downloads before remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 64) && x_mod_only_mod3(reader, 64) &&
+        x_mod_slot_has(reader, 50, 0),
+        "Xlib moves Alt into Mod3 while preserving Shift")
+    group_xkey(reader, 64, true)
+    group_expect_state(reader, 0, 0, 0x20, 0,
+        "remapped Alt alone follows the core modifier binding")
+    group_xkey(reader, 64, false)
+    group_expect_state(reader, 0, 0, 0, 0, "remapped Alt release clears Mod3")
+    group_xkey(reader, 50, true)
+    group_xkey(reader, 64, true)
+    group_expect_state(reader, 1, 1, 1, 0,
+        "Shift+remapped Alt switches group without extra Mod3")
+    group_xkey(reader, 64, false)
+    group_xkey(reader, 50, false)
+    group_expect_state(reader, 1, 1, 0, 0, "Shift+remapped Alt release preserves group one")
+
+    let load_ctrl = ["setxkbmap", "-layout", "us,ru,de", "-option", "", "-option", "grp:ctrl_shift_toggle"]
+    test_expect(run_map_tool(load_ctrl[..], true),
+        "stock setxkbmap loads ctrl_shift_toggle for remap")
+    verify_loaded_map_options(reader, p, ctx, "us,ru,de", "", "grp:ctrl_shift_toggle", 3,
+        "ctrl_shift_toggle map downloads before remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 37) && x_mod_only_mod3(reader, 37) &&
+        x_mod_slot_has(reader, 50, 0),
+        "Xlib moves Control into Mod3 while preserving Shift")
+    group_xkey(reader, 37, true)
+    group_expect_state(reader, 0, 0, 0x20, 0,
+        "remapped Control alone follows the core modifier binding")
+    group_xkey(reader, 37, false)
+    group_expect_state(reader, 0, 0, 0, 0, "remapped Control release clears Mod3")
+    group_xkey(reader, 50, true)
+    group_xkey(reader, 37, true)
+    group_expect_state(reader, 1, 1, 1, 0,
+        "Shift+remapped Control switches group without extra Mod3")
+    group_xkey(reader, 37, false)
+    group_xkey(reader, 50, false)
+    group_expect_state(reader, 1, 1, 0, 0, "Shift+remapped Control release preserves group one")
+
+    let clear = ["setxkbmap", "-layout", "us", "-option", ""]
+    test_expect(run_map_tool(clear[..], true),
+        "stock setxkbmap restores plain US before ordinary remap")
+    verify_loaded_map_options(reader, p, ctx, "us", "", "", 1,
+        "plain US map downloads before ordinary remap")
+    kb.XSetInputFocus(reader, p.window, 1, 0)
+    kb.XSync(reader, 0)
+    drain_key_events(reader, p.window)
+    group_reset(reader)
+    test_expect(x_mod_move_to_mod3(reader, 38) && x_mod_only_mod3(reader, 38),
+        "Xlib moves ordinary key A into Mod3")
+    group_xkey(reader, 38, true)
+    group_expect_state(reader, 0, 0, 0x20, 0,
+        "existing ordinary-key modifier remap still holds Mod3")
+    group_xkey(reader, 38, false)
+    group_expect_state(reader, 0, 0, 0, 0, "ordinary-key remap release clears Mod3")
+}
+
 fn option_clients(reader: *void, p: *Probe, ctx: *void) {
     let option_names: [10]*const u8 = ["ctrl:nocaps", "ctrl:swapcaps", "caps:escape",
         "caps:swapescape", "caps:none", "caps:ctrl_modifier", "compose:menu",
@@ -1317,6 +1714,7 @@ fn option_clients(reader: *void, p: *Probe, ctx: *void) {
     verify_loaded_map_options(reader, p, ctx, "us", "", "caps:escape", 1,
         "caps:escape map survives conflicting options")
     option_group_clients(reader, p, ctx)
+    option_group_remap_clients(reader, p, ctx)
 }
 
 fn run_map_display() {
