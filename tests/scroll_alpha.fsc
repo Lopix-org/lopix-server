@@ -13,6 +13,12 @@ import clipboard_live as clip
 const ALPHA_BG: u64 = 0x285c87
 const ALPHA_WIDTH: u32 = 1280
 const ALPHA_HEIGHT: u32 = 800
+const TITLE_MAX_BYTES: i64 = 256
+const TITLE_SNAPSHOT_MAX_ROOT_CHILDREN: i64 = 128
+const TITLE_SNAPSHOT_MAX_SUB_CHILDREN: i64 = 64
+const TITLE_SNAPSHOT_MAX_WINDOWS: i64 = 256
+const TITLE_SNAPSHOT_MAX_TITLE_PROBES: i64 = 512
+const TITLE_PROBE_ATTEMPTS: i64 = 250
 
 const EV_EXPOSE: i32 = 12
 const EV_DESTROY_NOTIFY: i32 = 17
@@ -209,6 +215,46 @@ struct FramedExposeEvent {
     count: i32,
 }
 
+struct TitleProbe {
+    complete: bool,
+    found: bool,
+    matched_title: bool,
+    window: u64,
+    parent: u64,
+    depth: i32,
+    parent_is_root: bool,
+    window_attrs_ok: bool,
+    window_depth: i32,
+    window_visual: *void,
+    window_class: i32,
+    window_colormap: u64,
+    window_geom_ok: bool,
+    window_x: i32,
+    window_y: i32,
+    window_w: u32,
+    window_h: u32,
+    window_pix_depth: u32,
+    parent_attrs_ok: bool,
+    parent_depth: i32,
+    parent_visual: *void,
+    parent_class: i32,
+    parent_colormap: u64,
+    parent_geom_ok: bool,
+    parent_x: i32,
+    parent_y: i32,
+    parent_w: u32,
+    parent_h: u32,
+    parent_pix_depth: u32,
+    class_checked: bool,
+    class_match: bool,
+    focus_ok: bool,
+    focus_window: u64,
+    root_pointer_ok: bool,
+    root_pointer_child: u64,
+    parent_pointer_ok: bool,
+    parent_pointer_child: u64,
+}
+
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
@@ -231,6 +277,8 @@ extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
 extern "libX11.so.6" fn XSelectInput(d: *void, window: u64, mask: i64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XGrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
 extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
 extern "libX11.so.6" fn XPending(d: *void) -> i32
 extern "libX11.so.6" fn XGetWindowAttributes(d: *void, w: u64, attrs: *FramedWindowAttributes) -> i32
@@ -256,7 +304,6 @@ extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64,
     children: **u64, count: *u32) -> i32
 extern "libX11.so.6" fn XQueryPointer(d: *void, w: u64, root: *u64, child: *u64,
     rx: *i32, ry: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
-extern "libX11.so.6" fn XFetchName(d: *void, w: u64, name: **u8) -> i32
 extern "libX11.so.6" fn XMatchVisualInfo(d: *void, screen: i32, depth: i32,
     vclass: i32, info: *AlphaVisualInfo) -> i32
 extern "libX11.so.6" fn XGetImage(d: *void, drawable: u64, x: i32, y: i32,
@@ -766,28 +813,392 @@ fn bytes_contain(haystack: *const u8, hlen: i64, needle: *const u8) -> bool {
     return false
 }
 
-fn window_title_has(canvas: *void, window: u64, needle: *const u8) -> bool {
-    var name: *u8
-    if XFetchName(canvas, window, &name) != 0 && name != null {
-        let matched = bytes_contain(name, str_len(name), needle)
-        XFree(name as *void)
-        if matched { return true }
+fn property_title_has_locked(canvas: *void, window: u64, prop: u64,
+                             needle: *const u8, ok: *bool) -> bool {
+    if prop == 0 { return false }
+    var actual: u64 = 0
+    var format: i32 = 0
+    var count: u64 = 0
+    var remaining: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(canvas, window, prop, 0, TITLE_MAX_BYTES / 4, 0, 0,
+        &actual, &format, &count, &remaining, &data)
+    if rc != 0 || remaining != 0 {
+        if data != null { XFree(data as *void) }
+        ok[0] = false
+        return false
     }
-    let atom = XInternAtom(canvas, "_NET_WM_NAME", 0)
-    if atom == 0 { return false }
-    var actual: u64
-    var format: i32
-    var count: u64
-    var remaining: u64
-    var data: *u8
-    if XGetWindowProperty(canvas, window, atom, 0, 64, 0, 0, &actual, &format, &count,
-        &remaining, &data) != 0 || data == null { return false }
     var matched = false
-    if format == 8 { matched = bytes_contain(data, count as i64, needle) }
-    XFree(data as *void)
+    if data != null {
+        if format == 8 {
+            var scan = count as i64
+            if scan > TITLE_MAX_BYTES { scan = TITLE_MAX_BYTES }
+            matched = bytes_contain(data, scan, needle)
+        }
+        XFree(data as *void)
+    }
     return matched
 }
 
+fn window_title_has_locked(canvas: *void, window: u64, wm_atom: u64, net_atom: u64,
+                           needle: *const u8, probes: *i64, max_probes: i64,
+                           ok: *bool) -> bool {
+    if wm_atom != 0 {
+        if probes[0] >= max_probes {
+            ok[0] = false
+            return false
+        }
+        probes[0] += 1
+        let hit = property_title_has_locked(canvas, window, wm_atom, needle, ok)
+        if !ok[0] { return false }
+        if hit { return true }
+    }
+    if net_atom != 0 {
+        if probes[0] >= max_probes {
+            ok[0] = false
+            return false
+        }
+        probes[0] += 1
+        let hit = property_title_has_locked(canvas, window, net_atom, needle, ok)
+        if !ok[0] { return false }
+        if hit { return true }
+    }
+    return false
+}
+
+fn wm_class_matches_locked(canvas: *void, window: u64, class_atom: u64,
+                           wanted: *const u8, ok: *bool) -> bool {
+    if class_atom == 0 { return false }
+    var actual: u64 = 0
+    var format: i32 = 0
+    var count: u64 = 0
+    var remaining: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(canvas, window, class_atom, 0, TITLE_MAX_BYTES / 4, 0, 0,
+        &actual, &format, &count, &remaining, &data)
+    if rc != 0 || remaining != 0 {
+        if data != null { XFree(data as *void) }
+        ok[0] = false
+        return false
+    }
+    var matched = false
+    if actual != 0 {
+        if format != 8 || count == 0 || data == null {
+            if data != null { XFree(data as *void) }
+            ok[0] = false
+            return false
+        }
+        var scan = count as i64
+        if scan > TITLE_MAX_BYTES { scan = TITLE_MAX_BYTES }
+        var i: i64 = 0
+        while i < scan && data[i] != 0 { i += 1 }
+        if i >= scan {
+            XFree(data as *void)
+            ok[0] = false
+            return false
+        }
+        i += 1
+        let start = i
+        while i < scan && data[i] != 0 { i += 1 }
+        if i >= scan {
+            XFree(data as *void)
+            ok[0] = false
+            return false
+        }
+        let class_len = i - start
+        let want_len = str_len(wanted)
+        matched = class_len == want_len && want_len > 0 &&
+            mem_cmp_bytes(data + start, wanted, want_len) == 0
+        XFree(data as *void)
+    } else if data != null {
+        XFree(data as *void)
+    }
+    return matched
+}
+
+fn collect_title_locked(canvas: *void, window: u64, parent: u64, depth: i32,
+                        matched_title: bool, wanted_class: *const u8,
+                        class_atom: u64, out: *TitleProbe) {
+    out.complete = false
+    out.found = false
+    var attr: FramedWindowAttributes
+    if XGetWindowAttributes(canvas, window, &attr) == 0 { return }
+    out.window_attrs_ok = true
+    out.window_depth = attr.depth
+    out.window_visual = attr.visual
+    out.window_class = attr.window_class
+    out.window_colormap = attr.colormap
+    var groot: u64 = 0
+    var gx: i32 = 0
+    var gy: i32 = 0
+    var gw: u32 = 0
+    var gh: u32 = 0
+    var gb: u32 = 0
+    var gd: u32 = 0
+    if XGetGeometry(canvas, window, &groot, &gx, &gy, &gw, &gh, &gb, &gd) == 0 { return }
+    out.window_geom_ok = true
+    out.window_x = gx
+    out.window_y = gy
+    out.window_w = gw
+    out.window_h = gh
+    out.window_pix_depth = gd
+    if depth == 2 {
+        var pattr: FramedWindowAttributes
+        if XGetWindowAttributes(canvas, parent, &pattr) == 0 { return }
+        out.parent_attrs_ok = true
+        out.parent_depth = pattr.depth
+        out.parent_visual = pattr.visual
+        out.parent_class = pattr.window_class
+        out.parent_colormap = pattr.colormap
+        var pgroot: u64 = 0
+        var px: i32 = 0
+        var py: i32 = 0
+        var pw: u32 = 0
+        var ph: u32 = 0
+        var pb: u32 = 0
+        var pd: u32 = 0
+        if XGetGeometry(canvas, parent, &pgroot, &px, &py, &pw, &ph, &pb, &pd) == 0 {
+            return
+        }
+        out.parent_geom_ok = true
+        out.parent_x = px
+        out.parent_y = py
+        out.parent_w = pw
+        out.parent_h = ph
+        out.parent_pix_depth = pd
+    }
+    if wanted_class != null {
+        out.class_checked = true
+        var class_ok = true
+        let matched = wm_class_matches_locked(canvas, window, class_atom, wanted_class, &class_ok)
+        if !class_ok { return }
+        out.class_match = matched
+    }
+    var focus: u64 = 0
+    var revert: i32 = 0
+    if XGetInputFocus(canvas, &focus, &revert) == 0 { return }
+    out.focus_ok = true
+    out.focus_window = focus
+    var proot: u64 = 0
+    var pchild: u64 = 0
+    var rx: i32 = 0
+    var ry: i32 = 0
+    var wx: i32 = 0
+    var wy: i32 = 0
+    var mask: u32 = 0
+    if XQueryPointer(canvas, XDefaultRootWindow(canvas), &proot, &pchild,
+        &rx, &ry, &wx, &wy, &mask) == 0 { return }
+    out.root_pointer_ok = true
+    out.root_pointer_child = pchild
+    if depth == 2 {
+        var froot: u64 = 0
+        var fchild: u64 = 0
+        var frx: i32 = 0
+        var fry: i32 = 0
+        var fwx: i32 = 0
+        var fwy: i32 = 0
+        var fmask: u32 = 0
+        if XQueryPointer(canvas, parent, &froot, &fchild, &frx, &fry, &fwx, &fwy, &fmask) == 0 {
+            return
+        }
+        out.parent_pointer_ok = true
+        out.parent_pointer_child = fchild
+    }
+    out.window = window
+    out.parent = parent
+    out.depth = depth
+    out.parent_is_root = depth == 1
+    out.matched_title = matched_title
+    out.found = true
+    out.complete = true
+}
+
+fn scan_title_locked(canvas: *void, needle: *const u8, wanted_class: *const u8,
+                     class_atom: u64, wm_atom: u64, net_atom: u64, max_depth: i32,
+                     allow_size_fallback: bool, size_w: u32, size_h: u32,
+                     max_root: i64, max_sub: i64, max_windows: i64, max_probes: i64,
+                     out: *TitleProbe) {
+    let root = XDefaultRootWindow(canvas)
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var count: u32 = 0
+    if XQueryTree(canvas, root, &root_ret, &parent_ret, &children, &count) == 0 {
+        out.complete = false
+        return
+    }
+    let root_total = count as i64
+    if root_total > max_root ||
+       (root_total > 0 && children == null) {
+        if children != null { XFree(children as *void) }
+        out.complete = false
+        return
+    }
+    var checked: i64 = 0
+    var probes: i64 = 0
+    var fallback_window: u64 = 0
+    var i: i64 = 0
+    while i < root_total {
+        let child = children[i]
+        i += 1
+        checked += 1
+        if checked > max_windows {
+            if children != null { XFree(children as *void) }
+            out.complete = false
+            return
+        }
+        var title_ok = true
+        let title_hit = window_title_has_locked(canvas, child, wm_atom, net_atom,
+            needle, &probes, max_probes, &title_ok)
+        if !title_ok {
+            if children != null { XFree(children as *void) }
+            out.complete = false
+            return
+        }
+        if title_hit {
+            collect_title_locked(canvas, child, root, 1, true, wanted_class, class_atom, out)
+            if children != null { XFree(children as *void) }
+            return
+        }
+        if allow_size_fallback && fallback_window == 0 {
+            var groot: u64 = 0
+            var gx: i32 = 0
+            var gy: i32 = 0
+            var gw: u32 = 0
+            var gh: u32 = 0
+            var gb: u32 = 0
+            var gd: u32 = 0
+            if XGetGeometry(canvas, child, &groot, &gx, &gy, &gw, &gh, &gb, &gd) == 0 {
+                if children != null { XFree(children as *void) }
+                out.complete = false
+                return
+            }
+            if gw == size_w && gh == size_h { fallback_window = child }
+        }
+        if max_depth >= 2 {
+            var sub_root: u64 = 0
+            var sub_parent: u64 = 0
+            var sub_children: *u64 = null
+            var sub_count: u32 = 0
+            if XQueryTree(canvas, child, &sub_root, &sub_parent, &sub_children, &sub_count) == 0 {
+                if children != null { XFree(children as *void) }
+                out.complete = false
+                return
+            }
+            let sub_total = sub_count as i64
+            if sub_total > max_sub ||
+               (sub_total > 0 && sub_children == null) {
+                if sub_children != null { XFree(sub_children as *void) }
+                if children != null { XFree(children as *void) }
+                out.complete = false
+                return
+            }
+            var j: i64 = 0
+            while j < sub_total {
+                let sub = sub_children[j]
+                j += 1
+                checked += 1
+                if checked > max_windows {
+                    if sub_children != null { XFree(sub_children as *void) }
+                    if children != null { XFree(children as *void) }
+                    out.complete = false
+                    return
+                }
+                var sub_title_ok = true
+                let sub_hit = window_title_has_locked(canvas, sub, wm_atom, net_atom,
+                    needle, &probes, max_probes, &sub_title_ok)
+                if !sub_title_ok {
+                    if sub_children != null { XFree(sub_children as *void) }
+                    if children != null { XFree(children as *void) }
+                    out.complete = false
+                    return
+                }
+                if sub_hit {
+                    collect_title_locked(canvas, sub, child, 2, true,
+                        wanted_class, class_atom, out)
+                    if sub_children != null { XFree(sub_children as *void) }
+                    if children != null { XFree(children as *void) }
+                    return
+                }
+            }
+            if sub_children != null { XFree(sub_children as *void) }
+        }
+    }
+    if children != null { XFree(children as *void) }
+    if fallback_window != 0 {
+        collect_title_locked(canvas, fallback_window, root, 1, false,
+            wanted_class, class_atom, out)
+        return
+    }
+    out.complete = true
+    out.found = false
+}
+
+fn window_title_snapshot_bounded(canvas: *void, needle: *const u8,
+                                 wanted_class: *const u8, max_depth: i32,
+                                 allow_size_fallback: bool, size_w: u32, size_h: u32,
+                                 max_root: i64, max_sub: i64, max_windows: i64,
+                                 max_probes: i64) -> TitleProbe {
+    var out = TitleProbe {}
+    if canvas == null || needle == null { return out }
+    let wm_atom = XInternAtom(canvas, "WM_NAME", 0)
+    let net_atom = XInternAtom(canvas, "_NET_WM_NAME", 0)
+    if wm_atom == 0 || net_atom == 0 { return out }
+    var class_atom: u64 = 0
+    if wanted_class != null {
+        class_atom = XInternAtom(canvas, "WM_CLASS", 0)
+        if class_atom == 0 { return out }
+    }
+    XSync(canvas, 0)
+    XGrabServer(canvas)
+    scan_title_locked(canvas, needle, wanted_class, class_atom, wm_atom, net_atom,
+        max_depth, allow_size_fallback, size_w, size_h,
+        max_root, max_sub, max_windows, max_probes, &out)
+    XUngrabServer(canvas)
+    XSync(canvas, 0)
+    return out
+}
+
+fn window_title_snapshot(canvas: *void, needle: *const u8, wanted_class: *const u8,
+                         max_depth: i32, allow_size_fallback: bool,
+                         size_w: u32, size_h: u32) -> TitleProbe {
+    return window_title_snapshot_bounded(canvas, needle, wanted_class, max_depth,
+        allow_size_fallback, size_w, size_h, TITLE_SNAPSHOT_MAX_ROOT_CHILDREN,
+        TITLE_SNAPSHOT_MAX_SUB_CHILDREN, TITLE_SNAPSHOT_MAX_WINDOWS,
+        TITLE_SNAPSHOT_MAX_TITLE_PROBES)
+}
+fn framed_title_probe(canvas: *void, needle: *const u8, wanted_class: *const u8) -> TitleProbe {
+    return window_title_snapshot(canvas, needle, wanted_class, 2, false, 0, 0)
+}
+
+fn framed_title_probe_limited(canvas: *void, needle: *const u8, max_root: i64) -> TitleProbe {
+    var root_limit = max_root
+    if root_limit < 0 { root_limit = 0 }
+    if root_limit > TITLE_SNAPSHOT_MAX_ROOT_CHILDREN {
+        root_limit = TITLE_SNAPSHOT_MAX_ROOT_CHILDREN
+    }
+    return window_title_snapshot_bounded(canvas, needle, null, 2, false, 0, 0,
+        root_limit, TITLE_SNAPSHOT_MAX_SUB_CHILDREN, TITLE_SNAPSHOT_MAX_WINDOWS,
+        TITLE_SNAPSHOT_MAX_TITLE_PROBES)
+}
+
+fn wait_titled_absent_limited(canvas: *void, needle: *const u8, attempts: i64,
+                              max_root: i64) -> bool {
+    var limit = attempts
+    if limit < 1 { limit = 1 }
+    if limit > TITLE_PROBE_ATTEMPTS { limit = TITLE_PROBE_ATTEMPTS }
+    for attempt in 0..limit {
+        let probe = framed_title_probe_limited(canvas, needle, max_root)
+        if probe.complete && !probe.found { return true }
+        os_sleep_ms(8)
+    }
+    return false
+}
+
+fn wait_titled_absent(canvas: *void, needle: *const u8, attempts: i64) -> bool {
+    return wait_titled_absent_limited(canvas, needle, attempts,
+        TITLE_SNAPSHOT_MAX_ROOT_CHILDREN)
+}
 fn outer_pixel(outer: *void, x: i32, y: i32) -> i64 {
     let image = XGetImage(outer, XDefaultRootWindow(outer), x, y, 1, 1, 0xffffff, 2)
     if image == null { return -1 }
@@ -887,62 +1298,26 @@ fn verify_argb_sibling(canvas: *void, outer: *void) -> bool {
 // Confirm the browser top level was mapped directly under the root, has the
 // requested geometry, owns keyboard focus, and is under the pointer.
 fn verify_browser(canvas: *void, width: u32, height: u32) -> bool {
-    let root = XDefaultRootWindow(canvas)
+    var found = false
     for attempt in 0..100 {
-        var root_ret: u64
-        var parent_ret: u64
-        var children: *u64
-        var nchildren: u32
-        if XQueryTree(canvas, root, &root_ret, &parent_ret, &children, &nchildren) == 0 {
+        let probe = window_title_snapshot(canvas, "LopixScroll", null, 1, true,
+            width, height)
+        if !(probe.complete && probe.found) {
             os_sleep_ms(10)
             continue
         }
-        var found = false
-        var ok = false
-        var depth: u32
-        var focus_ok = false
-        var pointer_ok = false
-        var geometry_ok = false
-        var named = false
-        for i in 0..(nchildren as i64) {
-            let child = children[i]
-            var groot: u64
-            var gx: i32
-            var gy: i32
-            var gw: u32
-            var gh: u32
-            var gb: u32
-            var gd: u32
-            if XGetGeometry(canvas, child, &groot, &gx, &gy, &gw, &gh, &gb, &gd) == 0 { continue }
-            let title = window_title_has(canvas, child, "LopixScroll")
-            if !title && !(gw == width && gh == height) { continue }
-            if found && !title { continue }
-            var focus: u64
-            var revert: i32
-            XGetInputFocus(canvas, &focus, &revert)
-            var proot: u64
-            var pchild: u64
-            var rx: i32
-            var ry: i32
-            var wx: i32
-            var wy: i32
-            var mask: u32
-            let under = XQueryPointer(canvas, root, &proot, &pchild, &rx, &ry, &wx, &wy, &mask) != 0
-            found = true
-            named = title
-            depth = gd
-            focus_ok = focus == child
-            pointer_ok = under && pchild == child
-            geometry_ok = gx == 0 && gy == 0 && gw == width && gh == height
-            ok = geometry_ok && focus_ok && pointer_ok
-            if title { break }
-        }
-        if children != null { XFree(children as *void) }
-        if found {
+        found = true
+        let depth = probe.window_pix_depth
+        let focus_ok = probe.focus_ok && probe.focus_window == probe.window
+        let pointer_ok = probe.root_pointer_ok && probe.root_pointer_child == probe.window
+        let geometry_ok = probe.window_geom_ok && probe.window_x == 0 &&
+            probe.window_y == 0 && probe.window_w == width && probe.window_h == height
+        let ok = geometry_ok && focus_ok && pointer_ok
+        if ok {
             io_print("Alpha browser direct_root top_level_depth=")
             io_print_i64(depth as i64)
             io_print(" title=")
-            io_print_i64(named as i64)
+            io_print_i64(probe.matched_title as i64)
             io_print(" geometry=")
             io_print_i64(geometry_ok as i64)
             io_print(" focus=")
@@ -950,13 +1325,12 @@ fn verify_browser(canvas: *void, width: u32, height: u32) -> bool {
             io_print(" pointer=")
             io_print_i64(pointer_ok as i64)
             io_println("")
-            return ok
+            return true
         }
         os_sleep_ms(10)
     }
     return false
 }
-
 fn framed_tree_has_child(canvas: *void, parent: u64, target: u64) -> bool {
     var root_ret: u64
     var parent_ret: u64
@@ -969,45 +1343,6 @@ fn framed_tree_has_child(canvas: *void, parent: u64, target: u64) -> bool {
     if children != null {
         for i in 0..(count as i64) {
             if children[i] == target { found = true }
-        }
-        XFree(children as *void)
-    }
-    return found
-}
-
-fn framed_find_titled(canvas: *void, needle: *const u8) -> u64 {
-    let root = XDefaultRootWindow(canvas)
-    var root_ret: u64
-    var parent_ret: u64
-    var children: *u64
-    var count: u32
-    if XQueryTree(canvas, root, &root_ret, &parent_ret, &children, &count) == 0 {
-        return 0
-    }
-    var found: u64 = 0
-    if children != null {
-        for i in 0..(count as i64) {
-            let child = children[i]
-            if window_title_has(canvas, child, needle) {
-                found = child
-                break
-            }
-            var sub_root: u64
-            var sub_parent: u64
-            var sub_children: *u64
-            var sub_count: u32
-            if XQueryTree(canvas, child, &sub_root, &sub_parent, &sub_children, &sub_count) != 0 {
-                if sub_children != null {
-                    for j in 0..(sub_count as i64) {
-                        if window_title_has(canvas, sub_children[j], needle) {
-                            found = sub_children[j]
-                            break
-                        }
-                    }
-                    XFree(sub_children as *void)
-                }
-            }
-            if found != 0 { break }
         }
         XFree(children as *void)
     }
@@ -1033,7 +1368,6 @@ fn framed_geometry(canvas: *void, window: u64, x: *i32, y: *i32, w: *u32, h: *u3
 }
 
 fn verify_framed_browser(canvas: *void, outer: *void, width: u32, height: u32) -> bool {
-    let root = XDefaultRootWindow(canvas)
     var client: u64 = 0
     var frame: u64 = 0
     var visual_ok = false
@@ -1042,61 +1376,30 @@ fn verify_framed_browser(canvas: *void, outer: *void, width: u32, height: u32) -
     var pointer_ok = false
     var child_depth: u32 = 0
     var frame_depth: u32 = 0
-    for attempt in 0..250 {
-        client = framed_find_titled(canvas, "LopixScroll")
-        if client != 0 {
-            let parent = framed_child_parent(canvas, client)
-            if parent != 0 && parent != root {
-                frame = parent
-                let frame_parent = framed_child_parent(canvas, frame)
-                var fgx: i32 = 0
-                var fgy: i32 = 0
-                var fgw: u32 = 0
-                var fgh: u32 = 0
-                var fgd: u32 = 0
-                var cgx: i32 = 0
-                var cgy: i32 = 0
-                var cgw: u32 = 0
-                var cgh: u32 = 0
-                var cgd: u32 = 0
-                let fgeom = framed_geometry(canvas, frame, &fgx, &fgy, &fgw, &fgh, &fgd)
-                let cgeom = framed_geometry(canvas, client, &cgx, &cgy, &cgw, &cgh, &cgd)
-                child_depth = cgd
-                frame_depth = fgd
-                var cattr: FramedWindowAttributes
-                var fattr: FramedWindowAttributes
-                let have_c = XGetWindowAttributes(canvas, client, &cattr) != 0
-                let have_f = XGetWindowAttributes(canvas, frame, &fattr) != 0
-                visual_ok = frame_parent == root && have_c && have_f &&
-                    cattr.window_class == 1 && fattr.window_class == 1 &&
-                    fattr.depth == cattr.depth && fattr.visual == cattr.visual &&
-                    fattr.visual != null && fattr.colormap != 0 && cattr.depth >= 24
-                geometry_ok = fgeom && cgeom && fgx == 0 && fgy == 0 &&
-                    fgw == width + (2 * FRAME_BORDER) as u32 &&
-                    fgh == height + (FRAME_TITLE + FRAME_BORDER) as u32 &&
-                    cgx == FRAME_BORDER && cgy == FRAME_TITLE &&
-                    cgw == width && cgh == height
-                var focus: u64
-                var revert: i32
-                XGetInputFocus(canvas, &focus, &revert)
-                focus_ok = focus == client
-                var proot: u64
-                var pchild: u64
-                var rx: i32
-                var ry: i32
-                var wx: i32
-                var wy: i32
-                var mask: u32
-                let under = XQueryPointer(canvas, root, &proot, &pchild, &rx, &ry, &wx, &wy, &mask) != 0
-                var froot: u64
-                var fchild: u64
-                var frx: i32
-                var fry: i32
-                var fwx: i32
-                var fwy: i32
-                var fmask: u32
-                let inside = XQueryPointer(canvas, frame, &froot, &fchild, &frx, &fry, &fwx, &fwy, &fmask) != 0
-                pointer_ok = under && inside && pchild == frame && fchild == client
+    for attempt in 0..TITLE_PROBE_ATTEMPTS {
+        let probe = framed_title_probe(canvas, "LopixScroll", null)
+        if probe.complete && probe.found {
+            client = probe.window
+            if probe.depth == 2 {
+                frame = probe.parent
+                child_depth = probe.window_pix_depth
+                frame_depth = probe.parent_pix_depth
+                visual_ok = probe.window_attrs_ok && probe.parent_attrs_ok &&
+                    probe.window_class == 1 && probe.parent_class == 1 &&
+                    probe.parent_depth == probe.window_depth &&
+                    probe.parent_visual == probe.window_visual &&
+                    probe.parent_visual != null && probe.parent_colormap != 0 &&
+                    probe.window_depth >= 24
+                geometry_ok = probe.window_geom_ok && probe.parent_geom_ok &&
+                    probe.parent_x == 0 && probe.parent_y == 0 &&
+                    probe.parent_w == width + (2 * FRAME_BORDER) as u32 &&
+                    probe.parent_h == height + (FRAME_TITLE + FRAME_BORDER) as u32 &&
+                    probe.window_x == FRAME_BORDER && probe.window_y == FRAME_TITLE &&
+                    probe.window_w == width && probe.window_h == height
+                focus_ok = probe.focus_ok && probe.focus_window == probe.window
+                pointer_ok = probe.root_pointer_ok && probe.parent_pointer_ok &&
+                    probe.root_pointer_child == probe.parent &&
+                    probe.parent_pointer_child == probe.window
                 if visual_ok && geometry_ok && focus_ok && pointer_ok { break }
             }
         }
@@ -1133,7 +1436,6 @@ fn verify_framed_browser(canvas: *void, outer: *void, width: u32, height: u32) -
     return client != 0 && frame != 0 && visual_ok && geometry_ok && focus_ok &&
         pointer_ok && title_ok && left_ok && right_ok && bottom_ok
 }
-
 fn verify_framed_argb_sibling(canvas: *void, outer: *void) -> bool {
     let root = XDefaultRootWindow(canvas)
     var vinfo: AlphaVisualInfo
@@ -1301,11 +1603,7 @@ fn verify_framed_argb_sibling(canvas: *void, outer: *void) -> bool {
 }
 
 fn verify_framed_cleanup(canvas: *void, outer: *void) -> bool {
-    var gone = false
-    for attempt in 0..250 {
-        if framed_find_titled(canvas, "LopixScroll") == 0 { gone = true; break }
-        os_sleep_ms(8)
-    }
+    let gone = wait_titled_absent(canvas, "LopixScroll", TITLE_PROBE_ATTEMPTS)
     let bg_ok = wait_outer(outer, 600, 400, ALPHA_BG, 250) &&
         wait_outer(outer, 100, 200, ALPHA_BG, 250)
     io_print("Framed cleanup gone=")
@@ -1315,7 +1613,6 @@ fn verify_framed_cleanup(canvas: *void, outer: *void) -> bool {
     io_println("")
     return gone && bg_ok
 }
-
 fn framed_restack_cleanup(canvas: *void, outer: *void, state: *FramedRestackState) -> bool {
     if canvas == null || state == null { return false }
     let root = XDefaultRootWindow(canvas)
