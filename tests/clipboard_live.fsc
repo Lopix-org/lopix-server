@@ -1,5 +1,6 @@
 // Exercise ICCCM selection conversion across independent libX11 connections.
 // Nothing in this client links to server internals. Each event wait is bounded.
+import std.fmt
 import std.mem
 import std.os
 import std.testing
@@ -22,6 +23,13 @@ struct ClipClear {
 struct ClipNotice {
     kind: i32, serial: u64, synthetic: i32, display: *void, window: u64,
     subtype: i32, owner: u64, selection: u64, time: u64, selection_time: u64,
+}
+struct ClipDestroy {
+    kind: i32, serial: u64, synthetic: i32, display: *void, event: u64, window: u64,
+}
+struct ClipErrorEvent {
+    kind: i32, display: *void, resourceid: u64, serial: u64,
+    error_code: u8, request_code: u8, minor_code: u8,
 }
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
@@ -46,10 +54,22 @@ extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, property: u64, offs
     len: i64, remove: i32, requested: u64, actual: *u64, format: *i32, count: *u64,
     remaining: *u64, data: **u8) -> i32
 extern "libX11.so.6" fn XFree(ptr: *void) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+@link_name("XSetErrorHandler")
+extern "libX11.so.6" fn XSetErrorHandlerRaw(handler: *void) -> *void
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64,
+    children: **u64, count: *u32) -> i32
 extern "libXfixes.so.3" fn XFixesQueryExtension(d: *void, event: *i32, error: *i32) -> i32
 extern "libXfixes.so.3" fn XFixesSelectSelectionInput(d: *void, w: u64, atom: u64, mask: u64)
 
 const CLIP_PROPERTY_MASK = 0x400000
+const CLIP_TRANSFER_MASK = 0x420000 // PropertyChangeMask | StructureNotifyMask
+const CLIP_MAX_CHUNK = 262151
+const CLIP_WAIT_LIMIT = 1000
+var g_clip_errors: i64 = 0
+var g_clip_error_code: i64 = 0
+var g_clip_error_request: i64 = 0
+var g_clip_change_time: u64 = 0
 struct ClipSession {
     owner: *void, reader: *void, observer: *void, src: u64, dst: u64, watch: u64,
     selection: u64, targets: u64, timestamp: u64, utf8: u64, incr: u64, prop: u64,
@@ -115,21 +135,25 @@ fn clip_request(s: *ClipSession, target: u64, owned: bool) -> bool {
     return ok
 }
 
-fn clip_notify(s: *ClipSession, target: u64, property: u64, owned: bool) {
+fn clip_notify(s: *ClipSession, target: u64, property: u64, owned: bool) -> bool {
     if owned {
         var response: [24]u64
         let r = &response[0] as *ClipReply
         r[0] = ClipReply { kind: 31, display: s.owner, requestor: s.dst, selection: s.selection,
                            target: target, property: property, time: s.time }
-        test_expect(XSendEvent(s.owner, s.dst, 0, 0, &response[0]) != 0, "send SelectionNotify")
+        let sent = XSendEvent(s.owner, s.dst, 0, 0, &response[0]) != 0
+        test_expect(sent, "send SelectionNotify")
         XSync(s.owner, 0)
+        if !sent { return false }
     }
     var raw: [24]u64
-    if !clip_wait(s.reader, 31, &raw[0]) { return }
+    if !clip_wait(s.reader, 31, &raw[0]) { return false }
     let reply = &raw[0] as *ClipReply
-    test_expect(reply.requestor == s.dst && reply.selection == s.selection &&
-                reply.target == target && reply.property == property && reply.time == s.time &&
-                (reply.synthetic != 0) == owned, "reader distinguishes client and server SelectionNotify")
+    let ok = reply.kind == 31 && reply.requestor == s.dst && reply.selection == s.selection &&
+             reply.target == target && reply.property == property && reply.time == s.time &&
+             (reply.synthetic != 0) == owned
+    test_expect(ok, "reader distinguishes client and server SelectionNotify")
+    return ok
 }
 
 // Format 32 uses an array of native longs in Xlib, including on LP64.
@@ -242,6 +266,488 @@ fn clip_change_owner(s: *ClipSession, display: *const u8) {
     test_expect(XCheckTypedEvent(s.observer, s.fixes, &raw[0]) == 0, "XFixes unsubscription")
 }
 
+fn clip_x_error(display: *void, event: *void) -> i32 {
+    g_clip_errors += 1
+    g_clip_error_code = -1
+    g_clip_error_request = -1
+    if event != null {
+        let e = event as *ClipErrorEvent
+        g_clip_error_code = e.error_code as i64
+        g_clip_error_request = e.request_code as i64
+    }
+    return 0
+}
+
+fn clip_errors_clean(label: *const u8) -> bool {
+    if g_clip_errors == 0 {
+        test_expect(true, label)
+        return true
+    }
+    var msg: StrBuf
+    strbuf_init(&msg, 192)
+    defer strbuf_free(&msg)
+    strbuf_push_cstr(&msg, label)
+    strbuf_push_cstr(&msg, " x_errors=")
+    strbuf_push_i64(&msg, g_clip_errors)
+    strbuf_push_cstr(&msg, " code=")
+    strbuf_push_i64(&msg, g_clip_error_code)
+    strbuf_push_cstr(&msg, " request=")
+    strbuf_push_i64(&msg, g_clip_error_request)
+    test_expect(false, strbuf_cstr(&msg))
+    g_clip_errors = 0
+    g_clip_error_code = 0
+    g_clip_error_request = 0
+    return false
+}
+
+fn clip_report_pending_errors() {
+    if g_clip_errors != 0 {
+        clip_errors_clean("X errors captured before interleaved early return")
+    }
+}
+
+fn clip_expect_change(d: *void, w: u64, atom: u64, state: i32, label: *const u8) -> bool {
+    var raw: [24]u64
+    for i in 0..CLIP_WAIT_LIMIT {
+        if XCheckTypedEvent(d, 28, &raw[0]) != 0 {
+            let change = &raw[0] as *ClipChange
+            let ok = change.synthetic == 0 && change.window == w && change.atom == atom &&
+                     change.state == state && change.time >= g_clip_change_time
+            if ok { g_clip_change_time = change.time }
+            test_expect(ok, label)
+            return ok
+        }
+        os_sleep_ms(1)
+    }
+    test_expect(false, label)
+    return false
+}
+
+fn clip_wait_request(d: *void, owner_w: u64, req_w: u64, sel: u64, target: u64,
+                     prop: u64, stamp: u64, label: *const u8) -> bool {
+    var raw: [24]u64
+    for i in 0..CLIP_WAIT_LIMIT {
+        if XCheckTypedEvent(d, 30, &raw[0]) != 0 {
+            let r = &raw[0] as *ClipRequest
+            let ok = r.synthetic == 0 && r.owner == owner_w && r.requestor == req_w &&
+                     r.selection == sel && r.target == target && r.property == prop &&
+                     r.time == stamp
+            test_expect(ok, label)
+            return ok
+        }
+        os_sleep_ms(1)
+    }
+    test_expect(false, label)
+    return false
+}
+
+fn clip_wait_destroy(d: *void, w: u64, label: *const u8) -> bool {
+    var raw: [24]u64
+    for i in 0..CLIP_WAIT_LIMIT {
+        if XCheckTypedEvent(d, 17, &raw[0]) != 0 {
+            let ev = &raw[0] as *ClipDestroy
+            let ok = ev.synthetic == 0 && ev.event == w && ev.window == w
+            test_expect(ok, label)
+            return ok
+        }
+        os_sleep_ms(1)
+    }
+    test_expect(false, label)
+    return false
+}
+
+fn clip_quiet(d: *void, kind: i32, label: *const u8) -> bool {
+    var raw: [24]u64
+    for i in 0..25 {
+        if XCheckTypedEvent(d, kind, &raw[0]) != 0 {
+            test_expect(false, label)
+            return false
+        }
+        os_sleep_ms(1)
+    }
+    test_expect(true, label)
+    return true
+}
+
+fn clip_tree_state(d: *void, gone: u64, present: u64, label: *const u8) -> bool {
+    var root: u64
+    var parent: u64
+    var children: *u64 = null
+    var count: u32
+    let queried = XQueryTree(d, XDefaultRootWindow(d), &root, &parent, &children, &count) != 0
+    var gone_seen: bool
+    var present_seen: bool
+    if queried {
+        for i in 0..(count as i64) {
+            if children[i] == gone { gone_seen = true }
+            if children[i] == present { present_seen = true }
+        }
+    }
+    if children != null { XFree(children as *void) }
+    let ok = queried && !gone_seen && present_seen
+    test_expect(ok, label)
+    return ok
+}
+
+fn clip_absent(d: *void, w: u64, prop: u64) -> bool {
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var rest: u64
+    var data: *u8
+    let rc = XGetWindowProperty(d, w, prop, 0, 4, 0, 0, &actual, &bits, &n, &rest, &data)
+    let ok = rc == 0 && actual == 0 && n == 0 && rest == 0
+    if data != null { XFree(data as *void) }
+    return ok
+}
+
+fn clip_byte(seed: i64, index: i64) -> u8 {
+    let mixed = (index * 131 + seed * 53 + (index / 257) * 19 + (index % 97)) % 251 + 1
+    return mixed as u8
+}
+
+fn clip_fill(buf: *u8, seed: i64, offset: i64, len: i64) {
+    for i in 0..len { buf[i] = clip_byte(seed, offset + i) }
+}
+
+fn clip_bind_transfer(s: *ClipSession, owner_d: *void, owner_w: u64,
+                      reader_d: *void, req_w: u64, observer_d: *void,
+                      sel: u64, target: u64, prop: u64, incr: u64) {
+    s.owner = owner_d
+    s.reader = reader_d
+    s.observer = observer_d
+    s.src = owner_w
+    s.dst = req_w
+    s.selection = sel
+    s.time = 0
+    s.utf8 = target
+    s.incr = incr
+    s.prop = prop
+}
+
+fn clip_send_header(s: *ClipSession, size: u64, label: *const u8) -> bool {
+    XChangeProperty(s.owner, s.dst, s.prop, s.incr, 32, 0, &size as *const u8, 1)
+    XSync(s.owner, 0)
+    if !clip_notify(s, s.utf8, s.prop, true) { return false }
+    if !clip_quiet(s.reader, 31, "exactly one owner-sent SelectionNotify per INCR header") { return false }
+    if !clip_expect_change(s.owner, s.dst, s.prop, 0, label) { return false }
+    if !clip_expect_change(s.reader, s.dst, s.prop, 0, label) { return false }
+    if s.observer != null && !clip_expect_change(s.observer, s.dst, s.prop, 0, label) { return false }
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var rest: u64
+    var data: *u8
+    let rc = XGetWindowProperty(s.reader, s.dst, s.prop, 0, 4, 1, s.incr,
+                                &actual, &bits, &n, &rest, &data)
+    let ok = rc == 0 && actual == s.incr && bits == 32 && n == 1 && rest == 0 &&
+             data != null && (data as *u64)[0] == size
+    if data != null { XFree(data as *void) }
+    test_expect(ok, label)
+    if !ok { return false }
+    if !clip_expect_change(s.owner, s.dst, s.prop, 1, label) { return false }
+    if !clip_expect_change(s.reader, s.dst, s.prop, 1, label) { return false }
+    if s.observer != null && !clip_expect_change(s.observer, s.dst, s.prop, 1, label) { return false }
+    let gone = clip_absent(s.reader, s.dst, s.prop)
+    test_expect(gone, label)
+    return gone
+}
+
+fn clip_post_unread(s: *ClipSession, buf: *const u8, len: i64, label: *const u8) -> bool {
+    if len < 0 { test_expect(false, label); return false }
+    XChangeProperty(s.owner, s.dst, s.prop, s.utf8, 8, 0, buf, len as i32)
+    XSync(s.owner, 0)
+    if !clip_expect_change(s.owner, s.dst, s.prop, 0, label) { return false }
+    if !clip_expect_change(s.reader, s.dst, s.prop, 0, label) { return false }
+    if s.observer != null && !clip_expect_change(s.observer, s.dst, s.prop, 0, label) { return false }
+    return true
+}
+
+fn clip_send_chunk(s: *ClipSession, buf: *const u8, len: i64,
+                   handshake: *const u8, exact: *const u8) -> bool {
+    if len < 0 || !clip_post_unread(s, buf, len, handshake) { return false }
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var rest: u64
+    var data: *u8
+    let rc = XGetWindowProperty(s.reader, s.dst, s.prop, 0, 131072, 1, s.utf8,
+                                &actual, &bits, &n, &rest, &data)
+    let ok = rc == 0 && actual == s.utf8 && bits == 8 && rest == 0 && n == len as u64 &&
+             (len == 0 || (data != null && mem_cmp_bytes(data, buf, len) == 0))
+    if data != null { XFree(data as *void) }
+    test_expect(ok, exact)
+    if !ok { return false }
+    if !clip_expect_change(s.owner, s.dst, s.prop, 1, handshake) { return false }
+    if !clip_expect_change(s.reader, s.dst, s.prop, 1, handshake) { return false }
+    if s.observer != null && !clip_expect_change(s.observer, s.dst, s.prop, 1, handshake) { return false }
+    return true
+}
+
+fn clip_property_matches(d: *void, w: u64, prop: u64, kind: u64, seed: i64, offset: i64,
+                          len: i64, label: *const u8) -> bool {
+    var actual: u64
+    var bits: i32
+    var n: u64
+    var rest: u64
+    var data: *u8
+    let rc = XGetWindowProperty(d, w, prop, 0, 131072, 0, kind, &actual, &bits, &n, &rest, &data)
+    var ok = rc == 0 && actual == kind && bits == 8 && n == len as u64 && rest == 0 &&
+             (len == 0 || data != null)
+    if ok {
+        for i in 0..len {
+            if data[i] != clip_byte(seed, offset + i) { ok = false; break }
+        }
+    }
+    if data != null { XFree(data as *void) }
+    test_expect(ok, label)
+    return ok
+}
+
+fn clip_interleaved(display: *const u8) {
+    let prev_handler = XSetErrorHandler(clip_x_error)
+    defer XSetErrorHandlerRaw(prev_handler)
+    g_clip_errors = 0
+    g_clip_error_code = 0
+    g_clip_error_request = 0
+    g_clip_change_time = 0
+    defer clip_report_pending_errors()
+    var owner_a: *void = XOpenDisplay(display)
+    if owner_a == null { test_expect(false, "interleaved clipboard owner connects"); return }
+    defer { if owner_a != null { XCloseDisplay(owner_a) } }
+    var req1: *void = XOpenDisplay(display)
+    if req1 == null { test_expect(false, "first interleaved requestor connects"); return }
+    defer { if req1 != null { XCloseDisplay(req1) } }
+    var req2: *void = XOpenDisplay(display)
+    if req2 == null { test_expect(false, "survivor requestor connects"); return }
+    defer { if req2 != null { XCloseDisplay(req2) } }
+    var observer: *void = XOpenDisplay(display)
+    if observer == null { test_expect(false, "interleaved property observer connects"); return }
+    defer { if observer != null { XCloseDisplay(observer) } }
+    test_expect(owner_a != req1 && owner_a != req2 && owner_a != observer &&
+                req1 != req2 && req1 != observer && req2 != observer &&
+                str_equal(XServerVendor(owner_a), "Lopix"),
+                "interleaved clipboard uses independent Xlib connections")
+    let w_owner_a = clip_window(owner_a)
+    let w_req1 = clip_window(req1)
+    let w_req2 = clip_window(req2)
+    XSelectInput(owner_a, w_req1, CLIP_TRANSFER_MASK)
+    XSelectInput(owner_a, w_req2, CLIP_TRANSFER_MASK)
+    XSelectInput(observer, w_req1, CLIP_PROPERTY_MASK)
+    XSelectInput(observer, w_req2, CLIP_PROPERTY_MASK)
+    XSync(owner_a, 0)
+    XSync(observer, 0)
+    let selection = XInternAtom(owner_a, "CLIPBOARD", 0)
+    let binary = XInternAtom(owner_a, "application/octet-stream", 0)
+    let incr = XInternAtom(owner_a, "INCR", 0)
+    let prop_a = XInternAtom(owner_a, "_LOPIX_TEST_CLIP_INTERLEAVED_A", 0)
+    let prop_b = XInternAtom(owner_a, "_LOPIX_TEST_CLIP_INTERLEAVED_B", 0)
+    let clock = XInternAtom(owner_a, "_LOPIX_TEST_CLIP_CLOCK", 0)
+    let acquired = clip_time(owner_a, w_owner_a, clock)
+    XSetSelectionOwner(owner_a, selection, w_owner_a, acquired)
+    XSync(owner_a, 0)
+    test_expect(acquired != 0 && XGetSelectionOwner(req1, selection) == w_owner_a,
+                "interleaved owner acquires clipboard")
+    let a_sizes: [6]i64 = [262147, 262139, 262151, 262133, 131071, 7777]
+    let b_sizes: [6]i64 = [262139, 262151, 262147, 131069, 33331, 65521]
+    var offered_a: i64
+    var offered_b: i64
+    for n in a_sizes { offered_a += n }
+    for n in b_sizes { offered_b += n }
+    let chunk_buf = heap_alloc(CLIP_MAX_CHUNK)
+    if chunk_buf == null { test_expect(false, "allocate interleaved INCR chunk"); return }
+    defer heap_free(chunk_buf)
+    var xfer_a: ClipSession
+    var xfer_b: ClipSession
+    clip_bind_transfer(&xfer_a, owner_a, w_owner_a, req1, w_req1, observer,
+                       selection, binary, prop_a, incr)
+    clip_bind_transfer(&xfer_b, owner_a, w_owner_a, req2, w_req2, observer,
+                       selection, binary, prop_b, incr)
+    XConvertSelection(req1, selection, binary, prop_a, w_req1, 0)
+    XSync(req1, 0)
+    XConvertSelection(req2, selection, binary, prop_b, w_req2, 0)
+    XSync(req2, 0)
+    if !clip_wait_request(owner_a, w_owner_a, w_req1, selection, binary, prop_a, 0,
+                          "owner receives first conversion request") { return }
+    if !clip_wait_request(owner_a, w_owner_a, w_req2, selection, binary, prop_b, 0,
+                          "owner receives second conversion request") { return }
+    if !clip_send_header(&xfer_a, offered_a as u64,
+                         "first requestor INCR size barrier") { return }
+    if !clip_send_header(&xfer_b, offered_b as u64,
+                         "second requestor INCR size barrier") { return }
+    test_expect(offered_a + offered_b > 2097152 && offered_a != offered_b,
+                "interleaved offered totals exceed multiple MiB with distinct sizes")
+    var streamed_a: i64
+    var streamed_b: i64
+    for round in 0..2 {
+        let na = a_sizes[round]
+        clip_fill(chunk_buf, 1, streamed_a, na)
+        if !clip_send_chunk(&xfer_a, chunk_buf, na,
+            "first requestor PropertyDelete barrier", "first requestor exact chunk bytes") { return }
+        streamed_a += na
+        let nb = b_sizes[round]
+        clip_fill(chunk_buf, 2, streamed_b, nb)
+        if !clip_send_chunk(&xfer_b, chunk_buf, nb,
+            "second requestor PropertyDelete barrier", "second requestor exact chunk bytes") { return }
+        streamed_b += nb
+    }
+    test_expect(streamed_a > 0 && streamed_b > 0 && streamed_a < offered_a && streamed_b < offered_b,
+                "both INCR requestors interleave acknowledged chunks before cancellation")
+    let pending = a_sizes[2]
+    let stalled_offset = streamed_a
+    clip_fill(chunk_buf, 1, stalled_offset, pending)
+    if !clip_post_unread(&xfer_a, chunk_buf, pending,
+        "cancelled requestor posts unread chunk without acknowledgement") { return }
+    let a_streamed = streamed_a + pending
+    test_expect(a_streamed < offered_a && a_streamed > streamed_a,
+                "cancelled reader actual streamed bytes stay below offered total")
+    let nb = b_sizes[2]
+    clip_fill(chunk_buf, 2, streamed_b, nb)
+    if !clip_send_chunk(&xfer_b, chunk_buf, nb,
+        "survivor PropertyDelete barrier during stalled peer",
+        "survivor exact chunk bytes during stalled peer") { return }
+    streamed_b += nb
+    test_expect(streamed_b < offered_b,
+                "survivor streams a distinct chunk while peer property remains unread")
+    if !clip_property_matches(req1, w_req1, prop_a, binary, 1, stalled_offset, pending,
+        "stalled cancelled reader property remains byte-exact without deletion") { return }
+    if !clip_quiet(req1, 28, "stalled reader sees no acknowledgement or premature terminator") { return }
+    if !clip_quiet(req1, 31, "stalled reader has no stray SelectionNotify") { return }
+    if !clip_quiet(req2, 28, "survivor sees no premature terminator while peer is stalled") { return }
+    if !clip_quiet(owner_a, 28, "owner sees no premature deletion or terminator for stalled peer") { return }
+    if !clip_quiet(observer, 28, "observer sees no premature deletion or terminator while stalled") { return }
+    XCloseDisplay(req1)
+    req1 = null
+    XSync(owner_a, 0)
+    if !clip_wait_destroy(owner_a, w_req1, "owner observes cancelled requestor disconnect midstream") { return }
+    if !clip_quiet(owner_a, 28, "destroyed requestor leaves no chunk property notification") { return }
+    if !clip_quiet(observer, 28, "observer sees no acknowledgement for destroyed unread property") { return }
+    if !clip_tree_state(owner_a, w_req1, w_req2,
+        "one tree snapshot shows cancelled requestor gone and survivor present") { return }
+    if !clip_quiet(req2, 31, "survivor has no stray SelectionNotify during cancellation") { return }
+    if !clip_quiet(owner_a, 31, "owner has no stray SelectionNotify during cancellation") { return }
+    test_expect(XGetSelectionOwner(owner_a, selection) == w_owner_a,
+                "requestor cancellation preserves clipboard ownership")
+    if !clip_errors_clean("no X errors while requestor terminated midstream") { return }
+    for i in 3..6 {
+        let size_i = b_sizes[i]
+        clip_fill(chunk_buf, 2, streamed_b, size_i)
+        if !clip_send_chunk(&xfer_b, chunk_buf, size_i,
+            "survivor PropertyDelete barrier", "survivor exact chunk bytes") { return }
+        streamed_b += size_i
+    }
+    test_expect(streamed_b == offered_b,
+                "survivor actual streamed bytes equal offered total before terminator")
+    test_expect(streamed_b < offered_a + offered_b,
+                "survivor streamed bytes remain separate from combined offered totals")
+    if !clip_quiet(req2, 28, "survivor has no premature terminator before offered total") { return }
+    if !clip_send_chunk(&xfer_b, chunk_buf, 0,
+        "survivor final empty PropertyDelete barrier", "survivor exact empty terminator") { return }
+    let survivor_done = streamed_b == offered_b && clip_absent(req2, w_req2, prop_b)
+    test_expect(survivor_done,
+                "survivor completes once at offered total with no residual INCR property")
+    if !survivor_done { return }
+    if !clip_quiet(req2, 28, "survivor receives no extra chunks or terminators") { return }
+    if !clip_quiet(owner_a, 28, "owner sends no extra survivor chunks or terminators") { return }
+    if !clip_quiet(observer, 28, "observer sees no extra survivor property events") { return }
+    if !clip_quiet(req2, 31, "survivor has no stray SelectionNotify") { return }
+    if !clip_quiet(owner_a, 31, "owner has no stray SelectionNotify after survivor") { return }
+    if !clip_quiet(observer, 31, "observer has no stray SelectionNotify") { return }
+    if !clip_errors_clean("no X errors across interleaved INCR completion") { return }
+    var owner_b: *void = XOpenDisplay(display)
+    if owner_b == null { test_expect(false, "new clipboard owner connects"); return }
+    defer { if owner_b != null { XCloseDisplay(owner_b) } }
+    var req3: *void = XOpenDisplay(display)
+    if req3 == null { test_expect(false, "new clipboard reader connects"); return }
+    defer { if req3 != null { XCloseDisplay(req3) } }
+    let w_owner_b = clip_window(owner_b)
+    let w_req3 = clip_window(req3)
+    XSelectInput(owner_b, w_req3, CLIP_TRANSFER_MASK)
+    XSelectInput(observer, w_req3, CLIP_PROPERTY_MASK)
+    XSync(owner_b, 0)
+    XSync(observer, 0)
+    let later = clip_time(owner_b, w_owner_b, clock)
+    XSetSelectionOwner(owner_b, selection, w_owner_b, later)
+    XSync(owner_b, 0)
+    var clear_raw: [24]u64
+    var cleared: bool
+    for i in 0..CLIP_WAIT_LIMIT {
+        if XCheckTypedEvent(owner_a, 29, &clear_raw[0]) != 0 {
+            let clear = &clear_raw[0] as *ClipClear
+            cleared = clear.synthetic == 0 && clear.window == w_owner_a &&
+                      clear.selection == selection && clear.time == later && later != 0
+            break
+        }
+        os_sleep_ms(1)
+    }
+    test_expect(cleared, "new clipboard owner sends SelectionClear to previous owner")
+    if !cleared { return }
+    test_expect(XGetSelectionOwner(req3, selection) == w_owner_b,
+                "new clipboard owner acquires selection")
+    let prop_c = XInternAtom(req3, "_LOPIX_TEST_CLIP_INTERLEAVED_A", 0)
+    let stale_absent = prop_c == prop_a && clip_absent(req3, w_req3, prop_c) &&
+                       clip_absent(req2, w_req2, prop_b)
+    test_expect(stale_absent, "new reader window starts without stale INCR chunks")
+    if !stale_absent { return }
+    if !clip_quiet(req3, 28, "new reader starts with no queued property events") { return }
+    if !clip_quiet(owner_b, 28, "new owner starts with no queued property events") { return }
+    if !clip_quiet(observer, 28, "observer starts new reader transfer with no queued events") { return }
+    let c_sizes: [2]i64 = [200011, 99991]
+    var offered_c: i64
+    for n in c_sizes { offered_c += n }
+    var xfer_c: ClipSession
+    clip_bind_transfer(&xfer_c, owner_b, w_owner_b, req3, w_req3, observer,
+                       selection, binary, prop_c, incr)
+    XConvertSelection(req3, selection, binary, prop_c, w_req3, 0)
+    XSync(req3, 0)
+    if !clip_wait_request(owner_b, w_owner_b, w_req3, selection, binary, prop_c, 0,
+                          "new owner receives new reader conversion request") { return }
+    if !clip_send_header(&xfer_c, offered_c as u64,
+                         "new reader INCR size barrier") { return }
+    var streamed_c: i64
+    for i in 0..2 {
+        let size_c = c_sizes[i]
+        clip_fill(chunk_buf, 3, streamed_c, size_c)
+        if !clip_send_chunk(&xfer_c, chunk_buf, size_c,
+            "new reader PropertyDelete barrier", "new reader exact chunk bytes") { return }
+        streamed_c += size_c
+    }
+    test_expect(streamed_c == offered_c,
+                "new reader actual streamed bytes equal offered total before terminator")
+    if !clip_quiet(req3, 28, "new reader has no premature terminator before offered total") { return }
+    if !clip_send_chunk(&xfer_c, chunk_buf, 0,
+        "new reader final empty PropertyDelete barrier", "new reader empty terminator") { return }
+    let clean = streamed_c == offered_c && clip_absent(req3, w_req3, prop_c)
+    test_expect(clean, "new owner and reader complete a clean INCR transfer without stale chunks")
+    if !clean { return }
+    if !clip_quiet(req3, 28, "new reader has no trailing chunks or terminators") { return }
+    if !clip_quiet(owner_b, 28, "new owner sends no trailing chunks or terminators") { return }
+    if !clip_quiet(observer, 28, "observer sees no trailing new-reader property events") { return }
+    if !clip_quiet(req3, 31, "new reader has no stray SelectionNotify") { return }
+    if !clip_quiet(owner_b, 31, "new owner has no stray SelectionNotify") { return }
+    if !clip_quiet(owner_a, 30, "superseded owner receives no conversion request") { return }
+    if !clip_quiet(req2, 28, "old survivor receives no new chunks") { return }
+    if !clip_quiet(req2, 31, "old survivor receives no new SelectionNotify") { return }
+    if !clip_errors_clean("no X errors across new owner and reader transfer") { return }
+    XCloseDisplay(owner_b)
+    owner_b = null
+    var released: bool
+    for i in 0..CLIP_WAIT_LIMIT {
+        if XGetSelectionOwner(req3, selection) == 0 { released = true; break }
+        os_sleep_ms(1)
+    }
+    test_expect(released, "closing new clipboard owner releases selection")
+    XCloseDisplay(req3)
+    req3 = null
+    XCloseDisplay(req2)
+    req2 = null
+    XCloseDisplay(owner_a)
+    owner_a = null
+    XCloseDisplay(observer)
+    observer = null
+    clip_errors_clean("no X errors across interleaved clipboard cleanup")
+}
+
 fn clipboard_live(display: *const u8) {
     var s: ClipSession
     s.owner = XOpenDisplay(display)
@@ -278,4 +784,5 @@ fn clipboard_live(display: *const u8) {
     clip_conversions(&s)
     clip_incremental(&s)
     clip_change_owner(&s, display)
+    clip_interleaved(display)
 }
