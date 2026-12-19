@@ -1,0 +1,692 @@
+import std.env
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import xkb_live as kb
+import app_display as app
+
+const CORE_KBD = 0x0100
+const KEY_SHIFT = 50u32
+const KEY_LALT = 64u32
+const KEY_RALT = 108u32
+const MOD_SHIFT = 1u8
+const MOD_MOD1 = 8u8
+const MOD_MOD3 = 32u8
+const LOAD_TIMEOUT_NS = 5000000000
+
+struct KeyboardState {
+    group: u8, locked_group: u8, base_group: u16, latched_group: u16,
+    mods: u8, base_mods: u8, latched_mods: u8, locked_mods: u8,
+    compat: u8, grab: u8, compat_grab: u8, lookup: u8, compat_lookup: u8, buttons: u16,
+}
+struct Expect {
+    group: u8, locked_group: u8, base_group: u16, latched_group: u16,
+    mods: u8, base_mods: u8, latched_mods: u8, locked_mods: u8,
+}
+struct XModifierKeymap {
+    max_keypermod: i32, modifiermap: *u8,
+}
+struct KeyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32,
+}
+
+extern "libX11.so.6" fn XDestroyWindow(d: *void, window: u64) -> i32
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libX11.so.6" fn XkbKeycodeToKeysym(d: *void, code: u8, group: i32, level: i32) -> u64
+extern "libX11.so.6" fn XGetModifierMapping(d: *void) -> *void
+extern "libX11.so.6" fn XFreeModifiermap(m: *void) -> i32
+extern "libX11.so.6" fn XDeleteModifiermapEntry(m: *void, key: u8, mod: i32) -> *void
+extern "libX11.so.6" fn XInsertModifiermapEntry(m: *void, key: u8, mod: i32) -> *void
+extern "libX11.so.6" fn XSetModifierMapping(d: *void, m: *void) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XQueryKeymap(d: *void, keys: *u8) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+@link_name("XSetErrorHandler")
+extern "libX11.so.6" fn XSetErrorHandlerRaw(handler: *void) -> *void
+
+var g_x_errors: i64 = 0
+
+fn layout_x_error(display: *void, event: *void) -> i32 {
+    g_x_errors += 1
+    return 0
+}
+
+fn read_state(d: *void, out: *Expect) -> bool {
+    var s: KeyboardState
+    if kb.XkbGetState(d, CORE_KBD, (&s) as *u8) != 0 { return false }
+    out.group = s.group
+    out.locked_group = s.locked_group
+    out.base_group = s.base_group
+    out.latched_group = s.latched_group
+    out.mods = s.mods
+    out.base_mods = s.base_mods
+    out.latched_mods = s.latched_mods
+    out.locked_mods = s.locked_mods
+    return true
+}
+
+fn state_is(d: *void, group: u8, locked_group: u8, mods: u8) -> bool {
+    var s: Expect
+    return read_state(d, &s) && s.group == group && s.locked_group == locked_group &&
+        s.base_group == 0 && s.latched_group == 0 && s.mods == mods &&
+        s.base_mods == mods && s.latched_mods == 0 && s.locked_mods == 0
+}
+
+fn print_state(d: *void, name: *const u8) {
+    var s: KeyboardState
+    let rc = kb.XkbGetState(d, CORE_KBD, (&s) as *u8)
+    io_print("  "); io_print(name)
+    io_print(" rc="); io_print_i64(rc as i64)
+    io_print(" group="); io_print_i64(s.group as i64)
+    io_print(" locked_group="); io_print_i64(s.locked_group as i64)
+    io_print(" base_group="); io_print_i64(s.base_group as i64)
+    io_print(" latched_group="); io_print_i64(s.latched_group as i64)
+    io_print(" mods="); io_print_i64(s.mods as i64)
+    io_print(" base_mods="); io_print_i64(s.base_mods as i64)
+    io_print(" latched_mods="); io_print_i64(s.latched_mods as i64)
+    io_print(" locked_mods="); io_print_i64(s.locked_mods as i64)
+    io_println("")
+}
+
+fn expect_pair(ctrl: *void, obs: *void, group: u8, locked_group: u8, mods: u8,
+               label: *const u8) -> bool {
+    let ok = state_is(ctrl, group, locked_group, mods) &&
+        state_is(obs, group, locked_group, mods)
+    test_expect(ok, label)
+    if !ok {
+        io_print("  expected group="); io_print_i64(group as i64)
+        io_print(" locked_group="); io_print_i64(locked_group as i64)
+        io_print(" mods="); io_print_i64(mods as i64)
+        io_println("")
+        print_state(ctrl, "controller")
+        print_state(obs, "observer")
+    }
+    return ok
+}
+
+fn press_key(ctrl: *void, obs: *void, code: u32, group: u8, locked_group: u8, mods: u8,
+             label: *const u8) -> bool {
+    let sent = kb.XTestFakeKeyEvent(ctrl, code, 1, 0) != 0
+    kb.XSync(ctrl, 0)
+    let ok = sent && state_is(ctrl, group, locked_group, mods) &&
+        state_is(obs, group, locked_group, mods)
+    test_expect(ok, label)
+    if !ok {
+        io_print("  key press "); io_print_i64(code as i64)
+        io_print(" expected group="); io_print_i64(group as i64)
+        io_print(" locked_group="); io_print_i64(locked_group as i64)
+        io_print(" mods="); io_print_i64(mods as i64); io_println("")
+        print_state(ctrl, "controller")
+        print_state(obs, "observer")
+    }
+    return ok
+}
+
+fn release_key(ctrl: *void, obs: *void, code: u32, group: u8, locked_group: u8, mods: u8,
+               label: *const u8) -> bool {
+    let sent = kb.XTestFakeKeyEvent(ctrl, code, 0, 0) != 0
+    kb.XSync(ctrl, 0)
+    let ok = sent && state_is(ctrl, group, locked_group, mods) &&
+        state_is(obs, group, locked_group, mods)
+    test_expect(ok, label)
+    if !ok {
+        io_print("  key release "); io_print_i64(code as i64)
+        io_print(" expected group="); io_print_i64(group as i64)
+        io_print(" locked_group="); io_print_i64(locked_group as i64)
+        io_print(" mods="); io_print_i64(mods as i64); io_println("")
+        print_state(ctrl, "controller")
+        print_state(obs, "observer")
+    }
+    return ok
+}
+
+fn alt_then_shift(ctrl: *void, obs: *void, code: u32, mod: u8, advances: bool,
+                  labels: []const *const u8) {
+    var group: u8 = 0
+    var locked_group: u8 = 0
+    if advances {
+        group = 1
+        locked_group = 1
+    }
+    var shift_mods = mod | MOD_SHIFT
+    if advances { shift_mods = mod }
+    press_key(ctrl, obs, code, 0, 0, mod, labels[0])
+    press_key(ctrl, obs, KEY_SHIFT, group, locked_group, shift_mods, labels[1])
+    release_key(ctrl, obs, KEY_SHIFT, group, locked_group, mod, labels[2])
+    release_key(ctrl, obs, code, group, locked_group, 0, labels[3])
+}
+
+fn both_then_shift(ctrl: *void, obs: *void, first_code: u32, first_mod: u8,
+                   second_code: u32, second_mod: u8, labels: []const *const u8) {
+    let both = first_mod | second_mod
+    press_key(ctrl, obs, first_code, 0, 0, first_mod, labels[0])
+    press_key(ctrl, obs, second_code, 0, 0, both, labels[1])
+    press_key(ctrl, obs, KEY_SHIFT, 1, 1, both, labels[2])
+    release_key(ctrl, obs, KEY_SHIFT, 1, 1, both, labels[3])
+    release_key(ctrl, obs, second_code, 1, 1, first_mod, labels[4])
+    release_key(ctrl, obs, first_code, 1, 1, 0, labels[5])
+}
+
+fn shift_first(ctrl: *void, obs: *void, code: u32, labels: []const *const u8) {
+    press_key(ctrl, obs, KEY_SHIFT, 0, 0, MOD_SHIFT, labels[0])
+    press_key(ctrl, obs, code, 1, 1, MOD_SHIFT, labels[1])
+    release_key(ctrl, obs, code, 1, 1, MOD_SHIFT, labels[2])
+    release_key(ctrl, obs, KEY_SHIFT, 1, 1, 0, labels[3])
+}
+
+fn reset_group(ctrl: *void, obs: *void, label: *const u8) -> bool {
+    let requested = XkbLockGroup(ctrl, CORE_KBD, 0) != 0
+    kb.XSync(ctrl, 0)
+    kb.XSync(obs, 0)
+    let ok = requested && state_is(ctrl, 0, 0, 0) && state_is(obs, 0, 0, 0)
+    test_expect(ok, label)
+    if !ok { print_state(obs, "observer after group reset") }
+    return ok
+}
+
+fn map_snapshot(d: *void, masks: *u8, dups: *u8) -> bool {
+    let raw = XGetModifierMapping(d)
+    if raw == null {
+        kb.XSync(d, 0)
+        return false
+    }
+    let mm = raw as *XModifierKeymap
+    let per = mm.max_keypermod as i64
+    if per <= 0 || per > 16 || mm.modifiermap == null {
+        XFreeModifiermap(raw)
+        return false
+    }
+    for k in 0..256 {
+        masks[k] = 0
+        dups[k] = 0
+    }
+    var valid = true
+    for mod in 0..8 {
+        for j in 0..per {
+            let code = mm.modifiermap[mod * per + j] as i64
+            if code == 0 { continue }
+            if code < 0 || code >= 256 {
+                valid = false
+                continue
+            }
+            let bit = 1u8 << mod
+            if (masks[code] & bit) != 0 { dups[code] = 1 }
+            masks[code] = masks[code] | bit
+        }
+    }
+    XFreeModifiermap(raw)
+    return valid
+}
+
+fn no_duplicate_slots(dups: *u8) -> bool {
+    for k in 0..256 {
+        if dups[k] != 0 { return false }
+    }
+    return true
+}
+
+fn snapshots_equal_all(a: *u8, b: *u8) -> bool {
+    for k in 0..256 {
+        if a[k] != b[k] { return false }
+    }
+    return true
+}
+
+fn snapshots_equal_except(a: *u8, b: *u8, except_key: i64) -> bool {
+    for k in 0..256 {
+        if k == except_key { continue }
+        if a[k] != b[k] { return false }
+    }
+    return true
+}
+
+fn move_key_to_mod3(d: *void, key: u8) -> bool {
+    let raw = XGetModifierMapping(d)
+    if raw == null { return false }
+    var mod: i32 = 0
+    while mod < 8 {
+        XDeleteModifiermapEntry(raw, key, mod)
+        mod += 1
+    }
+    let inserted = XInsertModifiermapEntry(raw, key, 5)
+    var rc: i32 = -1
+    if inserted != null { rc = XSetModifierMapping(d, raw) }
+    XFreeModifiermap(raw)
+    kb.XSync(d, 0)
+    return inserted != null && rc == 0
+}
+
+fn stock_layout_symbols_ok(d: *void) -> bool {
+    return XkbKeycodeToKeysym(d, 24 as u8, 0, 0) == 113 &&
+        XkbKeycodeToKeysym(d, 24 as u8, 1, 0) == 1738 &&
+        XkbKeycodeToKeysym(d, 24 as u8, 3, 0) == 97 &&
+        XkbKeycodeToKeysym(d, KEY_LALT as u8, 0, 0) == 65513 &&
+        XkbKeycodeToKeysym(d, KEY_RALT as u8, 0, 0) == 65514 &&
+        XkbKeycodeToKeysym(d, KEY_RALT as u8, 1, 0) == 65514 &&
+        XkbKeycodeToKeysym(d, KEY_RALT as u8, 2, 0) == 65027
+}
+
+fn stock_load(opts: *ProcOpts, ctrl: *void, obs: *void, label: *const u8) -> bool {
+    let args: [7]*const u8 = ["setxkbmap", "-layout", "us,ru,de,fr",
+        "-option", "", "-option", "grp:alt_shift_toggle"]
+    var tool = ProcOpts {
+        cwd: opts.cwd,
+        env_overrides: opts.env_overrides,
+        clear_env: opts.clear_env,
+        stdin_mode: PROC_STDIO_NULL,
+        stdout_mode: PROC_STDIO_NULL,
+        stderr_mode: PROC_STDIO_NULL,
+    }
+    let child = proc_spawn(args[..], &tool)
+    if child == null {
+        test_expect(false, label)
+        io_println("  setxkbmap spawn failed")
+        return false
+    }
+    let deadline = os_clock_ns() + LOAD_TIMEOUT_NS
+    var finished = false
+    loop {
+        let r = proc_try_wait(child, null)
+        if r == 1 {
+            finished = true
+            break
+        }
+        if r < 0 { break }
+        if os_clock_ns() >= deadline { break }
+        os_sleep_ms(1)
+    }
+    if !finished && proc_try_wait(child, null) != 0 { finished = true }
+    if !finished {
+        proc_kill(child)
+        var killed: ProcStatus
+        proc_wait(child, &killed)
+        test_expect(false, label)
+        io_println("  setxkbmap timed out")
+        return false
+    }
+    var st: ProcStatus
+    let wr = proc_wait(child, &st)
+    let ok = wr == 0 && st.exited && st.exit_code == 0
+    test_expect(ok, label)
+    if !ok {
+        if wr != 0 {
+            io_println("  setxkbmap wait failed")
+        } else if st.exited {
+            io_print("  setxkbmap exit="); io_print_i64(st.exit_code)
+            io_println("")
+        } else {
+            io_print("  setxkbmap signal="); io_print_i64(st.signal)
+            io_println("")
+        }
+        return false
+    }
+    kb.XSync(ctrl, 0)
+    kb.XSync(obs, 0)
+    return true
+}
+
+fn keys_clear(d: *void) -> bool {
+    var keys: [32]u8
+    if XQueryKeymap(d, &keys[0]) == 0 { return false }
+    for i in 0..32 {
+        if keys[i] != 0 { return false }
+    }
+    return true
+}
+
+fn keys_clear_both(ctrl: *void, obs: *void) -> bool {
+    return keys_clear(ctrl) && keys_clear(obs)
+}
+
+fn focus_is(d: *void, expected: u64) -> bool {
+    var target: u64
+    var revert: i32
+    return XGetInputFocus(d, &target, &revert) != 0 && target == expected
+}
+
+fn drain_window_keys(d: *void, window: u64) -> bool {
+    kb.XSync(d, 0)
+    var raw: [24]u64
+    let ev = &raw[0] as *KeyEvent
+    var presses: i64 = 0
+    while presses < 512 && kb.XCheckTypedWindowEvent(d, window, 2, &raw[0]) != 0 {
+        if ev.synthetic != 0 { return false }
+        presses += 1
+    }
+    var releases: i64 = 0
+    while releases < 512 && kb.XCheckTypedWindowEvent(d, window, 3, &raw[0]) != 0 {
+        if ev.synthetic != 0 { return false }
+        releases += 1
+    }
+    if presses >= 512 || releases >= 512 { return false }
+    return kb.XCheckTypedWindowEvent(d, window, 2, &raw[0]) == 0 &&
+        kb.XCheckTypedWindowEvent(d, window, 3, &raw[0]) == 0
+}
+
+fn close_probe_safe(d: *void, window: u64, root: u64) {
+    kb.XSetInputFocus(d, root, 2, 0)
+    kb.XSync(d, 0)
+    XDestroyWindow(d, window)
+    kb.XSync(d, 0)
+}
+
+fn finish_probe(ctrl: *void, obs: *void, window: u64, root: u64) {
+    test_expect(drain_window_keys(ctrl, window),
+        "key event queue drains without synthetic events")
+    test_expect(keys_clear_both(ctrl, obs), "no synthetic stuck keys remain pressed")
+    test_expect(g_x_errors == 0, "split-modifier sequences raised no X errors")
+    kb.XSetInputFocus(ctrl, root, 2, 0)
+    kb.XSync(ctrl, 0)
+    kb.XSync(obs, 0)
+    test_expect(focus_is(obs, root), "input focus restores to the root window")
+    XDestroyWindow(ctrl, window)
+    kb.XSync(ctrl, 0)
+    kb.XSync(obs, 0)
+    test_expect(focus_is(obs, root), "destroying the probe window leaves root focused")
+    test_expect(g_x_errors == 0, "focus cleanup raised no X errors")
+}
+
+fn split_map_belongs(obs: *void, fresh: *u8, cur: *u8, dups: *u8, moved_key: u8,
+                     kept_mod1_key: u32, label: *const u8) -> bool {
+    let ok = map_snapshot(obs, cur, dups) && no_duplicate_slots(dups) &&
+        snapshots_equal_except(fresh, cur, moved_key as i64) &&
+        cur[moved_key as i64] == MOD_MOD3 &&
+        cur[kept_mod1_key as i64] == MOD_MOD1
+    test_expect(ok, label)
+    if !ok {
+        io_print("  moved key "); io_print_i64(moved_key as i64)
+        io_println(" modifier snapshot mismatch")
+    }
+    return ok
+}
+
+fn restored_map_is(obs: *void, fresh: *u8, cur: *u8, dups: *u8, label: *const u8) -> bool {
+    let ok = map_snapshot(obs, cur, dups) && no_duplicate_slots(dups) &&
+        snapshots_equal_all(fresh, cur) &&
+        cur[KEY_LALT as i64] == MOD_MOD1 && cur[KEY_RALT as i64] == MOD_MOD1
+    test_expect(ok, label)
+    if !ok { io_println("  restored map does not match fresh modifier mapping") }
+    return ok
+}
+
+fn exercise(opts: *ProcOpts, d: *void) {
+    if d == null || !str_equal(kb.XServerVendor(d), "Lopix") {
+        test_expect(false, "private Lopix display only")
+        return
+    }
+    var display_buf: [32]u8
+    let dn = env_get("DISPLAY", display_buf[..])
+    if dn < 2 || dn >= 32 {
+        test_expect(false, "private display name from environment")
+        return
+    }
+    let obs = kb.XOpenDisplay(&display_buf[0])
+    if obs == null || obs == d || !str_equal(kb.XServerVendor(obs), "Lopix") {
+        test_expect(false, "independent Lopix observer on the same display")
+        if obs != null { kb.XCloseDisplay(obs) }
+        return
+    }
+    defer kb.XCloseDisplay(obs)
+    let prev_handler = XSetErrorHandler(layout_x_error)
+    defer XSetErrorHandlerRaw(prev_handler)
+    g_x_errors = 0
+
+    let root = kb.XDefaultRootWindow(d)
+    let win = kb.XCreateSimpleWindow(d, root, 5, 5, 80, 50, 0, 0, 0)
+    if win == 0 {
+        test_expect(false, "create focused key probe window")
+        return
+    }
+    kb.XSelectInput(d, win, 3)
+    kb.XMapWindow(d, win)
+    kb.XSetInputFocus(d, win, 1, 0)
+    kb.XSync(d, 1)
+    kb.XSync(obs, 0)
+    test_expect(focus_is(obs, win), "probe window owns input focus on the observer")
+
+    if !stock_load(opts, d, obs,
+        "stock setxkbmap loads us,ru,de,fr with grp:alt_shift_toggle") {
+        close_probe_safe(d, win, root)
+        return
+    }
+    test_expect(stock_layout_symbols_ok(obs),
+        "stock map has us and ru in groups zero and one where both Alts are Alt")
+    var fresh_masks: [256]u8
+    var fresh_dups: [256]u8
+    var cur_masks: [256]u8
+    var cur_dups: [256]u8
+    let fresh = map_snapshot(obs, &fresh_masks[0], &fresh_dups[0])
+    test_expect(fresh && no_duplicate_slots(&fresh_dups[0]) &&
+        fresh_masks[KEY_LALT as i64] == MOD_MOD1 &&
+        fresh_masks[KEY_RALT as i64] == MOD_MOD1 &&
+        fresh_masks[KEY_SHIFT as i64] == MOD_SHIFT,
+        "fresh map keeps both Alt keys in Mod1 and Shift in Shift")
+    test_expect(state_is(d, 0, 0, 0) && state_is(obs, 0, 0, 0),
+        "fresh map starts unlocked in group zero")
+    test_expect(g_x_errors == 0, "fresh map load raised no X errors")
+
+    let u64: [4]*const u8 = [
+        "unmodified Alt 64 press holds Mod1 in group zero",
+        "unmodified Alt 64 then Shift advances to locked group one",
+        "unmodified Alt 64 then Shift release keeps group one",
+        "unmodified Alt 64 release clears held modifier in group one",
+    ]
+    alt_then_shift(d, obs, KEY_LALT, MOD_MOD1, true, u64[..])
+    reset_group(d, obs, "unmodified control resets to group zero after Alt 64")
+    let u108: [4]*const u8 = [
+        "unmodified Alt 108 press holds Mod1 in group zero",
+        "unmodified Alt 108 then Shift advances to locked group one",
+        "unmodified Alt 108 then Shift release keeps group one",
+        "unmodified Alt 108 release clears held modifier in group one",
+    ]
+    alt_then_shift(d, obs, KEY_RALT, MOD_MOD1, true, u108[..])
+    reset_group(d, obs, "unmodified control resets to group zero after Alt 108")
+    let usf: [4]*const u8 = [
+        "unmodified Shift press holds Shift in group zero",
+        "unmodified Shift then Alt 64 advances to locked group one",
+        "unmodified Shift-first Alt 64 release keeps Shift in group one",
+        "unmodified Shift-first release clears group state cleanly",
+    ]
+    shift_first(d, obs, KEY_LALT, usf[..])
+    reset_group(d, obs, "unmodified Shift-first control resets to group zero")
+    test_expect(drain_window_keys(d, win), "unmodified control key events drain")
+    test_expect(keys_clear_both(d, obs), "unmodified control leaves no stuck keys")
+    test_expect(g_x_errors == 0, "unmodified controls raised no X errors")
+
+    test_expect(keys_clear_both(d, obs), "no keys held before moving right Alt 108")
+    test_expect(move_key_to_mod3(d, KEY_RALT as u8),
+        "XSetModifierMapping moves right Alt 108 from all slots into Mod3")
+    kb.XSync(obs, 0)
+    test_expect(g_x_errors == 0, "right Alt 108 remap raised no X errors")
+    split_map_belongs(obs, &fresh_masks[0], &cur_masks[0], &cur_dups[0],
+        KEY_RALT as u8, KEY_LALT,
+        "only key 108 changed slots and left Alt 64 stays in Mod1")
+    test_expect(state_is(d, 0, 0, 0) && state_is(obs, 0, 0, 0),
+        "right Alt split map starts clean in group zero")
+
+    let a64: [4]*const u8 = [
+        "split A remaining Mod1 Alt 64 press holds Mod1",
+        "split A remaining Mod1 Alt 64 then Shift stays in group zero",
+        "split A remaining Mod1 Alt 64 Shift release stays in group zero",
+        "split A remaining Mod1 Alt 64 release clears modifiers",
+    ]
+    alt_then_shift(d, obs, KEY_LALT, MOD_MOD1, false, a64[..])
+    reset_group(d, obs, "split A resets to group zero after remaining Mod1 Alt")
+    let a108: [4]*const u8 = [
+        "split A Mod3 Alt 108 press holds Mod3",
+        "split A Mod3 Alt 108 then Shift stays in group zero",
+        "split A Mod3 Alt 108 Shift release stays in group zero",
+        "split A Mod3 Alt 108 release clears modifiers",
+    ]
+    alt_then_shift(d, obs, KEY_RALT, MOD_MOD3, false, a108[..])
+    reset_group(d, obs, "split A resets to group zero after Mod3 Alt")
+    let ab1: [6]*const u8 = [
+        "split A Mod1 Alt 64 press holds Mod1",
+        "split A Mod3 Alt 108 press holds both modifiers mask 40",
+        "split A both Alt keys then Shift advances exactly one layout to group one",
+        "split A both Alt keys stay held with mask 40 after Shift release",
+        "split A releasing Mod3 Alt leaves Mod1 held in group one",
+        "split A releasing Mod1 Alt clears modifiers in group one",
+    ]
+    both_then_shift(d, obs, KEY_LALT, MOD_MOD1, KEY_RALT, MOD_MOD3, ab1[..])
+    reset_group(d, obs, "split A resets to group zero after both Alt order 64 then 108")
+    let ab2: [6]*const u8 = [
+        "split A Mod3 Alt 108 press holds Mod3",
+        "split A Mod1 Alt 64 press holds both modifiers mask 40",
+        "split A reverse both Alt keys then Shift advances exactly one layout",
+        "split A reverse both Alt keys stay held with mask 40 after Shift release",
+        "split A reverse releasing Mod1 Alt leaves Mod3 held in group one",
+        "split A reverse releasing Mod3 Alt clears modifiers in group one",
+    ]
+    both_then_shift(d, obs, KEY_RALT, MOD_MOD3, KEY_LALT, MOD_MOD1, ab2[..])
+    reset_group(d, obs, "split A resets to group zero after both Alt order 108 then 64")
+    let asf64: [4]*const u8 = [
+        "split A Shift-first press holds Shift in group zero",
+        "split A Shift then Mod1 Alt 64 advances to locked group one",
+        "split A Shift-first Alt 64 release holds Shift in group one",
+        "split A Shift-first release clears group state cleanly",
+    ]
+    shift_first(d, obs, KEY_LALT, asf64[..])
+    reset_group(d, obs, "split A resets to group zero after Shift-first Alt 64")
+    let asf108: [4]*const u8 = [
+        "split A Shift-first press holds Shift before Mod3 Alt",
+        "split A Shift then Mod3 Alt 108 advances to locked group one",
+        "split A Shift-first Alt 108 release holds Shift in group one",
+        "split A Shift-first release clears group state cleanly after Alt 108",
+    ]
+    shift_first(d, obs, KEY_RALT, asf108[..])
+    reset_group(d, obs, "split A resets to group zero after Shift-first Alt 108")
+    test_expect(drain_window_keys(d, win), "split A key events drain without synthetic flags")
+    test_expect(keys_clear_both(d, obs), "split A leaves no stuck keys")
+    test_expect(g_x_errors == 0, "split A sequences raised no X errors")
+
+    if !stock_load(opts, d, obs, "stock setxkbmap restores fresh map after split A") {
+        close_probe_safe(d, win, root)
+        return
+    }
+    reset_group(d, obs, "restored map after split A resets to group zero")
+    test_expect(stock_layout_symbols_ok(obs), "restored map after split A keeps us,ru first")
+    restored_map_is(obs, &fresh_masks[0], &cur_masks[0], &cur_dups[0],
+        "restored map after split A matches the fresh modifier mapping")
+    let ra: [4]*const u8 = [
+        "restored control Alt 108 press holds Mod1 in group zero",
+        "restored control Alt 108 then Shift advances to locked group one",
+        "restored control Alt 108 Shift release keeps group one",
+        "restored control Alt 108 release clears modifiers in group one",
+    ]
+    alt_then_shift(d, obs, KEY_RALT, MOD_MOD1, true, ra[..])
+    reset_group(d, obs, "restored A control resets to group zero")
+    let rasf: [4]*const u8 = [
+        "restored A Shift-first press holds Shift in group zero",
+        "restored A Shift then restored Alt 108 advances to group one",
+        "restored A Shift-first Alt 108 release holds Shift in group one",
+        "restored A Shift-first release clears group state cleanly",
+    ]
+    shift_first(d, obs, KEY_RALT, rasf[..])
+    reset_group(d, obs, "restored A Shift-first control resets to group zero")
+    test_expect(drain_window_keys(d, win), "restored A control key events drain")
+    test_expect(keys_clear_both(d, obs), "restored A control leaves no stuck keys")
+    test_expect(g_x_errors == 0, "restored A controls raised no X errors")
+
+    test_expect(keys_clear_both(d, obs), "no keys held before moving left Alt 64")
+    test_expect(move_key_to_mod3(d, KEY_LALT as u8),
+        "XSetModifierMapping moves left Alt 64 from all slots into Mod3")
+    kb.XSync(obs, 0)
+    test_expect(g_x_errors == 0, "left Alt 64 remap raised no X errors")
+    split_map_belongs(obs, &fresh_masks[0], &cur_masks[0], &cur_dups[0],
+        KEY_LALT as u8, KEY_RALT,
+        "only key 64 changed slots and right Alt 108 stays in Mod1")
+    test_expect(state_is(d, 0, 0, 0) && state_is(obs, 0, 0, 0),
+        "left Alt split map starts clean in group zero")
+
+    let b108: [4]*const u8 = [
+        "split B remaining Mod1 Alt 108 press holds Mod1",
+        "split B remaining Mod1 Alt 108 then Shift stays in group zero",
+        "split B remaining Mod1 Alt 108 Shift release stays in group zero",
+        "split B remaining Mod1 Alt 108 release clears modifiers",
+    ]
+    alt_then_shift(d, obs, KEY_RALT, MOD_MOD1, false, b108[..])
+    reset_group(d, obs, "split B resets to group zero after remaining Mod1 Alt")
+    let b64: [4]*const u8 = [
+        "split B Mod3 Alt 64 press holds Mod3",
+        "split B Mod3 Alt 64 then Shift stays in group zero",
+        "split B Mod3 Alt 64 Shift release stays in group zero",
+        "split B Mod3 Alt 64 release clears modifiers",
+    ]
+    alt_then_shift(d, obs, KEY_LALT, MOD_MOD3, false, b64[..])
+    reset_group(d, obs, "split B resets to group zero after Mod3 Alt")
+    let bb1: [6]*const u8 = [
+        "split B Mod1 Alt 108 press holds Mod1",
+        "split B Mod3 Alt 64 press holds both modifiers mask 40",
+        "split B both Alt keys then Shift advances exactly one layout to group one",
+        "split B both Alt keys stay held with mask 40 after Shift release",
+        "split B releasing Mod3 Alt leaves Mod1 held in group one",
+        "split B releasing Mod1 Alt clears modifiers in group one",
+    ]
+    both_then_shift(d, obs, KEY_RALT, MOD_MOD1, KEY_LALT, MOD_MOD3, bb1[..])
+    reset_group(d, obs, "split B resets to group zero after both Alt order 108 then 64")
+    let bb2: [6]*const u8 = [
+        "split B Mod3 Alt 64 press holds Mod3",
+        "split B Mod1 Alt 108 press holds both modifiers mask 40",
+        "split B reverse both Alt keys then Shift advances exactly one layout",
+        "split B reverse both Alt keys stay held with mask 40 after Shift release",
+        "split B reverse releasing Mod1 Alt leaves Mod3 held in group one",
+        "split B reverse releasing Mod3 Alt clears modifiers in group one",
+    ]
+    both_then_shift(d, obs, KEY_LALT, MOD_MOD3, KEY_RALT, MOD_MOD1, bb2[..])
+    reset_group(d, obs, "split B resets to group zero after both Alt order 64 then 108")
+    let bsf108: [4]*const u8 = [
+        "split B Shift-first press holds Shift in group zero",
+        "split B Shift then Mod1 Alt 108 advances to locked group one",
+        "split B Shift-first Alt 108 release holds Shift in group one",
+        "split B Shift-first release clears group state cleanly",
+    ]
+    shift_first(d, obs, KEY_RALT, bsf108[..])
+    reset_group(d, obs, "split B resets to group zero after Shift-first Alt 108")
+    let bsf64: [4]*const u8 = [
+        "split B Shift-first press holds Shift before Mod3 Alt",
+        "split B Shift then Mod3 Alt 64 advances to locked group one",
+        "split B Shift-first Alt 64 release holds Shift in group one",
+        "split B Shift-first release clears group state cleanly after Alt 64",
+    ]
+    shift_first(d, obs, KEY_LALT, bsf64[..])
+    reset_group(d, obs, "split B resets to group zero after Shift-first Alt 64")
+    test_expect(drain_window_keys(d, win), "split B key events drain without synthetic flags")
+    test_expect(keys_clear_both(d, obs), "split B leaves no stuck keys")
+    test_expect(g_x_errors == 0, "split B sequences raised no X errors")
+
+    if !stock_load(opts, d, obs, "stock setxkbmap restores fresh map after split B") {
+        close_probe_safe(d, win, root)
+        return
+    }
+    reset_group(d, obs, "restored map after split B resets to group zero")
+    test_expect(stock_layout_symbols_ok(obs), "restored map after split B keeps us,ru first")
+    restored_map_is(obs, &fresh_masks[0], &cur_masks[0], &cur_dups[0],
+        "restored map after split B matches the fresh modifier mapping")
+    let rb: [4]*const u8 = [
+        "restored control Alt 64 press holds Mod1 in group zero",
+        "restored control Alt 64 then Shift advances to locked group one",
+        "restored control Alt 64 Shift release keeps group one",
+        "restored control Alt 64 release clears modifiers in group one",
+    ]
+    alt_then_shift(d, obs, KEY_LALT, MOD_MOD1, true, rb[..])
+    reset_group(d, obs, "restored B control resets to group zero")
+    let rbsf: [4]*const u8 = [
+        "restored B Shift-first press holds Shift in group zero",
+        "restored B Shift then restored Alt 64 advances to group one",
+        "restored B Shift-first Alt 64 release holds Shift in group one",
+        "restored B Shift-first release clears group state cleanly",
+    ]
+    shift_first(d, obs, KEY_LALT, rbsf[..])
+    reset_group(d, obs, "restored B Shift-first control resets to group zero")
+    test_expect(state_is(d, 0, 0, 0) && state_is(obs, 0, 0, 0),
+        "final restored state is clean group zero with no modifiers")
+    finish_probe(d, obs, win, root)
+}
+
+fn main() -> i64 {
+    return app.with_layout_display("us", exercise)
+}
