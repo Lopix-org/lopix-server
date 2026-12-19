@@ -1,0 +1,520 @@
+// Diskless live-display guest. Only entered from the guarded initramfs PID 1.
+// Lopix uses its own virtio-gpu card and seat; the desktop is a separate
+// guest process. No host display, input device or credential is passed in.
+import std.os
+import std.io
+import std.fs
+import std.env
+import std.mem
+import std.process
+import boot as machine
+
+const LIVE_SERVER_TIMEOUT_MS: i64 = 5000
+const LIVE_DESKTOP_TIMEOUT_MS: i64 = 8000
+const LIVE_INPUT_TIMEOUT_MS: i64 = 5000
+
+struct LivePoll {
+    fd: i32,
+    events: i16,
+    ready: i16,
+}
+
+struct LiveInputs {
+    events: i64,
+    keyboard_sys: bool,
+    tablet_sys: bool,
+    keyboard_udev: bool,
+    tablet_udev: bool,
+    keyboard_flags: i64,
+    tablet_flags: i64,
+}
+
+// Public Xlib layout used by XGetWindowAttributes.
+struct LiveWindowAttributes {
+    x: i32, y: i32, width: i32, height: i32, border_width: i32, depth: i32,
+    visual: *void, root: u64, window_class: i32, bit_gravity: i32, win_gravity: i32,
+    backing_store: i32, backing_planes: u64, backing_pixel: u64, save_under: i32,
+    colormap: u64, map_installed: i32, map_state: i32, all_event_masks: i64,
+    your_event_mask: i64, do_not_propagate_mask: i64, override_redirect: i32,
+    screen: *void,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64,
+    children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XFetchName(d: *void, w: u64, name: **u8) -> i32
+extern "libX11.so.6" fn XFree(ptr: *void) -> i32
+extern "libX11.so.6" fn XGetWindowAttributes(d: *void, w: u64,
+    attrs: *LiveWindowAttributes) -> i32
+
+fn live_wait(path: *const u8) -> bool {
+    for i in 0..300 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    io_print("Guest timed out waiting for ")
+    io_println(path)
+    return false
+}
+
+fn live_running(p: *Process) -> bool {
+    if p == null { return false }
+    var status: ProcStatus
+    return proc_try_wait(p, &status) == 0
+}
+
+fn live_stop(p: *Process, grace_ms: i64) {
+    if p == null { return }
+    var status: ProcStatus
+    if proc_try_wait(p, &status) == 0 {
+        @syscall(62, proc_pid(p), 15)
+        var waited: i64
+        while waited < grace_ms && proc_try_wait(p, &status) == 0 {
+            os_sleep_ms(25)
+            waited += 25
+        }
+        if proc_try_wait(p, &status) == 0 { @syscall(62, proc_pid(p), 9) }
+    }
+    proc_wait(p, &status)
+}
+
+fn live_module(path: *const u8) -> bool {
+    let argv: [3]*const u8 = ["/bin/busybox", "insmod", path]
+    var status: ProcStatus
+    if proc_run(argv[..], null, &status) != 0 || !status.exited || status.exit_code != 0 {
+        io_print("Guest cannot load ")
+        io_println(path)
+        return false
+    }
+    return true
+}
+
+fn live_udevadm(args: []const *const u8) -> bool {
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL,
+        stderr_mode: PROC_STDIO_NULL }
+    var status: ProcStatus
+    if proc_run(args, &opts, &status) != 0 || !status.exited || status.exit_code != 0 {
+        io_eprintln("Guest udevadm command failed")
+        return false
+    }
+    return true
+}
+
+fn live_set_path(dst: *u8, cap: i64, text: *const u8) -> bool {
+    let n = str_len(text)
+    if n <= 0 || n >= cap { return false }
+    var i: i64
+    while i < n { dst[i] = text[i]; i += 1 }
+    dst[n] = 0u8
+    return true
+}
+
+fn live_append_path(dst: *u8, cap: i64, text: *const u8) -> bool {
+    var n: i64
+    while n < cap && dst[n] != 0u8 { n += 1 }
+    if n >= cap { return false }
+    let m = str_len(text)
+    if m <= 0 || n + m >= cap { return false }
+    var i: i64
+    while i < m { dst[n + i] = text[i]; i += 1 }
+    dst[n + m] = 0u8
+    return true
+}
+
+fn live_read_text(path: *const u8, buf: *u8, cap: i64) -> i64 {
+    if cap <= 1 { return -1 }
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return -1 }
+    var n: i64
+    while n < cap - 1 {
+        let r = os_read(fd, buf + n, cap - 1 - n)
+        if r == -4 { continue }
+        if r <= 0 { break }
+        n += r
+    }
+    os_close(fd)
+    buf[n] = 0u8
+    return n
+}
+
+fn live_trim_text(buf: *u8, n: i64) -> i64 {
+    var len = n
+    while len > 0 {
+        let c = buf[len - 1]
+        if c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 { len -= 1 } else { break }
+    }
+    buf[len] = 0u8
+    return len
+}
+
+fn live_has_line(data: []const u8, needle: *const u8) -> bool {
+    let want = str_len(needle)
+    if want <= 0 || data.ptr == null || data.len < want { return false }
+    var pos: i64
+    while pos < data.len {
+        var end = pos
+        while end < data.len && data[end] != 10u8 { end += 1 }
+        var len = end - pos
+        if len > 0 && data[pos + len - 1] == 13u8 { len -= 1 }
+        if len == want && mem_cmp_bytes(data.ptr + pos, needle, want) == 0 { return true }
+        if end >= data.len { break }
+        pos = end + 1
+    }
+    return false
+}
+
+fn live_valid_dev(dev: *const u8, len: i64) -> bool {
+    if len < 4 || len > 16 { return false }
+    if dev[0] != ('1' as u8) || dev[1] != ('3' as u8) || dev[2] != (':' as u8) {
+        return false
+    }
+    var i: i64 = 3
+    while i < len {
+        if dev[i] < ('0' as u8) || dev[i] > ('9' as u8) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn live_udev_flags(path: *const u8) -> i64 {
+    var buf: [4096]u8
+    let got = live_read_text(path, &buf[0], 4096)
+    if got <= 0 { return 0 }
+    let data = buf[0..got]
+    var flags: i64
+    if live_has_line(data, "E:ID_INPUT=1") { flags |= 1 }
+    if live_has_line(data, "E:ID_INPUT_KEYBOARD=1") { flags |= 2 }
+    if live_has_line(data, "E:ID_INPUT_TABLET=1") { flags |= 4 }
+    if live_has_line(data, "E:ID_INPUT_MOUSE=1") { flags |= 8 }
+    if live_has_line(data, "E:ID_INPUT_TOUCHPAD=1") { flags |= 16 }
+    return flags
+}
+
+fn live_scan_inputs() -> LiveInputs {
+    var result = LiveInputs { events: 0, keyboard_sys: false, tablet_sys: false,
+        keyboard_udev: false, tablet_udev: false, keyboard_flags: 0, tablet_flags: 0 }
+    let dir = fs_dir_open("/sys/class/input")
+    if dir == null { return result }
+    defer fs_dir_close(dir)
+    var entry: FsDirEntry
+    while fs_dir_next(dir, &entry) {
+        if entry.name_len < 5 || mem_cmp_bytes(&entry.name[0], "event", 5) != 0 { continue }
+        result.events += 1
+        var path: [192]u8
+        if !live_set_path(&path[0], 192, "/sys/class/input/") ||
+           !live_append_path(&path[0], 192, &entry.name[0]) ||
+           !live_append_path(&path[0], 192, "/device/name") { continue }
+        var name_buf: [128]u8
+        let name_len = live_read_text(&path[0], &name_buf[0], 128)
+        if name_len <= 0 { continue }
+        live_trim_text(&name_buf[0], name_len)
+        let is_keyboard = str_equal(&name_buf[0], "QEMU Virtio Keyboard")
+        let is_tablet = str_equal(&name_buf[0], "QEMU Virtio Tablet")
+        if !is_keyboard && !is_tablet { continue }
+        if !live_set_path(&path[0], 192, "/sys/class/input/") ||
+           !live_append_path(&path[0], 192, &entry.name[0]) ||
+           !live_append_path(&path[0], 192, "/dev") { continue }
+        var dev_buf: [64]u8
+        let dev_len = live_read_text(&path[0], &dev_buf[0], 64)
+        if dev_len <= 0 { continue }
+        let trimmed = live_trim_text(&dev_buf[0], dev_len)
+        if !live_valid_dev(&dev_buf[0], trimmed) { continue }
+        if !live_set_path(&path[0], 192, "/run/udev/data/c") ||
+           !live_append_path(&path[0], 192, &dev_buf[0]) { continue }
+        let flags = live_udev_flags(&path[0])
+        if is_keyboard {
+            result.keyboard_sys = true
+            result.keyboard_flags = flags
+            if (flags & 1) != 0 && (flags & 2) != 0 { result.keyboard_udev = true }
+        } else {
+            result.tablet_sys = true
+            result.tablet_flags = flags
+            if (flags & 1) != 0 && (flags & (4 | 8)) != 0 { result.tablet_udev = true }
+        }
+    }
+    return result
+}
+
+fn live_wait_inputs(udev: *Process, seat: *Process) -> bool {
+    let deadline = os_clock_ns() + LIVE_INPUT_TIMEOUT_MS * 1000000
+    loop {
+        if !live_running(udev) || !live_running(seat) {
+            io_eprintln("Guest udev or seatd stopped while waiting for input devices")
+            return false
+        }
+        let inputs = live_scan_inputs()
+        if inputs.keyboard_udev && inputs.tablet_udev { return true }
+        if os_clock_ns() >= deadline { break }
+        os_sleep_ms(50)
+    }
+    io_eprintln("Guest did not find udev-marked virtio keyboard and tablet")
+    return false
+}
+
+fn live_alive(p: *Process) -> bool {
+    if p == null { return false }
+    var status: ProcStatus
+    return proc_try_wait(p, &status) == 0
+}
+
+// Read one newline-terminated line from a child's stdout without blocking past
+// the monotonic deadline. Only the caller's exact expected marker is accepted.
+fn live_read_marker(p: *Process, expected: *const u8, timeout_ms: i64,
+                    guard1: *Process, guard2: *Process, guard3: *Process) -> bool {
+    if p == null || p.stdout_fd < 0 { return false }
+    let want = str_len(expected)
+    if want <= 0 || want > 128 { return false }
+    var line: [160]u8
+    var n: i64
+    let deadline = os_clock_ns() + timeout_ms * 1000000
+    loop {
+        if !live_alive(p) { return false }
+        if guard1 != null && !live_alive(guard1) { return false }
+        if guard2 != null && !live_alive(guard2) { return false }
+        if guard3 != null && !live_alive(guard3) { return false }
+        var remain = (deadline - os_clock_ns()) / 1000000
+        if remain <= 0 { return false }
+        if remain > 50 { remain = 50 }
+        var pfd = LivePoll { fd: p.stdout_fd as i32, events: 1, ready: 0 }
+        var ready = @syscall(7, &pfd, 1, remain as i32)
+        if ready == -4 { continue }
+        if ready < 0 { return false }
+        if ready == 0 { continue }
+        let got = proc_read_stdout(p, &line[n], 1)
+        if got == -4 { continue }
+        if got != 1 { return false }
+        if line[n] == 10u8 {
+            if n == want && mem_cmp_bytes(&line[0], expected, want) == 0 { return true }
+            return false
+        }
+        if n >= 127 { return false }
+        n += 1
+    }
+}
+
+fn live_drain_output(p: *Process, wait_ms: i32) {
+    if p == null || p.stdout_fd < 0 { return }
+    var total: i64
+    var buf: [256]u8
+    loop {
+        var pfd = LivePoll { fd: p.stdout_fd as i32, events: 1, ready: 0 }
+        var ready = @syscall(7, &pfd, 1, wait_ms)
+        if ready == -4 { wait_ms = 0; continue }
+        if ready <= 0 { return }
+        let got = proc_read_stdout(p, &buf[0], 256)
+        if got == -4 { wait_ms = 0; continue }
+        if got <= 0 { return }
+        total += got
+        if total >= 4096 { return }
+        wait_ms = 0
+    }
+}
+
+fn live_server_start(udev: *Process, seat: *Process) -> *Process {
+    let args: [12]*const u8 = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0",
+        "--software", "--no-reset", "--width", "1024", "--height", "768", "--auth-out", "/run/auth"]
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE,
+        stderr_mode: PROC_STDIO_NULL }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { io_eprintln("Guest cannot start Lopix"); return null }
+    if !live_read_marker(child, "Lopix ready on :72   XAUTHORITY=/run/auth", LIVE_SERVER_TIMEOUT_MS,
+                         udev, seat, null) {
+        io_eprintln("Guest Lopix did not report readiness")
+        live_stop(child, 2000)
+        return null
+    }
+    io_println("Lopix ready on :72")
+    return child
+}
+
+fn live_check_display() -> bool {
+    let d = XOpenDisplay(":72")
+    if d == null { io_eprintln("Guest cannot open the Lopix display"); return false }
+    defer XCloseDisplay(d)
+    let vendor = XServerVendor(d)
+    if vendor == null || !str_equal(vendor, "Lopix") ||
+       XDisplayWidth(d, 0) != 1024 || XDisplayHeight(d, 0) != 768 {
+        io_eprintln("Guest display is not Lopix 1024x768")
+        return false
+    }
+    io_println("Guest Lopix vendor and 1024x768 display verified")
+    return true
+}
+
+fn live_window_mapped(d: *void, wanted: *const u8) -> bool {
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64
+    var count: u32
+    if XQueryTree(d, XDefaultRootWindow(d), &root_ret, &parent_ret, &children, &count) == 0 ||
+       children == null { return false }
+    var found = false
+    for i in 0..(count as i64) {
+        let window = children[i]
+        var title: *u8 = null as *u8
+        if XFetchName(d, window, &title) != 0 && title != null {
+            if str_equal(title, wanted) {
+                var attrs = LiveWindowAttributes {}
+                if XGetWindowAttributes(d, window, &attrs) != 0 && attrs.map_state == 2 {
+                    found = true
+                }
+            }
+            XFree(title as *void)
+        }
+        if found { break }
+    }
+    XFree(children as *void)
+    return found
+}
+
+fn live_check_desktop_windows() -> bool {
+    let d = XOpenDisplay(":72")
+    if d == null { io_eprintln("Guest cannot reopen the Lopix display"); return false }
+    defer XCloseDisplay(d)
+    if !live_window_mapped(d, "Lopix Desktop") ||
+       !live_window_mapped(d, "Lopix Bar") ||
+       !live_window_mapped(d, "Lopix Scratchpad") ||
+       !live_window_mapped(d, "Lopix Sketchpad") {
+        io_eprintln("Guest live desktop windows are not mapped")
+        return false
+    }
+    io_println("Guest live desktop mapped 1024x768 windows verified")
+    return true
+}
+
+fn live_desktop_start(server: *Process, udev: *Process, seat: *Process) -> *Process {
+    let args: [1]*const u8 = ["/bin/live-desktop"]
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_PIPE,
+        stderr_mode: PROC_STDIO_NULL }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { io_eprintln("Guest cannot start the live desktop"); return null }
+    if !live_read_marker(child, "LIVE_DESKTOP_MAPPED 1024x768", LIVE_DESKTOP_TIMEOUT_MS,
+                         server, udev, seat) {
+        io_eprintln("Guest live desktop did not report a mapped 1024x768 window")
+        live_stop(child, 2000)
+        return null
+    }
+    if !live_alive(server) || !live_alive(udev) || !live_alive(seat) {
+        io_eprintln("Guest service stopped while mapping the live desktop")
+        live_stop(child, 2000)
+        return null
+    }
+    if !live_check_desktop_windows() {
+        live_stop(child, 2000)
+        return null
+    }
+    io_println("LIVE_DESKTOP_MAPPED 1024x768")
+    return child
+}
+
+fn live_wait_desktop(desktop: *Process, server: *Process, udev: *Process,
+                     seat: *Process) -> bool {
+    var status: ProcStatus
+    var dead_msg: *const u8 = null
+    while proc_try_wait(desktop, &status) == 0 {
+        if !live_alive(server) {
+            dead_msg = "Guest Lopix stopped during the desktop session"
+            break
+        }
+        if !live_alive(udev) {
+            dead_msg = "Guest udev stopped during the desktop session"
+            break
+        }
+        if !live_alive(seat) {
+            dead_msg = "Guest seatd stopped during the desktop session"
+            break
+        }
+        live_drain_output(desktop, 50)
+    }
+    if dead_msg == null {
+        if !live_alive(server) {
+            dead_msg = "Guest Lopix stopped during the desktop session"
+        } else if !live_alive(udev) {
+            dead_msg = "Guest udev stopped during the desktop session"
+        } else if !live_alive(seat) {
+            dead_msg = "Guest seatd stopped during the desktop session"
+        }
+    }
+    if dead_msg != null {
+        io_eprintln(dead_msg)
+        live_stop(desktop, 2000)
+        return false
+    }
+    proc_wait(desktop, &status)
+    if !status.exited || status.exit_code != 0 {
+        io_print("Guest live desktop exit code ")
+        io_print_i64(status.exit_code)
+        io_println("")
+        return false
+    }
+    io_println("Guest live desktop closed")
+    return true
+}
+
+fn run_live() -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") || !fs_exists("/virtio_input.ko") {
+        return false
+    }
+    env_set("PATH", "/bin")
+    env_set("HOME", "/tmp")
+    env_set("SEATD_VTBOUND", "1")
+    env_set("LIBSEAT_BACKEND", "seatd")
+    env_set("XAUTHORITY", "/run/auth")
+    env_set("DISPLAY", ":72")
+    env_set("LANG", "C")
+    if !live_module("/virtio_dma_buf.ko") || !live_module("/virtio-gpu.ko") { return false }
+    if !live_wait("/dev/dri/card0") { return false }
+    io_println("Guest virtio-gpu card ready")
+    let udev_args: [2]*const u8 = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let udev = proc_spawn(udev_args[..], null)
+    if udev == null { io_eprintln("Guest cannot start udev"); return false }
+    defer live_stop(udev, 2000)
+    if !live_wait("/run/udev/control") || !live_running(udev) {
+        io_eprintln("Guest udev did not become ready")
+        return false
+    }
+    let seat_args: [1]*const u8 = ["/bin/seatd"]
+    let seat = proc_spawn(seat_args[..], null)
+    if seat == null { io_eprintln("Guest cannot start seatd"); return false }
+    defer live_stop(seat, 2000)
+    if !live_wait("/run/seatd.sock") || !live_running(seat) {
+        io_eprintln("Guest seatd did not become ready")
+        return false
+    }
+    if !live_module("/virtio_input.ko") { return false }
+    let trigger: [4]*const u8 = ["/bin/udevadm", "trigger", "--action=add", "--subsystem-match=input"]
+    let settle: [3]*const u8 = ["/bin/udevadm", "settle", "--timeout=5"]
+    if !live_udevadm(trigger[..]) || !live_udevadm(settle[..]) {
+        io_eprintln("Guest input udev trigger failed")
+        return false
+    }
+    if !live_wait_inputs(udev, seat) { return false }
+    if !live_running(udev) || !live_running(seat) {
+        io_eprintln("Guest udev or seatd stopped")
+        return false
+    }
+    let inputs = live_scan_inputs()
+    io_print("Guest virtual input events ")
+    io_print_i64(inputs.events)
+    io_print(" keyboard flags ")
+    io_print_i64(inputs.keyboard_flags)
+    io_print(" tablet flags ")
+    io_print_i64(inputs.tablet_flags)
+    io_println("")
+    io_println("Guest virtual keyboard and tablet udev metadata verified")
+    let server = live_server_start(udev, seat)
+    if server == null { return false }
+    defer live_stop(server, 3000)
+    if !live_check_display() { return false }
+    let desktop = live_desktop_start(server, udev, seat)
+    if desktop == null { return false }
+    io_println("LOPIX_LIVE_READY")
+    return live_wait_desktop(desktop, server, udev, seat)
+}
+
+fn main() -> i64 { return machine.boot(run_live, "LIVE") }

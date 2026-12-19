@@ -837,3 +837,5 @@ check-installed: build/test-live build/test-wire_client build/test-layout_live b
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
 include tests/vkms/xhost.mk
+
+include tests/vkms/live.mk
