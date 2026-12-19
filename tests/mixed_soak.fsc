@@ -1,0 +1,1504 @@
+// Sustained mixed-desktop soak on one private headless software Lopix server.
+// Unmodified Meld, FeatherPad and Chromium (or Firefox) stay alive together
+// while an independent Xlib observer keeps the session alive and checks
+// windows, typed documents, browser pixels, short-lived clients, resource
+// growth, cleanup and shutdown. All waits use monotonic deadlines.
+import std.io
+import std.fmt
+import std.fs
+import std.mem
+import std.os
+import std.env
+import std.process
+import std.testing
+import app_display as app
+import browser_app as web
+import clipboard_live as x
+import process_stats
+
+const DEFAULT_SECONDS = 60
+const START_DEADLINE_MS = 30000
+const OP_DEADLINE_MS = 10000
+const FOCUS_DEADLINE_MS = 5000
+const SHUTDOWN_DEADLINE_MS = 12000
+const WARMUP_ROUNDS = 2
+const REPORT_INTERVAL_NS = 30000000000
+const COLOR_UPPER = 0x03562f
+const COLOR_LOWER = 0x893125
+const KEY_CTRL_L = 0xffe3
+const KEY_SHIFT_L = 0xffe1
+const KEY_HOME = 0xff50
+const KEY_END = 0xff57
+const KEY_RETURN = 0xff0d
+const STRUCTURE_NOTIFY = 0x20000
+
+const MELD_X: [2]i32 = [24, 48]
+const MELD_Y: [2]i32 = [24, 40]
+const MELD_W: [2]u32 = [820, 780]
+const MELD_H: [2]u32 = [580, 540]
+const QT_X: [2]i32 = [420, 440]
+const QT_Y: [2]i32 = [140, 160]
+const QT_W: [2]u32 = [560, 520]
+const QT_H: [2]u32 = [400, 360]
+const WEB_X: [2]i32 = [24, 40]
+const WEB_Y: [2]i32 = [24, 40]
+const WEB_W: [2]u32 = [760, 700]
+const WEB_H: [2]u32 = [600, 560]
+
+var g_seconds: i64 = DEFAULT_SECONDS
+var g_browser_gecko: *const u8 = null
+var g_package_root: *const u8 = null
+var g_x_errors: i64 = 0
+var g_x_error_code: i64 = 0
+var g_x_error_request: i64 = 0
+
+struct WinAttrs {
+    x: i32, y: i32, width: i32, height: i32, border_width: i32, depth: i32,
+    visual: *void, root: u64, window_class: i32, bit_gravity: i32, win_gravity: i32,
+    backing_store: i32, backing_planes: u64, backing_pixel: u64, save_under: i32,
+    colormap: u64, map_installed: i32, map_state: i32, all_event_masks: i64,
+    your_event_mask: i64, do_not_propagate_mask: i64, override_redirect: i32,
+    screen: *void,
+}
+struct AnyEvent {
+    kind: i32, pad0: i32, serial: u64, send_event: i32, pad1: i32,
+    display: *void, window: u64,
+}
+struct XError {
+    kind: i32, display: *void, resourceid: u64, serial: u64,
+    error_code: u8, request_code: u8, minor_code: u8,
+}
+struct Metrics {
+    rounds: i64, elapsed_ms: i64, short_clients: i64,
+    server_rss_kb: i64, server_fds: i64, server_ok: bool,
+    client_rss_kb: i64, client_fds: i64, client_ok: bool,
+}
+struct Mixed {
+    opts: *ProcOpts, ctl: *void, obs: *void, root: u64,
+    display: *const u8, server_pid: i64,
+    meld: *Process, qt: *Process, browser: *Process,
+    meld_win: u64, qt_win: u64, browser_win: u64,
+    meld_path: *const u8, ref_path: *const u8, qt_path: *const u8,
+    baseline_children: i64,
+    meld_responsive: i64, qt_responsive: i64, browser_responsive: i64,
+    meld_max_ns: i64, qt_max_ns: i64, browser_max_ns: i64,
+    focus_max_ns: i64, short_clients: i64, rounds: i64,
+}
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XServerVendor(d: *void) -> *const u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XDefaultDepth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
+    w: u32, h: u32, border: u32, border_pixel: u64, background: u64) -> u64
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XRaiseWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, w: u64, x: i32, y: i32,
+    width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, w: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root_ret: *u64,
+    parent_ret: *u64, children_ret: **u64, count_ret: *u32) -> i32
+extern "libX11.so.6" fn XGetWindowAttributes(d: *void, w: u64, attrs: *WinAttrs) -> i32
+extern "libX11.so.6" fn XFetchName(d: *void, w: u64, name: **u8) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, prop: u64,
+    offset: i64, length: i64, delete: i32, req_type: u64, actual: *u64,
+    format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, event: *u64) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32,
+    width: u32, height: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(img: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(img: *void) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dest: u64,
+    sx: i32, sy: i32, sw: u32, sh: u32, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, w: u64, root_ret: *u64,
+    child_ret: *u64, rx: *i32, ry: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XCreateGC(d: *void, drawable: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, pixel: u64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, drawable: u64, gc: *void,
+    x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XCreatePixmap(d: *void, drawable: u64, w: u32, h: u32,
+    depth: u32) -> u64
+extern "libX11.so.6" fn XFreePixmap(d: *void, pm: u64) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, selection: u64, owner: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGetSelectionOwner(d: *void, selection: u64) -> u64
+extern "libX11.so.6" fn XConvertSelection(d: *void, selection: u64, target: u64,
+    property: u64, requestor: u64, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, key: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+
+fn mixed_x_error(display: *void, event: *void) -> i32 {
+    g_x_errors += 1
+    if event != null {
+        let e = event as *XError
+        g_x_error_code = e.error_code as i64
+        g_x_error_request = e.request_code as i64
+    }
+    return 0
+}
+
+fn ep_i64(v: i64) {
+    var sb: StrBuf
+    strbuf_init(&sb, 32)
+    strbuf_push_i64(&sb, v)
+    io_eprint(strbuf_cstr(&sb))
+    strbuf_free(&sb)
+}
+
+fn usage() {
+    io_println("Usage: build/test-mixed_soak [--seconds S] [--browser chromium|firefox] [absolute-FeatherPad-package-root]")
+    io_println("  --seconds S   sustained run duration after startup (default 60, supports 1..86400)")
+    io_println("  --browser B   real Chromium (default) or Firefox on the private display")
+}
+
+fn parse_args(argc: i64, argv: **u8) -> i64 {
+    var i: i64 = 1
+    while i < argc {
+        let a = argv[i]
+        i += 1
+        if str_equal(a, "--help") || str_equal(a, "-h") {
+            usage()
+            return 1
+        } else if str_equal(a, "--seconds") {
+            if i >= argc {
+                usage()
+                return 2
+            }
+            var v: i64 = 0
+            if !fmt_parse_i64(argv[i], &v) || v < 1 || v > 86400 {
+                usage()
+                return 2
+            }
+            g_seconds = v
+            i += 1
+        } else if str_equal(a, "--browser") {
+            if i >= argc {
+                usage()
+                return 2
+            }
+            let b = argv[i]
+            i += 1
+            if str_equal(b, "chromium") {
+                g_browser_gecko = null
+            } else if str_equal(b, "firefox") {
+                g_browser_gecko = "firefox"
+            } else {
+                usage()
+                return 2
+            }
+        } else if a[0] == 47 {
+            if g_package_root != null {
+                usage()
+                return 2
+            }
+            g_package_root = a
+        } else {
+            usage()
+            return 2
+        }
+    }
+    return 0
+}
+
+fn sb_reset(sb: *StrBuf) {
+    sb.len = 0
+    if sb.data != null { sb.data[0] = 0u8 }
+}
+
+fn bytes_contain(haystack: *const u8, hlen: i64, needle: *const u8) -> bool {
+    let nlen = str_len(needle)
+    if nlen == 0 { return true }
+    if hlen < nlen { return false }
+    for i in 0..(hlen - nlen + 1) {
+        if mem_cmp_bytes(haystack + i, needle, nlen) == 0 { return true }
+    }
+    return false
+}
+
+fn write_private_file(path: *const u8, text: *const u8) -> bool {
+    return app.app_write_text(path, text)
+}
+
+fn document_is(path: *const u8, text: *const u8) -> bool {
+    return app.app_document(path, text, false)
+}
+
+fn wait_document(path: *const u8, text: *const u8, deadline: i64) -> bool {
+    loop {
+        if document_is(path, text) { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+}
+
+fn reset_identity(opts: *ProcOpts) -> bool {
+    var buf: [128]u8
+    let pw = app.app_path(buf[..], opts.cwd, "/passwd")
+    if pw != null && fs_exists(pw) { fs_unlink(pw) }
+    let group = app.app_path(buf[..], opts.cwd, "/group")
+    if group != null && fs_exists(group) { fs_unlink(group) }
+    return pw != null && group != null && !fs_exists(pw) && !fs_exists(group)
+}
+
+fn find_processes(display: *const u8, out_pid: *i64, out_count: *i64) -> bool {
+    let dir = fs_dir_open("/proc")
+    if dir == null { return false }
+    defer fs_dir_close(dir)
+    var entry: FsDirEntry
+    var pid: i64 = 0
+    var count: i64 = 0
+    let self_pid = @syscall(39)
+    while fs_dir_next(dir, &entry) {
+        if entry.name_len <= 0 || entry.name_len > 10 { continue }
+        var numeric = true
+        var value: i64 = 0
+        for i in 0..entry.name_len {
+            let ch = entry.name[i]
+            if ch < 48u8 || ch > 57u8 { numeric = false; break }
+            value = value * 10 + (ch as i64 - 48)
+        }
+        if !numeric { continue }
+        var path: StrBuf
+        strbuf_init(&path, 64)
+        strbuf_push_cstr(&path, "/proc/")
+        strbuf_push_i64(&path, value)
+        strbuf_push_cstr(&path, "/cmdline")
+        let fd = os_open(strbuf_cstr(&path), 0xa0000, 0)
+        strbuf_free(&path)
+        if fd < 0 { continue }
+        var buf: [512]u8
+        let n = os_read(fd, &buf[0], 511)
+        os_close(fd)
+        if n <= 0 { continue }
+        if bytes_contain(&buf[0], n, "lopix-server" as *const u8) &&
+           bytes_contain(&buf[0], n, display) {
+            count += 1
+            if value != self_pid { pid = value }
+        }
+    }
+    out_pid[0] = pid
+    out_count[0] = count
+    return count > 0 && pid > 0
+}
+
+fn process_alive(pid: i64) -> bool {
+    return pid > 0 && @syscall(62, pid, 0) == 0
+}
+
+fn parse_pid_list(buf: *const u8, len: i64, out: *i64, cap: i64) -> i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < len && n < cap {
+        while i < len && (buf[i] < 48u8 || buf[i] > 57u8) { i += 1 }
+        if i >= len { break }
+        var value: i64 = 0
+        while i < len && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            value = value * 10 + (buf[i] as i64 - 48)
+            i += 1
+        }
+        if value > 0 { out[n] = value; n += 1 }
+    }
+    return n
+}
+
+fn kill_process_tree(pid: i64, depth: i64) {
+    if pid <= 0 || depth > 8 { return }
+    var path: StrBuf
+    strbuf_init(&path, 80)
+    strbuf_push_cstr(&path, "/proc/")
+    strbuf_push_i64(&path, pid)
+    strbuf_push_cstr(&path, "/task/")
+    strbuf_push_i64(&path, pid)
+    strbuf_push_cstr(&path, "/children")
+    let fd = os_open(strbuf_cstr(&path), 0xa0000, 0)
+    strbuf_free(&path)
+    if fd >= 0 {
+        var buf: [1024]u8
+        let got = os_read(fd, &buf[0], 1024)
+        os_close(fd)
+        if got > 0 {
+            var pids: [64]i64
+            let count = parse_pid_list(&buf[0], got, &pids[0], 64)
+            for i in 0..count {
+                kill_process_tree(pids[i], depth + 1)
+            }
+        }
+    }
+    @syscall(62, pid, 9)
+}
+
+fn child_running(child: *Process) -> bool {
+    if child == null { return false }
+    var status: ProcStatus
+    let r = proc_try_wait(child, &status)
+    if r == 0 { return true }
+    if r == 1 {
+        io_eprint("mixed-soak app exited unexpectedly exited=")
+        if status.exited { io_eprint("1") } else { io_eprint("0") }
+        io_eprint(" code=")
+        ep_i64(status.exit_code)
+        io_eprint(" signal=")
+        ep_i64(status.signal)
+        io_eprintln("")
+    }
+    return false
+}
+
+fn tree_count(d: *void, parent: u64, out_count: *i64) -> bool {
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var n: u32 = 0
+    let rc = XQueryTree(d, parent, &root_ret, &parent_ret, &children, &n)
+    if children != null { XFree(children as *void) }
+    if rc == 0 { out_count[0] = -1; return false }
+    out_count[0] = n as i64
+    return true
+}
+
+fn tree_has(d: *void, parent: u64, wanted: u64, out_has: *bool) -> bool {
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var n: u32 = 0
+    let rc = XQueryTree(d, parent, &root_ret, &parent_ret, &children, &n)
+    if rc == 0 { if children != null { XFree(children as *void) }; out_has[0] = false; return false }
+    var found = false
+    for i in 0..(n as i64) {
+        if children[i] == wanted { found = true; break }
+    }
+    if children != null { XFree(children as *void) }
+    out_has[0] = found
+    return true
+}
+
+fn wait_tree_absent(d: *void, parent: u64, wanted: u64, deadline: i64) -> bool {
+    loop {
+        XSync(d, 0)
+        var has = false
+        if tree_has(d, parent, wanted, &has) && !has { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+}
+
+// Check baseline count and absence of every tracked window from one query.
+fn wait_tree_clean(d: *void, parent: u64, ids: *const u64, count: i64,
+                   expected: i64, deadline: i64) -> bool {
+    loop {
+        XSync(d, 0)
+        var root_ret: u64 = 0
+        var parent_ret: u64 = 0
+        var children: *u64 = null
+        var n: u32 = 0
+        if XQueryTree(d, parent, &root_ret, &parent_ret, &children, &n) != 0 {
+            var ok = n as i64 == expected
+            if ok {
+                for i in 0..(n as i64) {
+                    for j in 0..count {
+                        if children[i] == ids[j] { ok = false; break }
+                    }
+                    if !ok { break }
+                }
+            }
+            if children != null { XFree(children as *void) }
+            if ok { return true }
+        } else if children != null {
+            XFree(children as *void)
+        }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+}
+
+fn window_title_has(d: *void, win: u64, needle: *const u8) -> bool {
+    var name: *u8 = null
+    if XFetchName(d, win, &name) != 0 && name != null {
+        let matched = bytes_contain(name, str_len(name), needle)
+        XFree(name as *void)
+        if matched { return true }
+    }
+    let atom = XInternAtom(d, "_NET_WM_NAME", 0)
+    if atom == 0 { return false }
+    var actual: u64 = 0
+    var format: i32 = 0
+    var count: u64 = 0
+    var remaining: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(d, win, atom, 0, 128, 0, 0, &actual, &format,
+        &count, &remaining, &data)
+    if rc != 0 || data == null { return false }
+    var matched = false
+    if format == 8 { matched = bytes_contain(data, count as i64, needle) }
+    XFree(data as *void)
+    return matched
+}
+
+fn find_named(d: *void, parent: u64, needle: *const u8, depth: i64) -> u64 {
+    if parent == 0 || depth > 4 { return 0 }
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var count: u32 = 0
+    if XQueryTree(d, parent, &root_ret, &parent_ret, &children, &count) == 0 ||
+       children == null { return 0 }
+    var found: u64 = 0
+    for i in 0..(count as i64) {
+        let w = children[i]
+        if window_title_has(d, w, needle) {
+            var attrs = WinAttrs {}
+            if XGetWindowAttributes(d, w, &attrs) != 0 && attrs.map_state == 2 {
+                found = w
+                break
+            }
+        }
+    }
+    XFree(children as *void)
+    return found
+}
+
+fn dump_windows(d: *void, parent: u64, depth: i64) {
+    if depth > 3 { return }
+    var root_ret: u64 = 0
+    var parent_ret: u64 = 0
+    var children: *u64 = null
+    var count: u32 = 0
+    if XQueryTree(d, parent, &root_ret, &parent_ret, &children, &count) == 0 ||
+       children == null { return }
+    for i in 0..(count as i64) {
+        let w = children[i]
+        var attrs = WinAttrs {}
+        let got = XGetWindowAttributes(d, w, &attrs) != 0
+        io_print("mixed-soak win ")
+        io_print_i64(w as i64)
+        io_print(" map=")
+        io_print_i64(attrs.map_state as i64)
+        io_print(" title=")
+        var name: *u8 = null
+        if XFetchName(d, w, &name) != 0 && name != null {
+            io_print(name)
+            XFree(name as *void)
+        }
+        io_println("")
+        if got { dump_windows(d, w, depth + 1) }
+    }
+    XFree(children as *void)
+}
+
+fn wait_named(d: *void, needle: *const u8, deadline: i64) -> u64 {
+    loop {
+        XSync(d, 0)
+        let w = find_named(d, XDefaultRootWindow(d), needle, 0)
+        if w != 0 { return w }
+        if os_clock_ns() >= deadline { return 0 }
+        os_sleep_ms(10)
+    }
+}
+
+fn geometry_matches(d: *void, win: u64, root: u64, x: i32, y: i32, w: u32, h: u32) -> bool {
+    var g = app.AppGeometry {}
+    return app.app_geometry(d, win, &g) && g.root == root && g.x == x && g.y == y &&
+           g.width == w && g.height == h
+}
+
+fn move_resize_verify(d: *void, win: u64, root: u64, x: i32, y: i32,
+                      w: u32, h: u32, deadline: i64) -> bool {
+    if XMoveResizeWindow(d, win, x, y, w, h) == 0 { return false }
+    XSync(d, 0)
+    loop {
+        if geometry_matches(d, win, root, x, y, w, h) { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(3)
+    }
+}
+
+fn focus_until(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
+    let start = os_clock_ns()
+    if XSetInputFocus(d, win, 2, 0) == 0 { return false }
+    loop {
+        XSync(d, 0)
+        var target: u64 = 0
+        var revert: i32 = 0
+        XGetInputFocus(d, &target, &revert)
+        if target == win {
+            out_ns[0] = os_clock_ns() - start
+            return true
+        }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(2)
+    }
+}
+
+fn raise_and_focus(d: *void, win: u64, deadline: i64, out_ns: *i64) -> bool {
+    if win == 0 { return false }
+    XRaiseWindow(d, win)
+    XSync(d, 0)
+    return focus_until(d, win, deadline, out_ns)
+}
+
+fn key_send(d: *void, code: u32, down: bool) -> bool {
+    if code == 0 { return false }
+    var value: i32 = 0
+    if down { value = 1 }
+    return XTestFakeKeyEvent(d, code, value, 0) != 0
+}
+
+fn combo(d: *void, sym: u64, ctrl: bool, shift: bool) -> bool {
+    let code = XKeysymToKeycode(d, sym) as u32
+    let ctrl_code = XKeysymToKeycode(d, KEY_CTRL_L) as u32
+    let shift_code = XKeysymToKeycode(d, KEY_SHIFT_L) as u32
+    if code == 0 || (ctrl && ctrl_code == 0) || (shift && shift_code == 0) { return false }
+    if ctrl && !key_send(d, ctrl_code, true) { return false }
+    if shift && !key_send(d, shift_code, true) { return false }
+    if !key_send(d, code, true) || !key_send(d, code, false) { return false }
+    if shift && !key_send(d, shift_code, false) { return false }
+    if ctrl && !key_send(d, ctrl_code, false) { return false }
+    return true
+}
+
+fn type_ascii(d: *void, text: *const u8) -> bool {
+    var i: i64 = 0
+    while text[i] != 0u8 {
+        let code = XKeysymToKeycode(d, text[i] as u64) as u32
+        if code == 0 { return false }
+        if !key_send(d, code, true) || !key_send(d, code, false) { return false }
+        i += 1
+    }
+    XSync(d, 0)
+    return true
+}
+
+fn click_window(d: *void, win: u64, lx: i32, ly: i32) -> bool {
+    if win == 0 { return false }
+    if XWarpPointer(d, 0, win, 0, 0, 0, 0, lx, ly) == 0 { return false }
+    XSync(d, 0)
+    let pressed = XTestFakeButtonEvent(d, 1, 1, 0) != 0
+    let released = XTestFakeButtonEvent(d, 1, 0, 0) != 0
+    XSync(d, 0)
+    return pressed && released
+}
+
+fn read_window_pixel(d: *void, win: u64, px: i32, py: i32, out_rgb: *i64) -> bool {
+    let img = XGetImage(d, win, px, py, 1, 1, 0xffffff, 2)
+    if img == null { return false }
+    out_rgb[0] = (XGetPixel(img, 0, 0) & 0xffffff) as i64
+    XDestroyImage(img)
+    return true
+}
+
+fn color_close(rgb: u64, expected: u64) -> bool {
+    for shift in 0..24 by 8 {
+        let a = ((rgb >> (shift as u64)) & 255) as i64
+        let b = ((expected >> (shift as u64)) & 255) as i64
+        var d = a - b
+        if d < 0 { d = -d }
+        if d > 3 { return false }
+    }
+    return true
+}
+
+fn landmark_matches(d: *void, root: u64, x: i32, y: i32, color: u64) -> bool {
+    let img = XGetImage(d, root, x - 4, y - 4, 8, 8, 0xffffff, 2)
+    if img == null { return false }
+    var ok = true
+    for j in 0..8 {
+        for i in 0..8 {
+            if !color_close(XGetPixel(img, i as i32, j as i32), color) {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+    }
+    XDestroyImage(img)
+    return ok
+}
+
+fn wait_landmark(d: *void, root: u64, x: i32, y: i32, color: u64, deadline: i64) -> bool {
+    loop {
+        if landmark_matches(d, root, x, y, color) { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+}
+
+fn clipboard_matches(d: *void, expected: *const u8, deadline: i64) -> bool {
+    let selection = XInternAtom(d, "CLIPBOARD", 0)
+    let target = XInternAtom(d, "UTF8_STRING", 0)
+    let prop = XInternAtom(d, "_LOPIX_MIXED_CLIP", 0)
+    if selection == 0 || target == 0 || prop == 0 { return false }
+    let reader = x.clip_window(d)
+    if reader == 0 { return false }
+    defer XDestroyWindow(d, reader)
+    loop {
+        if XGetSelectionOwner(d, selection) != 0 { break }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+    var raw: [24]u64
+    while XCheckTypedEvent(d, 31, &raw[0]) != 0 {}
+    if XConvertSelection(d, selection, target, prop, reader, 0) == 0 { return false }
+    XSync(d, 0)
+    var notified = false
+    var reply_prop: u64 = 0
+    loop {
+        while XCheckTypedEvent(d, 31, &raw[0]) != 0 {
+            let reply = (&raw[0]) as *x.ClipReply
+            if reply.kind == 31 && reply.requestor == reader && reply.selection == selection &&
+               reply.target == target {
+                notified = true
+                reply_prop = reply.property
+                break
+            }
+        }
+        if notified { break }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(5)
+    }
+    if reply_prop != prop { return false }
+    var actual: u64 = 0
+    var format: i32 = 0
+    var count: u64 = 0
+    var remaining: u64 = 0
+    var data: *u8 = null
+    let rc = XGetWindowProperty(d, reader, prop, 0, 128, 1, target, &actual,
+        &format, &count, &remaining, &data)
+    var ok = false
+    let want = str_len(expected)
+    if rc == 0 && data != null && format == 8 && remaining == 0 &&
+       count == want as u64 && mem_cmp_bytes(data, expected, want) == 0 {
+        ok = true
+    }
+    if data != null { XFree(data as *void) }
+    return ok
+}
+
+fn capture_line(d: *void, win: u64, lx: i32, ly: i32, expected: *const u8, deadline: i64) -> bool {
+    let selection = XInternAtom(d, "CLIPBOARD", 0)
+    loop {
+        if XSetSelectionOwner(d, selection, 0, 0) == 0 { return false }
+        XSync(d, 0)
+        if !click_window(d, win, lx, ly) { return false }
+        if !combo(d, KEY_HOME, true, false) || !combo(d, KEY_END, false, true) ||
+           !combo(d, 99, true, false) { return false }
+        XSync(d, 0)
+        var slice = os_clock_ns() + 750000000
+        if slice > deadline { slice = deadline }
+        if clipboard_matches(d, expected, slice) { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(15)
+    }
+}
+
+fn spawn_in_group(box: *app.AppSandbox, opts: *ProcOpts) -> *Process {
+    if box.used <= 0 || box.used >= 68 { return null }
+    var args: [68]*const u8
+    args[0] = "/usr/bin/setsid"
+    for i in 0..box.used {
+        args[i + 1] = box.args[i]
+    }
+    return proc_spawn(args[..box.used + 1], opts)
+}
+
+fn launch_meld(m: *Mixed) -> bool {
+    if !reset_identity(m.opts) { return false }
+    var box: app.AppSandbox
+    let cmd: [6]*const u8 = ["env", "NO_AT_BRIDGE=1", "GDK_GL=disable", "/usr/bin/meld",
+        m.meld_path, m.ref_path]
+    if !app.app_sandbox(&box, m.opts, null, cmd[..]) { return false }
+    let child = spawn_in_group(&box, m.opts)
+    if child == null { return false }
+    m.meld = child
+    return true
+}
+
+fn launch_qt(m: *Mixed) -> bool {
+    if !reset_identity(m.opts) { return false }
+    var box: app.AppSandbox
+    let cmd: [2]*const u8 = ["/usr/bin/featherpad", m.qt_path]
+    if !app.app_sandbox(&box, m.opts, g_package_root, cmd[..]) { return false }
+    let child = spawn_in_group(&box, m.opts)
+    if child == null { return false }
+    m.qt = child
+    return true
+}
+
+fn launch_browser(m: *Mixed) -> bool {
+    var profile_buf: [128]u8
+    let folder = app.app_path(profile_buf[..], m.opts.cwd, "/profile")
+    if folder == null || fs_mkdir(folder, 448) != 0 { return false }
+    var uri: StrBuf
+    var chrome_dir: StrBuf
+    strbuf_init(&uri, 160)
+    strbuf_init(&chrome_dir, 160)
+    defer strbuf_free(&uri)
+    defer strbuf_free(&chrome_dir)
+    strbuf_push_cstr(&uri, "file://")
+    strbuf_push_cstr(&uri, m.opts.cwd)
+    strbuf_push_cstr(&uri, "/mixed.html")
+    strbuf_push_cstr(&chrome_dir, "--user-data-dir=")
+    strbuf_push_cstr(&chrome_dir, folder)
+    if g_browser_gecko != null {
+        var prefs_buf: [160]u8
+        let prefs = app.app_path(prefs_buf[..], folder, "/user.js")
+        if prefs == null || !app.app_write_text(prefs,
+            "user_pref(\"browser.warnOnQuit\", false);\nuser_pref(\"browser.warnOnQuitShortcut\", false);\nuser_pref(\"browser.sessionstore.warnOnQuit\", false);\n") {
+            return false
+        }
+    }
+    if g_browser_gecko == null {
+        let args: [24]*const u8 = ["/usr/bin/setsid", "unshare", "--user", "--map-current-user", "--net",
+            "--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", "--",
+            "dbus-run-session", "--config-file=session.conf", "--",
+            "chromium", "--ozone-platform=x11", "--password-store=basic",
+            "--disable-background-networking", "--disable-component-update", "--no-first-run",
+            "--no-default-browser-check", "--disable-sync", "--disable-breakpad",
+            strbuf_cstr(&chrome_dir), strbuf_cstr(&uri)]
+        let child = proc_spawn(args[..], m.opts)
+        if child == null { return false }
+        m.browser = child
+        return true
+    }
+    let args: [20]*const u8 = ["/usr/bin/setsid", "unshare", "--user", "--map-current-user", "--net",
+        "--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", "--",
+        "dbus-run-session", "--config-file=session.conf", "--",
+        g_browser_gecko, "--no-remote", "--new-instance", "--offline", "--profile", folder,
+        strbuf_cstr(&uri)]
+    let child = proc_spawn(args[..], m.opts)
+    if child == null { return false }
+    m.browser = child
+    return true
+}
+
+fn short_lived_client(display: *const u8, obs: *void, root: u64, iteration: i64) -> bool {
+    let d = XOpenDisplay(display)
+    if d == null { return false }
+    if !str_equal(XServerVendor(d), "Lopix") {
+        XCloseDisplay(d)
+        return false
+    }
+    let w = XCreateSimpleWindow(d, root, 1216, 8, 32, 32, 0, 0, 0x203040)
+    if w == 0 { XCloseDisplay(d); return false }
+    XSelectInput(d, w, STRUCTURE_NOTIFY)
+    XMapWindow(d, w)
+    XSync(d, 0)
+    var mapped = false
+    let map_deadline = os_clock_ns() + 3000000000
+    loop {
+        var raw: [24]u64
+        while XCheckTypedEvent(d, 19, &raw[0]) != 0 {
+            let ev = (&raw[0]) as *AnyEvent
+            if ev.kind == 19 && ev.window == w { mapped = true; break }
+        }
+        if mapped { break }
+        if os_clock_ns() >= map_deadline { break }
+        os_sleep_ms(2)
+    }
+    var ok = mapped
+    if ok {
+        let gc = XCreateGC(d, w, 0, null)
+        if gc == null { ok = false }
+        else {
+            XSetForeground(d, gc, 0x40c080)
+            XFillRectangle(d, w, gc, 4, 4, 16, 16)
+            XSync(d, 0)
+            var rgb: i64 = 0
+            ok = read_window_pixel(d, w, 8, 8, &rgb) && rgb == 0x40c080
+            let depth = XDefaultDepth(d, 0)
+            if ok && depth > 0 {
+                let pm = XCreatePixmap(d, w, 8, 8, depth as u32)
+                if pm == 0 { ok = false }
+                else {
+                    XSetForeground(d, gc, 0x906030)
+                    XFillRectangle(d, pm, gc, 0, 0, 8, 8)
+                    XSync(d, 0)
+                    ok = read_window_pixel(d, pm, 3, 3, &rgb) && rgb == 0x906030
+                    XFreePixmap(d, pm)
+                }
+            }
+            XFreeGC(d, gc)
+        }
+    }
+    var present = false
+    ok = ok && tree_has(obs, root, w, &present) && present
+    XDestroyWindow(d, w)
+    XSync(d, 0)
+    XCloseDisplay(d)
+    let gone_deadline = os_clock_ns() + 3000000000
+    ok = ok && wait_tree_absent(obs, root, w, gone_deadline)
+    if !ok {
+        io_eprint("mixed-soak short client failed iteration=")
+        ep_i64(iteration)
+        io_eprintln("")
+    }
+    return ok
+}
+
+fn make_token(sb: *StrBuf, prefix: *const u8, round: i64) {
+    sb_reset(sb)
+    strbuf_push_cstr(sb, prefix)
+    strbuf_push_cstr(sb, "-r")
+    strbuf_push_i64(sb, round)
+    strbuf_push_cstr(sb, "-ok")
+}
+
+fn edit_meld(m: *Mixed, round: i64) -> bool {
+    var token: StrBuf
+    var expected: StrBuf
+    strbuf_init(&token, 48)
+    strbuf_init(&expected, 96)
+    defer strbuf_free(&token)
+    defer strbuf_free(&expected)
+    make_token(&token, "meld", round)
+    strbuf_push_cstr(&expected, strbuf_cstr(&token))
+    strbuf_push_cstr(&expected, "\nSecond line\n")
+    let start = os_clock_ns()
+    let deadline = start + OP_DEADLINE_MS * 1000000
+    var focus_ns: i64 = 0
+    if !raise_and_focus(m.ctl, m.meld_win, deadline, &focus_ns) {
+        io_println("mixed-soak meld focus failure")
+        return false
+    }
+    if !click_window(m.ctl, m.meld_win, 150, 260) ||
+       !combo(m.ctl, KEY_HOME, true, false) || !combo(m.ctl, KEY_END, false, true) ||
+       !type_ascii(m.ctl, strbuf_cstr(&token)) || !combo(m.ctl, 115, true, false) {
+        io_println("mixed-soak meld injection failure")
+        return false
+    }
+    XSync(m.ctl, 0)
+    if !wait_document(m.meld_path, strbuf_cstr(&expected), deadline) {
+        io_eprint("mixed-soak meld save timeout round=")
+        ep_i64(round)
+        io_eprintln("")
+        return false
+    }
+    let elapsed = os_clock_ns() - start
+    if elapsed > m.meld_max_ns { m.meld_max_ns = elapsed }
+    m.meld_responsive += 1
+    return true
+}
+
+fn edit_qt(m: *Mixed, round: i64) -> bool {
+    var token: StrBuf
+    var expected: StrBuf
+    strbuf_init(&token, 48)
+    strbuf_init(&expected, 96)
+    defer strbuf_free(&token)
+    defer strbuf_free(&expected)
+    make_token(&token, "qt", round)
+    strbuf_push_cstr(&expected, strbuf_cstr(&token))
+    strbuf_push_cstr(&expected, "\nsecond line\n")
+    let start = os_clock_ns()
+    let deadline = start + OP_DEADLINE_MS * 1000000
+    var focus_ns: i64 = 0
+    if !raise_and_focus(m.ctl, m.qt_win, deadline, &focus_ns) {
+        io_println("mixed-soak qt focus failure")
+        return false
+    }
+    var g = app.AppGeometry {}
+    if !app.app_geometry(m.ctl, m.qt_win, &g) { return false }
+    if !click_window(m.ctl, m.qt_win, (g.width as i32) / 2, (g.height as i32) / 2) ||
+       !combo(m.ctl, KEY_HOME, true, false) || !combo(m.ctl, KEY_END, false, true) ||
+       !type_ascii(m.ctl, strbuf_cstr(&token)) || !combo(m.ctl, 115, true, false) {
+        io_println("mixed-soak qt injection failure")
+        return false
+    }
+    XSync(m.ctl, 0)
+    if !wait_document(m.qt_path, strbuf_cstr(&expected), deadline) {
+        io_eprint("mixed-soak qt save timeout round=")
+        ep_i64(round)
+        io_eprintln("")
+        return false
+    }
+    let elapsed = os_clock_ns() - start
+    if elapsed > m.qt_max_ns { m.qt_max_ns = elapsed }
+    m.qt_responsive += 1
+    return true
+}
+
+fn wheel_burst(d: *void, button: u32) -> bool {
+    for i in 0..12 {
+        if XTestFakeButtonEvent(d, button, 1, 0) == 0 ||
+           XTestFakeButtonEvent(d, button, 0, 0) == 0 { return false }
+        XSync(d, 0)
+        if i != 11 { os_sleep_ms(8) }
+    }
+    return true
+}
+
+fn browser_exercise(m: *Mixed, round: i64) -> bool {
+    let parity = round % 2
+    let gx = WEB_X[parity]
+    let gy = WEB_Y[parity]
+    let gw = WEB_W[parity]
+    let gh = WEB_H[parity]
+    let sx = gx + (gw as i32) / 2
+    let sy = gy + ((gh as i64 * 72) / 100) as i32
+    let deadline = os_clock_ns() + OP_DEADLINE_MS * 1000000
+    var focus_ns: i64 = 0
+    if !raise_and_focus(m.ctl, m.browser_win, deadline, &focus_ns) {
+        io_println("mixed-soak browser focus failure")
+        return false
+    }
+    if XTestFakeMotionEvent(m.ctl, 0, sx, sy, 0) == 0 { return false }
+    XSync(m.ctl, 0)
+    var root_ret: u64 = 0
+    var child: u64 = 0
+    var rx: i32 = 0
+    var ry: i32 = 0
+    var wx: i32 = 0
+    var wy: i32 = 0
+    var mask: u32 = 0
+    if XQueryPointer(m.ctl, m.root, &root_ret, &child, &rx, &ry, &wx, &wy, &mask) == 0 ||
+       rx != sx || ry != sy || child != m.browser_win {
+        io_print("mixed-soak pointer readiness failure child=")
+        io_print_i64(child as i64)
+        io_print(" browser=")
+        io_print_i64(m.browser_win as i64)
+        io_println("")
+        return false
+    }
+    let ready_deadline = os_clock_ns() + OP_DEADLINE_MS * 1000000
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, ready_deadline) {
+        io_println("mixed-soak browser upper landmark not ready")
+        return false
+    }
+    let start_down = os_clock_ns()
+    if !wheel_burst(m.ctl, 5) { return false }
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_LOWER, start_down + OP_DEADLINE_MS * 1000000) {
+        io_eprint("mixed-soak browser wheel down timeout round=")
+        ep_i64(round)
+        io_eprintln("")
+        return false
+    }
+    let down_ns = os_clock_ns() - start_down
+    let start_up = os_clock_ns()
+    if !wheel_burst(m.ctl, 4) { return false }
+    if !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, start_up + OP_DEADLINE_MS * 1000000) {
+        io_eprint("mixed-soak browser wheel up timeout round=")
+        ep_i64(round)
+        io_eprintln("")
+        return false
+    }
+    let up_ns = os_clock_ns() - start_up
+    if down_ns > m.browser_max_ns { m.browser_max_ns = down_ns }
+    if up_ns > m.browser_max_ns { m.browser_max_ns = up_ns }
+    m.browser_responsive += 1
+    return true
+}
+
+fn record_focus(m: *Mixed, win: u64) -> bool {
+    let deadline = os_clock_ns() + FOCUS_DEADLINE_MS * 1000000
+    var ns: i64 = 0
+    if !raise_and_focus(m.ctl, win, deadline, &ns) {
+        io_println("mixed-soak focus change timeout")
+        return false
+    }
+    if ns > m.focus_max_ns { m.focus_max_ns = ns }
+    return true
+}
+
+fn run_round(m: *Mixed, round: i64) -> bool {
+    if !child_running(m.meld) || !child_running(m.qt) || !child_running(m.browser) {
+        io_print("mixed-soak app not running at round=")
+        io_print_i64(round)
+        io_println("")
+        return false
+    }
+    if !process_alive(m.server_pid) || XSync(m.obs, 0) == 0 {
+        io_println("mixed-soak private server or observer failed")
+        return false
+    }
+    let parity = round % 2
+    let geom_deadline = os_clock_ns() + OP_DEADLINE_MS * 1000000
+    if !move_resize_verify(m.ctl, m.meld_win, m.root, MELD_X[parity], MELD_Y[parity],
+        MELD_W[parity], MELD_H[parity], geom_deadline) ||
+       !move_resize_verify(m.ctl, m.qt_win, m.root, QT_X[parity], QT_Y[parity],
+        QT_W[parity], QT_H[parity], geom_deadline) ||
+       !move_resize_verify(m.ctl, m.browser_win, m.root, WEB_X[parity], WEB_Y[parity],
+        WEB_W[parity], WEB_H[parity], geom_deadline) {
+        io_print("mixed-soak geometry operation failed round=")
+        io_print_i64(round)
+        io_println("")
+        return false
+    }
+    for k in 0..3 {
+        let which = (k + (round % 3)) % 3
+        var win: u64
+        if which == 0 { win = m.meld_win }
+        else if which == 1 { win = m.qt_win }
+        else { win = m.browser_win }
+        if !record_focus(m, win) { return false }
+    }
+    if !edit_meld(m, round) { return false }
+    if !edit_qt(m, round) { return false }
+    if !browser_exercise(m, round) { return false }
+    if !short_lived_client(m.display, m.obs, m.root, round) { return false }
+    m.short_clients += 1
+    if !child_running(m.meld) || !child_running(m.qt) || !child_running(m.browser) {
+        io_print("mixed-soak app stopped during round=")
+        io_print_i64(round)
+        io_println("")
+        return false
+    }
+    if !process_alive(m.server_pid) {
+        io_println("mixed-soak server died during round")
+        return false
+    }
+    return true
+}
+
+fn collect_metrics(out: *Metrics, m: *Mixed, start_ns: i64) {
+    out.rounds = m.rounds
+    out.short_clients = m.short_clients
+    out.elapsed_ms = (os_clock_ns() - start_ns) / 1000000
+    var rss: i64 = -1
+    var fds: i64 = -1
+    out.server_ok = read_process_rss_kb(m.server_pid, &rss) &&
+                    count_process_fds(m.server_pid, &fds)
+    out.server_rss_kb = rss
+    out.server_fds = fds
+    let client = @syscall(39)
+    var crss: i64 = -1
+    var cfds: i64 = -1
+    out.client_ok = read_process_rss_kb(client, &crss) && count_process_fds(client, &cfds)
+    out.client_rss_kb = crss
+    out.client_fds = cfds
+}
+
+fn print_metrics(label: *const u8, met: *const Metrics) {
+    io_print("mixed-soak ")
+    io_print(label)
+    io_print(" rounds=")
+    io_print_i64(met.rounds)
+    io_print(" short_clients=")
+    io_print_i64(met.short_clients)
+    io_print(" elapsed_ms=")
+    io_print_i64(met.elapsed_ms)
+    io_print(" server_rss_kb=")
+    io_print_i64(met.server_rss_kb)
+    io_print(" server_fds=")
+    io_print_i64(met.server_fds)
+    io_print(" client_rss_kb=")
+    io_print_i64(met.client_rss_kb)
+    io_print(" client_fds=")
+    io_print_i64(met.client_fds)
+    io_println("")
+}
+
+fn print_delays(label: *const u8, m: *const Mixed) {
+    io_print("mixed-soak delays ")
+    io_print(label)
+    io_print(" meld_max_ms=")
+    io_print_i64(m.meld_max_ns / 1000000)
+    io_print(" qt_max_ms=")
+    io_print_i64(m.qt_max_ns / 1000000)
+    io_print(" browser_max_ms=")
+    io_print_i64(m.browser_max_ns / 1000000)
+    io_print(" focus_max_ms=")
+    io_print_i64(m.focus_max_ns / 1000000)
+    io_println("")
+}
+
+fn stop_process(child: *Process, ctl: *void, win: u64, quit_sym: u64,
+                confirm: bool, obs: *void, root: u64, baseline_children: i64,
+                strict: bool, label: *const u8) -> bool {
+    if child == null { return true }
+    var status: ProcStatus
+    var r = proc_try_wait(child, &status)
+    var reaped = r == 1
+    var base_count: i64 = -1
+    if obs != null && root != 0 {
+        if !tree_count(obs, root, &base_count) { base_count = -1 }
+    }
+    if !reaped && r == 0 {
+        if ctl != null && win != 0 {
+            XRaiseWindow(ctl, win)
+            var ns: i64 = 0
+            focus_until(ctl, win, os_clock_ns() + 2000000000, &ns)
+            if combo(ctl, quit_sym, true, false) { XSync(ctl, 0) }
+        }
+        let deadline = os_clock_ns() + SHUTDOWN_DEADLINE_MS * 1000000
+        var confirm_sent = false
+        loop {
+            r = proc_try_wait(child, &status)
+            if r == 1 { reaped = true; break }
+            if r < 0 { break }
+            if confirm && obs != null && root != 0 && base_count >= 0 {
+                var count: i64 = -1
+                if tree_count(obs, root, &count) && count > base_count {
+                    combo(ctl, KEY_RETURN, false, false)
+                    XSync(ctl, 0)
+                    confirm_sent = true
+                }
+            }
+            if os_clock_ns() >= deadline { break }
+            os_sleep_ms(10)
+        }
+        if !reaped {
+            if confirm && obs != null && root != 0 {
+                io_println("mixed-soak shutdown windows before forced stop")
+                dump_windows(obs, root, 0)
+            }
+            let pid = proc_pid(child)
+            if pid > 0 { kill_process_tree(pid, 0) }
+            proc_kill(child)
+        }
+    }
+    let wait_rc = proc_wait(child, &status)
+    let clean = reaped && wait_rc == 0 && status.exited && status.exit_code == 0 &&
+                status.signal == 0
+    if strict {
+        test_expect(clean, label)
+    }
+    if !clean {
+        io_eprint("mixed-soak stop ")
+        io_eprint(label)
+        io_eprint(" clean=0 reaped=")
+        if reaped { io_eprint("1") } else { io_eprint("0") }
+        io_eprint(" exited=")
+        if status.exited { io_eprint("1") } else { io_eprint("0") }
+        io_eprint(" code=")
+        ep_i64(status.exit_code)
+        io_eprint(" signal=")
+        ep_i64(status.signal)
+        io_eprintln("")
+    }
+    return clean
+}
+
+fn force_reap(child: *Process) {
+    if child == null { return }
+    var status: ProcStatus
+    if proc_try_wait(child, &status) != 1 {
+        let pid = proc_pid(child)
+        if pid > 0 { kill_process_tree(pid, 0) }
+        proc_kill(child)
+    }
+    proc_wait(child, &status)
+}
+
+fn force_cleanup(m: *Mixed) {
+    if m.meld != null { force_reap(m.meld); m.meld = null }
+    if m.qt != null { force_reap(m.qt); m.qt = null }
+    if m.browser != null { force_reap(m.browser); m.browser = null }
+    if m.obs != null { XCloseDisplay(m.obs); m.obs = null }
+}
+
+fn mixed_workflow(opts: *ProcOpts, d: *void) {
+    var m = Mixed {
+        opts: opts, ctl: d, obs: null, root: 0, display: null, server_pid: 0,
+        meld: null, qt: null, browser: null, meld_win: 0, qt_win: 0, browser_win: 0,
+        meld_path: null, ref_path: null, qt_path: null, baseline_children: 0,
+        meld_responsive: 0, qt_responsive: 0, browser_responsive: 0,
+        meld_max_ns: 0, qt_max_ns: 0, browser_max_ns: 0, focus_max_ns: 0,
+        short_clients: 0, rounds: 0,
+    }
+    defer force_cleanup(&m)
+    if d == null || !str_equal(XServerVendor(d), "Lopix") {
+        test_expect(false, "private Lopix control display verified")
+        return
+    }
+    var display_buf: [32]u8
+    let display_len = env_get("DISPLAY", display_buf[..])
+    if display_len < 2 || display_len >= 32 || display_buf[0] != 58 {
+        test_expect(false, "private display name from environment")
+        return
+    }
+    let display = &display_buf[0]
+    m.display = display
+    m.root = XDefaultRootWindow(d)
+    m.obs = XOpenDisplay(display)
+    if m.obs == null || !str_equal(XServerVendor(m.obs), "Lopix") ||
+       XDefaultRootWindow(m.obs) != m.root {
+        test_expect(false, "independent Xlib observer on the same private Lopix display")
+        return
+    }
+    var server_count: i64 = 0
+    let found = find_processes(display, &m.server_pid, &server_count)
+    test_expect(found && server_count == 1, "exactly one private headless Lopix server process")
+    if !found || server_count != 1 { return }
+    var gt = app.AppGeometry {}
+    test_expect(app.app_geometry(m.obs, m.root, &gt) && gt.width == 1280 && gt.height == 800,
+        "private display has the requested 1280x800 geometry")
+
+    var meld_buf: [128]u8
+    var ref_buf: [128]u8
+    var qt_buf: [128]u8
+    m.meld_path = app.app_path(meld_buf[..], opts.cwd, "/meld-doc.txt")
+    m.ref_path = app.app_path(ref_buf[..], opts.cwd, "/reference.txt")
+    m.qt_path = app.app_path(qt_buf[..], opts.cwd, "/qt-doc.txt")
+    let html = "<!doctype html><meta charset=utf-8><title>LopixMixed</title><body style='margin:0;background:#893125;color:white;font:38px sans-serif'><div style='height:100vh;background:#03562f'>Mixed upper</div><div style='height:100vh'>Mixed lower</div>"
+    let files_ok = m.meld_path != null && m.ref_path != null && m.qt_path != null &&
+        write_private_file(m.meld_path, "meld seed\nSecond line\n") &&
+        write_private_file(m.ref_path, "reference line\nSecond line\n") &&
+        write_private_file(m.qt_path, "qt seed\nsecond line\n") &&
+        web.page(opts.cwd, "/mixed.html", html)
+    test_expect(files_ok, "private documents and offline browser page created")
+    var baseline_count: i64 = -1
+    let baseline_ok = tree_count(m.obs, m.root, &baseline_count) && baseline_count == 0
+    test_expect(baseline_ok, "private root starts with no child windows")
+    m.baseline_children = baseline_count
+
+    var launched = false
+    var start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+    if files_ok && baseline_ok {
+        var lm = launch_meld(&m)
+        if !lm { test_expect(false, "launch GTK Meld in its private sandbox") }
+        if lm {
+            m.meld_win = wait_named(m.ctl, "Meld", start_deadline)
+            if m.meld_win == 0 { lm = false }
+        }
+        var lq = lm && launch_qt(&m)
+        if lm && !lq { test_expect(false, "launch Qt FeatherPad in its private sandbox") }
+        if lq {
+            start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            m.qt_win = wait_named(m.ctl, "qt-doc.txt", start_deadline)
+            if m.qt_win == 0 { lq = false }
+        }
+        var lb = lq && launch_browser(&m)
+        if lq && !lb { test_expect(false, "launch isolated Chromium or Firefox browser") }
+        if lb {
+            start_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            m.browser_win = wait_named(m.ctl, "LopixMixed", start_deadline)
+            if m.browser_win == 0 { lb = false }
+        }
+        launched = lm && lq && lb
+    }
+    if launched {
+        let wins_ok = m.meld_win != 0 && m.qt_win != 0 && m.browser_win != 0
+        test_expect(wins_ok, "all three unmodified application windows map on one display")
+        if !wins_ok {
+            io_print("mixed-soak windows meld=")
+            io_print_i64(m.meld_win as i64)
+            io_print(" qt=")
+            io_print_i64(m.qt_win as i64)
+            io_print(" browser=")
+            io_print_i64(m.browser_win as i64)
+            io_println("")
+            dump_windows(m.obs, m.root, 0)
+        }
+        var ready = wins_ok
+        if ready {
+            let ready_deadline = os_clock_ns() + START_DEADLINE_MS * 1000000
+            let geom_deadline = ready_deadline
+            let g0_ok = move_resize_verify(m.ctl, m.meld_win, m.root, MELD_X[0], MELD_Y[0],
+                    MELD_W[0], MELD_H[0], geom_deadline) &&
+                move_resize_verify(m.ctl, m.qt_win, m.root, QT_X[0], QT_Y[0],
+                    QT_W[0], QT_H[0], geom_deadline) &&
+                move_resize_verify(m.ctl, m.browser_win, m.root, WEB_X[0], WEB_Y[0],
+                    WEB_W[0], WEB_H[0], geom_deadline)
+            test_expect(g0_ok, "initial move and resize applies to all three windows")
+            if !g0_ok { ready = false }
+            var fns: i64 = 0
+            if ready && !raise_and_focus(m.ctl, m.meld_win, ready_deadline, &fns) {
+                ready = false
+            }
+            if ready && !capture_line(m.ctl, m.meld_win, 150, 260,
+                "meld seed" as *const u8, ready_deadline) {
+                test_expect(false, "Meld loads its private document before editing")
+                ready = false
+            }
+            if ready && !raise_and_focus(m.ctl, m.qt_win, ready_deadline, &fns) {
+                ready = false
+            }
+            if ready {
+                var qg = app.AppGeometry {}
+                if !app.app_geometry(m.ctl, m.qt_win, &qg) ||
+                   !capture_line(m.ctl, m.qt_win, (qg.width as i32) / 2,
+                       (qg.height as i32) / 2, "qt seed" as *const u8, ready_deadline) {
+                    test_expect(false, "FeatherPad loads its private document before editing")
+                    ready = false
+                }
+            }
+            if ready && !raise_and_focus(m.ctl, m.browser_win, ready_deadline, &fns) {
+                ready = false
+            }
+            if ready {
+                let sx = WEB_X[0] + (WEB_W[0] as i32) / 2
+                let sy = WEB_Y[0] + ((WEB_H[0] as i64 * 72) / 100) as i32
+                if XTestFakeMotionEvent(m.ctl, 0, sx, sy, 0) == 0 ||
+                   !wait_landmark(m.obs, m.root, sx, sy, COLOR_UPPER, ready_deadline) {
+                    test_expect(false, "browser paints the first page landmark before scrolling")
+                    ready = false
+                }
+            }
+            if ready {
+                // The first interaction proves content is loaded; the soak
+                // starts from the first completed warm-up round.
+                test_expect(true, "all three applications ready on the private display")
+            }
+        }
+        if ready {
+            let load_start = os_clock_ns()
+            let deadline = load_start + g_seconds * 1000000000
+            var failed = false
+            var warm_target: i64 = WARMUP_ROUNDS
+            if g_seconds < 10 { warm_target = 1 }
+            var warm_done: i64 = 0
+            while warm_done < warm_target {
+                if !run_round(&m, m.rounds) { failed = true; break }
+                m.rounds += 1
+                warm_done += 1
+            }
+            test_expect(m.rounds >= warm_target, "soak completed its warm-up rounds before the deadline")
+            var warm = Metrics {}
+            collect_metrics(&warm, &m, load_start)
+            print_metrics("warmup", &warm)
+            print_delays("warmup", &m)
+            test_expect(warm.server_ok, "server RSS and descriptors readable at warm-up")
+            test_expect(warm.client_ok, "test client RSS and descriptors readable at warm-up")
+            if warm.server_ok && warm.client_ok && !failed {
+                var last_report = os_clock_ns()
+                loop {
+                    let now = os_clock_ns()
+                    if now >= deadline { break }
+                    if !run_round(&m, m.rounds) { failed = true; break }
+                    m.rounds += 1
+                    let after = os_clock_ns()
+                    if after - last_report >= REPORT_INTERVAL_NS {
+                        last_report = after
+                        var progress = Metrics {}
+                        collect_metrics(&progress, &m, load_start)
+                        print_metrics("progress", &progress)
+                        print_delays("progress", &m)
+                    }
+                }
+            }
+            var exitm = Metrics {}
+            collect_metrics(&exitm, &m, load_start)
+            print_metrics("exit", &exitm)
+            print_delays("exit", &m)
+            test_expect(exitm.server_ok, "server RSS and descriptors readable at exit")
+            test_expect(exitm.client_ok, "test client RSS and descriptors readable at exit")
+            let complete = !failed && m.rounds >= 1 &&
+                m.meld_responsive == m.rounds && m.qt_responsive == m.rounds &&
+                m.browser_responsive == m.rounds
+            test_expect(complete, "Meld, FeatherPad and browser responsive in every round without timeout")
+            test_expect(m.short_clients == m.rounds, "short-lived Xlib clients completed in every round")
+            test_expect(m.meld_max_ns <= OP_DEADLINE_MS * 1000000 &&
+                m.qt_max_ns <= OP_DEADLINE_MS * 1000000 &&
+                m.browser_max_ns <= OP_DEADLINE_MS * 1000000 &&
+                m.focus_max_ns <= FOCUS_DEADLINE_MS * 1000000,
+                "recorded application and focus response delays stay within bounds")
+            if warm.server_ok && exitm.server_ok && warm.client_ok && exitm.client_ok {
+                io_print("mixed-soak growth server_rss_kb_delta=")
+                io_print_i64(exitm.server_rss_kb - warm.server_rss_kb)
+                io_print(" server_fds_delta=")
+                io_print_i64(exitm.server_fds - warm.server_fds)
+                io_print(" client_rss_kb_delta=")
+                io_print_i64(exitm.client_rss_kb - warm.client_rss_kb)
+                io_print(" client_fds_delta=")
+                io_print_i64(exitm.client_fds - warm.client_fds)
+                io_println("")
+                test_expect(exitm.server_fds <= warm.server_fds + 4,
+                    "server descriptors stay bounded after warm-up")
+                test_expect(exitm.server_rss_kb <= warm.server_rss_kb + 65536,
+                    "server RSS growth stays bounded after warm-up")
+                test_expect(exitm.client_fds <= warm.client_fds + 4,
+                    "test client descriptors stay bounded after warm-up")
+                test_expect(exitm.client_rss_kb <= warm.client_rss_kb + 16384,
+                    "test client RSS growth stays bounded after warm-up")
+            }
+        }
+    }
+
+    let expect_clean = launched
+    if m.meld != null {
+        stop_process(m.meld, m.ctl, m.meld_win, 113, false, m.obs, m.root,
+            m.baseline_children, expect_clean, "Meld exits normally")
+        m.meld = null
+    }
+    if m.qt != null {
+        stop_process(m.qt, m.ctl, m.qt_win, 113, false, m.obs, m.root,
+            m.baseline_children, expect_clean, "FeatherPad exits normally")
+        m.qt = null
+    }
+    if m.browser != null {
+        var quit_sym: u64 = 119
+        var quit_label: *const u8 = "Chromium exits normally"
+        if g_browser_gecko != null {
+            quit_sym = 113
+            quit_label = "Firefox exits normally"
+        }
+        stop_process(m.browser, m.ctl, m.browser_win, quit_sym,
+            g_browser_gecko != null, m.obs, m.root, m.baseline_children,
+            expect_clean, quit_label)
+        m.browser = null
+    }
+    if m.obs != null && m.root != 0 {
+        let cleanup_deadline = os_clock_ns() + 5000 * 1000000
+        var ids: [3]u64 = [m.meld_win, m.qt_win, m.browser_win]
+        if launched {
+            test_expect(wait_tree_clean(m.obs, m.root, &ids[0], 3,
+                    m.baseline_children, cleanup_deadline),
+                "all application and short-lived windows removed after cleanup")
+        }
+        var final_count: i64 = -1
+        tree_count(m.obs, m.root, &final_count)
+        io_print("mixed-soak cleanup root_children=")
+        io_print_i64(final_count)
+        io_print(" baseline=")
+        io_print_i64(m.baseline_children)
+        io_println("")
+        test_expect(process_alive(m.server_pid), "private Lopix server stayed alive through cleanup")
+        var server_count2: i64 = 0
+        var pid2: i64 = 0
+        let single_after = find_processes(display, &pid2, &server_count2)
+        test_expect(single_after && server_count2 == 1 && pid2 == m.server_pid,
+            "the same single private server remains before shutdown")
+    }
+    if m.ref_path != null {
+        test_expect(app.app_document(m.ref_path, "reference line\nSecond line\n", false),
+            "Meld comparison file stays untouched")
+    }
+    if g_x_errors != 0 {
+        io_print("mixed-soak X errors count=")
+        io_print_i64(g_x_errors)
+        io_print(" code=")
+        io_print_i64(g_x_error_code)
+        io_print(" request=")
+        io_print_i64(g_x_error_request)
+        io_println("")
+    }
+    test_eq_i64(g_x_errors, 0, "no X protocol errors during the mixed desktop soak")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    let parsed = parse_args(argc, argv)
+    if parsed == 1 { return 0 }
+    if parsed == 2 { return 2 }
+    if !fs_exists("/usr/bin/meld") {
+        io_eprintln("Mixed soak requires GTK 3 Meld")
+        return 2
+    }
+    if g_browser_gecko == null {
+        if !fs_exists("/usr/bin/chromium") {
+            io_eprintln("Mixed soak requires Chromium")
+            return 2
+        }
+    } else if !fs_exists("/usr/bin/firefox") {
+        io_eprintln("Mixed soak requires Firefox")
+        return 2
+    }
+    var root: *const u8 = ""
+    if g_package_root != null { root = g_package_root }
+    var path: [4096]u8
+    let launcher = app.app_path(path[..], root, "/usr/bin/featherpad")
+    if launcher == null || !fs_exists(launcher) {
+        io_eprintln("Missing FeatherPad. Supply a package root containing usr/bin/featherpad.")
+        return 2
+    }
+    XSetErrorHandler(mixed_x_error)
+    return app.app_display_size(true, false, mixed_workflow, null, null, "1280", "800")
+}
