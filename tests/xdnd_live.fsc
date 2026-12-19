@@ -3,6 +3,7 @@
 // connection. GTK does negotiation, selection conversion and completion.
 import std.env
 import std.fmt
+import std.io
 import std.mem
 import std.os
 import std.process
@@ -481,9 +482,88 @@ fn xdnd_live(display: *const u8, profile: *const u8) {
         "URI-list completion leaves no stale drag events")
 }
 
-// GTK runs in this standalone executable. Use the same private directories
+// GTK runs in a short-lived child so its worker threads are gone before
+// app_display removes the private profile. Use the same private directories
 // as external app tests and prevent activation of desktop services.
 extern "libc.so.6" fn clearenv() -> i32
+extern "libc.so.6" fn readlink(path: *const u8, dst: *u8, size: u64) -> i64
+extern "libc.so.6" fn getppid() -> i32
+
+const DROP_CHILD = "--private-gtk-child"
+const DROP_REPORT = "Xdnd child report "
+
+// Only the normal test process creates a private Lopix display and starts
+// this helper. Refuse any other parent before opening a display.
+fn drop_child_guard() -> bool {
+    var self: [4096]u8
+    var parent: [4096]u8
+    let self_len = readlink("/proc/self/exe", &self[0], 4095)
+    if self_len <= 0 || self_len >= 4095 { return false }
+    var proc: StrBuf
+    strbuf_init(&proc, 32)
+    defer strbuf_free(&proc)
+    strbuf_push_cstr(&proc, "/proc/")
+    strbuf_push_i64(&proc, getppid() as i64)
+    strbuf_push_cstr(&proc, "/exe")
+    let parent_len = readlink(strbuf_cstr(&proc), &parent[0], 4095)
+    if parent_len != self_len || mem_cmp_bytes(&self[0], &parent[0], parent_len) != 0 { return false }
+    var home: [256]u8
+    let home_len = env_get("HOME", home[..])
+    if home_len != 21 || mem_cmp_bytes(&home[0], "/tmp/lopix-app-", 15) != 0 { return false }
+    var auth: [256]u8
+    let auth_len = env_get("XAUTHORITY", auth[..])
+    if auth_len != home_len + 10 || mem_cmp_bytes(&auth[0], &home[0], home_len) != 0 ||
+       mem_cmp_bytes(&auth[home_len], "/authority", 10) != 0 { return false }
+    var display: [32]u8
+    let display_len = env_get("DISPLAY", display[..])
+    if display_len < 2 || display_len >= 32 || display[0] != 58 { return false }
+    for i in 1..display_len {
+        if display[i] < 48 || display[i] > 57 { return false }
+    }
+    return true
+}
+
+fn drop_number(line: *const u8, len: i64, pos: *i64, out: *i64) -> bool {
+    if pos[0] >= len || line[pos[0]] < 48 || line[pos[0]] > 57 { return false }
+    var value: i64
+    while pos[0] < len && line[pos[0]] >= 48 && line[pos[0]] <= 57 {
+        value = value * 10 + line[pos[0]] as i64 - 48
+        if value > 1000000 { return false }
+        pos[0] += 1
+    }
+    out[0] = value
+    return true
+}
+
+fn drop_report(line: *const u8, len: i64, passed: *i64, failed: *i64) -> bool {
+    let prefix = str_len(DROP_REPORT)
+    if len < prefix || mem_cmp_bytes(line, DROP_REPORT, prefix) != 0 { return false }
+    var pos = prefix
+    if !drop_number(line, len, &pos, passed) { return false }
+    if pos >= len || line[pos] != 32 { return false }
+    pos += 1
+    if !drop_number(line, len, &pos, failed) { return false }
+    return pos < len && line[pos] == 10
+}
+
+fn drop_child() -> i64 {
+    var display: [32]u8
+    var profile: [256]u8
+    let dn = env_get("DISPLAY", display[..])
+    let pn = env_get("HOME", profile[..])
+    if dn < 2 || dn >= 32 || pn < 1 || pn >= 256 {
+        test_expect(false, "private GTK child environment")
+    } else {
+        xdnd_live(&display[0], &profile[0])
+    }
+    io_print(DROP_REPORT)
+    io_print_i64(g_test_pass)
+    io_print(" ")
+    io_print_i64(g_test_fail)
+    io_println("")
+    if g_test_fail > 0 { return 1 }
+    return 0
+}
 
 fn drop_session(opts: *ProcOpts, d: *void) {
     if clearenv() != 0 { test_expect(false, "isolate GTK environment"); return }
@@ -493,7 +573,42 @@ fn drop_session(opts: *ProcOpts, d: *void) {
     var display: [32]u8
     let n = env_get("DISPLAY", display[..])
     if n < 2 || n >= 32 || display[0] != 58 { test_expect(false, "local display required"); return }
-    xdnd_live(&display[0], opts.cwd)
+    var child_opts = ProcOpts { cwd: opts.cwd, clear_env: false, stdin_mode: PROC_STDIO_NULL,
+        stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_INHERIT }
+    let args: [2]*const u8 = ["/proc/self/exe", DROP_CHILD]
+    let child = proc_spawn(args[..], &child_opts)
+    if child == null { test_expect(false, "start isolated GTK drop target child"); return }
+    var line: [64]u8
+    var used: i64
+    while used < 63 {
+        let got = proc_read_stdout(child, &line[used], 1)
+        if got != 1 { break }
+        if line[used] == 10 { used += 1; break }
+        used += 1
+    }
+    var status: ProcStatus
+    let waited = proc_wait(child, &status) == 0
+    var passed: i64
+    var failed: i64
+    let reported = drop_report(&line[0], used, &passed, &failed)
+    let completed = waited && status.exited && reported &&
+        ((failed == 0 && status.exit_code == 0) || (failed > 0 && status.exit_code == 1))
+    if completed {
+        g_test_pass += passed
+        g_test_fail += failed
+    } else {
+        test_expect(false, "isolated GTK drop target child completed assertions")
+    }
 }
 
-fn main() -> i64 { return with_display(true, drop_session) }
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], DROP_CHILD) {
+        if !drop_child_guard() {
+            io_eprintln("GTK drop child requires the private test parent")
+            return 2
+        }
+        return drop_child()
+    }
+    if argc != 1 { return 2 }
+    return with_display(true, drop_session)
+}
