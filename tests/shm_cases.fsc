@@ -46,6 +46,36 @@ fn detach_test(s: *Server, c: *Client, id: u32) {
     test_expect(shm_fault(c, request_shm(s, c, q[..]), 2, SHM_BAD_SEGMENT), "second detach BadSeg")
 }
 
+const MAP_FIXED_PROBE = 0x100022 // MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS
+const EEXIST = -17
+
+fn page_bytes(n: i64, page: i64) -> i64 {
+    return ((n + page - 1) / page) * page
+}
+
+fn guard_reserved(addr: i64, page: i64) -> bool {
+    if addr <= 0 || page <= 0 { return false }
+    let probe = @syscall(9, addr, page, 0, MAP_FIXED_PROBE, -1, 0)
+    if probe > 0 { @syscall(11, probe, page) }
+    return probe == EEXIST
+}
+
+fn mapping_released(addr: i64, len: i64) -> bool {
+    if addr <= 0 || len <= 0 { return false }
+    let probe = @syscall(9, addr, len, 0, MAP_FIXED_PROBE, -1, 0)
+    if probe > 0 { @syscall(11, probe, len) }
+    return probe == addr
+}
+
+fn attach_sysv(s: *Server, c: *Client, id: u32, sysv: i64, readonly: bool) -> bool {
+    var q: [16]u8
+    q[1] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, sysv as u32, c.big)
+    if readonly { q[12] = 1 }
+    return request_shm(s, c, q[..]).len == 0 && shm_has_id(s, id)
+}
+
 fn image_readback(s: *Server, c: *Client, id: u32, offset: u32, format: u8, mask: u32) -> []const u8 {
     var q: [32]u8
     q[1] = 4
@@ -116,7 +146,8 @@ fn images(s: *Server, c: *Client, id: u32) {
                 read32(out[..], 0, false) == 1 && read32(out[..], 4, false) == 2,
                 "XYPixmap high planes first, zero padding")
     test_expect(shm_fault(c, image_readback(s, c, id, 0xffffffff, 2, 1), 4, 2), "unaddressable offset")
-    test_expect(shm_fault(c, image_readback(s, c, id, 60, 2, 1), 4, 2), "checked end offset")
+    test_expect(shm_fault(c, image_readback(s, c, id, (seg.bytes - 4) as u32, 2, 1), 4, 2),
+        "checked end offset")
     test_expect(shm_fault(c, image_readback(s, c, id, 1, 2, 1), 4, 2), "misaligned offset")
     test_expect(shm_fault(c, image_readback(s, c, id, 0, 0, 1), 4, 2), "GetImage format")
     q[28] = 8
@@ -152,13 +183,256 @@ fn sysv_test(s: *Server, c: *Client) {
     c.uid = uid + 1
     test_expect(shm_fault(c, request_shm(s, c, q[..]), 1, 10), "peer uid must match owner")
     c.uid = uid
+    let page = os_page_size()
     test_expect(request_shm(s, c, q[..]).len == 0 && shm_has_id(s, id), "attach SysV")
+    let seg = shm_lookup(s, id)
+    test_expect(seg != null, "lookup attached SysV segment")
+    var data_addr: i64 = 0
+    var guard_addr: i64 = 0
+    var data_len: i64 = 0
+    if seg != null {
+        data_addr = seg.address as i64
+        guard_addr = data_addr - page
+        data_len = page_bytes(seg.bytes, page)
+        test_expect(guard_reserved(guard_addr, page),
+            "SysV attach guards exactly the page below the mapping")
+    }
+    let block_req = 4096 * 64 - 64
+    let block = heap_alloc_zeroed(block_req)
+    test_expect(block != null, "SysV guard regression allocation")
+    test_expect(guard_addr > 0 && guard_reserved(guard_addr, page),
+        "SysV guard survives a live large heap allocation")
     test_expect(shm_fault(c, request_shm(s, c, q[..]), 1, 14), "duplicate ID")
     marked = @syscall(31, sysv, 0, 0) == 0 // IPC_RMID while server attachment remains
     test_expect(marked, "mark segment for final removal")
     images(s, c, id)
+    if block != null { heap_free(block) }
     detach_test(s, c, id)
+    test_expect(mapping_released(guard_addr, page), "SysV detach releases the guard page")
+    test_expect(mapping_released(data_addr, data_len), "SysV detach releases the data mapping")
     test_expect(shm_sysv_size(sysv, c.uid) == -1, "last detach releases SysV segment")
+}
+
+fn sysv_span_test(s: *Server, c: *Client) {
+    let page = os_page_size()
+    let n = page * 2 + 140
+    test_expect((n % page) != 0, "page-spanning SysV size is not page aligned")
+    let sysv = @syscall(29, 0, n, 384)
+    test_expect(sysv >= 0, "create page-spanning SysV segment")
+    if sysv < 0 { return }
+    var marked = false
+    defer {
+        if !marked { @syscall(31, sysv, 0, 0) }
+    }
+    let id = c.base + 6
+    test_expect(attach_sysv(s, c, id, sysv, false), "attach page-spanning SysV")
+    let seg = shm_lookup(s, id)
+    test_expect(seg != null && seg.bytes == n, "page-spanning SysV keeps exact byte size")
+    if seg == null { return }
+    let data_addr = seg.address as i64
+    let guard_addr = data_addr - page
+    let map_len = page_bytes(n, page)
+    test_expect(map_len == page * 3 && map_len > n, "page-spanning SysV maps three pages")
+    test_expect(guard_reserved(guard_addr, page),
+        "page-spanning SysV guards the exact page below the mapping")
+    var pair: [8]u8
+    write32(pair[..], 0, 0x5a17c0de, false)
+    write32(pair[..], 4, 0x12345678, false)
+    var out: [8]u8
+    test_expect(shm_transfer(seg, page - 4, pair[..], true) &&
+                shm_transfer(seg, page - 4, out[..], false) &&
+                read32(out[..], 0, false) == 0x5a17c0de &&
+                read32(out[..], 4, false) == 0x12345678,
+                "page-spanning SysV transfer crosses a page boundary")
+    var tail: [4]u8
+    write32(tail[..], 0, 0x0badf00d, false)
+    var tail_out: [4]u8
+    test_expect(shm_transfer(seg, n - 4, tail[..], true) &&
+                shm_transfer(seg, n - 4, tail_out[..], false) &&
+                read32(tail_out[..], 0, false) == 0x0badf00d,
+                "page-spanning SysV transfer uses the partial final page")
+    let end_read = image_readback(s, c, id, (n - 8) as u32, 2, 1)
+    test_expect(end_read.len == 32 && end_read[0] == 1 && read32(end_read, 12, c.big) == 8,
+        "page-spanning SysV GetImage fits the checked end")
+    test_expect(shm_fault(c, image_readback(s, c, id, (n - 4) as u32, 2, 1), 4, 2),
+        "page-spanning SysV GetImage rejects past the segment end")
+    marked = @syscall(31, sysv, 0, 0) == 0
+    test_expect(marked, "mark page-spanning segment for final removal")
+    images(s, c, id)
+    detach_test(s, c, id)
+    test_expect(mapping_released(guard_addr, page),
+        "page-spanning SysV detach releases the guard page")
+    test_expect(mapping_released(data_addr, map_len),
+        "page-spanning SysV detach releases all data pages")
+    test_expect(shm_sysv_size(sysv, c.uid) == -1,
+        "page-spanning SysV detach releases the segment")
+}
+
+fn sysv_readonly_test(s: *Server, c: *Client) {
+    let page = os_page_size()
+    let n = 128
+    let sysv = @syscall(29, 0, n, 384)
+    test_expect(sysv >= 0, "create readonly SysV segment")
+    if sysv < 0 { return }
+    var marked = false
+    defer {
+        if !marked { @syscall(31, sysv, 0, 0) }
+    }
+    let rw_id = c.base + 9
+    test_expect(attach_sysv(s, c, rw_id, sysv, false), "writable SysV setup attach")
+    let rwseg = shm_lookup(s, rw_id)
+    var rw_addr: i64 = 0
+    var rw_guard: i64 = 0
+    if rwseg != null {
+        rw_addr = rwseg.address as i64
+        rw_guard = rw_addr - page
+        test_expect(guard_reserved(rw_guard, page), "writable SysV setup guard")
+        var marker: [4]u8
+        write32(marker[..], 0, 0x2468ace0, false)
+        test_expect(shm_transfer(rwseg, 4, marker[..], true), "writable SysV setup data")
+    }
+    detach_test(s, c, rw_id)
+    test_expect(mapping_released(rw_guard, page), "writable setup detach releases guard")
+    test_expect(mapping_released(rw_addr, page_bytes(n, page)),
+        "writable setup detach releases data mapping")
+    test_expect(shm_sysv_size(sysv, c.uid) == n, "detach without removal keeps SysV data")
+    let ro_id = c.base + 10
+    test_expect(attach_sysv(s, c, ro_id, sysv, true), "readonly SysV attach")
+    let roseg = shm_lookup(s, ro_id)
+    test_expect(roseg != null && roseg.readonly && roseg.bytes == n,
+        "lookup readonly SysV segment")
+    var ro_addr: i64 = 0
+    var ro_guard: i64 = 0
+    if roseg != null {
+        ro_addr = roseg.address as i64
+        ro_guard = ro_addr - page
+        test_expect(guard_reserved(ro_guard, page), "readonly SysV guards page below mapping")
+        var visible: [4]u8
+        test_expect(shm_transfer(roseg, 4, visible[..], false) &&
+                    read32(visible[..], 0, false) == 0x2468ace0,
+                    "readonly SysV sees retained segment data")
+        test_expect(!shm_transfer(roseg, 4, visible[..], true),
+            "readonly SysV rejects server writes")
+        test_expect(shm_fault(c, image_readback(s, c, ro_id, 4, 2, 1), 4, 10),
+            "readonly SysV rejects GetImage")
+    }
+    marked = @syscall(31, sysv, 0, 0) == 0
+    test_expect(marked, "mark readonly SysV segment for final removal")
+    detach_test(s, c, ro_id)
+    test_expect(mapping_released(ro_guard, page), "readonly SysV detach releases guard")
+    test_expect(mapping_released(ro_addr, page_bytes(n, page)),
+        "readonly SysV detach releases data mapping")
+    test_expect(shm_sysv_size(sysv, c.uid) == -1, "readonly SysV detach removes segment")
+}
+
+fn sysv_disconnect_test(s: *Server, c: *Client, gone_client: *Client) {
+    let page = os_page_size()
+    gone_client.active = true
+    let gone_sysv = @syscall(29, 0, 256, 384)
+    let live_sysv = @syscall(29, 0, 256, 384)
+    test_expect(gone_sysv >= 0 && live_sysv >= 0, "create disconnect SysV segments")
+    if gone_sysv < 0 || live_sysv < 0 {
+        if gone_sysv >= 0 { @syscall(31, gone_sysv, 0, 0) }
+        if live_sysv >= 0 { @syscall(31, live_sysv, 0, 0) }
+        return
+    }
+    var gone_marked = false
+    var live_marked = false
+    defer {
+        if !gone_marked { @syscall(31, gone_sysv, 0, 0) }
+        if !live_marked { @syscall(31, live_sysv, 0, 0) }
+    }
+    let gone_id = gone_client.base + 7
+    let live_id = c.base + 8
+    let gone_attached = attach_sysv(s, gone_client, gone_id, gone_sysv, false)
+    let live_attached = attach_sysv(s, c, live_id, live_sysv, false)
+    test_expect(gone_attached && live_attached, "attach disconnect test segments")
+    let gone_seg = shm_lookup(s, gone_id)
+    let live_seg = shm_lookup(s, live_id)
+    test_expect(gone_seg != null && live_seg != null, "lookup disconnect test segments")
+    var gone_addr: i64 = 0
+    var gone_guard: i64 = 0
+    var live_addr: i64 = 0
+    var live_guard: i64 = 0
+    if gone_seg != null {
+        gone_addr = gone_seg.address as i64
+        gone_guard = gone_addr - page
+        test_expect(guard_reserved(gone_guard, page), "disconnect segment guard present")
+    }
+    if live_seg != null {
+        live_addr = live_seg.address as i64
+        live_guard = live_addr - page
+        test_expect(guard_reserved(live_guard, page), "kept segment guard present")
+    }
+    test_expect(gone_guard > 0 && live_guard > 0 && gone_guard != live_guard,
+        "simultaneous SysV segments have independent guard pages")
+    gone_marked = @syscall(31, gone_sysv, 0, 0) == 0
+    test_expect(gone_marked, "mark disconnecting segment for removal")
+    images(s, c, live_id)
+    server_disconnect(s, gone_client.slot)
+    test_expect(!shm_has_id(s, gone_id), "owner disconnect drops SysV segment")
+    test_expect(mapping_released(gone_guard, page),
+        "owner disconnect releases disconnecting guard page")
+    test_expect(mapping_released(gone_addr, page_bytes(256, page)),
+        "owner disconnect releases disconnecting data mapping")
+    test_expect(shm_sysv_size(gone_sysv, c.uid) == -1,
+        "owner disconnect releases disconnecting SysV object")
+    test_expect(shm_has_id(s, live_id), "owner disconnect keeps other client's segment")
+    test_expect(guard_reserved(live_guard, page),
+        "owner disconnect leaves the other segment's guard intact")
+    images(s, c, live_id)
+    live_marked = @syscall(31, live_sysv, 0, 0) == 0
+    test_expect(live_marked, "mark kept segment for final removal")
+    detach_test(s, c, live_id)
+    test_expect(mapping_released(live_guard, page), "kept segment detach releases guard")
+    test_expect(mapping_released(live_addr, page_bytes(256, page)),
+        "kept segment detach releases data mapping")
+    test_expect(shm_sysv_size(live_sysv, c.uid) == -1, "kept segment detach removes object")
+}
+
+fn sysv_repeat_test(s: *Server, c: *Client) {
+    let page = os_page_size()
+    let n = page * 2 + 140
+    let sysv = @syscall(29, 0, n, 384)
+    test_expect(sysv >= 0, "create repeated SysV segment")
+    if sysv < 0 { return }
+    var removed = false
+    defer {
+        if !removed { @syscall(31, sysv, 0, 0) }
+    }
+    let map_len = page_bytes(n, page)
+    var all_ok = true
+    for pass in 0..6 {
+        let id = c.base + 0x120 + pass as u32
+        if !attach_sysv(s, c, id, sysv, false) {
+            all_ok = false
+            continue
+        }
+        let seg = shm_lookup(s, id)
+        if seg == null {
+            all_ok = false
+            detach_test(s, c, id)
+            continue
+        }
+        let data_addr = seg.address as i64
+        let guard_addr = data_addr - page
+        if !guard_reserved(guard_addr, page) { all_ok = false }
+        var word: [4]u8
+        var out: [4]u8
+        let value: u32 = 0x600d0000u32 + pass as u32
+        write32(word[..], 0, value, false)
+        if !(shm_transfer(seg, page - 4, word[..], true) &&
+             shm_transfer(seg, page - 4, out[..], false) &&
+             read32(out[..], 0, false) == value) { all_ok = false }
+        detach_test(s, c, id)
+        if !mapping_released(guard_addr, page) { all_ok = false }
+        if !mapping_released(data_addr, map_len) { all_ok = false }
+        if shm_sysv_size(sysv, c.uid) != n { all_ok = false }
+    }
+    test_expect(all_ok, "repeated SysV attach/detach cleans every guard and data mapping")
+    removed = @syscall(31, sysv, 0, 0) == 0
+    test_expect(removed && shm_sysv_size(sysv, c.uid) == -1,
+        "repeated SysV detach ends with segment removal")
 }
 
 fn fd_test(s: *Server, c: *Client, peer: *Client) {
@@ -585,6 +859,10 @@ fn main() -> i64 {
     c.big = true
     fd_test(s, c, peer)
     resized_test(s, c)
+    sysv_span_test(s, c)
+    sysv_readonly_test(s, c)
+    sysv_disconnect_test(s, c, &s.clients[2])
+    sysv_repeat_test(s, c)
     bulk_shm_cases()
     bulk_shm_multistrip(24, false, false)
     bulk_shm_multistrip(32, true, true)
