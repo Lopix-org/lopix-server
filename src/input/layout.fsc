@@ -56,13 +56,15 @@ fn layout_action_mask_all(p: *LayoutProfile, key: i64) -> u8 {
 }
 
 struct LayoutType {
-    width: u8, mask: u8, count: u8, preserved: bool,
+    width: u8, mask: u8, count: u8, preserved: bool, vmods: u16,
     mods: [LAYOUT_ENTRIES]u8, levels: [LAYOUT_ENTRIES]u8, preserve: [LAYOUT_ENTRIES]u8,
+    entry_vmods: [LAYOUT_ENTRIES]u16, preserve_vmods: [LAYOUT_ENTRIES]u16,
 }
 
 struct LayoutProfile {
     count: i64, num_groups: u8, group_names: [LAYOUT_GROUPS]u32, symbols_name: u32,
     keycodes_name: u32, types_name: u32, compat_name: u32, geometry_name: u32,
+    vmod_real: [4]u8,
     types: [LAYOUT_TYPES]LayoutType,
     // XKB pads all groups of a single key to that key's maximum width.
     width: [256]u8, groups: [256]u8, key_type: [256 * LAYOUT_GROUPS]u8,
@@ -90,16 +92,20 @@ struct LayoutAPI {
     update: extern fn(*void, u32, u32, u32, u32, u32, u32) -> u32,
     modifiers: extern fn(*void, u32) -> u32,
     level: extern fn(*void, u32, u32) -> u32, consumed: extern fn(*void, u32) -> u32,
+    mods_for_level: extern fn(*void, u32, u32, u32, *u32, u64) -> u64,
+    num_mods: extern fn(*void) -> u32, mod_name: extern fn(*void, u32) -> *const u8,
+    mod_mask: extern fn(*void, *const u8) -> u32,
 }
 
 fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
-    let names: [19]*const u8 = [
+    let names: [23]*const u8 = [
         "xkb_context_new", "xkb_context_unref", "xkb_context_include_path_append", "xkb_context_set_log_level",
         "xkb_keymap_new_from_names", "xkb_keymap_unref", "xkb_keymap_num_layouts", "xkb_keymap_layout_get_name",
         "xkb_keymap_num_levels_for_key", "xkb_keymap_key_get_syms_by_level", "xkb_keymap_key_repeats",
         "xkb_state_new", "xkb_state_unref", "xkb_state_update_key", "xkb_state_update_mask",
         "xkb_state_serialize_mods", "xkb_state_key_get_level", "xkb_state_key_get_consumed_mods",
-        "xkb_keymap_num_layouts_for_key",
+        "xkb_keymap_num_layouts_for_key", "xkb_keymap_key_get_mods_for_level",
+        "xkb_keymap_num_mods", "xkb_keymap_mod_get_name", "xkb_keymap_mod_get_mask",
     ]
     for name in names { if dynlib_sym(lib, name) == null { return false } }
     api.context = dynlib_sym(lib, names[0]) as extern fn(u32) -> *void
@@ -121,6 +127,10 @@ fn layout_bind(lib: *void, api: *LayoutAPI) -> bool {
     api.level = dynlib_sym(lib, names[16]) as extern fn(*void, u32, u32) -> u32
     api.consumed = dynlib_sym(lib, names[17]) as extern fn(*void, u32) -> u32
     api.key_groups = dynlib_sym(lib, names[18]) as extern fn(*void, u32) -> u32
+    api.mods_for_level = dynlib_sym(lib, names[19]) as extern fn(*void, u32, u32, u32, *u32, u64) -> u64
+    api.num_mods = dynlib_sym(lib, names[20]) as extern fn(*void) -> u32
+    api.mod_name = dynlib_sym(lib, names[21]) as extern fn(*void, u32) -> *const u8
+    api.mod_mask = dynlib_sym(lib, names[22]) as extern fn(*void, *const u8) -> u32
     return true
 }
 
@@ -246,10 +256,26 @@ fn layout_core_row(p: *LayoutProfile, key: i64, symbols: *u32, dst: *u32) -> i64
     return pos
 }
 
+fn layout_vmod_bits(api: *LayoutAPI, map: *void, mask: u32) -> i64 {
+    let nm = api.num_mods(map) as i64
+    var bits: i64
+    for i in 8..nm {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let name = api.mod_name(map, i as u32)
+        if name == null { return -1 }
+        if str_equal(name, "NumLock") { bits |= 1 }
+        else if str_equal(name, "Alt") { bits |= 2 }
+        else if str_equal(name, "Super") { bits |= 4 }
+        else if str_equal(name, "LevelThree") { bits |= 8 }
+        else { return -1 }
+    }
+    return bits
+}
+
 // Derive shift levels from the library's public state API. Real X11 modifiers
 // form an eight-bit set. Exhausting it also covers unusual combinations such
 // as Shift+Caps+AltGr and Ctrl+Alt on function keys without hardcoded layouts.
-fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u8,
+fn layout_type(api: *LayoutAPI, map: *void, keyboard: *void, code: u32, group: u32, width: u8,
                profile: *LayoutProfile, reps: *i64) -> i64 {
     for j in 0..LAYOUT_LEVELS { reps[j] = -1 }
     if width <= 1 {
@@ -275,19 +301,73 @@ fn layout_type(api: *LayoutAPI, keyboard: *void, code: u32, group: u32, width: u
         }
     }
     if levels[0] != 0 { return -1 }
-    for i in 1..256 {
-        let mods = i as u8
-        if (mods & ~entry.mask) != 0 { continue }
-        let preserve = mods & ~consumed[i]
-        if levels[i] == 0 && preserve == 0 { continue }
+    var parsed_real: [LAYOUT_ENTRIES]u8
+    var parsed_vmods: [LAYOUT_ENTRIES]u16
+    var parsed_levels: [LAYOUT_ENTRIES]u8
+    var parsed_count: i64
+    for j in 0..(width as i64) {
+        var masks: [64]u32
+        let c = api.mods_for_level(map, code, group, j as u32, &masks[0], 64u64)
+        if c > 64 { return -1 }
+        for k in 0..(c as i64) {
+            let full = masks[k]
+            let real = (full & 0xffu32) as u8
+            var vbits: u16
+            if (full & 0xffffff00u32) != 0 {
+                let vb = layout_vmod_bits(api, map, full)
+                if vb < 0 || vb > 0xffff { return -1 }
+                vbits = vb as u16
+            }
+            if real == 0 && vbits == 0 { continue }
+            var found = false
+            for e in 0..parsed_count {
+                if parsed_real[e] == real && parsed_vmods[e] == vbits {
+                    if parsed_levels[e] != j as u8 { return -1 }
+                    found = true
+                    break
+                }
+            }
+            if found { continue }
+            if parsed_count >= LAYOUT_ENTRIES as i64 { return -1 }
+            parsed_real[parsed_count] = real
+            parsed_vmods[parsed_count] = vbits
+            parsed_levels[parsed_count] = j as u8
+            parsed_count += 1
+        }
+    }
+    for i in 1..parsed_count {
+        var k = i
+        while k > 0 {
+            let cur = parsed_vmods[k] as i64 * 256 + parsed_real[k] as i64
+            let prev = parsed_vmods[k - 1] as i64 * 256 + parsed_real[k - 1] as i64
+            if prev <= cur { break }
+            let tr = parsed_real[k]
+            let tv = parsed_vmods[k]
+            let tl = parsed_levels[k]
+            parsed_real[k] = parsed_real[k - 1]
+            parsed_vmods[k] = parsed_vmods[k - 1]
+            parsed_levels[k] = parsed_levels[k - 1]
+            parsed_real[k - 1] = tr
+            parsed_vmods[k - 1] = tv
+            parsed_levels[k - 1] = tl
+            k -= 1
+        }
+    }
+    for i in 0..parsed_count {
+        let mods = parsed_real[i]
+        let vbits = parsed_vmods[i]
+        var preserve: u8
+        if vbits == 0 { preserve = mods & ~consumed[mods as i64] }
         if entry.count >= LAYOUT_ENTRIES as u8 { return -1 }
         entry.mods[entry.count] = mods
-        entry.levels[entry.count] = levels[i]
+        entry.levels[entry.count] = parsed_levels[i]
         entry.preserve[entry.count] = preserve
+        entry.entry_vmods[entry.count] = vbits
+        entry.vmods |= vbits
         if preserve != 0 { entry.preserved = true }
         entry.count += 1
     }
-    if width == 2 && !entry.preserved {
+    if entry.vmods == 0 && width == 2 && !entry.preserved {
         if entry.mask == 1 && levels[1] == 1 { return 1 }
         if entry.mask == 3 && levels[1] == 1 && levels[2] == 1 && levels[3] == 0 { return 2 }
         if entry.mask == 17 && levels[1] == 0 && levels[16] == 1 && levels[17] == 0 { return 3 }
@@ -320,6 +400,11 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     if keyboard == null { return false }
     defer api.destroy(keyboard)
     var profile = LayoutProfile { count: 4, num_groups: name.count }
+    let vmod_names: [4]*const u8 = ["NumLock", "Alt", "Super", "LevelThree"]
+    for i in 0..4 {
+        let real = api.mod_mask(map, vmod_names[i])
+        if real <= 0xff { profile.vmod_real[i] = real as u8 } else { profile.vmod_real[i] = 0 }
+    }
     var rows: [256 * LAYOUT_ROW]u32
     var masks: [256]u8
     var repeats: [32]u8
@@ -335,7 +420,7 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
             if width == 0 || width > LAYOUT_LEVELS as u32 { return false }
             if width > profile.width[key] as u32 { profile.width[key] = width as u8 }
             var reps: [LAYOUT_LEVELS]i64
-            let index = layout_type(api, keyboard, code, g as u32, width as u8, &profile, &reps[0])
+            let index = layout_type(api, map, keyboard, code, g as u32, width as u8, &profile, &reps[0])
             if index < 0 { return false }
             profile.key_type[key * LAYOUT_GROUPS + g] = index as u8
             for j in 0..(width as i64) {
