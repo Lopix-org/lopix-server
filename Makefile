@@ -128,6 +128,7 @@ browser-replay: $(BINARY) build/test-browser_live
 JWM_BIN ?= /usr/bin/jwm
 XCOMPMGR ?= /usr/bin/xcompmgr
 PREVIEW_HZ ?= 60
+JWM_CHROMIUM_UNFRAMED ?= 0
 preview-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(JWM_BIN))" /fixtures/jwm $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 preview-scroll: $(BINARY) build/test-scroll_live
 	@test -x "$(JWM_BIN)" || { echo "Set JWM_BIN to the path of a JWM executable"; exit 1; }
@@ -139,7 +140,7 @@ composited-scroll: $(BINARY) build/test-scroll_live
 	@test -x "$(JWM_BIN)" || { echo "Set JWM_BIN to the path of a JWM executable"; exit 1; }
 	@test -x "$(XCOMPMGR)" || { echo "Set XCOMPMGR to the path of an xcompmgr executable"; exit 1; }
 	@set -e; for app in $(SCROLL_APPS); do \
-	    echo "Composited preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)" --composited; done
+	    echo "Composited preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)" --composited $(if $(filter 1,$(JWM_CHROMIUM_UNFRAMED)),--chromium-unframed); done
 
 alpha-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(XCOMPMGR))" /fixtures/xcompmgr $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 alpha-scroll: $(BINARY) build/test-scroll_live
