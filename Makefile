@@ -546,6 +546,14 @@ toolkits: $(BINARY) build/test-toolkit_live build/test-xdnd_live
 	timeout 40 build/test-toolkit_live
 	timeout 40 build/test-xdnd_live
 
+build/test-mixed_soak: tests/app_display.fsc tests/clipboard_live.fsc tests/guest_display.fsc tests/guest_devices.fsc tests/browser_app.fsc tests/process_stats.fsc
+MIXED_SECONDS ?= 60
+MIXED_BROWSER ?= chromium
+.PHONY: mixed-soak
+mixed-soak: private SOFTWARE_FIXTURES = $(if $(FEATHERPAD_ROOT),--ro-bind "$(FEATHERPAD_ROOT)" /featherpad)
+mixed-soak: $(BINARY) build/test-mixed_soak
+	$(SOFTWARE_SESSION) timeout $$(( $(MIXED_SECONDS) + 120 )) build/test-mixed_soak --seconds "$(MIXED_SECONDS)" --browser "$(MIXED_BROWSER)" $(if $(FEATHERPAD_ROOT),/featherpad)
+
 SOAK_SECONDS ?= 8
 SOAK_CLIENTS ?= 4
 RESET_CYCLES ?= 100
