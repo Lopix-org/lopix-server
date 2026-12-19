@@ -112,7 +112,7 @@ build/test-zen_media: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-scroll_live build/test-browser_live: tests/browser_app.fsc
 build/test-browser_live: tests/focus_replay.fsc
 build/test-scroll_live: tests/scroll_alpha.fsc
-.PHONY: nested-scroll browser-replay preview-scroll composited-scroll alpha-scroll
+.PHONY: nested-scroll browser-replay preview-scroll composited-scroll alpha-scroll framed-scroll
 SCROLL_APPS ?= chromium firefox $(if $(wildcard $(ZEN_ROOT)/zen-bin),zen)
 nested-scroll: private SOFTWARE_FIXTURES = $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
 nested-scroll: $(BINARY) build/test-scroll_live
@@ -146,6 +146,12 @@ alpha-scroll: $(BINARY) build/test-scroll_live
 	@test -x "$(XCOMPMGR)" || { echo "Set XCOMPMGR to the path of an xcompmgr executable"; exit 1; }
 	@set -e; for app in $(SCROLL_APPS); do \
 	    echo "Alpha preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)" --alpha; done
+
+framed-scroll: private SOFTWARE_FIXTURES = --ro-bind "$(abspath $(XCOMPMGR))" /fixtures/xcompmgr $(if $(filter zen,$(SCROLL_APPS)),--ro-bind "$(ZEN_ROOT)" /opt/zen-browser-bin)
+framed-scroll: $(BINARY) build/test-scroll_live
+	@test -x "$(XCOMPMGR)" || { echo "Set XCOMPMGR to the path of an xcompmgr executable"; exit 1; }
+	@set -e; for app in $(SCROLL_APPS); do \
+	    echo "Framed preview browser $$app at $(PREVIEW_HZ) Hz"; $(SOFTWARE_SESSION) timeout 55 build/test-scroll_live "$$app" --preview "$(PREVIEW_HZ)" --framed; done
 
 build/test-latency_live: tests/app_display.fsc tests/clipboard_live.fsc
 LATENCY_HZ ?= 60 144
