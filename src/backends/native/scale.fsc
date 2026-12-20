@@ -1,0 +1,67 @@
+// RandR exposes a logical viewport. The paired private DRM record and
+// the clock, totals and Present rate all retain the physical timing.
+import std.mem
+import core.model
+import display.modes as rr
+import display.scanout
+import graphics.pixman
+import backends.native.kms
+
+fn logical_extent(n: u16, percent: u16) -> u16 {
+    return ((n as u32 * 100 + percent as u32 / 2) / percent as u32) as u16
+}
+
+fn scale_mode(m: *rr.ScreenMode, percent: u16, physical_id: u32) {
+    m.scale = percent
+    m.physical_id = physical_id
+    mem_copy_bytes(&m.name[0], "Lopix-", 6)
+    var pos = 6 + rr.mode_digits(&m.name[6], percent)
+    m.name[pos] = '%'
+    m.name[pos + 1] = '-'
+    pos += 2
+    pos += rr.mode_digits(&m.name[pos], m.width)
+    m.name[pos] = 'x'
+    m.length = (pos + 1 + rr.mode_digits(&m.name[pos + 1], m.height)) as u16
+    m.width = logical_extent(m.width, percent)
+    m.height = logical_extent(m.height, percent)
+}
+
+// Pixman maps destination pixel centers into the exact rounded source
+// rectangle. PAD replicates edge texels so no tap samples another head
+// or blends with transparent black. The transform is 16.16 fixed point.
+fn scale_step(src: u16, dst: u16) -> i32 {
+    return ((src as i64 * 65536 + dst as i64 / 2) / dst as i64) as i32
+}
+
+fn scale_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
+               view: *rr.ScreenMode, m: *Mode) -> bool {
+    let w = view.width
+    let h = view.height
+    let count = w as i64 * h as i64
+    if count == 0 || count > MAX_SCREEN_PIXELS || w > m.width || h > m.height ||
+       buf.pixels == null || !kms_buffer_valid(buf, m.width as u32, m.height as u32) { return false }
+    if (k.staging == null || k.capacity < count) && count > 0 && count <= MAX_SCREEN_PIXELS {
+        let next = heap_alloc(count * 4) as *u32
+        if next == null { return false }
+        if k.staging != null { heap_free(k.staging as *u8) }
+        k.staging = next
+        k.capacity = count
+    }
+    let src = pixman_image_create_bits(PX_RGB, w as i32, h as i32, k.staging, w as i32 * 4)
+    if src == null { return false }
+    defer pixman_image_unref(src)
+    let dst = pixman_image_create_bits(PX_RGB, m.width as i32, m.height as i32, buf.pixels, buf.pitch as i32)
+    if dst == null { return false }
+    defer pixman_image_unref(dst)
+    let matrix: [9]i32 = [scale_step(w, m.width),0,0, 0,scale_step(h, m.height),0, 0,0,65536]
+    pixman_image_set_repeat(src, 2) // PIXMAN_REPEAT_PAD
+    if pixman_image_set_transform(src, &matrix[0]) == 0 ||
+       pixman_image_set_filter(src, 4, null, 0) == 0 { return false } // PIXMAN_FILTER_BILINEAR
+    // Include the cursor in logical space. Identity cursor damage rectangles
+    // cannot be reused on filtered buffers, even at the same physical size.
+    kms_buffer_invalidate(buf)
+    buf.secondary = k.secondary
+    scanout_render_output(s, k.staging, w as i64, null, true, x, y, w, h, now_ms(), true, kms_gamma(s, buf))
+    pixman_image_composite32(1, src, null, dst, 0,0, 0,0, 0,0, m.width as i32, m.height as i32)
+    return true
+}
