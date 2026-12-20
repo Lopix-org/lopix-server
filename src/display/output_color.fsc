@@ -1,0 +1,103 @@
+// Final native scanout transform. All X drawables remain in sRGB code space.
+import std.mem
+
+extern "libm.so.6" fn pow(x: f64, exponent: f64) -> f64
+
+struct OutputColor {
+    hdr: bool, gain: [3]i64,
+    rgb: [768]u32,
+    linear: [256]f64,
+    pq: *u16,
+}
+
+fn color_parse(c: *OutputColor, spec: *const u8) -> bool {
+    if spec == null { return false }
+    if str_equal(spec, "hdr10") { c.hdr = true; return true }
+    var pos: i64
+    for i in 0..3 {
+        let start = pos
+        var n: i64
+        while spec[pos] >= 48 && spec[pos] <= 57 {
+            n = n * 10 + spec[pos] as i64 - 48
+            pos += 1
+            if pos - start > 3 || n > 100 { return false }
+        }
+        if n < 1 || (i < 2 && spec[pos] != 44) || (i == 2 && spec[pos] != 0) { return false }
+        c.gain[i] = n
+        pos += 1
+    }
+    return true
+}
+
+fn srgb_decode(code: f64) -> f64 {
+    if code <= 0.04045 { return code / 12.92 }
+    return pow((code + 0.055) / 1.055, 2.4)
+}
+
+fn srgb_encode(linear: f64) -> f64 {
+    if linear <= 0.0031308 { return linear * 12.92 }
+    return 1.055 * pow(linear, 1.0 / 2.4) - 0.055
+}
+
+// BT.2100 inverse PQ EOTF, full-range XR30. BT.2408 graphics white.
+fn pq_code(linear: f64) -> u16 {
+    let y = pow(linear * 0.0203, 2610.0 / 16384.0)
+    let ratio = (3424.0 / 4096.0 + (2413.0 / 128.0) * y) / (1.0 + (2392.0 / 128.0) * y)
+    return (1023.0 * pow(ratio, 2523.0 / 32.0) + 0.5) as u16
+}
+
+fn color_init(c: *OutputColor) -> bool {
+    for i in 0..256 {
+        let v = srgb_decode(i as f64 / 255.0)
+        c.linear[i] = v
+        if !c.hdr {
+            for j in 0..3 {
+                let out = srgb_encode(v * c.gain[j] as f64 / 100.0)
+                c.rgb[256 * j + i] = ((out * 255.0 + 0.5) as u32) << (16 - j * 8)
+            }
+        }
+    }
+    if c.hdr {
+        // A second, finer interval protects near-black single-channel codes.
+        let table = heap_alloc(65538 * 2) as *u16
+        if table == null { return false }
+        for i in 0..32769 {
+            table[i] = pq_code(i as f64 / 32768.0)
+            table[32769 + i] = pq_code(i as f64 / 8388608.0)
+        }
+        c.pq = table
+    }
+    return true
+}
+
+fn color_free(c: *OutputColor) {
+    if c.pq != null { heap_free(c.pq as *u8); c.pq = null }
+}
+
+fn pq_lookup(c: *OutputColor, v: f64) -> u32 {
+    if v < 0.00390625 { return c.pq[32769 + (v * 8388608.0 + 0.5) as i64] as u32 }
+    return c.pq[(v * 32768.0 + 0.5) as i64] as u32
+}
+
+fn color_pixel(c: *OutputColor, p: u32) -> u32 {
+    let ri = (p >> 16) & 255
+    let gi = (p >> 8) & 255
+    let bi = p & 255
+    if !c.hdr { return c.rgb[ri] | c.rgb[256 + gi] | c.rgb[512 + bi] }
+    let r = c.linear[ri]
+    let g = c.linear[gi]
+    let b = c.linear[bi]
+    //  linear sRGB ->  linear BT.2020 via XYZ.
+    let red = pq_lookup(c, 0.627403896 * r + 0.329283038 * g + 0.043313066 * b)
+    let green = pq_lookup(c, 0.069097289 * r + 0.919540395 * g + 0.011362316 * b)
+    let blue = pq_lookup(c, 0.016391439 * r + 0.088013308 * g + 0.895595253 * b)
+    return (red << 20) | (green << 10) | blue
+}
+
+fn color_rows(c: *OutputColor, dst: *u32, stride: i64, src: *u32, pitch: i64, w: i64, h: i64) {
+    for y in 0..h {
+        let input = src + y * pitch
+        let output = dst + y * stride
+        for x in 0..w { output[x] = color_pixel(c, input[x]) }
+    }
+}

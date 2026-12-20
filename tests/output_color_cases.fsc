@@ -1,0 +1,215 @@
+import backends.native.scale
+import display.modes as rr
+// No seat, device, display or driver. Check XR30 codes against independent
+// XYZ vectors and the forward ST 2084 EOTF at quantization boundaries.
+import std.mem
+import std.testing
+import display.output_color
+import backends.native.hdr as hc
+import backends.native.kms as km
+import graphics.draw
+import core.model
+import display.scanout
+
+fn nits(code: f64) -> f64 {
+    if code <= 0.0 { return 0.0 }
+    let v = pow(code / 1023.0, 1.0 / 78.84375)
+    return 10000.0 * pow((v - 0.8359375) / (18.8515625 - 18.6875 * v), 1.0 / 0.1593017578125)
+}
+
+fn within(code: u32, value: f64) -> bool {
+    let center = code as f64
+    return nits(center - 0.6) <= value * 203.0 + 0.0000001 &&
+        nits(center + 0.6) >= value * 203.0 - 0.0000001
+}
+
+fn vector(c: *OutputColor, input: u32, x: f64, y: f64, z: f64) {
+    let code = color_pixel(c, input)
+    let r = 1.716651188 * x - 0.355670784 * y - 0.253366281 * z
+    let g = -0.666684352 * x + 1.616481237 * y + 0.015768546 * z
+    let b = 0.017639857 * x - 0.042770613 * y + 0.942103121 * z
+    test_expect(within(code >> 20, r) && within((code >> 10) & 1023, g) &&
+        within(code & 1023, b), "XYZ reference through PQ decoding")
+}
+
+fn pixels() {
+    var c: OutputColor
+    test_expect(!color_parse(&c, "hdr") && !color_parse(&c, "1,2,0") &&
+        !color_parse(&c, "101,3,4") && !color_parse(&c, "1,2,3,"), "invalid color option")
+    test_expect(color_parse(&c, "100,50,25") && color_init(&c) &&
+        color_pixel(&c, 0xffffff) == 0xffbc89, "linear light white balance")
+    if !color_parse(&c, "hdr10") || !color_init(&c) { test_expect(false, "PQ tables"); return }
+    defer color_free(&c)
+    vector(&c, 0, 0.0, 0.0, 0.0)
+    vector(&c, 0xff0000, 0.412390799, 0.212639006, 0.019330819)
+    vector(&c, 0x00ff00, 0.357584339, 0.715168679, 0.119194780)
+    vector(&c, 0x0000ff, 0.180480788, 0.072192315, 0.950532152)
+    vector(&c, 0xffffffff, 0.950455927, 1.0, 1.089057751)
+    let grey = 0.215860500
+    vector(&c, 0x808080, grey * 0.950455927, grey, grey * 1.089057751)
+    let dark = 0.00030352698
+    vector(&c, 1, dark * 0.180480788, dark * 0.072192315, dark * 0.950532152)
+    var previous: u32
+    for i in 0..256 {
+        let code = color_pixel(&c, i as u32 * 0x010101)
+        test_expect(code >= previous && (code >> 20) == (code & 1023) &&
+            ((code >> 10) & 1023) == (code & 1023), "neutral ramp")
+        previous = code
+    }
+}
+
+fn checksum(d: []u8) {
+    var sum: i64
+    for i in 0..127 { sum += d[i] as i64 }
+    d[127] = (256 - (sum & 255)) as u8
+}
+
+fn sink() {
+    var d: [256]u8
+    for i in 1..7 { d[i] = 255 }
+    d[18] = 1; d[19] = 4; d[20] = 0xb0; d[126] = 1
+    d[128] = 2; d[129] = 3; d[130] = 12
+    d[132] = 0xe3; d[133] = 5; d[134] = 128
+    d[136] = 0xe3; d[137] = 6; d[138] = 4; d[139] = 1
+    checksum(d[..128]); checksum(d[128..])
+    test_expect(hc.hdr_edid(d[..]) && !hc.hdr_edid(d[..255]), "CTA PQ type 1 RGB and complete extensions")
+    for i in 0..256 {
+        d[i] ^= 1
+        test_expect(!hc.hdr_edid(d[..]), "bad EDID checksum")
+        d[i] ^= 1
+    }
+    var missing = [20, 134, 138, 139]
+    for i in 0..4 {
+        let pos = missing[i]
+        let saved = d[pos]
+        d[pos] = 0
+        d[20] = 0xa0
+        if i != 0 { d[20] = 0xb0 }
+        checksum(d[..128]); checksum(d[128..])
+        test_expect(!hc.hdr_edid(d[..]), "missing depth, RGB, PQ or metadata")
+        d[pos] = saved
+    }
+    d[130] = 11
+    checksum(d[128..])
+    test_expect(!hc.hdr_edid(d[..]), "CTA block crosses DTD boundary")
+    var k: km.Kms
+    test_expect(km.kms_color_open(&k, null) && !k.transformed, "default SDR")
+    k.secondary = true
+    test_expect(km.kms_color_open(&k, "hdr10") && !k.transformed, "peer SDR")
+    k.secondary = false
+    test_expect(!km.kms_color_open(&k, "hdr10") && !k.hdr.applied, "unassigned primary fails closed")
+}
+
+var calls: i64
+var reject: i64
+var last: hc.Request
+var flags_seen: [4]u32
+
+fn driver(h: *hc.Hdr, r: *hc.Request, flags: u32) -> bool {
+    flags_seen[calls] = flags
+    calls += 1
+    last = r[0]
+    return calls != reject
+}
+
+fn transactions() {
+    var h = hc.Hdr { crtc: 42, metadata: 88, saved_mode: 99, space: 9 }
+    for i in 0..16 { h.prop[i].old = (i + 20) as u64 }
+    h.prop[3].old = 0
+    for i in 1..3 {
+        calls = 0; reject = i
+        test_expect(!hc.hdr_transaction(&h, 7, 8, 640, 480, false, driver) &&
+            calls == i && !h.applied && flags_seen[0] == 0x500, "failed atomic test or commit changes nothing")
+    }
+    calls = 0; reject = 0
+    test_expect(hc.hdr_transaction(&h, 7, 8, 640, 480, false, driver) &&
+        calls == 2 && h.applied && flags_seen[1] == 0x400 && last.values[0] == 42 &&
+        last.values[1] == 9 && last.values[2] == 10 && last.values[3] == 88 &&
+        last.values[5] == 7 && last.values[7] == 8 && last.values[10] == 41943040 &&
+        last.values[15] == 480, "single atomic mode, geometry, HDR and FB")
+    calls = 0; reject = 2
+    test_expect(!hc.hdr_transaction(&h, 11, 12, 800, 600, false, driver) && h.applied, "failed resize preserves active state")
+    test_expect(hc.hdr_restore(&h, true, driver) && !h.applied, "retire after failed resize")
+    for i in 0..16 {
+        var expected = h.prop[i].old
+        if i == 5 { expected = 99 }
+        test_expect(last.values[i] == expected, "exact original properties and retained mode")
+    }
+    calls = 0; reject = 1; h.applied = true
+    test_expect(!hc.hdr_restore(&h, true, driver) && calls == 2 && !h.applied &&
+        last.values[0] == 0 && last.values[1] == 21 && last.values[2] == 22 &&
+        last.values[3] == 0 && last.values[7] == 0, "restore failure reports and clears signalling")
+    var meta = hc.hdr_metadata()
+    let raw = &meta as *u16
+    test_expect(sizeof(hc.HdrMetadata) == 32 && sizeof(km.Mode) == 68 && raw[0] == 0 &&
+        raw[1] == 0 && raw[2] == 2 && raw[3] == 35400 && raw[8] == 2300 &&
+        raw[9] == 15635 && raw[10] == 16450 && raw[11] == 203 && raw[12] == 0 &&
+        raw[13] == 203 && raw[14] == 203 && raw[15] == 0, "Linux type 1 RGB D65 metadata bytes")
+}
+
+fn properties() {
+    var h: hc.Hdr
+    var bounds: [2]u64 = [8, 8]
+    var p = hc.Property { id: 2, flags: 2, count: 2, values: &bounds[0] }
+    mem_copy_bytes(&p.name[0], "max bpc", 8)
+    test_expect(!hc.hdr_property(&h, 1, hc.CONNECTOR, &p, 8), "8-bit driver rejected")
+    bounds[1] = 12
+    test_expect(hc.hdr_property(&h, 1, hc.CONNECTOR, &p, 12) && h.prop[2].old == 12, "retain previous bpc")
+    var entry = hc.EnumValue { value: 41 }
+    mem_copy_bytes(&entry.name[0], "BT2020_RGB", 11)
+    p = hc.Property { id: 3, flags: 8, enums: 1, entries: &entry }
+    mem_copy_bytes(&p.name[0], "Colorspace", 11)
+    test_expect(hc.hdr_property(&h, 1, hc.CONNECTOR, &p, 7) && h.space == 41, "driver enum lookup")
+    p = hc.Property { id: 4, flags: 16 }
+    mem_copy_bytes(&p.name[0], "HDR_OUTPUT_METADATA", 20)
+    test_expect(!hc.hdr_property(&h, 1, hc.CONNECTOR, &p, 22), "never overwrite inherited HDR")
+    p.flags = 20
+    test_expect(!hc.hdr_property(&h, 1, hc.CONNECTOR, &p, 0), "immutable HDR property")
+    var id: u32 = 12
+    var value: u64 = 14
+    h.edid_id = 12; h.edid = 14
+    test_expect(hc.hdr_same(&h, 1, &id, &value), "same sink")
+    value = 15
+    test_expect(!hc.hdr_same(&h, 1, &id, &value), "replace sink at same timing")
+}
+
+fn paint() {
+    let s = server_new(4, 3)
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    var surface: Surface
+    if draw_surface(s, ROOT, &surface) != 0 { test_expect(false, "root"); return }
+    var k = km.Kms { transformed: true }
+    if !color_parse(&k.color, "hdr10") || !color_init(&k.color) { test_expect(false, "HDR tables"); return }
+    defer color_free(&k.color)
+    defer { if k.staging != null { heap_free(k.staging as *u8) } }
+    var m = km.Mode { width: 4, height: 3 }
+    var out: [18]u32
+    var buf = km.ScanBuffer { pixels: &out[0], pitch: 24, size: 72 }
+    for i in 0..12 { surface.pixels[i] = 0xffffff }
+    for i in 0..18 { out[i] = 0xdeadbeef }
+    s.monitor.correction.active = true
+    for i in 0..256 { s.monitor.correction.green[i] = 0x8000 }
+    km.kms_paint(&k, s, &buf, 0, 0, &m)
+    let expected = color_pixel(&k.color, 0x8000)
+    test_expect(out[0] == expected && out[15] == expected && out[4] == 0xdeadbeef &&
+        out[17] == 0xdeadbeef && surface.pixels[0] == 0xffffff, "gamma before XR30, padding and source preserved")
+    out[1] = 0
+    km.kms_paint_cursor_rect(&k, s, &buf, 0, 0, &m, ScanRect { x: 1, width: 1, height: 1 }, 0)
+    test_expect(out[1] == expected && out[0] == expected, "cursor footprint transformed once")
+    var view = rr.ScreenMode { width: 3, height: 2, scale: 150 }
+    test_expect(scale_paint(&k, s, &buf, 0, 0, &view, &m) && out[0] == expected &&
+        out[15] == expected && out[17] == 0xdeadbeef && !buf.valid, "scaled gamma then XR30 preserves padding")
+    s.saver.active = true
+    km.kms_paint(&k, s, &buf, 0, 0, &m)
+    test_expect(out[0] == 0 && out[15] == 0 && out[17] == 0xdeadbeef, "saver remains black")
+}
+
+fn main() -> i64 {
+    pixels()
+    sink()
+    transactions()
+    properties()
+    paint()
+    return test_finish()
+}
