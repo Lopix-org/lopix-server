@@ -1,4 +1,7 @@
 import std.testing
+import std.os
+import display.monitors
+import display.modes
 import core.model
 import protocol.wire
 import graphics.draw
@@ -310,7 +313,7 @@ fn precise_timing() {
     if s == null { test_expect(false, "present timing display"); return }
     defer server_free(s)
     let state = s.present as *PresentState
-    var job = PresentJob { due: 61 }
+    var job = PresentJob { due: 61, crtc: CRTC_ID }
     job.target = PresentNotice { window: ROOT, serial: 0x1249 }
     state.queue[0] = &job
     state.count = 1
@@ -580,7 +583,113 @@ fn present_child_tile(big: bool) {
         "Present automatic descendant with visible alias schedules repaint")
 }
 
+fn mixed_present(big: bool) {
+    let s = server_new(200, 100)
+    if s == null { test_expect(false, "mixed display allocation"); return }
+    defer server_free(s)
+    s.dual = true
+    modes_init(&s.monitor.list, true, 100, 100, frame_rate(&s.frame_clock))
+    let fast = &s.frame_clock2
+    fast.rate = FrameRate { numerator: 144, denominator: 1 }
+    modes_init(&s.monitor2.list, true, 100, 100, fast.rate)
+    s.monitor2.list.x = 100
+    let c = &s.clients[0]
+    c.active = true
+    c.big = big
+    let parent = make_window(s, c.slot, c.base + 1, 80, 0, 100, 60, 0)
+    if parent == null { test_expect(false, "mixed parent"); return }
+    let w = make_child_window(s, c.slot, c.base + 2, parent, 11, 0, 20, 20, 1, 0)
+    let pm = draw_allocate_pixmap(s, c, c.base + 3, 8, 8, 24, null)
+    if w == null || pm == null { test_expect(false, "mixed resources"); return }
+    let state = s.present as *PresentState
+    test_expect(present_default_crtc(s, w) == 0x108 &&
+        present_default_crtc(s, &s.windows[0]) == CRTC_ID, "ancestor offset, border and tie")
+    s.monitor.primary_output = 0x107
+    test_expect(present_default_crtc(s, &s.windows[0]) == 0x108, "tie follows RandR primary")
+    s.monitor.primary_output = OUTPUT_ID
+    s.monitor2.list.y = 19
+    test_expect(present_default_crtc(s, w) == CRTC_ID, "two-dimensional overlap")
+    s.monitor2.list.y = 0
+    var sel: [16]u8
+    write32(sel[..], 4, c.base + 4, big)
+    write32(sel[..], 8, w.id, big)
+    write32(sel[..], 12, 2, big)
+    request(s, c, sel[..], 3)
+    var cap: [8]u8
+    write32(cap[..], 4, 0x108, big)
+    request(s, c, cap[..], 4)
+    test_expect(c.out_len == 32 && read32(c.output[..32], 8, big) == 3, "secondary capabilities")
+    // Place both simulated clocks ahead of wall time, so submission and
+    // completion sample the exact instants supplied to present_poll_ns.
+    let base = os_clock_ns() as u64 / 1000 + 10000000
+    s.frame_clock.anchor = FrameSample { ust: base, msc: 100 }
+    fast.anchor = FrameSample { ust: base, msc: 9000 }
+    fast.active = true
+    let ns = (base * 1000) as i64
+    var q: [72]u8
+    write32(q[..], 4, w.id, big)
+    write32(q[..], 8, pm.id, big)
+    write32(q[..], 12, 10, big)
+    write32(q[..], 28, CRTC_ID, big)
+    request(s, c, q[..], 1)
+    var notify: [40]u8
+    write32(notify[..], 4, w.id, big)
+    write32(notify[..], 8, 11, big)
+    request(s, c, notify[..], 2)
+    test_expect(state.count == 2 && state.queue[0].due == 101 && state.queue[1].due == 9001 &&
+        present_poll_ns(s, ns) == ns + 6945000, "slow explicit request cannot block fast NotifyMSC")
+    test_expect(frame_observe(fast, 42, base + 7100, base + 7200), "fast phase observed")
+    test_expect(present_poll_ns(s, ns + 7200000) == 0 && state.count == 1 && c.out_len == 40 &&
+        c.output[10] == 1 && present_read64(c.output[..40], 24, big) == base + 7100 &&
+        present_read64(c.output[..40], 32, big) == 9001, "NotifyMSC reports secondary measured phase")
+    test_expect(present_poll_ns(s, ns + 7200000) == ns + 16667000 &&
+        present_poll_ns(s, ns + 16667000) == -1 && c.out_len == 80 &&
+        present_read64(c.output[..80], 72, big) == 101, "independent primary deadline and MSC")
+    write32(q[..], 28, 0, big)
+    write32(q[..], 40, 4, big)
+    present_write64(q[..], 48, base + 17000, big)
+    request(s, c, q[..], 1)
+    test_expect(present_poll_ns(s, ns + 17000000) == ns + 20989000 &&
+        present_poll_ns(s, ns + 20989000) == -1 && c.out_len == 40 &&
+        present_read64(c.output[..40], 32, big) == 9003, "default pixmap UST follows fast phase")
+    write32(q[..], 40, 0, big)
+    let wait = c.base + 5
+    let idle = c.base + 6
+    fence(s, c, wait, true)
+    fence(s, c, idle, true)
+    write32(q[..], 28, 0x108, big)
+    write32(q[..], 32, wait, big)
+    write32(q[..], 36, idle, big)
+    present_write64(q[..], 48, 9004, big)
+    request(s, c, q[..], 1)
+    test_expect(present_poll_ns(s, ns + 21000000) == ns + 27934000, "fast target follows corrected phase")
+    s.monitor2.list.current = -1
+    s.frame_clock2 = FrameClock {}
+    test_expect(present_poll_ns(s, ns + 22000000) == ns + 33334000,
+        "removed fast target rebased to next eligible primary boundary")
+    request(s, c, q[..], 1)
+    test_expect(present_error(c, ERR_CRTC) && state.count == 1 && pm.refs == 2, "disabled target rejected")
+    s.monitor2.list.current = 0
+    s.monitor2.panel.connection = DISCONNECTED
+    request(s, c, cap[..], 4)
+    test_expect(present_error(c, ERR_CRTC) && present_default_crtc(s, w) == CRTC_ID,
+        "disconnected CRTC unavailable")
+    s.dual = false
+    s.monitor2.panel.connection = CONNECTED
+    request(s, c, q[..], 1)
+    test_expect(present_error(c, ERR_CRTC), "stale secondary XID rejected")
+    c.out_len = 0
+    test_expect(present_poll_ns(s, ns + 33334000) == -1 && state.count == 1 &&
+        sync_fence_state(s, idle) == 0, "migration retains wait fence")
+    sync_trigger_fence(s, wait)
+    present_poll_ns(s, ns + 33335000)
+    test_expect(state.count == 0 && pm.refs == 1 && sync_fence_state(s, idle) == 1 &&
+        c.out_len == 40 && present_read64(c.output[..40], 32, big) == 102, "fallback releases on primary")
+}
+
 fn main() -> i64 {
+    mixed_present(false)
+    mixed_present(true)
     test_expect(present_due(14, 15, 7, 2, false) == 15, "future absolute target first")
     test_expect(present_due(16, 0, 7, 2, false) == 23, "advance to next matching field")
     test_expect(present_due(16, 0, 7, 3, false) == 17, "next field in current cycle")

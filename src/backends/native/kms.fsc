@@ -1,4 +1,4 @@
-// Single-output KMS backend. A primary node is obtained only through the
+// One KMS pipeline per connector. A primary node is obtained only through the
 // active seat. The render node used by DRI3 is a separate capability.
 // LP64 ABI from libdrm xf86drmMode.h and drm_mode.h.
 import std.mem
@@ -9,6 +9,7 @@ import protocol.wire
 import backends.native.seat
 import core.model
 import display.scanout
+import display.monitors as mon
 import display.frameclock
 import display.modes as rr
 
@@ -59,9 +60,11 @@ struct ScanBuffer {
     handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32,
     valid: bool, stride: u32, view_x: u16, view_y: u16, view_width: u16, view_height: u16,
     frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
-    painted: ScanRect,
+    painted: ScanRect, secondary: bool,
 }
 struct Kms {
+    peer: *Kms, secondary: bool, tag: u64, scene_dirty: bool, cursor_dirty: bool,
+    port_kind: u32, port_number: u32, known: bool, mode_count: i32,
     fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
     available: [rr.MAX_MODES]Mode, options: rr.DisplayModes, count: i64, disabled: bool,
     mm_w: u32, mm_h: u32, subpixel: u8, unplugged: bool,
@@ -78,6 +81,7 @@ const KMS_PRESENT_CURSOR: i64 = 2
 // libdrm numbers Unknown through None from 1 to 6. RENDER and RandR
 // use the same ordering from 0 to 5. Never retain a pointer into libdrm.
 fn kms_panel(k: *Kms, c: *Connector) {
+    k.mode_count = c.count
     k.mm_w = c.mm_w
     k.mm_h = c.mm_h
     k.subpixel = 0
@@ -154,8 +158,9 @@ fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
         let id = encoder.crtc
         drmModeFreeEncoder(encoder)
         if id != 0 {
+            if k.peer != null && k.peer.previous.id == id { return false }
             // Do not split a clone group which cannot be restored atomically
-            // by this single-output backend.
+            // with legacy per-CRTC modesets.
             for i in 0..(r.encoder_count as i64) {
                 if r.encoders[i] == c.encoder { continue }
                 let peer = drmModeGetEncoder(fd, r.encoders[i])
@@ -182,17 +187,18 @@ fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
     }
     for i in 0..(r.crtc_count as i64) {
         if i >= 32 || (allowed & (1u32 << i)) == 0 { continue }
+        if k.peer != null && k.peer.previous.id == r.crtcs[i] { continue }
         let crtc = drmModeGetCrtc(fd, r.crtcs[i])
         if crtc == null { continue }
         let unused = crtc.valid == 0 && crtc.fb == 0
-        if unused { k.previous = crtc[0] }
+        if unused { k.previous = crtc[0]; k.assigned = false }
         drmModeFreeCrtc(crtc)
         if unused { return true }
     }
     return false
 }
 
-// The first slot bounds the logical framebuffer throughout the session.
+// The first slot is the startup timing and bounds single-output roots.
 // Never generate hardware timings from a client's modeline. Keep complete
 // DRM mode records privately and give unchanged timings stable XIDs.
 fn kms_add_mode(k: *Kms, source: *Mode, old: *rr.DisplayModes) -> i64 {
@@ -208,9 +214,9 @@ fn kms_add_mode(k: *Kms, source: *Mode, old: *rr.DisplayModes) -> i64 {
             let prior = &old.entries[i]
             if prior.linked && rr.mode_same(prior, &entry) { entry.id = prior.id; break }
         }
-    } else if k.count == 0 { entry.id = rr.MODE_ID }
+    } else if !k.secondary && k.count == 0 { entry.id = rr.MODE_ID }
     if entry.id == 0 {
-        if list.next_id >= 0x200000 { return -1 }
+        if (!k.secondary && list.next_id >= 0x100000) || list.next_id >= 0x200000 { return -1 }
         entry.id = list.next_id
         list.next_id += 1
     }
@@ -227,6 +233,7 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
     let list = &k.options
     list[0] = rr.DisplayModes { native: true, next_id: 0x10000 }
     k.count = 0
+    if k.secondary { list.next_id = 0x100000 }
     if old.native { list.next_id = old.next_id }
     let max = &c.modes[startup]
     if kms_add_mode(k, max, old) != 0 { return false }
@@ -252,17 +259,21 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
         }
     }
     var restored = requested < 0
-    for i in 0..(c.count as i64) {
-        let m = &c.modes[i]
-        if !usable_timing(m) || m.width > max.width || m.height > max.height { continue }
-        // Reserve a slot for the in-use timing if the connector has more
-        // modes than the bounded X11 catalogue.
-        if i < requested && k.count == rr.MAX_MODES - 1 { continue }
-        let slot = kms_add_mode(k, m, old)
-        if i == requested {
-            if slot < 0 { return false }
-            list.current = slot
-            restored = true
+    for pass in 0..2 {
+        if pass == 1 && !k.secondary && (k.peer == null || !k.peer.known) { break }
+        for i in 0..(c.count as i64) {
+            let m = &c.modes[i]
+            if !usable_timing(m) { continue }
+            let larger = m.width > max.width || m.height > max.height
+            if larger != (pass == 1) { continue }
+            // Reserve a slot for the in-use timing even on long lists.
+            if !restored && i != requested && k.count == rr.MAX_MODES - 1 { continue }
+            let slot = kms_add_mode(k, m, old)
+            if i == requested {
+                if slot < 0 { return false }
+                list.current = slot
+                restored = true
+            }
         }
     }
     if !restored { return false }
@@ -279,21 +290,67 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
     // A missing mode, unknown status, or failed query is not evidence
     // of an unplug. This check also runs on return from another VT.
     var disconnected: i32
+    var matched: bool
+    var failed: bool
     for i in 0..(r.connector_count as i64) {
         let c = drmModeGetConnector(k.fd as i32, r.connectors[i])
-        if c == null { continue }
-        if c.connection == 2 { disconnected += 1 }
-        let index = mode_nearest(c, width, height, millihz)
-        let ok = index >= 0 && kms_catalog(k, c, index, old) && kms_crtc(k, r, c)
+        if c == null { failed = true; continue }
+        // DRM object IDs can change across seat acquisition. Match ports
+        // by connector type and instance, never by enumeration position.
+        if (k.known && (k.port_kind != c.kind || k.port_number != c.number)) ||
+           (k.peer != null && k.peer.known && k.peer.port_kind == c.kind && k.peer.port_number == c.number) {
+            drmModeFreeConnector(c)
+            continue
+        }
+        matched = true
+        if c.connection == 2 {
+            disconnected += 1
+            // fbcon may still be driving this now-disconnected port on
+            // VT return. Only disable a freshly resolved exclusive CRTC.
+            if k.known && k.peer != null && k.peer.known && c.encoder != 0 &&
+               kms_crtc(k, r, c) && k.assigned {
+                drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null)
+                k.assigned = false
+                k.previous = Crtc {}
+            }
+        }
+        var index = mode_nearest(c, width, height, millihz)
+        if index < 0 && k.secondary && !old.native { index = mode_nearest(c, 0, 0, millihz) }
+        var catalogued = index >= 0 && kms_catalog(k, c, index, old)
+        if !catalogued && old.native && k.peer != null && k.peer.known {
+            // A replacement display may lack either the startup timing
+            // or the active mode. Expose its own list, initially blank.
+            var inactive = old[0]
+            inactive.current = -1
+            index = mode_nearest(c, 0, 0, millihz)
+            catalogued = index >= 0 && kms_catalog(k, c, index, &inactive)
+        }
+        let ok = catalogued && kms_crtc(k, r, c)
         if ok {
             k.connector = c.id
+            k.port_kind = c.kind
+            k.port_number = c.number
+            k.known = true
             kms_panel(k, c)
         }
         drmModeFreeConnector(c)
         if ok { return true }
     }
-    k.unplugged = disconnected > 0 && disconnected == r.connector_count
+    k.unplugged = (disconnected > 0 && (k.known || disconnected == r.connector_count)) ||
+        (k.known && !matched && !failed)
     return false
+}
+
+// Once a second port is discovered the root can grow beyond the first
+// startup timing. Append larger modes without renumbering live slots.
+fn kms_expand_modes(k: *Kms, old: *rr.DisplayModes) {
+    let c = drmModeGetConnectorCurrent(k.fd as i32, k.connector)
+    if c == null { return }
+    defer drmModeFreeConnector(c)
+    if c.connection != 1 || c.kind != k.port_kind || c.number != k.port_number || c.modes == null { return }
+    for i in 0..(c.count as i64) {
+        if usable_timing(&c.modes[i]) { kms_add_mode(k, &c.modes[i], old) }
+    }
 }
 
 fn kms_buffer_valid(buf: *ScanBuffer, width: u32, height: u32) -> bool {
@@ -325,64 +382,73 @@ fn kms_free_buffer(k: *Kms, buf: *ScanBuffer) {
     buf[0] = ScanBuffer {}
 }
 
-fn kms_close(k: *Kms, session: *Seat) {
+// Only the card owner closes the seat device. Preserve port identity and
+// the cookie sequence even when a head is retired with events in flight.
+fn kms_retire(k: *Kms, restore: bool) {
     if k.fd < 0 { return }
     let fd = k.fd as i32
     let old = &k.previous
     if k.active && drmIsMaster(fd) == 1 {
+        kms_finish_flip(k)
         var result: i32
-        if k.assigned {
+        if restore && k.assigned {
             result = drmModeSetCrtc(fd, old.id, old.fb, old.x, old.y, &k.connector, 1, &old.mode)
         } else { result = drmModeSetCrtc(fd, old.id, 0, 0, 0, null, 0, null) }
-        if result != 0 { io_eprintln("KMS could not restore the previous CRTC") }
+        if result != 0 { io_eprintln("KMS could not retire the previous CRTC") }
     }
     for i in 0..2 { kms_free_buffer(k, &k.screens[i]) }
     if k.staging != null { heap_free(k.staging as *u8) }
-    seat_close_device(session, k.fd)
-    k[0] = Kms { fd: -1 }
+    let next = Kms { fd: k.fd, peer: k.peer, secondary: k.secondary, clock: k.clock,
+        cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag }
+    k[0] = next
 }
 
-fn kms_open(k: *Kms, session: *Seat, path: *const u8, s: *Server, preferred: bool) -> bool {
-    if !primary_path(path) || !session.enabled || k.fd >= 0 { return false }
-    k.fd = seat_open_device(session, path)
-    if k.fd < 0 || drmIsMaster(k.fd as i32) != 1 { return false }
-    let root = &s.windows[0]
-    var width = root.width
-    var height = root.height
-    if preferred { width = 0; height = 0 }
-    let old = &s.monitor.list
-    if old.native { width = old.entries[0].width; height = old.entries[0].height }
-    if !kms_choose(k, width, height, s.requested_millihz, old) ||
-       !kms_buffer(k, &k.screens[0], &k.mode) || !kms_buffer(k, &k.screens[1], &k.mode) {
+fn kms_close(k: *Kms, session: *Seat) {
+    if k.fd < 0 { return }
+    kms_retire(k, true)
+    seat_close_device(session, k.fd)
+    k.fd = -1
+}
+
+fn kms_prepare_head(k: *Kms, s: *Server, width: u16, height: u16, old: *rr.DisplayModes) -> bool {
+    var w = width
+    var h = height
+    if old.native { w = old.entries[0].width; h = old.entries[0].height }
+    if !kms_choose(k, w, h, s.requested_millihz, old) { return false }
+    if !kms_buffer(k, &k.screens[0], &k.mode) || !kms_buffer(k, &k.screens[1], &k.mode) {
+        kms_retire(k, false)
         return false
     }
-    let list = &k.options
-    k.disabled = list.current < 0
-    if k.disabled {
-        if drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) != 0 { return false }
-    } else if drmModeSetCrtc(k.fd as i32, k.previous.id, k.screens[0].id, 0,
-        0, &k.connector, 1, &k.mode) != 0 { return false }
-    k.active = true
-    k.poll_ns = os_clock_ns() + 2000000000
-    if preferred {
-        root.width = k.mode.width
-        root.height = k.mode.height
-        s.pointer_x = (root.width / 2) as i16
-        s.pointer_y = (root.height / 2) as i16
-    }
-    s.repaint = true
+    k.disabled = k.options.current < 0
     return true
 }
 
-fn kms_events_at(k: *Kms, events: []const u8, received: u64) -> bool {
+fn kms_activate(k: *Kms, s: *Server) -> bool {
+    if k.disabled {
+        if drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) != 0 { return false }
+    } else {
+        kms_paint(k, s, &k.screens[0], k.options.x, k.options.y, &k.mode)
+        if drmModeSetCrtc(k.fd as i32, k.previous.id, k.screens[0].id, 0,
+            0, &k.connector, 1, &k.mode) != 0 { return false }
+    }
+    k.active = true
+    k.scene_dirty = true
+    return true
+}
+
+fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
     var pos: i64
     while pos < events.len {
         if events.len - pos < 8 { return false }
         let kind = read32(events, pos, false)
         let n = read32(events, pos + 4, false) as i64
         if n < 8 || n > events.len - pos { return false }
-        if kind == 2 && k.pending {
+        if kind == 2 {
             if n < 32 { return false }
+            let tag = read32(events, pos + 8, false) as u64 | (read32(events, pos + 12, false) as u64 << 32)
+            var k = owner
+            if !k.pending || k.tag != tag { k = owner.peer }
+            if k == null || !k.pending || k.tag != tag { pos += n; continue }
             // drm_event_vblank. Older kernels leave crtc_id at zero.
             let crtc = read32(events, pos + 28, false)
             if crtc != 0 && crtc != k.previous.id { pos += n; continue }
@@ -429,7 +495,8 @@ fn kms_connected(k: *Kms) -> bool {
     if c == null { return false }
     defer drmModeFreeConnector(c)
     k.unplugged = c.connection == 2
-    if c.connection != 1 || c.modes == null { return false }
+    if c.kind != k.port_kind || c.number != k.port_number || c.connection != 1 ||
+       c.count != k.mode_count || c.modes == null { return false }
     // A quick cable swap can miss the disconnected state between polls.
     // Reacquire instead of programming a mode from the previous monitor.
     for i in 0..k.count {
@@ -464,12 +531,17 @@ fn kms_buffer_invalidate(buf: *ScanBuffer) {
 
 // A partial cursor repaint is only safe when this exact buffer already holds
 // the current scene for the same viewport, gamma, saver and stride.
+fn kms_gamma(s: *Server, buf: *ScanBuffer) -> *mon.OutputGamma {
+    if buf.secondary { return &s.monitor2.correction }
+    return &s.monitor.correction
+}
+
 fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16) -> bool {
     if !buf.valid || buf.pixels == null { return false }
     let root = &s.windows[0]
     if buf.view_x != x || buf.view_y != y || buf.view_width != w || buf.view_height != h { return false }
     if buf.frame_width != root.width || buf.frame_height != root.height { return false }
-    if buf.gamma != s.monitor.correction.active { return false }
+    if buf.gamma != kms_gamma(s, buf).active { return false }
     if buf.saver != s.saver.active || buf.saver_window != (root.meta.saver != null) { return false }
     if buf.stride != buf.pitch || (buf.pitch & 3) != 0 { return false }
     if buf.pitch < (w as u32) * 4 { return false }
@@ -486,7 +558,7 @@ fn kms_record_scene(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16
     buf.view_height = h
     buf.frame_width = s.windows[0].width
     buf.frame_height = s.windows[0].height
-    buf.gamma = s.monitor.correction.active
+    buf.gamma = kms_gamma(s, buf).active
     buf.saver = s.saver.active
     buf.saver_window = s.windows[0].meta.saver != null
     buf.painted = scanout_cursor_rect(s, time_ms, x as i64, y as i64, w as i64, h as i64)
@@ -495,7 +567,8 @@ fn kms_record_scene(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16
 fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     let stride = buf.pitch as i64 / 4
     let count = m.width as i64 * m.height as i64
-    let correct = s.monitor.correction.active
+    buf.secondary = k.secondary
+    let correct = kms_gamma(s, buf).active
     // Avoid rereading a write-combined DRM mapping for every corrected
     // pixel. Fall back to in-place conversion if staging is unavailable.
     if k.staging != null && (!correct || k.capacity < count) {
@@ -508,7 +581,7 @@ fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
         if k.staging != null { k.capacity = count }
     }
     let time = now_ms()
-    scanout_render_at(s, buf.pixels, stride, k.staging, true, x, y, m.width, m.height, time)
+    scanout_render_output(s, buf.pixels, stride, k.staging, true, x, y, m.width, m.height, time, true, kms_gamma(s, buf))
     kms_record_scene(s, buf, x, y, m.width, m.height, time)
 }
 
@@ -521,8 +594,8 @@ fn kms_paint_cursor_rect(s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode,
     if right <= left || bottom <= top { return }
     let stride = buf.pitch as i64 / 4
     let dst = buf.pixels + (top - y as i64) * stride + (left - x as i64)
-    scanout_view_at(s, dst, stride, true, left as u16, top as u16,
-        (right - left) as u16, (bottom - top) as u16, time_ms)
+    scanout_render_output(s, dst, stride, null, true, left as u16, top as u16,
+        (right - left) as u16, (bottom - top) as u16, time_ms, true, kms_gamma(s, buf))
 }
 
 fn kms_paint_cursor(s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
@@ -554,17 +627,33 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
     return false
 }
 
+// Distribute damage before either head can acknowledge it. A blocked
+// head retains both kinds of work until its own flip is accepted.
+fn kms_latch_damage(k: *Kms, s: *Server) {
+    let cursor = k.cursor != null && k.cursor.native_dirty
+    k.scene_dirty = k.scene_dirty || s.repaint
+    k.cursor_dirty = k.cursor_dirty || cursor
+    if k.peer != null {
+        k.peer.scene_dirty = k.peer.scene_dirty || s.repaint
+        k.peer.cursor_dirty = k.peer.cursor_dirty || cursor
+    }
+    s.repaint = false
+    if k.cursor != null { k.cursor.native_dirty = false }
+}
+
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     if k.pending || !k.active || k.disabled { return KMS_PRESENT_IDLE }
-    let dirty = k.cursor != null && k.cursor.native_dirty
-    if !s.repaint && !dirty { return KMS_PRESENT_IDLE }
-    if s.windows[0].width > k.available[0].width || s.windows[0].height > k.available[0].height {
-        return KMS_PRESENT_ERROR
-    }
-    let x = s.monitor.list.x
-    let y = s.monitor.list.y
+    let dirty = k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty)
+    let scene = k.scene_dirty || s.repaint
+    if !scene && !dirty { return KMS_PRESENT_IDLE }
+    var list = &s.monitor.list
+    if k.secondary { list = &s.monitor2.list }
+    let x = list.x
+    let y = list.y
+    if x as u32 + k.mode.width as u32 > s.windows[0].width as u32 ||
+       y as u32 + k.mode.height as u32 > s.windows[0].height as u32 { return KMS_PRESENT_ERROR }
     let buf = &k.screens[1 - k.front]
-    let cursor_only = kms_paint_target(k, s, buf, x, y, &k.mode, s.repaint)
+    let cursor_only = kms_paint_target(k, s, buf, x, y, &k.mode, scene)
     if cursor_only { return KMS_PRESENT_CURSOR }
     return KMS_PRESENT_FULL
 }
@@ -572,27 +661,39 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
 fn kms_commit_present(k: *Kms, s: *Server) {
     k.pending = true
     k.sent_ns = os_clock_ns()
-    s.repaint = false
-    if k.cursor != null { k.cursor.native_dirty = false }
+    k.scene_dirty = false
+    k.cursor_dirty = false
+    if k.peer == null {
+        s.repaint = false
+        if k.cursor != null { k.cursor.native_dirty = false }
+    }
 }
 
 fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
-    let k = s.native_ctx as *Kms
+    return kms_select_head(s.native_ctx as *Kms, s, slot, x, y)
+}
+
+fn kms_select2(s: *Server, slot: i64, x: u16, y: u16) -> bool {
+    let owner = s.native_ctx as *Kms
+    if owner == null { return false }
+    return kms_select_head(owner.peer, s, slot, x, y)
+}
+
+fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     if k == null || k.fd < 0 || !k.active || slot < -1 || slot >= k.count ||
         drmIsMaster(k.fd as i32) != 1 || !kms_finish_flip(k) { return false }
+    if !kms_connected(k) { k.poll_ns = 0; return false }
     if slot < 0 {
         if drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) != 0 { return false }
         k.disabled = true
         kms_buffer_invalidate(&k.screens[0])
         kms_buffer_invalidate(&k.screens[1])
-        if k.cursor != null { k.cursor.native_dirty = false }
-        frame_detach(&s.frame_clock)
+        frame_detach(k.clock)
         return true
     }
     let m = &k.available[slot]
-    if !kms_connected(k) { k.poll_ns = 0; return false }
-    if m.width as u32 + x as u32 > k.available[0].width as u32 ||
-       m.height as u32 + y as u32 > k.available[0].height as u32 { return false }
+    if !s.dual && (m.width as u32 + x as u32 > k.available[0].width as u32 ||
+       m.height as u32 + y as u32 > k.available[0].height as u32) { return false }
     // The output buffer must have the exact mode size. Presenting a
     // smaller viewport of a large BO can cause a second scale on virtio.
     // Keep the old pair mapped and usable until the new CRTC is active.
@@ -623,11 +724,10 @@ fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
         kms_buffer_invalidate(&k.screens[k.front])
         k.front = 1 - k.front
     }
-    if k.cursor != null { k.cursor.native_dirty = false }
     k.disabled = false
     k.mode = m[0]
     var timing = kms_timing(m)
-    frame_attach(&s.frame_clock, &timing, os_clock_ns() as u64 / 1000)
+    frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
     return true
 }
 
@@ -636,7 +736,12 @@ fn kms_present(k: *Kms, s: *Server) -> bool {
     if action == KMS_PRESENT_ERROR { return false }
     if action == KMS_PRESENT_IDLE { return true }
     let next = &k.screens[1 - k.front]
-    if drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, null) != 0 { return false }
+    // Odd and even sequences identify the two heads even on old DRM
+    // kernels without crtc_id. Never reuse a tag after a failed submit.
+    if k.tag == 0 && k.secondary { k.tag = 1 }
+    if k.tag >= 0xfffffffffffffffeu64 { return false }
+    k.tag += 2
+    if drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, k.tag as *void) != 0 { return false }
     kms_commit_present(k, s)
     return true
 }

@@ -4,6 +4,8 @@ import std.mem
 import std.os
 import protocol.wire
 import core.model
+import core.windows
+import display.modes
 import display.monitors
 import core.syncproto
 import graphics.draw
@@ -19,11 +21,13 @@ const PRESENT_OPCODE: u8 = 144
 const PRESENT_JOBS = 256
 const PRESENT_LISTENERS = 1024
 const PRESENT_EXTRA = 128
+const PRESENT_CRTC2: u32 = 0x108
 
 struct PresentNotice { window: u32, serial: u32 }
 struct PresentListener { id: u32, window: u32, slot: i64, mask: u32 }
 struct PresentJob {
     slot: i64, due: u64, ust_target: bool, target: PresentNotice,
+    crtc: u32, estimated_ust: u64,
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
@@ -219,8 +223,6 @@ fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *Pres
     let pm = pixmap_lookup(s, id)
     if pm == null { send_error(c, PRESENT_OPCODE, 4, id); return false }
     if w.input_only || w.depth != pm.surface.depth { send_error(c, PRESENT_OPCODE, 8, id); return false }
-    let crtc = read32(q, 28, c.big)
-    if crtc != 0 && crtc != CRTC_ID { send_error(c, PRESENT_OPCODE, 129, crtc); return false }
     let wait = read32(q, 32, c.big)
     let idle = read32(q, 36, c.big)
     var tail: i64 = 72
@@ -275,6 +277,48 @@ fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *Pres
     return true
 }
 
+fn present_enabled(mon: *MonState) -> bool {
+    return mon.panel.connection == CONNECTED && mon.list.current >= 0 && mon.list.current < MAX_MODES
+}
+
+fn present_available(s: *Server, crtc: u32) -> bool {
+    if crtc == PRESENT_CRTC2 { return s.dual && present_enabled(&s.monitor2) }
+    return crtc == CRTC_ID && present_enabled(&s.monitor)
+}
+
+fn present_overlap(mon: *MonState, x: i64, y: i64, w: *Window) -> i64 {
+    let mode = mode_active(&mon.list)
+    var left = mon.list.x as i64
+    var top = mon.list.y as i64
+    var right = left + mode.width as i64
+    var bottom = top + mode.height as i64
+    if x > left { left = x }
+    if y > top { top = y }
+    if x + w.width as i64 < right { right = x + w.width as i64 }
+    if y + w.height as i64 < bottom { bottom = y + w.height as i64 }
+    if right <= left || bottom <= top { return 0 }
+    return (right - left) * (bottom - top)
+}
+
+// Bind a request once. Ties and fully off-screen windows prefer the primary,
+// whose free-running clock also keeps headless requests moving.
+fn present_default_crtc(s: *Server, w: *Window) -> u32 {
+    if !present_available(s, PRESENT_CRTC2) { return CRTC_ID }
+    if !present_enabled(&s.monitor) { return PRESENT_CRTC2 }
+    var x: i64
+    var y: i64
+    window_origin(w, &x, &y)
+    let first = present_overlap(&s.monitor, x, y, w)
+    let second = present_overlap(&s.monitor2, x, y, w)
+    if second > first || (second == first && s.monitor.primary_output == 0x107) { return PRESENT_CRTC2 }
+    return CRTC_ID
+}
+
+fn present_clock(s: *Server, crtc: u32) -> *FrameClock {
+    if crtc == PRESENT_CRTC2 { return &s.frame_clock2 }
+    return &s.frame_clock
+}
+
 fn present_queue(s: *Server, c: *Client, q: []const u8) {
     let synced = q[1] == 5
     let pixmap = q[1] == 1 || synced
@@ -305,12 +349,18 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     let divisor = present_read64(q, offset + 8, c.big)
     let remainder = present_read64(q, offset + 16, c.big)
     if remainder != 0 && remainder >= divisor { send_error(c, PRESENT_OPCODE, 2, remainder as u32); return }
-    let stamp = frame_sample(&s.frame_clock, os_clock_ns() as u64 / 1000)
+    var crtc: u32
+    if pixmap { crtc = read32(q, 28, c.big) }
+    if crtc == 0 { crtc = present_default_crtc(s, w) }
+    else if !present_available(s, crtc) { send_error(c, PRESENT_OPCODE, ERR_CRTC, crtc); return }
+    let clock = present_clock(s, crtc)
+    let stamp = frame_sample(clock, os_clock_ns() as u64 / 1000)
     var now = stamp.msc
     if (options & 4) != 0 { now = stamp.ust }
     let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
     if job == null { send_error(c, PRESENT_OPCODE, 11, window); return }
     job.slot = c.slot
+    job.crtc = crtc
     job.target = PresentNotice { window: window, serial: serial }
     job.ust_target = (options & 4) != 0
     job.due = present_due(now, target, divisor, remainder, (options & 1) != 0)
@@ -325,6 +375,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
             return
         }
     } else { pixman_region32_init(&job.update) }
+    job.estimated_ust = present_deadline(clock, job, stamp)
     state.queue[state.count] = job
     state.count += 1
 }
@@ -387,7 +438,7 @@ fn present_complete(s: *Server, job: *PresentJob) {
         if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
         if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
     }
-    var stamp = frame_completion(&s.frame_clock, os_clock_ns() as u64 / 1000, job.pixmap != null)
+    var stamp = frame_completion(present_clock(s, job.crtc), os_clock_ns() as u64 / 1000, job.pixmap != null)
     present_event(s, 1, &job.target, null, job, &stamp, mode)
     for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
 }
@@ -429,8 +480,27 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let now_us = (now_ns / 1000) as u64
     for i in 0..state.count {
         let job = state.queue[i]
-        let now = frame_sample(&s.frame_clock, now_us)
-        let deadline = present_deadline(&s.frame_clock, job, now)
+        // Never compare MSC across outputs. On removal keep the last
+        // predicted time even if the backend already reset the old clock.
+        var crtc = job.crtc
+        if !present_available(s, crtc) {
+            crtc = CRTC_ID
+            if present_available(s, PRESENT_CRTC2) { crtc = PRESENT_CRTC2 }
+        }
+        let clock = present_clock(s, crtc)
+        let now = frame_sample(clock, now_us)
+        if job.crtc != crtc {
+            job.crtc = crtc
+            if !job.ust_target {
+                job.due = now.msc
+                if job.estimated_ust > now.ust {
+                    job.ust_target = true
+                    job.due = job.estimated_ust
+                }
+            }
+        }
+        let deadline = present_deadline(clock, job, now)
+        job.estimated_ust = deadline
         var wait: i64 = -1
         if deadline > now.ust {
             wait = present_wait_deadline_ns(deadline, now.ust, now_ns)
@@ -489,7 +559,9 @@ fn handle_present(s: *Server, c: *Client, q: []const u8) -> bool {
         if target == 1 && read32(q, 8, c.big) < minor { minor = read32(q, 8, c.big) }
         if target > 0 { write32(b[..], 8, 1, c.big); write32(b[..], 12, minor, c.big) }
     } else {
-        if target != CRTC_ID && find_window(s, target) == null { send_error(c, PRESENT_OPCODE, 3, target); return true }
+        if target == CRTC_ID || target == PRESENT_CRTC2 {
+            if !present_available(s, target) { send_error(c, PRESENT_OPCODE, ERR_CRTC, target); return true }
+        } else if find_window(s, target) == null { send_error(c, PRESENT_OPCODE, 3, target); return true }
         var caps: u32 = 3 // asynchronous copies and SYNC fences
         if dri3_explicit_sync(s) { caps |= 16 }
         write32(b[..], 8, caps, c.big)

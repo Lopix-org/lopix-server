@@ -1,0 +1,178 @@
+// Diskless VKMS only. Read every CRC record, including intermediate frames.
+import std.os
+import std.io
+import std.fs
+import std.env
+import std.process
+import boot as machine
+import crc
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XCreateGC(d: *void, w: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: *void, color: u64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, w: u64, gc: *void, x: i32, y: i32, width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+// VKMS on this kernel exports "0xNNNNNNNN 0xNNNNNNNN\n\0".
+// Keep zero as a valid checksum and distinguish EAGAIN from malformed data.
+fn sample(fd: i64) -> i64 {
+    var line: [64]u8
+    let n = @syscall(0, fd, &line[0], 64)
+    if n == -11 { return -1 }
+    if n != 23 || line[0] != 48 || line[1] != 120 || line[10] != 32 ||
+       line[11] != 48 || line[12] != 120 || line[21] != 10 || line[22] != 0 { return -2 }
+    var value: i64
+    for i in 2..21 {
+        if i >= 10 && i <= 12 { continue }
+        let b = line[i] as i64
+        var digit: i64
+        if b >= 48 && b <= 57 { digit = b - 48 }
+        else if b >= 97 && b <= 102 { digit = b - 87 }
+        else { return -2 }
+        if i >= 13 { value = value * 16 + digit }
+    }
+    return value
+}
+
+fn paint(d: *void, root: u64, gc: *void, color: u64) {
+    XSetForeground(d, gc, color)
+    XFillRectangle(d, root, gc, 0, 0, 1024, 768)
+    XSync(d, 0)
+}
+
+fn reference(fd: i64) -> i64 {
+    os_sleep_ms(200)
+    // Discard startup/backlog only during calibration.
+    loop {
+        let v = sample(fd)
+        if v == -2 { return -1 }
+        if v == -1 { break }
+    }
+    var last: i64 = -1
+    var count: i64
+    for i in 0..500 {
+        let v = sample(fd)
+        if v == -1 { os_sleep_ms(2); continue }
+        if v < 0 || (count > 0 && v != last) { return -1 }
+        last = v
+        count += 1
+        if count == 5 { return last }
+    }
+    return -1
+}
+
+fn exercise() -> bool {
+    let d = XOpenDisplay(":72")
+    if d == null { return false }
+    defer XCloseDisplay(d)
+    let fd = crc_open()
+    if fd < 0 { return false }
+    defer os_close(fd)
+    if XDisplayWidth(d, 0) != 1024 || XDisplayHeight(d, 0) != 768 { return false }
+    let root = XDefaultRootWindow(d)
+    let gc = XCreateGC(d, root, 0, null)
+    if gc == null { return false }
+    defer XFreeGC(d, gc)
+    let red = 0xef172au64
+    let blue = 0x156afcu64
+    paint(d, root, gc, red)
+    let a = reference(fd)
+    paint(d, root, gc, blue)
+    let b = reference(fd)
+    io_print("VKMS reference CRCs "); io_print_i64(a); io_print(" "); io_print_i64(b); io_println("")
+    if a < 0 || b < 0 || a == b { return false }
+    var frames: i64
+    var na: i64
+    var nb: i64
+    var changes: i64
+    var last: i64 = -1
+    let start = os_clock_ns()
+    while os_clock_ns() - start < 3000000000 {
+        var color = red
+        if frames % 2 == 1 { color = blue }
+        paint(d, root, gc, color)
+        frames += 1
+        loop {
+            let v = sample(fd)
+            if v == -1 { break }
+            if v == a { na += 1 }
+            else if v == b { nb += 1 }
+            else { io_print("Unexpected VKMS CRC "); io_print_i64(v); io_println(""); return false }
+            if last >= 0 && v != last { changes += 1 }
+            last = v
+        }
+    }
+    io_print("VKMS fills "); io_print_i64(frames)
+    io_print(" red "); io_print_i64(na); io_print(" blue "); io_print_i64(nb)
+    io_print(" transitions "); io_print_i64(changes); io_println("")
+    if frames < 120 || na < 10 || nb < 10 || changes < 10 { return false }
+    // Drain delayed flips without discarding any active samples, then
+    // require five consecutive observations of the final requested color.
+    var expected = a
+    if frames % 2 == 0 { expected = b }
+    if !settle(fd, a, b, expected) { return false }
+    // Replay both reference fills after load to check that neither of the
+    // alternating buffers carries stale pixels after the last transition.
+    paint(d, root, gc, red)
+    if !settle(fd, a, b, a) { return false }
+    paint(d, root, gc, blue)
+    return settle(fd, a, b, b)
+}
+
+fn settle(fd: i64, a: i64, b: i64, expected: i64) -> bool {
+    var settled: i64
+    for i in 0..500 {
+        let v = sample(fd)
+        if v == -1 { os_sleep_ms(2); continue }
+        if v != a && v != b { return false }
+        if v == expected { settled += 1 } else { settled = 0 }
+        if settled == 5 { return true }
+    }
+    return false
+}
+
+fn ready(path: *const u8) -> bool {
+    for i in 0..100 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    io_eprintln(path)
+    return false
+}
+
+fn run() -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    env_set("PATH", "/bin")
+    env_set("HOME", "/tmp")
+    env_set("SEATD_VTBOUND", "1")
+    env_set("LIBSEAT_BACKEND", "seatd")
+    env_set("XAUTHORITY", "/run/auth")
+    let module = ["/bin/busybox", "insmod", "/vkms.ko"]
+    var status: ProcStatus
+    if proc_run(module[..], null, &status) != 0 || !status.exited || status.exit_code != 0 ||
+        !ready("/dev/dri/card0") { return false }
+    let udev = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !ready("/run/udev/control") { return false }
+    let seat = ["/bin/seatd"]
+    let broker = proc_spawn(seat[..], null)
+    if broker == null { return false }
+    defer proc_close(broker)
+    if !ready("/run/seatd.sock") { return false }
+    let args = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0", "--width", "1024",
+        "--height", "768", "--stats", "--auth-out", "/run/auth"]
+    let server = proc_spawn(args[..], null)
+    if server == null { return false }
+    let ok = ready("/tmp/.X11-unix/X72") && exercise()
+    @syscall(62, proc_pid(server), 15)
+    return proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 && ok
+}
+
+fn main() -> i64 { return machine.boot(run, "FLIP") }

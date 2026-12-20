@@ -839,3 +839,25 @@ check-installed: build/test-live build/test-wire_client build/test-layout_live b
 include tests/vkms/xhost.mk
 
 include tests/vkms/live.mk
+
+.PHONY: dual
+dual: private VM_DIR = build/dual
+dual: private VM_CHECK = /usr/bin/xrandr
+ifneq ($(strip $(COMPOSITE)),)
+dual: private VM_EXTRA_LIBS = "$(COMPOSITE)"
+endif
+dual: $(VM_SERVER) build/dual/init
+	$(VM_BASE)
+	mv $(VKMS_ROOT)/bin/lopix-display-check $(VKMS_ROOT)/bin/xrandr
+ifneq ($(strip $(COMPOSITE)),)
+	cp "$(COMPOSITE)" $(VKMS_ROOT)/bin/lopix-composite
+endif
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
+	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
+	$(VM_RUN) -- timeout -k 2 55 $(VM_QEMU) -m 640M -display none > $(VM_DIR)/console.log 2>&1 || { tail -n 40 $(VM_DIR)/console.log; exit 1; }
+	tail -n 35 $(VM_DIR)/console.log
+	grep -q '^LOPIX_DUAL_PASS' $(VM_DIR)/console.log
+
+build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile
+	mkdir -p $(@D)
+	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@

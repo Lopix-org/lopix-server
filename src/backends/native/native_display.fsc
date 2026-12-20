@@ -1,4 +1,4 @@
-// One physical output and the input devices on its seat. A disabled seat
+// Up to two independent outputs and the input devices on its seat. A disabled seat
 // keeps serving X clients while holding neither device handles nor buffers.
 import std.os
 import std.io
@@ -17,21 +17,18 @@ const TOKEN_DRM: u64 = 70
 
 struct NativeDisplay {
     session: Seat, devices: NativeInput, output: Kms,
-    reconnect: i64, cursor: ScanCursor,
+    second: Kms, reconnect: i64, cursor: ScanCursor,
 }
 
 fn release_output(s: *Server, n: *NativeDisplay) {
     s.native_ctx = null
-    // Polling and failed reacquisition can report the same unplug. Keep
-    // the transition observable once even if many retries are needed.
-    if n.output.unplugged && s.monitor.panel.connection != DISCONNECTED {
-        s.output_losses += 1
-        monitor_connector(s, false, 0, 0, 0)
-    }
-    s.native_flips += n.output.flips
-    frame_detach(&s.frame_clock)
-    n.cursor.native_dirty = false
+    s.native_flips += n.output.flips + n.second.flips
+    kms_retire(&n.second, true)
+    n.second.fd = -1
     kms_close(&n.output, &n.session)
+    frame_detach(&s.frame_clock)
+    frame_detach(&s.frame_clock2)
+    n.cursor.native_dirty = false
 }
 
 fn native_close(s: *Server, n: *NativeDisplay) {
@@ -40,23 +37,96 @@ fn native_close(s: *Server, n: *NativeDisplay) {
     seat_close(&n.session)
 }
 
+fn lost_head(s: *Server, st: *MonState) {
+    if st.panel.connection == DISCONNECTED { return }
+    s.output_losses += 1
+    output_connector(s, st, false, 0, 0, 0)
+}
+
+fn publish_head(s: *Server, k: *Kms, st: *MonState) {
+    if !k.active {
+        if k.unplugged && st.list.native { lost_head(s, st) }
+        return
+    }
+    var timing = kms_timing(&k.mode)
+    if k.disabled { frame_detach(k.clock) }
+    else { frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000) }
+    output_modes(s, st, &k.options)
+    output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel)
+}
+
 fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
-    if !kms_open(&n.output, &n.session, s.native_path, s, s.preferred) ||
-        !watch_fd(ep, 1, n.output.fd, 1, TOKEN_DRM) {
+    let a = &n.output
+    let b = &n.second
+    if !primary_path(s.native_path) || !n.session.enabled || a.fd >= 0 { return false }
+    a.fd = seat_open_device(&n.session, s.native_path)
+    if a.fd < 0 { return false }
+    if drmIsMaster(a.fd as i32) != 1 || !watch_fd(ep, 1, a.fd, 1, TOKEN_DRM) {
         release_output(s, n)
         return false
     }
-    var timing = kms_timing(&n.output.mode)
-    n.output.clock = &s.frame_clock
-    if n.output.disabled { frame_detach(&s.frame_clock) }
-    else { frame_attach(&s.frame_clock, &timing, os_clock_ns() as u64 / 1000) }
-    n.output.cursor = &n.cursor
-    s.native_ctx = &n.output as *void
+    b.fd = a.fd
+    let root = &s.windows[0]
+    var w = root.width
+    var h = root.height
+    if s.preferred { w = 0; h = 0 }
+    let initial = !s.monitor.list.native
+    let first = kms_prepare_head(a, s, w, h, &s.monitor.list)
+    if !first && initial { release_output(s, n); return false }
+    var second = kms_prepare_head(b, s, w, h, &s.monitor2.list)
+    let added = second && !s.dual
+    if first && added { kms_expand_modes(a, &s.monitor.list) }
+    var width = w as u32
+    var height = h as u32
+    if initial {
+        width = a.mode.width as u32
+        height = a.mode.height as u32
+        if second {
+            let sum = width + b.mode.width as u32
+            var rows = height
+            if b.mode.height as u32 > rows { rows = b.mode.height as u32 }
+            if sum <= 16384 && sum as i64 * rows as i64 <= MAX_SCREEN_PIXELS {
+                b.options.x = a.mode.width
+                width = sum
+                height = rows
+            } else {
+                b.options.current = -1
+                b.disabled = true
+            }
+        }
+    } else if second && !s.dual {
+        b.options.current = -1
+        b.disabled = true
+    }
+    // Both pairs have been allocated. No clients have seen the startup
+    // geometry yet. On a failed second modeset restore the original CRTC.
+    if first && !kms_activate(a, s) {
+        if initial || !s.dual { release_output(s, n); return false }
+        kms_retire(a, false)
+    }
+    if second && !kms_activate(b, s) {
+        if initial { release_output(s, n); return false }
+        kms_retire(b, false)
+        second = false
+    }
+    if initial {
+        root.width = width as u16
+        root.height = height as u16
+        s.pointer_x = (a.mode.width / 2) as i16
+        s.pointer_y = (a.mode.height / 2) as i16
+    }
+    if second { s.dual = true }
+    s.native_ctx = a as *void
     s.native_select = kms_select
-    monitor_modes(s, &n.output.options)
-    monitor_connector(s, true, n.output.mm_w, n.output.mm_h, n.output.subpixel)
-    // Clients now rely on this root geometry across VT changes and hotplug.
+    s.native_select2 = kms_select2
+    state_init(s)
+    publish_head(s, a, &s.monitor)
+    if s.dual { publish_head(s, b, &s.monitor2) }
+    if added && !initial && second { monitor_change(s, &s.monitor2, true, true, true, true) }
+    a.poll_ns = os_clock_ns() + 1000000000
+    b.poll_ns = a.poll_ns
     s.preferred = false
+    s.repaint = true
     n.reconnect = 0
     return true
 }
@@ -77,7 +147,8 @@ fn native_resume(s: *Server, n: *NativeDisplay, ep: i64, initial: bool) -> bool 
 }
 
 fn native_open(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
-    n.output.fd = -1
+    n.output = Kms { fd: -1, peer: &n.second, clock: &s.frame_clock, cursor: &n.cursor }
+    n.second = Kms { fd: -1, peer: &n.output, secondary: true, clock: &s.frame_clock2, cursor: &n.cursor }
     n.devices.fd = -1
     if !seat_open(&n.session) || !watch_fd(ep, 1, n.session.fd, 1, TOKEN_SEAT) {
         io_eprintln("Native output requires libseat and an available active seat")
@@ -120,6 +191,52 @@ fn earlier_delay(a: i64, b: i64) -> i64 {
     return a
 }
 
+fn retire_head(s: *Server, k: *Kms, st: *MonState) {
+    s.native_flips += k.flips
+    let unplugged = k.unplugged
+    kms_retire(k, false)
+    frame_detach(k.clock)
+    if unplugged { lost_head(s, st) }
+}
+
+fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
+    if now >= k.poll_ns {
+        if k.active {
+            if !kms_connected(k) || (k.pending && now - k.sent_ns > 2000000000) {
+                retire_head(s, k, st)
+            } else { output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel) }
+        }
+        if !k.active {
+            let max = &s.monitor.list.entries[0]
+            if kms_prepare_head(k, s, max.width, max.height, &st.list) {
+                let added = k.secondary && !s.dual
+                if added { k.options.current = -1; k.disabled = true }
+                if kms_activate(k, s) {
+                    if added {
+                        s.dual = true
+                        state_init(s)
+                        if k.peer.active {
+                            kms_expand_modes(k.peer, &s.monitor.list)
+                            k.peer.options.current = s.monitor.list.current
+                            k.peer.options.x = s.monitor.list.x
+                            k.peer.options.y = s.monitor.list.y
+                            output_modes(s, &s.monitor, &k.peer.options)
+                        }
+                    }
+                    publish_head(s, k, st)
+                    if added { monitor_change(s, st, true, true, true, true) }
+                } else { kms_retire(k, false) }
+            } else if k.unplugged && st.list.native { lost_head(s, st) }
+        }
+        k.poll_ns = now + 1000000000
+    }
+    if !kms_present(k, s) {
+        retire_head(s, k, st)
+        k.poll_ns = now + 250000000
+    }
+    return (k.poll_ns - now + 999999) / 1000000
+}
+
 fn native_tick(s: *Server, n: *NativeDisplay, ep: i64) -> i64 {
     if !n.session.enabled { return -1 }
     var delay = native_input_tick(&n.devices)
@@ -130,20 +247,7 @@ fn native_tick(s: *Server, n: *NativeDisplay, ep: i64) -> i64 {
     }
     if k.fd < 0 { return earlier_delay(delay, (n.reconnect - now + 999999) / 1000000) }
     delay = earlier_delay(delay, scanout_cursor_tick(s, &n.cursor, true))
-    if now >= k.poll_ns {
-        let linked = kms_connected(k)
-        if linked { monitor_connector(s, true, k.mm_w, k.mm_h, k.subpixel) }
-        if !linked || (k.pending && now - k.sent_ns > 2000000000) {
-            release_output(s, n)
-            n.reconnect = now + 1000000000
-            return earlier_delay(delay, 1000)
-        }
-        k.poll_ns = now + 2000000000
-    }
-    if !kms_present(k, s) {
-        release_output(s, n)
-        n.reconnect = now + 1000000000
-        return earlier_delay(delay, 1000)
-    }
-    return earlier_delay(delay, (k.poll_ns - now + 999999) / 1000000)
+    kms_latch_damage(k, s)
+    delay = earlier_delay(delay, tick_head(s, k, &s.monitor, now))
+    return earlier_delay(delay, tick_head(s, &n.second, &s.monitor2, now))
 }

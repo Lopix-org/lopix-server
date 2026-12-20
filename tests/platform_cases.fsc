@@ -939,7 +939,131 @@ fn kms_cursor_gamma_saver() {
     test_expect(kms_test_flip(&k, 8), "gamma restore flip")
 }
 
+// Linux drm_event_vblank delivered in one read on a shared DRM fd.
+fn flip_record(event: []u8, tag: u64, crtc: u32, seq: u32) {
+    write32(event, 0, 2, false)
+    write32(event, 4, 32, false)
+    write32(event, 8, tag as u32, false)
+    write32(event, 12, (tag >> 32) as u32, false)
+    write32(event, 16, 1, false)
+    write32(event, 20, seq * 16000, false)
+    write32(event, 24, seq, false)
+    write32(event, 28, crtc, false)
+}
+
+fn shared_flips() {
+    let s = server_new(20, 7)
+    if s == null { test_expect(false, "shared flip server"); return }
+    defer server_free(s)
+    s.dual = true
+    kms_test_scene(s, 0)
+    if !kms_test_cursor(s, s.clients[0].base + 33) {
+        test_expect(false, "shared cursor fixture")
+        return
+    }
+    var a: Kms
+    var b: Kms
+    var cursor: ScanCursor
+    var ca: FrameClock
+    var cb: FrameClock
+    var m = Mode { width: 10, height: 7, refresh: 60 }
+    var timing = kms_timing(&m)
+    frame_attach(&ca, &timing, 1000000)
+    frame_attach(&cb, &timing, 1000000)
+    // Four disjoint 13x7 buffers, including three padding words per row.
+    var pixels: [364]u32
+    kms_test_buffers(&a, s, &m, 13, &pixels[0], &pixels[91], &cursor, 0, 0)
+    kms_test_buffers(&b, s, &m, 13, &pixels[182], &pixels[273], &cursor, 0, 0)
+    s.monitor2.list.x = 10
+    a.peer = &b
+    b.peer = &a
+    b.secondary = true
+    b.previous.id = 19
+    a.clock = &ca
+    b.clock = &cb
+    s.pointer_x = 4
+    s.pointer_y = 3
+    scanout_cursor_tick(s, &cursor, true)
+    s.repaint = true
+    kms_latch_damage(&a, s)
+    test_expect(!s.repaint && !cursor.native_dirty && a.scene_dirty && b.scene_dirty &&
+        a.cursor_dirty && b.cursor_dirty, "both heads inherit scene and cursor work")
+
+    // Invalid fd exercises the real submit failure without a device.
+    var original = pixels
+    test_expect(!kms_present(&a, s) && !kms_present(&b, s) && !a.pending && !b.pending &&
+        a.tag != 0 && b.tag != 0 && a.tag != b.tag && a.scene_dirty && a.cursor_dirty &&
+        b.scene_dirty && b.cursor_dirty && a.front == 0 && b.front == 0 &&
+        kms_test_buffer_same(&a, 0, &original[0], 91) && kms_test_buffer_same(&b, 0, &original[182], 91),
+        "failed queues retain damage and leave both front buffers intact")
+    let failed = a.tag
+    a.tag += 0x100000000u64
+    b.tag += 0x100000000u64
+    test_expect(kms_test_present(&a, s) == KMS_PRESENT_FULL && b.scene_dirty &&
+        kms_test_present(&b, s) == KMS_PRESENT_FULL && a.pending && b.pending &&
+        !a.scene_dirty && !b.scene_dirty && !a.cursor_dirty && !b.cursor_dirty &&
+        kms_test_frame_matches(&a, s, 1, 0, 0, &m, 13) &&
+        kms_test_frame_matches(&b, s, 1, 10, 0, &m, 13), "independent queued viewport images")
+    var queued = pixels
+    var batch: [96]u8
+    flip_record(batch[..], failed, 12, 1)
+    flip_record(batch[32..], a.tag, 19, 2)
+    flip_record(batch[64..], b.tag + 20, 0, 3)
+    test_expect(kms_events_at(&a, batch[..], 1100000) && a.pending && b.pending &&
+        a.front == 0 && b.front == 0 && !ca.observed && !cb.observed && a.flips + b.flips == 0,
+        "same low tag, cross-wired CRTC and foreign legacy event cannot retire either head")
+    s.pointer_x = 14
+    scanout_cursor_tick(s, &cursor, true)
+    kms_latch_damage(&a, s)
+    test_expect(a.cursor_dirty && b.cursor_dirty && !a.scene_dirty && !b.scene_dirty &&
+        kms_prepare_present(&a, s) == KMS_PRESENT_IDLE && kms_prepare_present(&b, s) == KMS_PRESENT_IDLE &&
+        mem_cmp_bytes(&pixels[0] as *u8, &queued[0] as *u8, 364 * sizeof(u32)) == 0,
+        "cursor crossing while pending preserves all four buffers")
+    let old = b.tag
+    flip_record(batch[..], old, 0, 4)
+    flip_record(batch[32..], old, 19, 5)
+    test_expect(kms_events_at(&a, batch[..64], 1100000) && b.front == 1 && !b.pending &&
+        b.flips == 1 && cb.sequence == 4 && b.cursor_dirty && a.pending && !ca.observed,
+        "legacy peer completion and duplicate release only one buffer")
+    b.disabled = true
+    test_expect(kms_events_at(&a, batch[..32], 1100000) && b.front == 1 && b.flips == 1 &&
+        kms_prepare_present(&b, s) == KMS_PRESENT_IDLE && b.cursor_dirty &&
+        mem_cmp_bytes(&pixels[0] as *u8, &queued[0] as *u8, 364 * sizeof(u32)) == 0,
+        "disabled output preserves queued work without painting")
+    b.disabled = false
+    b.tag += 2
+    test_expect(kms_test_present(&b, s) == KMS_PRESENT_FULL && b.pending && !b.cursor_dirty &&
+        a.cursor_dirty && kms_test_buffer_same(&b, 1, &queued[273], 91) &&
+        kms_test_frame_matches(&b, s, 0, 10, 0, &m, 13),
+        "peer catches up cursor independently while primary waits")
+    flip_record(batch[..], old, 0, 6)
+    test_expect(kms_events_at(&a, batch[..32], 1100000) && b.pending && b.front == 1 &&
+        b.flips == 1 && cb.sequence == 4, "delayed duplicate cannot release a newer peer queue")
+    kms_test_scene(s, 40)
+    s.repaint = true
+    s.pointer_x = 5
+    scanout_cursor_tick(s, &cursor, true)
+    kms_latch_damage(&a, s)
+    test_expect(kms_prepare_present(&a, s) == KMS_PRESENT_IDLE && a.scene_dirty && a.cursor_dirty &&
+        kms_test_buffer_same(&a, 0, &queued[0], 91) && kms_test_buffer_same(&a, 1, &queued[91], 91),
+        "delayed primary retains original queued image and front through peer progress")
+    flip_record(batch[..], a.tag, 12, 7)
+    flip_record(batch[32..], b.tag, 19, 8)
+    test_expect(kms_events_at(&b, batch[..64], 1150000) && !a.pending && !b.pending &&
+        a.front == 1 && b.front == 0 && a.flips == 1 && b.flips == 2 &&
+        ca.sequence == 7 && cb.sequence == 8 && a.scene_dirty && b.scene_dirty &&
+        a.cursor_dirty && b.cursor_dirty, "reverse dispatch preserves both clocks and accumulated damage")
+    test_expect(kms_prepare_present(&a, s) == KMS_PRESENT_FULL &&
+        kms_test_frame_matches(&a, s, 0, 0, 0, &m, 13) && kms_test_buffer_same(&a, 1, &queued[91], 91),
+        "released primary repaints latest scene and cursor only into retired buffer")
+    let prior = a.tag
+    test_expect(!kms_present(&a, s) && a.tag != prior && !a.pending && a.scene_dirty &&
+        a.cursor_dirty && a.front == 1 && kms_test_buffer_same(&a, 1, &queued[91], 91),
+        "failed resubmission advances tag while retaining the active image and work")
+}
+
 fn main() -> i64 {
+    shared_flips()
     local_paths()
     output_limits()
     platform()

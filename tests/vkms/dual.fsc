@@ -1,0 +1,524 @@
+// Diskless PID 1. Bind independent libXrandr observations to kernel scanout.
+import std.os
+import std.fs
+import std.io
+import std.env
+import std.mem
+import std.fmt
+import modeswitch as rr
+import link as x
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+import std.process
+import boot as machine
+import timing as t
+struct XError { kind: i32, display: *void, resource: u64, serial: u64, code: u8, major: u8, minor: u8 }
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void,*XError) -> i32) -> *void
+var expected_bad_mode: u64
+var unexpected_error: bool
+
+// Xlib's default handler would exit PID 1 on the deliberate bad request.
+fn report_error(d: *void, e: *XError) -> i32 {
+    io_print("X error code="); io_print_i64(e.code as i64)
+    io_print(" minor="); io_print_i64(e.minor as i64)
+    io_print(" resource="); io_print_hex(e.resource); io_println("")
+    if expected_bad_mode == 0 || e.code != 2 || e.minor != 21 || e.resource != expected_bad_mode {
+        unexpected_error = true
+    }
+    return 0
+}
+
+struct Connector {
+    id: u32, encoder: u32, kind: u32, number: u32, status: i32,
+    mmw: u32, mmh: u32, subpixel: i32, modes: i32,
+}
+extern "libdrm.so.2" fn drmModeGetConnectorCurrent(fd: i32, id: u32) -> *Connector
+extern "libdrm.so.2" fn drmModeFreeConnector(c: *Connector)
+
+fn guest() -> bool {
+    return @syscall(39) == 1 && fs_exists("/lopix-vkms-initramfs") && fs_exists("/vkms.ko")
+}
+
+fn put(path: *const u8, value: *const u8) -> bool {
+    if !guest() { return false }
+    let fd = os_open(path, 1, 0)
+    if fd < 0 { io_eprintln(path); return false }
+    defer os_close(fd)
+    if os_write(fd, value, str_len(value)) != str_len(value) { io_eprintln(path); return false }
+    return true
+}
+
+fn command(args: []const *const u8) -> i64 {
+    var s: ProcStatus
+    if proc_run(args, null, &s) != 0 || !s.exited { return -1 }
+    return s.exit_code as i64
+}
+
+fn setup() -> bool {
+    if !guest() || @syscall(165, "none", "/sys/kernel/config", "configfs", 0, null) != 0 {
+        io_eprintln("guest configfs unavailable"); return false
+    }
+    let module = ["/bin/busybox", "insmod", "/vkms.ko", "create_default_dev=0"]
+    if command(module[..]) != 0 || fs_exists("/dev/dri/card0") { return false }
+    let root = "/sys/kernel/config/vkms/dual"
+    if @syscall(83, root, 493) != 0 || @syscall(80, root) != 0 { return false }
+    let dirs = ["planes/a","planes/b","crtcs/a","crtcs/b","encoders/a","encoders/b","connectors/a","connectors/b"]
+    for i in 0..8 {
+        if @syscall(83, dirs[i], 493) != 0 { io_eprintln(dirs[i]); return false }
+    }
+    let links = ["planes/a/possible_crtcs/a","planes/b/possible_crtcs/b",
+        "encoders/a/possible_crtcs/a","encoders/b/possible_crtcs/b",
+        "connectors/a/possible_encoders/a","connectors/b/possible_encoders/b"]
+    let dest = ["/sys/kernel/config/vkms/dual/crtcs/a","/sys/kernel/config/vkms/dual/crtcs/b","/sys/kernel/config/vkms/dual/crtcs/a","/sys/kernel/config/vkms/dual/crtcs/b",
+        "/sys/kernel/config/vkms/dual/encoders/a","/sys/kernel/config/vkms/dual/encoders/b"]
+    for i in 0..6 {
+        if @syscall(88, dest[i], links[i]) != 0 { io_eprintln(links[i]); return false }
+    }
+    return put("planes/a/type","1") && put("planes/b/type","1") &&
+        put("connectors/a/status","1") && put("connectors/b/status","1") &&
+        put("enabled","1") && @syscall(80, "/") == 0 && fs_exists("/dev/dri/card0") && !fs_exists("/dev/dri/card1")
+}
+
+struct Encoder { id: u32, kind: u32, crtc: u32, possible: u32 }
+extern "libdrm.so.2" fn drmModeGetEncoder(fd: i32, id: u32) -> *Encoder
+extern "libdrm.so.2" fn drmModeFreeEncoder(e: *Encoder)
+
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libXrandr.so.2" fn XRRSetOutputPrimary(d: *void, root: u64, output: u64)
+extern "libXrandr.so.2" fn XRRGetOutputPrimary(d: *void, root: u64) -> u64
+
+struct FB { id: u32, w: u32, h: u32, pitch: u32, bpp: u32, depth: u32, handle: u32 }
+extern "libdrm.so.2" fn drmModeGetFB(fd: i32, id: u32) -> *FB
+extern "libdrm.so.2" fn drmModeFreeFB(f: *FB)
+extern "libdrm.so.2" fn drmModeMapDumbBuffer(fd: i32, handle: u32, offset: *u64) -> i32
+extern "libdrm.so.2" fn drmCloseBufferHandle(fd: i32, handle: u32) -> i32
+
+// Read the active primary plane through a separate descriptor in the guest.
+fn pixel(fd: i32, k: *t.GuestCrtc) -> i64 {
+    let f = drmModeGetFB(fd,k.fb)
+    if f == null { return -1 }
+    defer drmModeFreeFB(f)
+    if f.handle == 0 { return -2 }
+    defer drmCloseBufferHandle(fd,f.handle)
+    var offset: u64
+    if drmModeMapDumbBuffer(fd,f.handle,&offset) != 0 { return -3 }
+    let len = f.pitch as i64 * f.h as i64
+    let addr = @syscall(9,0,len,1,1,fd,offset)
+    if addr < 0 { return -4 }
+    defer @syscall(11,addr,len)
+    let col = k.x as i64 + 64
+    let row = k.y as i64 + 64
+    if col >= f.w as i64 || row >= f.h as i64 || f.bpp != 32 || col*4+4 > f.pitch as i64 { return -5 }
+    return ((addr + row * f.pitch as i64 + col*4) as *u32)[0] as i64 & 0xffffff
+}
+
+
+struct Head {
+    output: u64, crtc: u64, name: [128]u8, mode: u64, original: u64, left: i32,
+    color: i64, pipe: u32, connector: u32, number: u32, removed: bool,
+}
+struct Pair { p: rr.Probe, heads: [2]Head, primary: u64 }
+
+fn find_mode(r: *t.RRResources, id: u64) -> *t.RRMode {
+    for i in 0..(r.nmode as i64) {
+        if r.modes[i].id == id { return &r.modes[i] }
+    }
+    return null
+}
+
+fn has(ids: *u64, count: i32, id: u64) -> bool {
+    for i in 0..(count as i64) { if ids[i] == id { return true } }
+    return false
+}
+
+fn enumerate(pair: *Pair) -> bool {
+    let p = &pair.p
+    let r = t.XRRGetScreenResourcesCurrent(p.d,p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    io_print("RandR outputs="); io_print_i64(r.noutput as i64)
+    io_print(" crtcs="); io_print_i64(r.ncrtc as i64); io_println("")
+    if r.noutput != 2 || r.ncrtc != 2 || !rr.root_size(p,2048,768) { return false }
+    for i in 0..2 {
+        let o = rr.XRRGetOutputInfo(p.d,r,r.outputs[i])
+        if o == null { return false }
+        defer rr.XRRFreeOutputInfo(o)
+        if o.length < 1 || o.length >= 128 || o.crtc == 0 || !has(r.crtcs,2,o.crtc) ||
+            !has(o.crtcs,o.ncrtc,o.crtc) { return false }
+        let c = t.XRRGetCrtcInfo(p.d,r,o.crtc)
+        if c == null { return false }
+        defer t.XRRFreeCrtcInfo(c)
+        if (c.x != 0 && c.x != 1024) || c.y != 0 || c.width != 1024 || c.height != 768 || c.mode == 0 { return false }
+        let h = &pair.heads[c.x as i64 / 1024]
+        h.output = r.outputs[i]; h.crtc = o.crtc
+        h.left = c.x; h.mode = c.mode; h.original = c.mode
+        mem_copy_bytes(&h.name[0],o.name,o.length as i64)
+        io_print(&h.name[0]); io_print(" output="); io_print_hex(h.output)
+        io_print(" crtc="); io_print_hex(h.crtc); io_print(" x="); io_print_i64(h.left as i64); io_println("")
+    }
+    let a = &pair.heads[0]
+    let b = &pair.heads[1]
+    return a.output != 0 && b.output != 0 && a.output != b.output && a.crtc != b.crtc &&
+        !str_equal(&a.name[0],&b.name[0])
+}
+
+// Identify the kernel pipeline by its displayed marker, independent of
+// resource ordering and the server's naming scheme. Keep this binding fixed.
+fn bind(pair: *Pair, dr: *t.GuestDrmResources) -> bool {
+    let fd = pair.p.fd
+    var mask: u32
+    for i in 0..2 {
+        let c = drmModeGetConnectorCurrent(fd,dr.connectors[i])
+        if c == null { return false }
+        defer drmModeFreeConnector(c)
+        let e = drmModeGetEncoder(fd,c.encoder)
+        if e == null { return false }
+        defer drmModeFreeEncoder(e)
+        if c.status != 1 || e.possible == 0 || (mask & e.possible) != 0 { return false }
+        mask |= e.possible
+        let k = t.drmModeGetCrtc(fd,e.crtc)
+        if k == null { return false }
+        defer t.drmModeFreeCrtc(k)
+        let rgb = pixel(fd,k)
+        io_print("DRM pipe="); io_print_i64(k.id as i64); io_print(" mask="); io_print_hex(e.possible as u64)
+        io_print(" RGB="); io_print_hex(rgb as u64); io_println("")
+        for j in 0..2 {
+            let h = &pair.heads[j]
+            if h.color == rgb {
+                h.pipe = k.id; h.connector = c.id; h.number = c.number
+            }
+        }
+    }
+    return pair.heads[0].pipe != 0 && pair.heads[1].pipe != 0 && pair.heads[0].pipe != pair.heads[1].pipe
+}
+
+fn matches(p: *rr.Probe, r: *t.RRResources, h: *Head) -> bool {
+    let o = rr.XRRGetOutputInfo(p.d,r,h.output)
+    if o == null { return false }
+    defer rr.XRRFreeOutputInfo(o)
+    let v = t.XRRGetCrtcInfo(p.d,r,h.crtc)
+    if v == null { return false }
+    defer t.XRRFreeCrtcInfo(v)
+    let c = drmModeGetConnectorCurrent(p.fd,h.connector)
+    if c == null { return false }
+    defer drmModeFreeConnector(c)
+    let k = t.drmModeGetCrtc(p.fd,h.pipe)
+    if k == null { return false }
+    defer t.drmModeFreeCrtc(k)
+    io_print(&h.name[0]); io_print(" mode="); io_print_hex(v.mode)
+    io_print(" x="); io_print_i64(v.x as i64); io_print(" link="); io_print_i64(o.connection as i64)
+    io_print(" DRM="); io_print_i64(c.status as i64); io_print(" fb="); io_print_i64(k.fb as i64)
+    io_print(" kHz="); io_print_i64(k.mode.khz as i64); io_println("")
+    if o.length as i64 != str_len(&h.name[0]) || mem_cmp_bytes(o.name,&h.name[0],o.length as i64) != 0 ||
+        v.mode != h.mode || !has(r.outputs,2,h.output) || !has(r.crtcs,2,h.crtc) { return false }
+    if h.removed {
+        if o.connection != 1 || c.status != 2 || h.mode != 0 { return false }
+    } else if o.connection != 0 || c.status != 1 || !has(o.crtcs,o.ncrtc,h.crtc) { return false }
+    if h.mode == 0 { return o.crtc == 0 && v.noutput == 0 && k.active == 0 && k.fb == 0 }
+    let m = find_mode(r,h.mode)
+    if m == null || !has(o.modes,o.nmode,h.mode) || o.crtc != h.crtc ||
+        v.noutput != 1 || v.outputs[0] != h.output || v.x != h.left || v.y != 0 ||
+        v.width != m.width || v.height != m.height || k.active == 0 || k.fb == 0 ||
+        k.width != m.width || k.height != m.height || k.mode.khz as u64 * 1000 != m.hz ||
+        k.mode.h_total as u32 != m.h_total || k.mode.v_total as u32 != m.v_total { return false }
+    let e = drmModeGetEncoder(p.fd,c.encoder)
+    if e == null { return false }
+    defer drmModeFreeEncoder(e)
+    let rgb = pixel(p.fd,k)
+    if rgb != h.color {
+        io_print("expected RGB="); io_print_hex(h.color as u64); io_print(" got="); io_print_hex(rgb as u64); io_println("")
+    }
+    return e.crtc == h.pipe && rgb == h.color
+}
+
+fn verify(pair: *Pair, stage: *const u8) -> bool {
+    io_print("Checking "); io_println(stage)
+    let p = &pair.p
+    x.XSync(p.d,0)
+    os_sleep_ms(300)
+    let r = t.XRRGetScreenResourcesCurrent(p.d,p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    if r.noutput != 2 || r.ncrtc != 2 || !rr.root_size(p,2048,768) { io_eprintln("resources or root changed"); return false }
+    if owner(p.d) != manager { io_eprintln("compositor ownership changed"); return false }
+    let a = matches(p,r,&pair.heads[0])
+    let b = matches(p,r,&pair.heads[1])
+    if XRRGetOutputPrimary(p.d,p.root) != pair.primary { io_eprintln("wrong primary"); return false }
+    return a && b
+}
+fn select_rate(p: *rr.Probe, h: *Head, rate: u64) -> u64 {
+    let r = t.XRRGetScreenResourcesCurrent(p.d,p.root)
+    if r == null { return 0 }
+    defer t.XRRFreeScreenResources(r)
+    let o = rr.XRRGetOutputInfo(p.d,r,h.output)
+    if o == null { return 0 }
+    defer rr.XRRFreeOutputInfo(o)
+    for i in 0..(o.nmode as i64) {
+        let m = find_mode(r,o.modes[i])
+        if m == null || m.width != 800 || m.height != 600 { continue }
+        let total = m.h_total as u64 * m.v_total as u64
+        if total != 0 && (m.hz + total/2)/total == rate { return m.id }
+    }
+    io_eprintln("Missing advertised 800x600 timing")
+    return 0
+}
+
+fn change(p: *rr.Probe, h: *Head, mode: u64, left: i32, invalid: bool) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(p.d,p.root)
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    var count = 1i32
+    if mode == 0 { count = 0 }
+    if invalid && find_mode(r,mode) != null { return false }
+    x.XSync(p.d,0)
+    if invalid { expected_bad_mode = mode }
+    let rc = rr.XRRSetCrtcConfig(p.d,r,h.crtc,0,left,0,mode,1,&h.output,count)
+    x.XSync(p.d,0)
+    expected_bad_mode = 0
+    if unexpected_error { return false }
+    io_print("SetCrtc "); io_print(&h.name[0]); io_print(" mode="); io_print_hex(mode)
+    io_print(" status="); io_print_i64(rc as i64); io_println("")
+    if invalid { return rc == 3 }
+    if rc != 0 { return false }
+    h.mode = mode; h.left = left
+    return true
+}
+
+fn marker(p: *rr.Probe, left: i32, rgb: i64) {
+    let win = rr.XCreateSimpleWindow(p.d,p.root,left+32,32,96,96,0,0,rgb as u64)
+    rr.XMapWindow(p.d,win)
+    x.XSync(p.d,0)
+}
+
+fn cross(p: *rr.Probe) -> bool {
+    let positions = [512i32,1536i32,512i32]
+    for pos in positions {
+        rr.XWarpPointer(p.d,0,p.root,0,0,0,0,pos,200)
+        if !rr.cursor_at(p,pos,200) { io_eprintln("pointer failed to cross outputs"); return false }
+    }
+    return true
+}
+
+fn primary(pair: *Pair, h: *Head) -> bool {
+    pair.primary = h.output
+    XRRSetOutputPrimary(pair.p.d,pair.p.root,h.output)
+    return verify(pair,"switch primary")
+}
+
+fn layouts(pair: *Pair) -> bool {
+    let p = &pair.p
+    let a = &pair.heads[0]
+    let b = &pair.heads[1]
+    let slow = select_rate(p,a,56)
+    let fast = select_rate(p,b,60)
+    if slow == 0 || fast == 0 || !primary(pair,a) || !primary(pair,b) { return false }
+    if !change(p,a,slow,0,false) || !verify(pair,"left 800x600 at 56 Hz") ||
+       !change(p,b,fast,1024,false) || !verify(pair,"right 800x600 at 60 Hz") { return false }
+    let tty = os_open("/dev/tty0",0x80102,0)
+    if tty < 0 { return false }
+    defer os_close(tty)
+    if !switch_to(tty,2) { return false }
+    os_sleep_ms(250)
+    if !switch_to(tty,1) || !verify(pair,"mixed rates after VT return") { return false }
+    // Shift only the viewport. A distinct marker already exists at the new origin.
+    marker(p,800,0x23abcd)
+    b.color = 0x23abcd
+    if !change(p,b,fast,800,false) || !verify(pair,"right moved to x=800") ||
+       !change(p,b,0x1fffffff,800,true) || !verify(pair,"rejected absent mode") || !cross(p) { return false }
+    b.color = 0x2266cc
+    if !change(p,b,b.original,1024,false) || !verify(pair,"restore right after rejection") ||
+       !change(p,a,a.original,0,false) || !verify(pair,"restore left") { return false }
+    for i in 0..2 {
+        let h = &pair.heads[i]
+        let left = h.left
+        if !primary(pair,&pair.heads[1-i]) || !change(p,h,0,0,false) || !verify(pair,"blank one") { return false }
+        h.color ^= 0xffffff
+        marker(p,left,h.color)
+        if !change(p,h,h.original,left,false) || !verify(pair,"unblank with new pixels") { return false }
+    }
+    return true
+}
+
+fn sleep_ms_since_boot() -> i64 {
+    var boot: [2]i64
+    var running: [2]i64
+    // Linux CLOCK_BOOTTIME counts time suspended. CLOCK_MONOTONIC omits it.
+    if @syscall(228, 7, &boot[0]) != 0 || @syscall(228, 1, &running[0]) != 0 { return -1 }
+    return (boot[0] - running[0]) * 1000 + (boot[1] - running[1]) / 1000000
+}
+
+fn guest_sleep() -> bool {
+    if !put("/sys/power/mem_sleep", "deep") { return false }
+    let before = sleep_ms_since_boot()
+    if before < 0 || !put("/sys/class/rtc/rtc0/wakealarm", "+3") { return false }
+    io_println("Guest entering virtual suspend-to-RAM")
+    if !put("/sys/power/state", "mem") { return false }
+    let suspended = sleep_ms_since_boot() - before
+    io_print("Guest suspend ms ")
+    io_print_i64(suspended)
+    io_println("")
+    return suspended >= 1000
+}
+
+fn switch_to(fd: i64, vt: u16) -> bool {
+    if @syscall(16, fd, 0x5606, vt) != 0 { return false }
+    var state: [3]u16
+    for i in 0..120 {
+        os_sleep_ms(15)
+        if @syscall(16, fd, 0x5603, &state[0]) != 0 { return false }
+        if state[0] == vt { return true }
+    }
+    return false
+}
+
+fn force(h: *Head, state: *const u8) -> bool {
+    var path: StrBuf
+    strbuf_init(&path,64)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path,"/sys/class/drm/card0-Virtual-")
+    strbuf_push_i64(&path,h.number as i64)
+    strbuf_push_cstr(&path,"/status")
+    io_print(strbuf_cstr(&path)); io_print(" "); io_println(state)
+    return put(strbuf_cstr(&path),state)
+}
+
+// Use actual RandR notifications as well as polling the DRM state.
+fn notified(p: *rr.Probe, h: *Head, connection: u16) -> bool {
+    x.XSync(p.d,0)
+    var raw: [24]u64
+    var seen: bool
+    while x.XCheckTypedEvent(p.d,p.base+1,&raw[0]) != 0 {
+        let e = &raw[0] as *x.LinkEvent
+        if e.subtype == 1 && e.synthetic == 0 && e.window == p.root &&
+           e.output == h.output && e.connection == connection { seen = true }
+    }
+    if !seen { io_eprintln("missing RandR output change event") }
+    return seen
+}
+
+fn recovery(pair: *Pair) -> bool {
+    if !guest() { return false }
+    var error: i32
+    if x.XRRQueryExtension(pair.p.d,&pair.p.base,&error) == 0 { return false }
+    x.XRRSelectInput(pair.p.d,pair.p.root,4)
+    let tty = os_open("/dev/tty0",0x80102,0)
+    if tty < 0 { return false }
+    defer os_close(tty)
+    if !switch_to(tty,2) { return false }
+    os_sleep_ms(250)
+    if !switch_to(tty,1) || !verify(pair,"VT return") || !guest_sleep() ||
+       !verify(pair,"suspend and resume") { return false }
+    for i in 0..2 {
+        let h = &pair.heads[1-i]
+        if !primary(pair,h) { return false }
+        x.XSync(pair.p.d,1)
+        if i == 1 && !switch_to(tty,2) { return false }
+        os_sleep_ms(250)
+        if !force(h,"off") || (i == 1 && !switch_to(tty,1)) { return false }
+        h.removed = true; h.mode = 0; pair.primary = 0
+        os_sleep_ms(2400)
+        if !verify(pair,"primary disconnected") || !notified(&pair.p,h,1) || !force(h,"on") { return false }
+        h.removed = false
+        os_sleep_ms(2400)
+        if !notified(&pair.p,h,0) || !change(&pair.p,h,h.original,h.left,false) || !verify(pair,"reconnected and restored") { return false }
+    }
+    return cross(&pair.p)
+}
+
+fn test() -> bool {
+    os_sleep_ms(400)
+    XSetErrorHandler(report_error)
+    let d = XOpenDisplay(":72")
+    if d == null { return false }
+    defer XCloseDisplay(d)
+    if fs_exists("/bin/lopix-composite") {
+        for i in 0..100 {
+            manager = owner(d)
+            if manager != 0 { break }
+            os_sleep_ms(20)
+        }
+        if manager == 0 { io_eprintln("compositor did not claim selection"); return false }
+    } else if owner(d) != 0 { return false }
+    io_print("_NET_WM_CM_S0 owner="); io_print_hex(manager); io_println("")
+    let root = XDefaultRootWindow(d)
+    let fd = os_open("/dev/dri/card0",0xa0000,0) as i32
+    if fd < 0 { return false }
+    defer os_close(fd as i64)
+    let dr = t.drmModeGetResources(fd)
+    if dr == null { return false }
+    defer t.drmModeFreeResources(dr)
+    if dr.connector_count != 2 || dr.crtc_count != 2 { return false }
+    var pair: Pair
+    pair.p = rr.Probe { d: d, root: root, fd: fd }
+    pair.heads[0].color = 0xcc4422
+    pair.heads[1].color = 0x2266cc
+    marker(&pair.p,0,pair.heads[0].color)
+    marker(&pair.p,1024,pair.heads[1].color)
+    os_sleep_ms(350)
+    let mapped = bind(&pair,dr)
+    if !enumerate(&pair) || !mapped { io_eprintln("expected two independent horizontal outputs"); return false }
+    pair.primary = XRRGetOutputPrimary(d,root)
+    if !verify(&pair,"initial") || !cross(&pair.p) { return false }
+    pair.heads[0].color = 0x15aa33
+    marker(&pair.p,0,pair.heads[0].color)
+    return verify(&pair,"independent left repaint") && layouts(&pair) && recovery(&pair)
+}
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, existing: i32) -> u64
+extern "libX11.so.6" fn XGetSelectionOwner(d: *void, atom: u64) -> u64
+var manager: u64
+
+fn owner(d: *void) -> u64 {
+    return XGetSelectionOwner(d,XInternAtom(d,"_NET_WM_CM_S0",0))
+}
+
+fn session() -> bool {
+    if !fs_exists("/bin/lopix-composite") { return test() }
+    let args = ["/bin/lopix-composite","--stats"]
+    let child = proc_spawn(args[..],null)
+    if child == null { return false }
+    let ok = test()
+    @syscall(62,proc_pid(child),15)
+    var status: ProcStatus
+    return proc_wait(child,&status) == 0 && status.exited && status.exit_code == 0 && ok
+}
+fn wait_path(path: *const u8) -> bool {
+    for i in 0..100 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    io_eprintln(path)
+    return false
+}
+
+fn run() -> bool {
+    env_set("PATH","/bin")
+    env_set("HOME","/tmp")
+    env_set("SEATD_VTBOUND","1")
+    env_set("LIBSEAT_BACKEND","seatd")
+    env_set("XAUTHORITY","/run/auth")
+    env_set("DISPLAY",":72")
+    if !setup() { io_eprintln("guest setup failed"); return false }
+    let udev = ["/bin/systemd-udevd","--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !wait_path("/run/udev/control") { return false }
+    let seat = ["/bin/seatd"]
+    let broker = proc_spawn(seat[..], null)
+    if broker == null { return false }
+    defer proc_close(broker)
+    if !wait_path("/run/seatd.sock") { return false }
+    let args = ["/bin/lopix-server",":72","--native","/dev/dri/card0","--width","1024","--height","768","--stats","--auth-out","/run/auth"]
+    let server = proc_spawn(args[..], null)
+    if server == null { return false }
+    let ok = wait_path("/tmp/.X11-unix/X72") && session()
+    if !ok {
+        let query = ["/bin/xrandr","--query"]
+        command(query[..])
+    }
+    @syscall(62, proc_pid(server), 15)
+    var s: ProcStatus
+    return proc_wait(server, &s) == 0 && s.exited && s.exit_code == 0 && ok && !unexpected_error
+}
+
+fn main() -> i64 { return machine.boot(run,"DUAL") }
