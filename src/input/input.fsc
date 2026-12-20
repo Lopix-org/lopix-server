@@ -31,6 +31,9 @@ struct GrabReplay {
 }
 
 struct DeviceGrab {
+    guarded: bool,
+    leased: bool, deadline_ns: i64,
+    offered: bool, token: [16]u8,
     xi: bool, xi_mask: u32,
     window: *Window, confine: *Window, cursor: u32, mask: u16,
     owner_events: bool, sync_pointer: bool, sync_keyboard: bool,
@@ -44,6 +47,7 @@ struct PassiveGrab {
 }
 
 struct DeviceEvent {
+    discard_press: bool,
     kind: u8, detail: u8, warp: bool, precise: bool, x: i64, y: i64,
     dx: f64, dy: f64, raw_dx: f64, raw_dy: f64,
     scroll_axis: u8, time: u32, scroll_delta: f64,
@@ -65,6 +69,8 @@ struct HeldKeyboard {
 }
 
 struct InputState {
+    silent_down: [256]bool,
+    lease_down: [256]bool,
     profile: LayoutProfile,
     keyboard: DeviceGrab, pointer: DeviceGrab,
     passive: [INPUT_PASSIVE_LIMIT]PassiveGrab,
@@ -127,9 +133,30 @@ fn input_clear_passive(s: *Server, pg: *PassiveGrab) {
     pg[0] = PassiveGrab {}
 }
 
+fn guarded_discard(state: *InputState) {
+    if state.keyboard.deadline_ns != 0 {
+        if state.keyboard.guarded { state.silent_down[state.keyboard.trigger] = true }
+        if state.keyboard.leased {
+            // Only keys whose down belonged to this lease lose their ups.
+            for code in 8..256 {
+                if state.lease_down[code] { state.silent_down[code] = true }
+                state.lease_down[code] = false
+            }
+        }
+        for i in 0..state.held_count {
+            let event = &state.held[i]
+            // Keyboard events drain in FIFO order. The trigger has already
+            // been removed, so every pending press follows it, even when
+            // a pointer grab also freezes the keyboard.
+            if event.kind == 2 { event.discard_press = true }
+        }
+    }
+}
+
 fn input_disconnect(s: *Server, slot: i64) {
     if s.input == null { return }
     let state = s.input as *InputState
+    if s.keyboard_grab == slot { guarded_discard(state) }
     if s.pointer_grab == slot || s.pointer_grab < 0 { input_clear_grab(s, &state.pointer); s.pointer_grab = -1 }
     if s.keyboard_grab == slot || s.keyboard_grab < 0 { input_clear_grab(s, &state.keyboard); s.keyboard_grab = -1 }
     for i in 0..INPUT_PASSIVE_LIMIT {
@@ -683,6 +710,9 @@ fn input_stop_grab(s: *Server, key: bool, t: u32) {
     if input_owner(s, key) < 0 { return }
     let state = s.input as *InputState
     let g = input_grab(state, key)
+    // A bound pair ends together, even on unmap or XI replacement.
+    let paired = g.leased && input_grab(state, !key).leased
+    if key && state.replay == null { guarded_discard(state) }
     if key {
         s.keyboard_grab = -1
         input_focus_events(s, g.window.id, s.focus, 2, t)
@@ -691,6 +721,7 @@ fn input_stop_grab(s: *Server, key: bool, t: u32) {
         input_cross(s, g.window, pointer_window(s), 2, t)
     }
     input_clear_grab(s, g)
+    if paired { input_stop_grab(s, !key, t) }
     input_prune_steps(s, state)
 }
 
@@ -728,10 +759,12 @@ fn input_forget_window(s: *Server, w: *Window) {
 fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32) {
     let state = s.input as *InputState
     let active = input_grab(state, key)
+    if active.leased && !g.leased { input_stop_grab(s, key, time) }
     var old = active.window
     let cursor = cursor_assign(s, active.cursor, g.cursor)
     if cursor != active.cursor { s.repaint = true }
     active[0] = g[0]
+    if g.guarded { active.deadline_ns = os_clock_ns() + GUARDED_DURATION_NS }
     active.thaw_pointer = false
     active.thaw_keyboard = false
     active.cursor = cursor
@@ -1568,7 +1601,7 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
 // including queued or injected events at zero and across the 32-bit wrap.
 fn input_repeat_key_at(s: *Server, code: u8, time: u32) {
     let state = s.input as *InputState
-    if !input_key_down(s, code) || input_frozen(state, true) { return }
+    if state.silent_down[code] || !input_key_down(s, code) || input_frozen(state, true) { return }
     let snap = input_step_snapshot(state)
     let before_pointer = s.pointer_grab
     let before_keyboard = s.keyboard_grab
@@ -1582,11 +1615,13 @@ fn input_repeat_key_at(s: *Server, code: u8, time: u32) {
 
 // The native repeat timer samples current time for its logical repeat pair.
 fn input_repeat_key(s: *Server, code: u8) {
+    guarded_expire(s)
     input_repeat_key_at(s, code, now_ms())
 }
 
 fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     let state = s.input as *InputState
+    if !state.draining { guarded_expire(s) }
     let kind = event.kind
     if kind < 2 || kind > 6 { return false }
     if kind == 6 && event.detail > 1 { return false }
@@ -1626,6 +1661,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         if code < 8 { return false }
         if kind == 3 && !input_key_down(s, code) { return true }
         if kind == 2 && input_key_down(s, code) {
+            if event.discard_press || state.silent_down[code] { return true }
             if state.held_mods[code] == 0 && state.held_group[code] == 0 {
                 state.current_replay = input_capture_replay(s, state, kind, code, time, event)
                 state.current_replay_valid = true
@@ -1639,7 +1675,14 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         state.current_replay = input_capture_replay(s, state, kind, code, time, event)
         state.current_replay_valid = true
         xi_raw(s, event, 0, 0, time, false)
-        let sent = input_deliver_event(s, kind, code, time, event)
+        // Keep real key state and XKB transitions. Only a new discarded down
+        // owns its matching release, even if it arrives after the drain.
+        if kind == 2 && event.discard_press { state.silent_down[code] = true }
+        if state.keyboard.leased { state.lease_down[code] = kind == 2 }
+        var sent: u64
+        if !state.silent_down[code] { sent = input_deliver_event(s, kind, code, time, event) }
+        else if !event.source_sent { input_source_event(s, true, kind, code, time, event, false) }
+        if kind == 3 { state.silent_down[code] = false }
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
         xkb_key_transition(s, code, kind)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true, time) }
@@ -1897,6 +1940,7 @@ fn input_async_device(s: *Server, state: *InputState, key: bool, slot: i64) {
         }
         if s.keyboard_grab == slot {
             if state.keyboard.sync_keyboard { state.keyboard.replay = GrabReplay {} }
+            guarded_thaw(&state.keyboard)
             state.keyboard.sync_keyboard = false
             state.keyboard.thaw_keyboard = false
         }
@@ -1936,6 +1980,7 @@ fn input_sync_device(s: *Server, state: *InputState, key: bool, slot: i64) {
         if s.pointer_grab == slot && state.pointer.sync_keyboard { state.pointer.thaw_keyboard = true }
         if s.keyboard_grab == slot && state.keyboard.sync_keyboard {
             state.keyboard.thaw_keyboard = true
+            guarded_thaw(&state.keyboard)
             state.keyboard.replay = GrabReplay {}
         }
         state.step_keyboard = true
@@ -2105,4 +2150,102 @@ fn handle_input(s: *Server, c: *Client, q: []const u8) -> bool {
         _ => { return false }
     }
     return true
+}
+
+// Private v1. Install and opt in atomically, using the core conflict table.
+// The window and modes are fixed. Core replacement and removal still work.
+const GUARDED_KEY: u8 = 149
+const GUARDED_DURATION_NS: i64 = 1200000000
+
+fn guarded_thaw(g: *DeviceGrab) {
+    if !g.guarded { return }
+    g.guarded = false
+    g.offered = false
+    g.deadline_ns = 0
+}
+
+fn guarded_deadline(s: *Server) -> i64 {
+    if s.input == null { return -1 }
+    let state = s.input as *InputState
+    if state.keyboard.deadline_ns == 0 { return -1 }
+    return state.keyboard.deadline_ns
+}
+
+fn guarded_expire(s: *Server) {
+    let deadline = guarded_deadline(s)
+    if deadline < 0 || os_clock_ns() < deadline { return }
+    input_stop_grab(s, true, now_ms())
+    input_drain(s)
+}
+
+fn guarded_offer(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let g = &state.keyboard
+    var b: [32]u8
+    // Linux x86-64 getrandom(GRND_NONBLOCK). Fail closed on a short read.
+    if s.keyboard_grab != c.slot || !g.guarded || g.offered ||
+       q[4] != g.trigger || read32(q, 8, c.big) != state.last_keyboard ||
+       @syscall(318, &b[8], 16, 1) != 16 {
+        input_reply(c, 0)
+        return
+    }
+    for i in 0..16 { g.token[i] = b[i + 8] }
+    g.offered = true
+    reply_header(c, b[..], 1, 0)
+    send_bytes(c, b[..])
+}
+
+fn guarded_adopt(s: *Server, c: *Client, q: []const u8) {
+    let state = s.input as *InputState
+    let g = &state.keyboard
+    var diff: u8
+    for i in 0..16 { diff |= g.token[i] ^ q[i + 4] }
+    if !g.guarded || !g.offered || diff != 0 { input_reply(c, 0); return }
+    state.lease_down[g.trigger] = true
+    var grab = DeviceGrab { window: find_window(s, ROOT), leased: true,
+                            deadline_ns: os_clock_ns() + GUARDED_DURATION_NS }
+    input_start_grab(s, true, c.slot, &grab, now_ms())
+    input_reply(c, 1)
+    input_drain(s)
+}
+
+fn guarded_renew(s: *Server, c: *Client, id: u32) {
+    let state = s.input as *InputState
+    if s.keyboard_grab != c.slot || !state.keyboard.leased { input_reply(c, 0); return }
+    if id != 0 {
+        let w = find_window(s, id)
+        if w == null || w.owner != c.slot || !window_viewable(w) ||
+           (s.pointer_grab >= 0 && !state.pointer.leased) {
+            input_reply(c, 0)
+            return
+        }
+        let t = now_ms()
+        var pointer = DeviceGrab { window: w, mask: 76, leased: true }
+        var keyboard = DeviceGrab { window: w, leased: true }
+        input_start_grab(s, false, c.slot, &pointer, t)
+        input_start_grab(s, true, c.slot, &keyboard, t)
+    }
+    state.keyboard.deadline_ns = os_clock_ns() + GUARDED_DURATION_NS
+    input_reply(c, 1)
+}
+
+fn guarded_key_request(s: *Server, c: *Client, q: []const u8) {
+    let lengths = [8, 12, 20, 8]
+    if q[1] > 3 { send_error(c, GUARDED_KEY, 1, 0); return }
+    if q.len != lengths[q[1]] { send_error(c, GUARDED_KEY, 16, 0); return }
+    guarded_expire(s)
+    if q[1] == 1 {
+        if q[5] != 0 || q[6] != 0 || q[7] != 0 { send_error(c, GUARDED_KEY, 2, 0); return }
+        guarded_offer(s, c, q)
+        return
+    }
+    if q[1] == 2 { guarded_adopt(s, c, q); return }
+    if q[1] == 3 { guarded_renew(s, c, read32(q, 4, c.big)); return }
+    if q[4] < 8 || q[6] != 0 || q[7] != 0 {
+        send_error(c, GUARDED_KEY, 2, q[4] as u32)
+        return
+    }
+    var g = DeviceGrab { window: find_window(s, ROOT), sync_keyboard: true, guarded: true }
+    let error = input_update_passive(s, c, &g, true, false, q[4], q[5] as u16)
+    if error != 0 { send_error(c, GUARDED_KEY, error, 0) }
 }
