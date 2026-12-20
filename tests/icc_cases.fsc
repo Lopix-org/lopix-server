@@ -1,0 +1,151 @@
+// Only this optional fixture generator links Little CMS at startup.
+import std.fs
+import std.os
+import std.testing
+import std.mem
+import core.model
+import graphics.draw
+import display.scanout
+import display.icc
+import display.output_color
+import protocol.wire
+import backends.native.kms as km
+import backends.native.scale
+import display.modes as rr
+
+extern "liblcms2.so.2" fn cmsCreate_sRGBProfile() -> *void
+extern "liblcms2.so.2" fn cmsBuildGamma(context: *void, gamma: f64) -> *void
+extern "liblcms2.so.2" fn cmsFreeToneCurve(curve: *void)
+extern "liblcms2.so.2" fn cmsWriteTag(profile: *void, tag: u32, value: *void) -> i32
+extern "liblcms2.so.2" fn cmsSaveProfileToMem(profile: *void, data: *u8, size: *u32) -> i32
+extern "liblcms2.so.2" fn cmsCloseProfile(profile: *void) -> i32
+
+const PATH = "/proc/self/cwd/build/icc-test.icc"
+const SPEC = "icc=/proc/self/cwd/build/icc-test.icc"
+
+fn generate(b: []u8) -> i64 {
+    let p = cmsCreate_sRGBProfile()
+    if p == null { return 0 }
+    defer cmsCloseProfile(p)
+    let tags: [3]u32 = [0x72545243, 0x67545243, 0x62545243]
+    for i in 0..3 {
+        let curve = cmsBuildGamma(null, (i + 1) as f64)
+        if curve == null { return 0 }
+        let ok = cmsWriteTag(p, tags[i], curve)
+        cmsFreeToneCurve(curve)
+        if ok == 0 { return 0 }
+    }
+    var n: u32
+    if cmsSaveProfileToMem(p, null, &n) == 0 || n as i64 > b.len { return 0 }
+    if cmsSaveProfileToMem(p, b.ptr, &n) == 0 { return 0 }
+    return n as i64
+}
+
+fn scanout_test(k: *km.Kms) {
+    let s = server_new(4, 3)
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    var surface: Surface
+    if draw_surface(s, ROOT, &surface) != 0 { test_expect(false, "root"); return }
+    for i in 0..12 { surface.pixels[i] = 0xffffff }
+    var m = km.Mode { width: 4, height: 3 }
+    var out: [18]u32
+    for i in 0..18 { out[i] = 0xdeadbeef }
+    var buf = km.ScanBuffer { pixels: &out[0], pitch: 24, size: 72 }
+    s.monitor2.correction.active = true
+    for i in 0..256 { s.monitor2.correction.green[i] = 0x8000 }
+    km.kms_paint(k, s, &buf, 0, 0, &m)
+    test_expect(out[0] == 0x7600 && out[15] == 0x7600 && out[4] == 0xdeadbeef &&
+        surface.pixels[0] == 0xffffff, "secondary gamma before ICC and unmodified root")
+    out[1] = 0
+    km.kms_paint_cursor_rect(k, s, &buf, 0, 0, &m, ScanRect { x: 1, width: 1, height: 1 }, 0)
+    test_expect(out[0] == 0x7600 && out[1] == 0x7600, "ICC cursor repair")
+    var view = rr.ScreenMode { width: 3, height: 2, scale: 150 }
+    out[15] = 0
+    test_expect(scale_paint(k, s, &buf, 0, 0, &view, &m) &&
+        (out[0] & 0xffffff) == 0x7600 && (out[15] & 0xffffff) == 0x7600 &&
+        out[17] == 0xdeadbeef, "secondary gamma and ICC on scaled scanout")
+    if k.staging != null { heap_free(k.staging as *u8); k.staging = null }
+}
+
+fn paint() {
+    var a: km.Kms
+    var b = km.Kms { secondary: true }
+    if !km.kms_color_open(&a, "100,100,100") || !km.kms_color_open(&b, SPEC) {
+        test_expect(false, "open independent gain and ICC outputs")
+        return
+    }
+    defer color_free(&a.color)
+    defer color_free(&b.color)
+    test_expect(a.transformed && b.transformed, "gain and ICC both exclude direct scanout")
+    scanout_test(&b)
+    // sRGB 128 decodes to 0.2158605. Gamma 1, 2, 3 encodings are
+    // round(255 * linear^(1/gamma)) = 55, 118, 153.
+    var src: [6]u32 = [0xaa808080, 0x800000, 0x123456, 0x008000, 0x000080, 0x123456]
+    var dst: [8]u32
+    for i in 0..8 { dst[i] = 0xdeadbeef }
+    color_rows(&b.color, &dst[0], 4, &src[0], 3, 2, 2)
+    test_expect(dst[0] == 0xaa377699 && dst[1] == 0x370000 && dst[4] == 0x007600 &&
+        dst[5] == 0x000099, "independent inverse TRCs and X byte")
+    test_expect(dst[2] == 0xdeadbeef && dst[3] == 0xdeadbeef && dst[6] == 0xdeadbeef &&
+        dst[7] == 0xdeadbeef && src[0] == 0xaa808080, "pitches and source")
+    color_rows(&a.color, &dst[0], 4, &src[0], 3, 2, 2)
+    test_expect(dst[0] == 0x808080 && dst[1] == 0x800000, "first head independent")
+    color_free(&a.color)
+    test_expect(icc_open(&a.color.icc, PATH), "two live transforms")
+    color_free(&a.color)
+    color_rows(&b.color, &src[0], 3, &src[0], 3, 2, 2)
+    test_expect(src[0] == 0xaa377699 && src[4] == 0x99 && src[2] == 0x123456, "in-place after peer teardown")
+    color_free(&b.color)
+    test_expect(b.color.icc.handle == null && b.color.icc.lib == null, "idempotent teardown")
+}
+
+fn fixture(data: []u8, valid: bool) {
+    let fd = os_open(PATH, 0x800c1, 384)
+    if fd < 0 { test_expect(false, "exclusive profile file"); return }
+    defer fs_unlink(PATH)
+    defer os_close(fd)
+    if os_write(fd, data.ptr, data.len) != data.len { test_expect(false, "write fixture"); return }
+    if valid {
+        paint()
+        var oversized: IccTransform
+        test_expect(@syscall(77, fd, 16777217) == 0 && !icc_open(&oversized, PATH), "oversized profile")
+        icc_close(&oversized)
+        return
+    }
+    var t: IccTransform
+    test_expect(!icc_open(&t, PATH) && t.lib == null && t.handle == null, "reject damaged profile")
+    icc_close(&t)
+}
+
+fn main() -> i64 {
+    var c: OutputColor
+    test_expect(!color_parse(&c, "icc=") && !color_parse(&c, "icc=relative") &&
+        !color_parse(&c, "icc=/") && color_parse(&c, SPEC), "absolute profile syntax")
+    test_expect(!icc_open(&c.icc, "/proc/self/cwd/build") && !icc_open(&c.icc, PATH), "directory and missing file")
+    var b: [8192]u8
+    let n = generate(b[..])
+    if n < 144 { test_expect(false, "generate RGB display profile"); return test_finish() }
+    test_expect(icc_valid(b[..n]), "directory")
+    test_expect(icc_build(&c.icc, b[..n]), "build")
+    icc_close(&c.icc)
+    fixture(b[..n], true)
+    fixture(b[..64], false)
+    fixture(b[..n-1], false)
+    write32(b[..], 12, 0x70727472, true)
+    fixture(b[..n], false)
+    write32(b[..], 12, 0x6d6e7472, true)
+    write32(b[..], 16, 0x434d594b, true)
+    fixture(b[..n], false)
+    write32(b[..], 16, 0x52474220, true)
+    let offset = read32(b[..], 136, true)
+    write32(b[..], 136, 0xfffffffc, true)
+    fixture(b[..n], false)
+    write32(b[..], 136, offset, true)
+    // Structurally valid directory, unusable colorant and curve payloads.
+    for i in 0..(read32(b[..], 128, true) as i64) {
+        write32(b[..], read32(b[..], 136 + i * 12, true) as i64, 0, true)
+    }
+    fixture(b[..n], false)
+    return test_finish()
+}

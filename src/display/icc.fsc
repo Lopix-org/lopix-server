@@ -1,0 +1,94 @@
+// Public Little CMS 2 ABI (lcms2.h). One independent transform per head.
+import std.dynlib
+import std.fs
+import std.mem
+import std.os
+import protocol.wire
+
+struct IccTransform {
+    lib: *void, handle: *void,
+    convert: extern fn(*void, *u32, *u32, u32),
+    destroy: extern fn(*void),
+}
+
+fn icc_close(t: *IccTransform) {
+    if t.handle != null { t.destroy(t.handle) }
+    if t.lib != null { dynlib_close_pinned(t.lib) }
+    t[0] = IccTransform {}
+}
+
+// Reject truncated directories and out-of-file tags even when the CMM
+// could ignore them and build a transform from a subset of the profile.
+fn icc_valid(b: []const u8) -> bool {
+    if b.len < 144 || read32(b, 0, true) as i64 != b.len ||
+        (b[8] != 2 && b[8] != 4) || read32(b, 36, true) != 0x61637370 ||
+        read32(b, 12, true) != 0x6d6e7472 || read32(b, 16, true) != 0x52474220 { return false }
+    let pcs = read32(b, 20, true)
+    if pcs != 0x58595a20 && pcs != 0x4c616220 { return false }
+    let count = read32(b, 128, true) as i64
+    let end = 132 + count * 12
+    if count == 0 || count > 4096 || end > b.len { return false }
+    for i in 0..count {
+        let offset = read32(b, 136 + i * 12, true) as i64
+        let size = read32(b, 140 + i * 12, true) as i64
+        if offset < end || offset % 4 != 0 || size < 8 || offset + size > b.len { return false }
+    }
+    return true
+}
+
+fn icc_build(t: *IccTransform, b: []const u8) -> bool {
+    if !icc_valid(b) { return false }
+    let lib = dynlib_open_pinned("liblcms2.so.2", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return false }
+    defer { if t.handle == null { dynlib_close_pinned(lib) } }
+    let names: [7]*const u8 = [
+        "cmsCreate_sRGBProfile", "cmsOpenProfileFromMem", "cmsCloseProfile",
+        "cmsIsIntentSupported", "cmsCreateTransform", "cmsDoTransform", "cmsDeleteTransform"
+    ]
+    for name in names { if dynlib_sym(lib, name) == null { return false } }
+    let srgb = dynlib_sym(lib, names[0]) as extern fn() -> *void
+    let parse = dynlib_sym(lib, names[1]) as extern fn(*const u8, u32) -> *void
+    let close = dynlib_sym(lib, names[2]) as extern fn(*void) -> i32
+    let supports = dynlib_sym(lib, names[3]) as extern fn(*void, u32, u32) -> i32
+    let create = dynlib_sym(lib, names[4]) as extern fn(*void, u32, *void, u32, u32, u32) -> *void
+    let monitor = parse(b.ptr, b.len as u32)
+    if monitor == null { return false }
+    defer close(monitor)
+    // Relative colorimetric intent, output direction.
+    if supports(monitor, 1, 1) == 0 { return false }
+    let source = srgb()
+    if source == null { return false }
+    defer close(source)
+    // TYPE_BGRA_8 on little-endian XRGB8888. Copy the unused high byte.
+    let format: u32 = 0x44499
+    let handle = create(source, format, monitor, format, 1, 0x04000000)
+    if handle == null { return false }
+    t.lib = lib
+    t.handle = handle
+    t.convert = dynlib_sym(lib, names[5]) as extern fn(*void, *u32, *u32, u32)
+    t.destroy = dynlib_sym(lib, names[6]) as extern fn(*void)
+    return true
+}
+
+fn icc_open(t: *IccTransform, path: *const u8) -> bool {
+    if t.lib != null || path == null || path[0] != 47 { return false }
+    // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Do not block on a named pipe.
+    let fd = os_open(path, 0xa0800, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE { return false }
+    let size = st.size
+    if size < 144 || size > 16777216 { return false }
+    let data = heap_alloc(size)
+    if data == null { return false }
+    defer heap_free(data)
+    var pos: i64
+    while pos < size {
+        let n = os_read(fd, data + pos, size - pos)
+        if n <= 0 { return false }
+        pos += n
+    }
+    var extra: u8
+    return os_read(fd, &extra, 1) == 0 && icc_build(t, data[0..pos])
+}
