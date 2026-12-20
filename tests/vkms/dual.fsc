@@ -12,6 +12,7 @@ extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
 import std.process
 import boot as machine
 import timing as t
+import present_live as present
 struct XError { kind: i32, display: *void, resource: u64, serial: u64, code: u8, major: u8, minor: u8 }
 extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void,*XError) -> i32) -> *void
 var expected_bad_mode: u64
@@ -308,6 +309,77 @@ fn primary(pair: *Pair, h: *Head) -> bool {
     return verify(pair,"switch primary")
 }
 
+// Both requests share the X connection. Queue the later deadline first
+// so a FIFO wait on the left head cannot pass the right head's check.
+fn completion(clock: *t.GuestTiming, frames: u64, start: u64) -> bool {
+    let d = clock.display
+    var raw: [24]u64
+    while os_clock_ns() as u64 / 1000 < start + 3000000 {
+        if present.XPending(d) == 0 { os_sleep_ms(2); continue }
+        present.XNextEvent(d,&raw[0])
+        let cookie = &raw[0] as *present.Cookie
+        if cookie.kind != 35 || cookie.extension != clock.opcode || cookie.event != 1 { continue }
+        if present.XGetEventData(d,cookie) == 0 { return false }
+        defer present.XFreeEventData(d,cookie)
+        let n = cookie.data as *present.Notice
+        let now = os_clock_ns() as u64 / 1000
+        if n == null || n.synthetic != 0 || n.source != 1 || n.window != clock.root ||
+           n.id != clock.eid as u32 || n.serial != clock.serial || n.msc < clock.msc + frames ||
+           n.ust <= clock.ust || n.ust > now { io_eprintln("Unexpected mixed Present completion"); return false }
+        let delta = n.msc - clock.msc
+        let ticks = n.ust - clock.ust
+        let elapsed = now - start
+        let m = &clock.mode
+        let dots = m.h_total as u64 * m.v_total as u64 * 1000
+        let expected = delta * dots / m.khz as u64
+        let target = frames * dots / m.khz as u64
+        io_print("Mixed Present kHz="); io_print_i64(m.khz as i64)
+        io_print(" MSC delta="); io_print_i64(delta as i64)
+        io_print(" UST us="); io_print_i64(ticks as i64)
+        io_print(" DRM expected us="); io_print_i64(expected as i64)
+        io_print(" elapsed us="); io_print_i64(elapsed as i64); io_println("")
+        // Allow two refreshes of timestamp jitter. At 90 frames a
+        // 56/60 substitution is over 100 ms off. Bound delivery separately.
+        let slack = 2 * dots / m.khz as u64
+        return delta <= frames + 4 && ticks + slack >= expected && ticks <= expected + slack &&
+            elapsed + 60000 >= target && elapsed <= target + 80000
+    }
+    io_eprintln("Mixed Present timeout")
+    return false
+}
+
+fn mixed_clocks(pair: *Pair) -> bool {
+    let p = &pair.p
+    var clocks: [2]t.GuestTiming
+    let left = rr.XCreateSimpleWindow(p.d,p.root,pair.heads[0].left+160,160,64,64,0,0,0xaa3355)
+    let right = rr.XCreateSimpleWindow(p.d,p.root,pair.heads[1].left+160,160,64,64,0,0,0x33aa55)
+    defer rr.XDestroyWindow(p.d,left)
+    defer rr.XDestroyWindow(p.d,right)
+    rr.XMapWindow(p.d,left)
+    rr.XMapWindow(p.d,right)
+    if !t.timing_open(&clocks[0],p.d,left) { return false }
+    defer t.timing_close(&clocks[0])
+    if !t.timing_open(&clocks[1],p.d,right) { return false }
+    defer t.timing_close(&clocks[1])
+    for i in 0..2 {
+        let k = t.drmModeGetCrtc(p.fd,pair.heads[i].pipe)
+        if k == null { return false }
+        defer t.drmModeFreeCrtc(k)
+        if k.active == 0 || k.mode.khz == 0 || k.mode.h_total < 800 || k.mode.v_total < 600 { return false }
+        clocks[i].mode = k.mode
+    }
+    if !t.notify_msc(&clocks[0],0) || !t.notify_msc(&clocks[1],0) { return false }
+    let frames = [108u64,90u64]
+    let start = os_clock_ns() as u64 / 1000
+    for i in 0..2 {
+        let c = &clocks[i]
+        c.serial += 1
+        present.XPresentNotifyMSC(p.d,c.root,c.serial,c.msc+frames[i],0,0)
+    }
+    t.XFlush(p.d)
+    return completion(&clocks[1],frames[1],start) && completion(&clocks[0],frames[0],start)
+}
+
 fn layouts(pair: *Pair) -> bool {
     let p = &pair.p
     let a = &pair.heads[0]
@@ -316,7 +388,7 @@ fn layouts(pair: *Pair) -> bool {
     let fast = select_rate(p,b,60)
     if slow == 0 || fast == 0 || !primary(pair,a) || !primary(pair,b) { return false }
     if !change(p,a,slow,0,false) || !verify(pair,"left 800x600 at 56 Hz") ||
-       !change(p,b,fast,1024,false) || !verify(pair,"right 800x600 at 60 Hz") { return false }
+       !change(p,b,fast,1024,false) || !verify(pair,"right 800x600 at 60 Hz") || !mixed_clocks(pair) { return false }
     let tty = os_open("/dev/tty0",0x80102,0)
     if tty < 0 { return false }
     defer os_close(tty)
@@ -326,7 +398,7 @@ fn layouts(pair: *Pair) -> bool {
     // Shift only the viewport. A distinct marker already exists at the new origin.
     marker(p,800,0x23abcd)
     b.color = 0x23abcd
-    if !change(p,b,fast,800,false) || !verify(pair,"right moved to x=800") ||
+    if !change(p,b,fast,800,false) || !verify(pair,"right moved to x=800") || !mixed_clocks(pair) ||
        !change(p,b,0x1fffffff,800,true) || !verify(pair,"rejected absent mode") || !cross(p) { return false }
     b.color = 0x2266cc
     if !change(p,b,b.original,1024,false) || !verify(pair,"restore right after rejection") ||
