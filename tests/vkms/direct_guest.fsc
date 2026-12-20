@@ -1,0 +1,265 @@
+// Diskless VKMS guest only. The producer, KMS owner and observer have
+// independent DRM files. The in-process client submits PresentPixmap and GetImage requests.
+import boot as machine
+import std.io
+import std.os
+import crc
+import core.model
+import core.windows
+import core.syncproto
+import graphics.regions
+import graphics.draw
+import protocol.dispatch
+import protocol.wire
+import display.present
+import gpu.dri3
+import gpu.gbm
+import backends.native.kms
+import backends.native.direct
+
+extern "libdrm.so.2" fn drmPrimeHandleToFD(fd: i32, handle: u32, flags: u32, dma: *i32) -> i32
+struct FB { id: u32, width: u32, height: u32, pitch: u32, bpp: u32, depth: u32, handle: u32 }
+extern "libdrm.so.2" fn drmModeGetFB(fd: i32, id: u32) -> *FB
+extern "libdrm.so.2" fn drmModeFreeFB(f: *FB)
+
+const WIDTH: u16 = 800
+const HEIGHT: u16 = 600
+const FIRST: u32 = 0x176ac3
+const SECOND: u32 = 0xd63721
+
+fn fail(stage: *const u8) -> bool { io_eprintln(stage); return false }
+
+fn produce(fd: i32, buf: *DriBuffer, color: u32) -> bool {
+    var handle: u32
+    var pitch: u32
+    var size: u64
+    if drmModeCreateDumbBuffer(fd, WIDTH as u32, HEIGHT as u32, 32, 0, &handle, &pitch, &size) != 0 {
+        return fail("CREATE_DUMB")
+    }
+    defer drmModeDestroyDumbBuffer(fd, handle)
+    var dma: i32
+    if drmPrimeHandleToFD(fd, handle, 0x80002, &dma) != 0 { return fail("PRIME export") }
+    buf.fd = dma as i64
+    buf.bytes = size as i64
+    buf.layout = DriLayout { width: WIDTH as u32, height: HEIGHT as u32, count: 1, depth: 24, modifier: DRM_MOD_LINEAR }
+    buf.layout.strides[0] = pitch
+    let addr = @syscall(9, 0, size, 3, 1, dma, 0)
+    if addr <= 0 { return fail("DMA-BUF mmap") }
+    buf.mapping = addr as *u8
+    if !dri3_fits(&buf.layout, buf.bytes) { return fail("DMA-BUF layout") }
+    if !dma_sync(buf.fd, false, false) { return fail("start producer sync") }
+    for y in 0..(HEIGHT as i64) {
+        let row = (buf.mapping + y * pitch as i64) as *u32
+        for x in 0..(WIDTH as i64) { row[x] = color + y as u32 }
+    }
+    return dma_sync(buf.fd, true, false)
+}
+
+fn dispose(buf: *DriBuffer) {
+    if buf.mapping != null { @syscall(11, buf.mapping, buf.bytes) }
+    if buf.fd >= 0 { os_close(buf.fd) }
+}
+
+fn observe(fd: i32, k: *Kms, expected: u32, color: u32) -> bool {
+    let crtc = drmModeGetCrtc(fd, k.previous.id)
+    if crtc == null { return fail("GETCRTC") }
+    defer drmModeFreeCrtc(crtc)
+    io_print("Active FB ")
+    io_print_i64(crtc.fb as i64)
+    if crtc.fb != expected || crtc.valid == 0 || crtc.x != 0 || crtc.y != 0 { return fail("wrong CRTC state") }
+    let f = drmModeGetFB(fd, crtc.fb)
+    if f == null { return fail("GETFB") }
+    defer drmModeFreeFB(f)
+    if f.handle == 0 { return fail("no observer handle") }
+    defer drmCloseBufferHandle(fd, f.handle)
+    var offset: u64
+    if f.width != WIDTH as u32 || f.height != HEIGHT as u32 || f.bpp != 32 ||
+        f.pitch < f.width * 4 || drmModeMapDumbBuffer(fd, f.handle, &offset) != 0 { return fail("observer layout") }
+    let length = f.pitch as i64 * f.height as i64
+    let addr = @syscall(9, 0, length, 1, 1, fd, offset)
+    if addr <= 0 { return fail("observer mmap") }
+    defer @syscall(11, addr, length)
+    io_print(" first RGB ")
+    io_print_hex((addr as *u32)[0] as u64 & 0xffffff)
+    io_println("")
+    for y in 0..(HEIGHT as i64) {
+        let row = (addr + y * f.pitch as i64) as *u32
+        for x in 0..(WIDTH as i64) {
+            if (row[x] & 0xffffff) != color + y as u32 { return fail("scanout pixel mismatch") }
+        }
+    }
+    return true
+}
+
+// Check after sampling subsequent vblanks. The kernel can still hold a
+// reference while it finishes cleanup after the flip event.
+fn retired(fd: i32, id: u32) -> bool {
+    let f = drmModeGetFB(fd, id)
+    if f == null { return true }
+    if f.handle != 0 { drmCloseBufferHandle(fd, f.handle) }
+    drmModeFreeFB(f)
+    return fail("retired FB still registered")
+}
+
+fn checksum(fd: i64) -> u64 {
+    crc_sample(fd)
+    os_sleep_ms(80)
+    let sample = crc_sample(fd)
+    io_print("VKMS CRC digest ")
+    io_print_hex(sample)
+    io_println("")
+    return sample
+}
+
+fn submit(s: *Server, w: *Window, pm: *Pixmap, serial: u32, idle: u32) -> bool {
+    var q: [72]u8
+    q[0] = PRESENT_OPCODE
+    q[1] = 1
+    q[2] = 18
+    write32(q[..], 4, w.id, false)
+    write32(q[..], 8, pm.id, false)
+    write32(q[..], 12, serial, false)
+    write32(q[..], 36, idle, false)
+    dispatch_request(s, &s.clients[0], q[..])
+    let state = s.present as *PresentState
+    if state.count != 1 { return fail("PresentPixmap not queued") }
+    let deadline = os_clock_ns() + 500000000
+    while state.count != 0 && os_clock_ns() < deadline {
+        present_tick(s)
+        if state.count != 0 { os_sleep_ms(1) }
+    }
+    if s.direct_failed || state.count != 0 || state.direct.job == null || state.direct.job.pixmap != pm {
+        return fail("PresentPixmap failed to enter direct scanout")
+    }
+    return true
+}
+
+fn idle_event(c: *Client, off: i64, serial: u32, pixmap: u32, fence: u32) -> bool {
+    let event = c.output[off..off + 32]
+    return event[0] == 35 && event[1] == PRESENT_OPCODE && read16(event, 8, false) == 2 &&
+        read32(event, 20, false) == serial && read32(event, 24, false) == pixmap && read32(event, 28, false) == fence
+}
+
+fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) -> bool {
+    let c = &s.clients[0]
+    c.active = true
+    let w = &s.windows[1]
+    w[0] = Window { id: c.base + 1, parent: ROOT, mapped: true, width: WIDTH, height: HEIGHT, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    win_insert(w.meta.parent, w, null)
+    let regions = s.regions as *RegionState
+    regions.hidden = 1
+    s.direct_enabled = true
+    s.native_ctx = k as *void
+    let draw = s.draw as *DrawState
+    let first = &draw.pixmaps[0]
+    let second = &draw.pixmaps[1]
+    first[0] = Pixmap { id: c.base + 2, refs: 1, dma: a as *void,
+        surface: Surface { width: WIDTH as i64, height: HEIGHT as i64, depth: 24 } }
+    second[0] = first[0]
+    second.id += 1
+    second.dma = b as *void
+    let state = s.present as *PresentState
+    state.used = 1
+    state.listeners[0] = PresentListener { id: c.base + 4, window: w.id, mask: 6 }
+    let fences = s.sync_state as *SyncState
+    let idle = c.base + 5
+    fences.counters[10] = SyncCounter { id: idle, fence: true, shared_fd: -1 }
+    fences.counters[11] = SyncCounter { id: idle + 1, fence: true, shared_fd: -1 }
+    a.pm = first
+    b.pm = second
+    defer {
+        direct_leave(s)
+        present_forget(s, 0, w.id)
+        dri3_end(a)
+        dri3_end(b)
+        first[0] = Pixmap {}
+        second[0] = Pixmap {}
+        s.native_ctx = null
+    }
+    let crc_fd = crc_open()
+    if crc_fd < 0 { return fail("VKMS CRC unavailable") }
+    defer os_close(crc_fd)
+    let front = k.screens[0].id
+    let back = k.screens[1].id
+    io_print("Server FBs ")
+    io_print_i64(front as i64)
+    io_print(" and ")
+    io_print_i64(back as i64)
+    io_println("")
+    if !submit(s, w, first, 1, idle) { return false }
+    let one = state.direct.id
+    if one == front || one == back || k.flips != 1 || !observe(observer, k, one, FIRST) ||
+       first.refs != 2 || sync_fence_state(s, idle) != 0 || w.pixels[0] != 0 ||
+       c.out_len != 40 || c.output[8] != 1 || c.output[11] != 1 || c.output[20] != 1 {
+        return fail("first flip must complete without idle or backing copy")
+    }
+    let crc_a = checksum(crc_fd)
+    if !submit(s, w, second, 2, idle + 1) { return false }
+    let two = state.direct.id
+    if two == one || two == front || two == back || k.flips != 2 || !observe(observer, k, two, SECOND) ||
+       first.refs != 1 || second.refs != 2 || a.failed || w.pixels[0] != 0 ||
+       sync_fence_state(s, idle) != 1 || sync_fence_state(s, idle + 1) != 0 ||
+       c.out_len != 112 || !idle_event(c, 40, 1, first.id, idle) ||
+       c.output[80] != 1 || c.output[83] != 1 || c.output[92] != 2 {
+        return fail("replacement must idle only the first pixmap")
+    }
+    let crc_b = checksum(crc_fd)
+    if !retired(observer, one) { return false }
+    if crc_a == 0 || crc_b == 0 || crc_a == crc_b { return fail("missing or unchanged CRC") }
+    // GetImage at the bottom right must leave direct mode before reading.
+    var q: [20]u8
+    q[0] = 73
+    q[1] = 2
+    q[2] = 5
+    write32(q[..], 4, w.id, false)
+    write16(q[..], 8, WIDTH - 1, false)
+    write16(q[..], 10, HEIGHT - 1, false)
+    q[12] = 1
+    q[14] = 1
+    write32(q[..], 16, 0xffffff, false)
+    dispatch_request(s, c, q[..])
+    if s.direct_failed || state.direct.job != null || second.refs != 1 || b.failed ||
+       sync_fence_state(s, idle + 1) != 1 || c.out_len != 180 ||
+       !idle_event(c, 112, 2, second.id, idle + 1) || c.output[144] != 1 ||
+       read32(c.output[0..180], 176, false) != SECOND + HEIGHT as u32 - 1 ||
+       k.front != 1 || k.flips != 3 || s.direct_frames != 2 || !observe(observer, k, back, SECOND) {
+        return fail("GetImage must restore server FB, idle second pixmap and reply with latest pixel")
+    }
+    if checksum(crc_fd) != crc_b { return fail("CRC changed on fallback") }
+    if !retired(observer, two) { return false }
+    return true
+}
+
+fn run() -> bool {
+    let module = os_open("/vkms.ko", 0, 0)
+    if module < 0 { return false }
+    defer os_close(module)
+    if @syscall(313, module, "", 0) != 0 { return fail("load VKMS") }
+    let fd = os_open("/dev/dri/card0", 2, 0)
+    if fd < 0 { return fail("open KMS") }
+    defer os_close(fd)
+    let producer = os_open("/dev/dri/card0", 2, 0)
+    if producer < 0 { return false }
+    defer os_close(producer)
+    let observer = os_open("/dev/dri/card0", 2, 0)
+    if observer < 0 { return false }
+    defer os_close(observer)
+    let s = server_new(WIDTH, HEIGHT)
+    if s == null { return fail("server allocation") }
+    defer server_free(s)
+    var k = Kms { fd: fd }
+    defer kms_retire(&k, false)
+    if !kms_prepare_head(&k, s, WIDTH, HEIGHT, &s.monitor.list) || !kms_activate(&k, s) {
+        return fail("VKMS modeset")
+    }
+    var dma: DriState
+    var a = DriBuffer { fd: -1, state: &dma }
+    var b = DriBuffer { fd: -1, state: &dma }
+    defer dispose(&a)
+    defer dispose(&b)
+    return produce(producer as i32, &a, FIRST) && produce(producer as i32, &b, SECOND) &&
+        exercise(s, &k, observer as i32, &a, &b)
+}
+
+fn main() -> i64 { return machine.boot(run, "DIRECT") }
