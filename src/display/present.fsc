@@ -11,6 +11,8 @@ import core.syncproto
 import graphics.draw
 import display.composite
 import gpu.dri3
+import gpu.gbm
+import backends.native.direct
 import gpu.timeline
 import display.frameclock
 import graphics.transfer
@@ -31,9 +33,10 @@ struct PresentJob {
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
-    x: i32, y: i32, update: PxRegion,
+    x: i32, y: i32, update: PxRegion, whole: bool,
 }
 struct PresentState {
+    direct: DirectFrame,
     listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
     queue: [PRESENT_JOBS]*PresentJob, count: i64,
 }
@@ -171,12 +174,12 @@ fn present_fence_gone(s: *Server, id: u32) {
 
 fn present_drop(s: *Server, @consume job: *PresentJob) {
     pixman_region32_fini(&job.update)
-    if job.idle != 0 { sync_trigger_fence(s, job.idle) }
+    if !s.direct_failed && job.idle != 0 { sync_trigger_fence(s, job.idle) }
     pixmap_drop(s, job.pixmap)
     if job.release != null {
         // Both completed copies and cancelled jobs have now relinquished
         // the image. Cancellation needs no wait because it never reads it.
-        timeline_signal(job.release, job.release_point)
+        if !s.direct_failed { timeline_signal(job.release, job.release_point) }
         timeline_drop(job.acquire)
         timeline_drop(job.release)
     }
@@ -339,7 +342,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     if pixmap {
         options = read32(q, offset - 8, c.big)
         var known: u32 = 15
-        // AsyncMayTear is recognized in 1.4. This copy-only backend does
+        // AsyncMayTear is recognized in 1.4. This backend does
         // not advertise that capability, so it cannot grant that hint.
         if dri3_explicit_sync(s) { known = 31 }
         if (options & ~known) != 0 { send_error(c, PRESENT_OPCODE, 2, options); return }
@@ -376,6 +379,19 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
         }
     } else { pixman_region32_init(&job.update) }
     job.estimated_ust = present_deadline(clock, job, stamp)
+    if pixmap {
+        job.whole = !synced && options == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
+    }
+    // Never allow a queued cancellation or a second presentation of the
+    // same storage to issue Idle while its previous scanout is active.
+    let held = state.direct.job
+    if held != null && pixmap {
+        if state.count != 0 || !job.whole || job.pixmap.dma == null ||
+           (job.idle != 0 && job.idle == held.idle) || job.pixmap == held.pixmap ||
+           dma_same_storage((job.pixmap.dma as *DriBuffer).fd, (held.pixmap.dma as *DriBuffer).fd) {
+            direct_leave(s)
+        }
+    }
     state.queue[state.count] = job
     state.count += 1
 }
@@ -429,16 +445,25 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
     return true
 }
 
+
+fn present_idle(s: *Server, job: *PresentJob) {
+    if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
+    if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
+}
+
 fn present_complete(s: *Server, job: *PresentJob) {
     let w = find_window(s, job.target.window)
     if w == null { return }
     var mode: u8
     if job.pixmap != null {
         if !present_copy(s, w, job) { mode = 2 }
-        if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
-        if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
+        present_idle(s, job)
     }
-    var stamp = frame_completion(present_clock(s, job.crtc), os_clock_ns() as u64 / 1000, job.pixmap != null)
+    present_notify(s, job, mode)
+}
+
+fn present_notify(s: *Server, job: *PresentJob, mode: u8) {
+    var stamp = frame_completion(present_clock(s, job.crtc), os_clock_ns() as u64 / 1000, job.pixmap != null && mode != 1)
     present_event(s, 1, &job.target, null, job, &stamp, mode)
     for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
 }
@@ -509,8 +534,11 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         } else if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
             if sync_fence_shared(s, job.wait) { wait = present_poll_deadline(now_ns) }
         } else {
-            present_complete(s, job)
-            present_drop(s, job)
+            if s.direct_failed || !direct_try(s, job) {
+                if job.pixmap != null { direct_leave(s) }
+                if !s.direct_failed { present_complete(s, job) }
+                present_drop(s, job)
+            }
             progressed = true
             continue
         }

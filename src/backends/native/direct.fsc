@@ -1,0 +1,221 @@
+// Single-head, whole-window scanout. The retained job owns the pixmap and
+// its idle fence until the display has stopped reading this framebuffer.
+import std.mem
+import std.os
+import std.io
+import core.model
+import core.properties
+import display.present
+import display.scanout
+import display.composite
+import graphics.draw
+import gpu.dri3
+import gpu.gbm
+import backends.native.kms
+
+extern "libdrm.so.2" fn drmPrimeFDToHandle(fd: i32, dma: i32, handle: *u32) -> i32
+extern "libdrm.so.2" fn drmCloseBufferHandle(fd: i32, handle: u32) -> i32
+extern "libdrm.so.2" fn drmModeAddFB2WithModifiers(fd: i32, width: u32, height: u32,
+    format: u32, handles: *u32, pitches: *u32, offsets: *u32, mods: *u64, id: *u32, flags: u32) -> i32
+
+const FLIP_REJECTED = 0
+const FLIP_DONE = 1
+const FLIP_UNKNOWN = 2
+
+struct DirectOps {
+    acquire: fn(*Kms, *DriBuffer) -> u32,
+    flip: fn(*Kms, u32) -> i64,
+    restore: fn(*Kms, *Server) -> bool,
+    release: fn(*Kms, *DriBuffer, u32),
+}
+
+struct DirectFrame {
+    job: *PresentJob, id: u32, expires: i64, ops: DirectOps,
+}
+
+fn direct_layout(buf: *DriBuffer, w: *Window) -> bool {
+    let l = &buf.layout
+    return buf.fd >= 0 && buf.mapping != null && buf.pixels == null && !buf.failed &&
+        l.depth == 24 && l.width == w.width as u32 && l.height == w.height as u32 &&
+        l.count == 1 && l.modifier == DRM_MOD_LINEAR && l.offsets[0] == 0 &&
+        dri3_fits(l, buf.bytes) && l.strides[0] as i64 * l.height as i64 <= buf.bytes
+}
+
+fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
+    if !s.direct_enabled || s.direct_failed || s.dual || k == null || k.secondary ||
+       (k.peer != null && k.peer.active) || k.fd < 0 || k.disabled ||
+       !k.active || k.pending || k.unplugged || s.nested || s.saver.active ||
+       s.monitor.correction.active || s.monitor.list.x != 0 || s.monitor.list.y != 0 ||
+       scanout_cursor_shown(s) || w == null { return false }
+    // A logical viewport may be smaller than a fullscreen root drawable.
+    if k.options.current < 0 || k.options.entries[k.options.current].scale != 0 { return false }
+    let root = &s.windows[0]
+    if !root.mapped || root.shape != null || root.composite != null || root.meta.saver != null ||
+       w.meta.parent != root || w.parent != ROOT || !w.mapped || w.input_only ||
+       w.border != 0 || w.x != 0 || w.y != 0 || w.depth != 24 || w.visual != VISUAL ||
+       w.shape != null || w.composite != null || w.width != root.width || w.height != root.height ||
+       w.width != k.mode.width || w.height != k.mode.height { return false }
+    let comp = s.composite as *CompositeState
+    if comp == null || comp.damage_count != 0 || comp.backing_count != 0 { return false }
+    let cm = atom_intern(s, "_NET_WM_CM_S0"[..], true)
+    if cm != 0 && property_state(s).names[cm].owner_window != 0 { return false }
+    for i in 1..MAX_WINDOWS {
+        let other = &s.windows[i]
+        if other != w && other.id != 0 && other.mapped { return false }
+    }
+    return true
+}
+
+// Keep a read-only DMA sync interval open for the possible exit snapshot.
+// The display and CPU are readers. No pixels are touched on a replacement.
+fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
+    let fd = k.fd as i32
+    var handles: [4]u32
+    var mods: [4]u64
+    var id: u32
+    let l = &buf.layout
+    if drmPrimeFDToHandle(fd, buf.fd as i32, &handles[0]) != 0 { return 0 }
+    // PRIME imports can return an existing handle. Never close our dumb BOs.
+    if handles[0] == k.screens[0].handle || handles[0] == k.screens[1].handle { return 0 }
+    defer drmCloseBufferHandle(fd, handles[0])
+    if drmModeAddFB2WithModifiers(fd, l.width, l.height, DRM_XRGB8888, &handles[0],
+        &l.strides[0], &l.offsets[0], &mods[0], &id, 2) != 0 { return 0 }
+    if !dma_sync(buf.fd, false, true) { drmModeRmFB(fd, id); return 0 }
+    return id
+}
+
+fn direct_release(k: *Kms, buf: *DriBuffer, id: u32) {
+    if drmModeRmFB(k.fd as i32, id) != 0 { io_eprintln("Could not remove direct framebuffer") }
+    if !dma_sync(buf.fd, true, true) { buf.failed = true }
+}
+
+// A bounded synchronous wait keeps protocol dispatch, XID destruction and
+// mode changes out of the submitted-but-not-yet-visible interval.
+fn direct_flip(k: *Kms, id: u32) -> i64 {
+    if !kms_next_tag(k) { return FLIP_REJECTED }
+    if drmModePageFlip(k.fd as i32, k.previous.id, id, 1, k.tag as *void) != 0 { return FLIP_REJECTED }
+    k.direct_wait = true
+    k.pending = true
+    k.sent_ns = os_clock_ns()
+    let done = kms_finish_flip(k)
+    if !done { return FLIP_UNKNOWN }
+    k.direct_wait = false
+    return FLIP_DONE
+}
+
+fn direct_restore(k: *Kms, s: *Server) -> bool {
+    let back = &k.screens[1 - k.front]
+    kms_paint(k, s, back, 0, 0, &k.mode)
+    if k.pending || direct_flip(k, back.id) != FLIP_DONE {
+        // Only successful synchronous replacement proves retirement after
+        // a lost event. A delayed event has a distinct tag.
+        if drmModeSetCrtc(k.fd as i32, k.previous.id, back.id, 0, 0, &k.connector, 1, &k.mode) != 0 {
+            return false
+        }
+        k.pending = false
+        k.direct_wait = false
+    }
+    k.front = 1 - k.front
+    s.repaint = false
+    k.scene_dirty = false
+    k.cursor_dirty = false
+    if k.cursor != null { k.cursor.native_dirty = false }
+    return true
+}
+
+fn direct_retire(s: *Server, frame: *DirectFrame, safe: bool) {
+    let job = frame.job
+    let buf = job.pixmap.dma as *DriBuffer
+    frame.ops.release(s.native_ctx as *Kms, buf, frame.id)
+    frame[0] = DirectFrame {}
+    if safe { present_idle(s, job) }
+    else {
+        // Do not declare the buffer reusable on an uncertain device loss.
+        // Stop serving requests and let native teardown close the DRM file.
+        io_eprintln("Direct scanout retirement could not be confirmed")
+        job.idle = 0
+        s.direct_failed = true
+    }
+    present_drop(s, job)
+}
+
+fn direct_leave(s: *Server) {
+    let state = s.present as *PresentState
+    if state == null || state.direct.job == null { return }
+    let frame = &state.direct
+    let job = frame.job
+    let w = find_window(s, job.target.window)
+    let buf = job.pixmap.dma as *DriBuffer
+    // Backing was allocated before the first flip. Dispatch and disconnect
+    // call this before changing the window or freeing any resources.
+    if w != null {
+        let row = w.width as i64 * 4
+        for y in 0..(w.height as i64) {
+            mem_copy_bytes((w.pixels as *u8) + y * row, buf.mapping + y * buf.layout.strides[0] as i64, row)
+        }
+    }
+    let safe = frame.ops.restore(s.native_ctx as *Kms, s)
+    direct_retire(s, frame, safe)
+}
+
+fn direct_tick(s: *Server) -> i64 {
+    let state = s.present as *PresentState
+    if state == null || state.direct.job == null { return -1 }
+    let left = state.direct.expires - os_clock_ns()
+    let k = s.native_ctx as *Kms
+    if left <= 0 || s.repaint || k.scene_dirty || k.cursor_dirty ||
+       (k.cursor != null && k.cursor.native_dirty) ||
+       !direct_scene(s, k, find_window(s, state.direct.job.target.window)) {
+        direct_leave(s)
+        return -1
+    }
+    return (left + 999999) / 1000000
+}
+
+fn direct_try_with(s: *Server, job: *PresentJob, ops: DirectOps) -> bool {
+    let state = s.present as *PresentState
+    let k = s.native_ctx as *Kms
+    let pm = job.pixmap
+    if job.crtc == PRESENT_CRTC2 || !job.whole || job.release != null ||
+       pm == null || pm.dma == null || pm.backing != null ||
+       state.count != 1 || job.x != 0 || job.y != 0 { return false }
+    let w = find_window(s, job.target.window)
+    if !direct_scene(s, k, w) || w.owner != job.slot || pm.owner != job.slot ||
+       pm.surface.width != w.width as i64 || pm.surface.height != w.height as i64 ||
+       pm.surface.depth != 24 { return false }
+    let buf = pm.dma as *DriBuffer
+    if !direct_layout(buf, w) { return false }
+    var dst: Surface
+    if w.pixels == null && (w.meta.parent_relative || w.meta.background_pixmap != null) { return false }
+    if draw_surface(s, w.id, &dst) != 0 { return false }
+    let id = ops.acquire(k, buf)
+    if id == 0 { return false }
+    let result = ops.flip(k, id)
+    if result == FLIP_REJECTED { ops.release(k, buf, id); return false }
+    var next = DirectFrame { job: job, id: id, ops: ops, expires: os_clock_ns() + 250000000 }
+    if result == FLIP_UNKNOWN {
+        if state.direct.job != null { direct_leave(s) }
+        else if !ops.restore(k, s) { s.direct_failed = true }
+        if s.direct_failed { direct_retire(s, &next, false); return true }
+        ops.release(k, buf, id)
+        return false
+    }
+    if state.direct.job != null { direct_retire(s, &state.direct, true) }
+    state.direct = next
+    for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
+    if k.cursor != null { k.cursor.native_dirty = false }
+    s.repaint = false
+    k.scene_dirty = false
+    k.cursor_dirty = false
+    s.frames += 1
+    s.dma_frames += 1
+    s.direct_frames += 1
+    present_notify(s, job, 1)
+    return true
+}
+
+fn direct_try(s: *Server, job: *PresentJob) -> bool {
+    if !s.direct_enabled { return false }
+    return direct_try_with(s, job, DirectOps { acquire: direct_acquire, flip: direct_flip,
+        restore: direct_restore, release: direct_release })
+}
