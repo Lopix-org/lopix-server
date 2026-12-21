@@ -31,6 +31,7 @@ struct GrabReplay {
 }
 
 struct DeviceGrab {
+    start_box: i64, click_lease: bool,
     guarded: bool,
     leased: bool, deadline_ns: i64,
     offered: bool, token: [16]u8,
@@ -69,6 +70,7 @@ struct HeldKeyboard {
 }
 
 struct InputState {
+    starts: [MAX_CLIENTS]StartSet, click: StartPending,
     silent_down: [256]bool,
     lease_down: [256]bool,
     profile: LayoutProfile,
@@ -156,6 +158,8 @@ fn guarded_discard(state: *InputState) {
 fn input_disconnect(s: *Server, slot: i64) {
     if s.input == null { return }
     let state = s.input as *InputState
+    state.starts[slot] = StartSet {}
+    if state.click.panel != null && state.click.panel.owner == slot { start_cancel(s) }
     if s.keyboard_grab == slot { guarded_discard(state) }
     if s.pointer_grab == slot || s.pointer_grab < 0 { input_clear_grab(s, &state.pointer); s.pointer_grab = -1 }
     if s.keyboard_grab == slot || s.keyboard_grab < 0 { input_clear_grab(s, &state.keyboard); s.keyboard_grab = -1 }
@@ -229,6 +233,9 @@ fn input_us_layout(state: *InputState) {
 }
 
 fn input_mapping_notify(s: *Server, request: u8, first: u8, count: u8) {
+    let state = s.input as *InputState
+    state.pointer.start_box = 0
+    if state.click.panel != null { start_cancel(s); input_drain(s) }
     xkb_map_notify(s, request, first, count)
     var event: [32]u8
     event[0] = 34
@@ -548,6 +555,9 @@ fn input_packet(s: *Server, c: *Client, w: *Window, child: u32, kind: u8, detail
         } else { event[30] = 1 }
     }
     send_event(c, event[..])
+    if !c.failed && detail == 1 && (kind == 4 || kind == 5) {
+        start_packet(s, c, w, kind, time)
+    }
 }
 
 fn input_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32, t: u32) {
@@ -727,6 +737,7 @@ fn input_stop_grab(s: *Server, key: bool, t: u32) {
 
 fn input_unmapped(s: *Server, w: *Window) {
     if s.input == null { return }
+    start_invalidate(s, w, true)
     let state = s.input as *InputState
     if input_contains(w, state.pointer.window) || input_contains(w, state.pointer.confine) { input_stop_grab(s, false, now_ms()) }
     if input_contains(w, state.keyboard.window) { input_stop_grab(s, true, now_ms()) }
@@ -758,6 +769,10 @@ fn input_forget_window(s: *Server, w: *Window) {
 
 fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32) {
     let state = s.input as *InputState
+    if key {
+        state.pointer.start_box = 0
+        if state.click.panel != null { start_cancel(s) }
+    }
     let active = input_grab(state, key)
     if active.leased && !g.leased { input_stop_grab(s, key, time) }
     var old = active.window
@@ -891,6 +906,20 @@ fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) -> u64 {
 }
 
 fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> u64 {
+    let state = s.input as *InputState
+    // A pre-click down belongs to ordinary routing, including its logical
+    // repeat pairs. Neither a release nor a repeat activates a passive grab.
+    if state.keyboard.click_lease && (kind == 3 || (kind == 2 && state.repeating)) &&
+       !state.lease_down[detail] {
+        let owner = s.keyboard_grab
+        s.keyboard_grab = -1
+        defer s.keyboard_grab = owner
+        return input_route_event(s, kind, detail, t, event)
+    }
+    return input_route_event(s, kind, detail, t, event)
+}
+
+fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> u64 {
     let key = kind == 2 || kind == 3
     let state = s.input as *InputState
     let current = pointer_window(s)
@@ -1078,6 +1107,7 @@ fn input_motion(s: *Server, x: i64, y: i64, t: u32) {
 
 fn input_frozen(state: *InputState, key: bool) -> bool {
     if key {
+        if state.click.panel != null { return true }
         if state.pointer.sync_keyboard && !state.pointer.thaw_keyboard { return true }
         if state.keyboard.sync_keyboard && !state.keyboard.thaw_keyboard { return true }
     } else {
@@ -1683,11 +1713,11 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         // Keep real key state and XKB transitions. Only a new discarded down
         // owns its matching release, even if it arrives after the drain.
         if kind == 2 && event.discard_press { state.silent_down[code] = true }
-        if state.keyboard.leased { state.lease_down[code] = kind == 2 }
+        if state.keyboard.leased && kind == 2 { state.lease_down[code] = true }
         var sent: u64
         if !state.silent_down[code] { sent = input_deliver_event(s, kind, code, time, event) }
         else if !event.source_sent { input_source_event(s, true, kind, code, time, event, false) }
-        if kind == 3 { state.silent_down[code] = false }
+        if kind == 3 { state.silent_down[code] = false; state.lease_down[code] = false }
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
         xkb_key_transition(s, code, kind)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true, time) }
@@ -1699,6 +1729,10 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         let i = event.detail as i64 - 1
         let logical = state.buttons[i]
         if state.down[i] == (kind == 4) { return true }
+        if kind == 4 {
+            state.pointer.start_box = 0
+            if state.click.panel != null { start_cancel(s); input_drain(s) }
+        }
         xi_raw(s, event, 0, 0, time, false)
         xi_legacy_scroll(s, event, time, false)
         var sent: u64
@@ -2172,6 +2206,7 @@ fn guarded_thaw(g: *DeviceGrab) {
 fn guarded_deadline(s: *Server) -> i64 {
     if s.input == null { return -1 }
     let state = s.input as *InputState
+    if state.click.panel != null { return state.click.deadline_ns }
     if state.keyboard.deadline_ns == 0 { return -1 }
     return state.keyboard.deadline_ns
 }
@@ -2179,6 +2214,8 @@ fn guarded_deadline(s: *Server) -> i64 {
 fn guarded_expire(s: *Server) {
     let deadline = guarded_deadline(s)
     if deadline < 0 || os_clock_ns() < deadline { return }
+    let state = s.input as *InputState
+    if state.click.panel != null { start_cancel(s); input_drain(s); return }
     input_stop_grab(s, true, now_ms())
     input_drain(s)
 }
@@ -2214,6 +2251,14 @@ fn guarded_adopt(s: *Server, c: *Client, q: []const u8) {
     input_drain(s)
 }
 
+fn guarded_pair(s: *Server, c: *Client, w: *Window, click: bool) {
+    let t = now_ms()
+    var pointer = DeviceGrab { window: w, mask: 76, leased: true }
+    var keyboard = DeviceGrab { window: w, leased: true, click_lease: click }
+    input_start_grab(s, false, c.slot, &pointer, t)
+    input_start_grab(s, true, c.slot, &keyboard, t)
+}
+
 fn guarded_renew(s: *Server, c: *Client, id: u32) {
     let state = s.input as *InputState
     if s.keyboard_grab != c.slot || !state.keyboard.leased { input_reply(c, 0); return }
@@ -2224,11 +2269,7 @@ fn guarded_renew(s: *Server, c: *Client, id: u32) {
             input_reply(c, 0)
             return
         }
-        let t = now_ms()
-        var pointer = DeviceGrab { window: w, mask: 76, leased: true }
-        var keyboard = DeviceGrab { window: w, leased: true }
-        input_start_grab(s, false, c.slot, &pointer, t)
-        input_start_grab(s, true, c.slot, &keyboard, t)
+        guarded_pair(s, c, w, state.keyboard.click_lease)
     }
     state.keyboard.deadline_ns = os_clock_ns() + GUARDED_DURATION_NS
     input_reply(c, 1)
@@ -2253,4 +2294,130 @@ fn guarded_key_request(s: *Server, c: *Client, q: []const u8) {
     var g = DeviceGrab { window: find_window(s, ROOT), sync_keyboard: true, guarded: true }
     let error = input_update_passive(s, c, &g, true, false, q[4], q[5] as u16)
     if error != 0 { send_error(c, GUARDED_KEY, error, 0) }
+}
+
+// Start is a core implicit-grab gesture. Its pending freeze has no X grab
+// owner, so AllowEvents and guarded-key Renew cannot promote or extend it.
+const START_CLICK: u8 = 150
+const START_LIMIT = 32
+struct StartBox { panel: *Window, x: i64, y: i64, width: i64, height: i64 }
+struct StartSet {
+    boxes: [START_LIMIT]StartBox, count: i64,
+    seen: bool, last: u32,
+}
+struct StartPending { panel: *Window, time: u32, deadline_ns: i64 }
+
+fn start_cancel(s: *Server) {
+    let state = s.input as *InputState
+    // Preserve repeats of earlier downs up to their first physical release.
+    // A later down of the same code belongs to the cancelled burst.
+    var released: [256]bool
+    for i in 0..state.held_count {
+        let event = &state.held[i]
+        if event.kind == 3 { released[event.detail] = true }
+        if event.kind == 2 && (released[event.detail] || !input_key_down(s, event.detail)) {
+            event.discard_press = true
+        }
+    }
+    state.click = StartPending {}
+}
+
+fn start_invalidate(s: *Server, w: *Window, remove: bool) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    if input_contains(w, state.pointer.window) { state.pointer.start_box = 0 }
+    if remove {
+        for slot in 0..MAX_CLIENTS {
+            let set = &state.starts[slot]
+            for i in 0..set.count {
+                if input_contains(w, set.boxes[i].panel) { set.boxes[i].panel = null }
+            }
+        }
+    }
+    if input_contains(w, state.click.panel) { start_cancel(s); input_drain(s) }
+}
+
+fn start_packet(s: *Server, c: *Client, w: *Window, kind: u8, time: u32) {
+    let state = s.input as *InputState
+    let set = &state.starts[c.slot]
+    if kind == 5 {
+        // A Bind carries only a release time. Never reuse an ambiguous one,
+        // even across Set, cancellation or an earlier unqualified release.
+        let duplicate = set.seen && set.last == time
+        set.last = time
+        set.seen = true
+        if duplicate || state.pointer.start_box == 0 { return }
+    }
+    if set.count == 0 || !state.pointer.implicit || state.pointer.window != w ||
+       s.pointer_grab != c.slot || s.keyboard_grab >= 0 || state.draining ||
+       state.replay_delivery_valid || state.replay != null || pointer_window(s) != w ||
+       (kind == 4 && input_any_button_down(state)) { return }
+    var x: i64
+    var y: i64
+    input_xy(s, w, &x, &y)
+    for i in 0..set.count {
+        let box = &set.boxes[i]
+        if box.panel != w || x < box.x || y < box.y ||
+           x >= box.x + box.width || y >= box.y + box.height { continue }
+        if kind == 4 { state.pointer.start_box = i + 1; return }
+        if state.pointer.start_box == i + 1 {
+            state.click = StartPending { panel: w, time: time,
+                deadline_ns: os_clock_ns() + GUARDED_DURATION_NS }
+            return
+        }
+    }
+}
+
+fn start_set(s: *Server, c: *Client, q: []const u8) -> bool {
+    if (q.len - 4) % 12 != 0 || q.len > 4 + 12 * START_LIMIT { return false }
+    let state = s.input as *InputState
+    let set = &state.starts[c.slot]
+    var next = StartSet { count: (q.len - 4) / 12, last: set.last, seen: set.seen }
+    for i in 0..next.count {
+        let pos = 4 + i * 12
+        let w = find_window(s, read32(q, pos, c.big))
+        if w == null || w.id == ROOT || w.owner != c.slot || !window_viewable(w) { return false }
+        let box = &next.boxes[i]
+        box.panel = w
+        box.x = read16(q, pos + 4, c.big) as i64
+        box.y = read16(q, pos + 6, c.big) as i64
+        box.width = read16(q, pos + 8, c.big) as i64
+        box.height = read16(q, pos + 10, c.big) as i64
+        if box.width == 0 || box.height == 0 ||
+           box.x + box.width > w.width as i64 || box.y + box.height > w.height as i64 { return false }
+    }
+    set[0] = next
+    if s.pointer_grab == c.slot { state.pointer.start_box = 0 }
+    if state.click.panel != null && state.click.panel.owner == c.slot { start_cancel(s) }
+    return true
+}
+
+fn start_click_request(s: *Server, c: *Client, q: []const u8) {
+    guarded_expire(s)
+    let state = s.input as *InputState
+    if q[1] == 0 {
+        if !start_set(s, c, q) { input_reply(c, 0); return }
+        input_reply(c, 1)
+        input_drain(s)
+        return
+    }
+    let panel = state.click.panel
+    if q[1] != 1 || q.len != 16 || panel == null || panel.owner != c.slot ||
+       read32(q, 4, c.big) != panel.id || read32(q, 8, c.big) != state.click.time {
+        input_reply(c, 0)
+        return
+    }
+    let id = read32(q, 12, c.big)
+    let w = find_window(s, id)
+    if id == 0 || w == null || w.id == ROOT || w.owner != c.slot || !window_viewable(w) ||
+       !window_viewable(panel) || s.pointer_grab >= 0 || s.keyboard_grab >= 0 {
+        start_cancel(s)
+        input_reply(c, (id == 0) as u8)
+    } else {
+        state.click = StartPending {}
+        guarded_pair(s, c, w, true)
+        state.keyboard.deadline_ns = os_clock_ns() + GUARDED_DURATION_NS
+        input_reply(c, 1)
+    }
+    input_drain(s)
 }
