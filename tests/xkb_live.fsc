@@ -1,5 +1,6 @@
 // Public Xlib, XTEST and libxkbcommon-x11 clients against the isolated display.
 // No server keymap, event, or protocol helpers are linked into this probe.
+import std.io
 import std.mem
 import std.testing
 
@@ -23,6 +24,9 @@ extern "libX11.so.6" fn XkbLockModifiers(d: *void, device: u32, mask: u32, value
 extern "libX11.so.6" fn XkbLatchModifiers(d: *void, device: u32, mask: u32, value: u32) -> i32
 extern "libX11.so.6" fn XkbSetAutoRepeatRate(d: *void, device: u32, delay: u32, interval: u32) -> i32
 extern "libX11.so.6" fn XkbGetAutoRepeatRate(d: *void, device: u32, delay: *u32, interval: *u32) -> i32
+extern "libX11.so.6" fn XGetKeyboardMapping(d: *void, first: u8, count: i32, per: *i32) -> *u64
+extern "libX11.so.6" fn XkbKeycodeToKeysym(d: *void, code: u8, group: i32, level: i32) -> u64
+extern "libX11.so.6" fn XFree(data: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
 extern "libxkbcommon.so.0" fn xkb_context_new(flags: u32) -> *void
@@ -34,11 +38,71 @@ extern "libxkbcommon.so.0" fn xkb_state_key_get_utf32(state: *void, key: u32) ->
 extern "libxkbcommon.so.0" fn xkb_state_update_key(state: *void, key: u32, direction: i32) -> u32
 extern "libxkbcommon.so.0" fn xkb_keymap_key_by_name(map: *void, name: *const u8) -> u32
 extern "libxkbcommon.so.0" fn xkb_keymap_key_repeats(map: *void, code: u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_keymap_new_from_names(ctx: *void, names: *LiveRules, flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_keymap_key_get_syms_by_level(map: *void, key: u32, group: u32,
+    level: u32, symbols: **const u32) -> i32
 extern "libxkbcommon-x11.so.0" fn xkb_x11_setup_xkb_extension(xcb: *void, major: u16, minor: u16, flags: u32,
     got_major: *u16, got_minor: *u16, event: *u8, error: *u8) -> i32
 extern "libxkbcommon-x11.so.0" fn xkb_x11_get_core_keyboard_device_id(xcb: *void) -> i32
 extern "libxkbcommon-x11.so.0" fn xkb_x11_keymap_new_from_device(ctx: *void, xcb: *void, id: i32, flags: u32) -> *void
 extern "libxkbcommon-x11.so.0" fn xkb_x11_state_new_from_device(map: *void, xcb: *void, id: i32) -> *void
+
+struct LiveRules {
+    rules: *const u8, model: *const u8, layout: *const u8, variant: *const u8, options: *const u8,
+}
+
+// Each media key must agree with the installed evdev rules in four views: the
+// core map, Xkb in Xlib, the map libxkbcommon downloads, and a delivered event.
+fn live_media(d: *void, window: u64) {
+    let ctx = xkb_context_new(0)
+    if ctx == null { test_expect(false, "media key context"); return }
+    defer xkb_context_unref(ctx)
+    var rules = LiveRules { rules: "evdev", model: "pc105", layout: "us", variant: "", options: "" }
+    let reference = xkb_keymap_new_from_names(ctx, &rules, 0)
+    let xcb = XGetXCBConnection(d)
+    let map = xkb_x11_keymap_new_from_device(ctx, xcb, xkb_x11_get_core_keyboard_device_id(xcb), 0)
+    test_expect(reference != null && map != null, "media key maps load")
+    if reference == null || map == null { return }
+    defer xkb_keymap_unref(reference)
+    defer xkb_keymap_unref(map)
+    var per: i32
+    let core = XGetKeyboardMapping(d, 8, 248, &per)
+    test_expect(core != null && per >= 2, "core keyboard map loads")
+    if core == null { return }
+    defer XFree(core as *void)
+    let evdev: [32]u8 = [
+        140, 142, 143, 144, 150, 152, 155, 156, 157, 158, 159, 161, 164, 165, 166, 167,
+        168, 172, 173, 200, 201, 205, 207, 208, 215, 217, 224, 225, 227, 228, 229, 230,
+    ]
+    for key in evdev {
+        let code = key as i64 + 8
+        var ok = true
+        for level in 0..2 {
+            var want: *const u32
+            var got: *const u32
+            let count = xkb_keymap_key_get_syms_by_level(reference, code as u32, 0, level as u32, &want)
+            if count == 0 && level == 1 { continue }
+            if count != 1 { ok = false; continue }
+            if xkb_keymap_key_get_syms_by_level(map, code as u32, 0, level as u32, &got) != 1 || got[0] != want[0] ||
+               XkbKeycodeToKeysym(d, code as u8, 0, level as i32) != want[0] as u64 ||
+               core[(code - 8) * per as i64 + level] != want[0] as u64 { ok = false }
+            if level == 0 {
+                XSync(d, 1)
+                XTestFakeKeyEvent(d, code as u32, 1, 0)
+                XTestFakeKeyEvent(d, code as u32, 0, 0)
+                XSync(d, 0)
+                var event: [24]u64
+                var buf: [16]u8
+                var symbol: u64
+                if XCheckTypedWindowEvent(d, window, 2, &event) == 0 { ok = false; continue }
+                XLookupString(&event, &buf, 16, &symbol, null)
+                if symbol != want[0] as u64 || (event[10] >> 32) != code as u64 { ok = false }
+            }
+        }
+        if !ok { io_print("evdev key "); io_print_i64(key as i64); io_print("\n") }
+        test_expect(ok, "media key matches the evdev rules in core, XKB and its event")
+    }
+}
 
 fn live_type(d: *void, window: u64, key: u32, expected: u8) -> bool {
     XSync(d, 1)
@@ -105,6 +169,7 @@ fn xkb_live(display: *const u8) {
     defer XSetInputFocus(d, 1, 0, 0)
     XSync(d, 1)
     live_keymap(d)
+    live_media(d, win)
     test_expect(live_type(d, win, 38, 97), "Xlib reads lower-case a")
     test_expect(live_type(d, win, 36, 13), "Return reaches the focused Xlib window")
     XTestFakeKeyEvent(d, 50, 1, 0)
