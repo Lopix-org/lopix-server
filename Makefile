@@ -30,6 +30,7 @@ UNIT_NAMES += host_pointer_cases
 UNIT_NAMES += direct_cases
 UNIT_NAMES += output_color_cases
 UNIT_NAMES += dpms_cases
+UNIT_NAMES += accessx_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -43,6 +44,7 @@ build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-replay_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-native_input_cases: tests/frozen_motion.fsc
+build/test-accessx_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_keys_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_pointer_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_replay_live: tests/app_display.fsc tests/clipboard_live.fsc
@@ -86,20 +88,25 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) \
 	$(SOFTWARE_FIXTURES) --chdir /work --
 
-.PHONY: test-software applications-software virtual-modes two-outputs
+.PHONY: test-software applications-software virtual-modes two-outputs accessx
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live
+
+# Slow, bounce and sticky keys: the rules, then a real server and its timer.
+accessx: $(BINARY) build/test-accessx_cases build/test-accessx_live
+	$(SOFTWARE_SESSION) timeout 45 build/test-accessx_cases
+	$(SOFTWARE_SESSION) timeout 45 build/test-accessx_live
 
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
 test-software: test-power-kms
-test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
+test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
 	@echo "build/test-two_outputs_live"; $(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live
-	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live build/test-groups_live build/test-xi_keys_live $(MODE_CLIENTS); do \
+	@set -e; for binary in $(UNIT_BINS) build/test-live build/test-layout_live build/test-groups_live build/test-xi_keys_live build/test-accessx_live $(MODE_CLIENTS); do \
 	    echo "$$binary"; $(SOFTWARE_SESSION) timeout 45 "$$binary"; done
 	@echo "build/test-layout_split_live"; $(SOFTWARE_SESSION) timeout 30 build/test-layout_split_live
 	@echo "build/test-nested_repeat"; $(SOFTWARE_SESSION) timeout 45 build/test-nested_repeat
@@ -839,7 +846,7 @@ verify-virtual-package: verify-package
 	 done
 
 check-installed: private SOFTWARE_FIXTURES = --ro-bind "$(INSTALLED_SERVER)" /work/$(BINARY)
-check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
+check-installed: build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@test -x "$(INSTALLED_SERVER)"
 	$(SOFTWARE_SESSION) timeout 45 build/test-live
 	$(SOFTWARE_SESSION) timeout 45 build/test-layout_live
@@ -853,6 +860,7 @@ check-installed: build/test-live build/test-wire_client build/test-layout_live b
 	@echo "build/test-allow_events_live"; $(SOFTWARE_SESSION) timeout 45 build/test-allow_events_live
 	@echo "build/test-replay_live"; $(SOFTWARE_SESSION) timeout 45 build/test-replay_live
 	@echo "build/test-xi_keys_live"; $(SOFTWARE_SESSION) timeout 45 build/test-xi_keys_live
+	@echo "build/test-accessx_live"; $(SOFTWARE_SESSION) timeout 45 build/test-accessx_live
 	@echo "build/test-xi_pointer_live"; $(SOFTWARE_SESSION) timeout 45 build/test-xi_pointer_live
 	@echo "build/test-xi_replay_live"; $(SOFTWARE_SESSION) timeout 60 build/test-xi_replay_live
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done

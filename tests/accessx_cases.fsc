@@ -1,0 +1,567 @@
+// Slow, bounce and sticky keys through real requests and key events. Time is
+// not waited for: a script moves a deadline into the past instead.
+import std.testing
+import std.mem
+import std.fmt
+import std.io
+import std.os
+import core.model
+import core.windows
+import input.input
+import input.accessx
+import input.layout
+import input.xkb
+import input.xi
+import protocol.wire
+import backends.native.seat
+import backends.native.native_input
+
+const A: u8 = 38
+const S: u8 = 39
+const SHIFT: u8 = 50
+const CONTROL: u8 = 37
+const CAPS: u8 = 66
+
+fn request(s: *Server, c: *Client, q: []u8) {
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.seq += 1
+    c.out_len = 0
+    if q[0] == XKB_OP { xkb_request(s, c, q) }
+    else if q[0] == 134 { handle_xi(s, c, q) }
+    else { test_expect(handle_input(s, c, q), "input request known") }
+}
+
+fn set_controls(s: *Server, c: *Client, affect: u32, enabled: u32, change: u32, slow: u16, bounce: u16) {
+    var q: [100]u8
+    q[0] = XKB_OP
+    q[1] = 7
+    write16(q[..], 4, 256, c.big)
+    write32(q[..], 24, affect, c.big)
+    write32(q[..], 28, enabled, c.big)
+    write32(q[..], 32, change, c.big)
+    write16(q[..], 40, slow, c.big)
+    write16(q[..], 42, bounce, c.big)
+    request(s, c, q[..])
+}
+
+fn turn(s: *Server, c: *Client, which: u32, on: bool) {
+    var enabled: u32
+    if on { enabled = which }
+    set_controls(s, c, which, enabled, 0x80000000, 0, 0)
+    test_expect(c.out_len == 0, "controls accepted")
+}
+
+fn refused(c: *Client, code: u8) -> bool {
+    return c.out_len == 32 && c.output[0] == 0 && c.output[1] == code
+}
+
+fn get_controls(s: *Server, c: *Client) {
+    var q: [8]u8
+    q[0] = XKB_OP
+    q[1] = 6
+    write16(q[..], 4, 256, c.big)
+    request(s, c, q[..])
+}
+
+fn grab(s: *Server, c: *Client) {
+    var q: [16]u8
+    q[0] = 31
+    write32(q[..], 4, ROOT, c.big)
+    q[12] = 1
+    request(s, c, q[..])
+    test_expect(s.keyboard_grab == c.slot && c.output[1] == 0, "synchronous grab")
+}
+
+fn ungrab(s: *Server, c: *Client) {
+    var q: [8]u8
+    q[0] = 32
+    c.out_len = 0
+    write16(q[..], 2, 2, c.big)
+    test_expect(handle_input(s, c, q[..]), "ungrab")
+}
+
+fn focus(s: *Server, c: *Client, window: u32) {
+    var q: [12]u8
+    q[0] = 42
+    write32(q[..], 4, window, c.big)
+    request(s, c, q[..])
+}
+
+fn xtest(s: *Server, c: *Client, kind: u8, code: u8) {
+    var q: [36]u8
+    q[0] = 129
+    q[1] = 2
+    q[4] = kind
+    q[5] = code
+    request(s, c, q[..])
+    test_expect(c.out_len == 0, "XTEST accepted")
+}
+
+struct Desk { s: *Server, c: *Client, control: *Client, fake: *Client }
+
+// Keys: +38 presses, -38 releases, a button is B1. t: the slow key is due,
+// b: the bounce time is over. s on and s off and so on switch a control.
+fn play(d: *Desk, script: *const u8) {
+    var i: i64
+    while script[i] != 0 {
+        let op = script[i]
+        i += 1
+        if op == ' ' { continue }
+        var number: u32
+        while script[i] >= '0' && script[i] <= '9' { number = number * 10 + (script[i] - '0') as u32; i += 1 }
+        let state = d.s.input as *InputState
+        if op == '+' || op == '-' {
+            var event = DeviceEvent { kind: 2, detail: number as u8 }
+            if op == '-' { event.kind = 3 }
+            input_inject(d.s, &event)
+        } else if op == 'B' {
+            var event = DeviceEvent { kind: 4, detail: number as u8 }
+            input_inject(d.s, &event)
+            event.kind = 5
+            input_inject(d.s, &event)
+        } else if op == 't' {
+            if accessx_deadline(d.s) >= 0 { state.accessx.due_ns = 1 }
+            accessx_expire(d.s)
+        } else if op == 'b' { state.accessx.bounce_ns = 1 }
+        else if op == 'E' { turn(d.s, d.control, number, true) }
+        else if op == 'D' { turn(d.s, d.control, number, false) }
+        else { test_expect(false, "script step") }
+    }
+}
+
+// The keys a client received, as +code/state, and forgets them.
+fn heard(c: *Client, out: *StrBuf) -> *const u8 {
+    strbuf_free(out)
+    strbuf_init(out, 64)
+    var at: i64
+    var started: bool
+    while at + 32 <= c.out_len {
+        let kind = c.output[at] & 127
+        if kind == 2 || kind == 3 {
+            if started { strbuf_push_byte(out, ' ') }
+            started = true
+            if kind == 2 { strbuf_push_byte(out, '+') } else { strbuf_push_byte(out, '-') }
+            strbuf_push_i64(out, c.output[at + 1] as i64)
+            strbuf_push_byte(out, '/')
+            strbuf_push_i64(out, read16(c.output[0..c.out_len], at + 28, c.big) as i64)
+        }
+        at += 32
+    }
+    c.out_len = 0
+    return strbuf_cstr(out)
+}
+
+fn quiet(s: *Server) -> bool {
+    for i in 0..32 { if s.keys[i] != 0 { return false } }
+    let state = s.input as *InputState
+    return s.input_state == 0 && s.base_mods == 0 && s.latched_mods == 0 && s.locked_mods == 0 &&
+        accessx_deadline(s) == -1 && !state.held_keyboard.live && state.held_count == 0 && state.sticky == 0
+}
+
+fn expect(d: *Desk, script: *const u8, wanted: *const u8, name: *const u8) {
+    var out: StrBuf
+    strbuf_init(&out, 64)
+    defer strbuf_free(&out)
+    d.c.out_len = 0
+    play(d, script)
+    let got = heard(d.c, &out)
+    let same = str_equal(got, wanted)
+    test_expect(same, name)
+    if !same { io_print("    got "); io_println(got); io_print("    not "); io_println(wanted) }
+}
+
+fn open_desk(d: *Desk, big: bool) -> bool {
+    let s = server_new(320, 240)
+    if s == null { return false }
+    d[0] = Desk { s: s, c: &s.clients[0], control: &s.clients[1], fake: &s.clients[2] }
+    for i in 0..3 { s.clients[i].active = true; s.clients[i].big = big }
+    d.control.big = !big
+    s.windows[0].masks[0] = 3
+    set_controls(s, d.control, 0, 0, 6, 60000, 50000)
+    test_expect(d.control.out_len == 0, "long delays, so that only the script ends them")
+    return true
+}
+
+fn request_cases(big: bool) {
+    let s = server_new(320, 240)
+    if s == null { return }
+    defer server_free(s)
+    let c = &s.clients[0]
+    let observer = &s.clients[1]
+    c.active = true
+    observer.active = true
+    c.big = big
+    observer.xkb_controls = 0xffffffff
+    get_controls(s, c)
+    test_expect(c.out_len == 92 && read16(c.output[0..92], 24, big) == 300 && read16(c.output[0..92], 26, big) == 300 &&
+        read16(c.output[0..92], 38, big) == 0x80 && read32(c.output[0..92], 56, big) == 1, "all three are off at first")
+    set_controls(s, c, 14, 10, 0x80000006, 250, 40)
+    test_expect(c.out_len == 0 && observer.out_len == 32 && observer.output[1] == 3 &&
+        read32(observer.output[0..32], 12, false) == 0x80000006 && read32(observer.output[0..32], 16, false) == 11 &&
+        read32(observer.output[0..32], 20, false) == 10, "ControlsNotify names the delays and what is on")
+    get_controls(s, c)
+    test_expect(read16(c.output[0..92], 24, big) == 250 && read16(c.output[0..92], 26, big) == 40 &&
+        read32(c.output[0..92], 56, big) == 11, "GetControls returns them")
+    observer.out_len = 0
+    set_controls(s, c, 1, 0, 0x80000000, 0, 0)
+    get_controls(s, c)
+    test_expect(read32(c.output[0..92], 56, big) == 10, "turning repeat off leaves the others alone")
+    observer.out_len = 0
+    set_controls(s, c, 0, 0, 2, 0, 0)
+    test_expect(refused(c, 2), "no slow keys without a delay")
+    set_controls(s, c, 0, 0, 4, 0, 0)
+    test_expect(refused(c, 2), "no bounce keys without a delay")
+    set_controls(s, c, 0, 0, 2, 100, 100)
+    test_expect(refused(c, 8), "a delay needs its change bit")
+    set_controls(s, c, 14, 0, 0, 0, 0)
+    test_expect(refused(c, 8), "a switch needs its change bit")
+    let absent: [4]u32 = [0x10, 0x20, 0x40, 0x80]
+    for bit in absent { set_controls(s, c, bit, bit, 0x80000000, 0, 0); test_expect(refused(c, 2), "mouse keys, sounds and time-out stay refused") }
+    set_controls(s, c, 0, 0, 8, 0, 0)
+    test_expect(refused(c, 2), "the options stay as they are")
+    get_controls(s, c)
+    test_expect(observer.out_len == 0 && read16(c.output[0..92], 24, big) == 250 && read32(c.output[0..92], 56, big) == 10,
+        "a refused request changes nothing")
+}
+
+// With everything off, bytes and sleep are as on a server that never knew the
+// controls, also after they have been in use.
+fn off_cases(big: bool) {
+    var plain: Desk
+    var used: Desk
+    if !open_desk(&plain, big) || !open_desk(&used, big) { test_expect(false, "two servers"); return }
+    defer server_free(plain.s)
+    defer server_free(used.s)
+    play(&used, "E14 +38 t -38 +50 b t -50 b +38 -38 D14")
+    let script = "+38 +38 -38 +38 -38 +50 -50 +50 +39 -39 -50 +37 +50 -50 -37 +66 -66 +38 -38 +66 -66 B1 -39 +37 B1 -37"
+    let desks: [2]*Desk = [&plain, &used]
+    for d in desks {
+        test_expect(quiet(d.s) && !accessx_watching(d.s.input as *InputState), "nothing left to do")
+        d.c.xkb_state = 0x3fff
+        d.c.out_len = 0
+        d.c.seq = 5
+        play(d, script)
+        test_expect(quiet(d.s), "nothing stays down")
+        for at in 0..d.c.out_len / 32 { write32(d.c.output[0..d.c.out_len], at * 32 + 4, 0, big) }
+    }
+    test_expect(plain.c.out_len > 40 * 32 && plain.c.out_len == used.c.out_len &&
+        mem_cmp_bytes(plain.c.output, used.c.output, plain.c.out_len) == 0, "the same bytes")
+}
+
+fn slow_cases(d: *Desk) {
+    expect(d, "E2 +38", "", "a press waits")
+    test_expect(accessx_deadline(d.s) > os_clock_ns() && !input_key_down(d.s, A), "the server knows when, and the key is not down")
+    expect(d, "-38 t", "", "released too early: neither press nor release")
+    expect(d, "+38 t", "+38/0", "held long enough")
+    test_expect(accessx_deadline(d.s) == -1, "nothing more to wake for")
+    expect(d, "+38 -38", "-38/0 +38/0 -38/0", "a key that is down repeats and ends at once")
+    expect(d, "+38 +39 t -38 -39", "+39/0 -39/0", "the newer key wins")
+    expect(d, "+38 +39 -39 t -38", "", "and does not hand back to the older one")
+    expect(d, "+38 +38 t -38", "+38/0 -38/0", "a second press does not start over")
+    expect(d, "+50 -50 t +38 t -38", "+38/0 -38/0", "a brushed Shift does not count")
+    expect(d, "+50 t +38 t -38 -50", "+50/0 +38/1 -38/1 -50/1", "a held one does")
+    test_expect(quiet(d.s), "nothing stays down")
+    expect(d, "+38 D2", "", "turned off with a key waiting")
+    expect(d, "t -38", "+38/0 -38/0", "the held key still arrives")
+    expect(d, "E2 +38 D2 -38 t", "", "and a released one never does")
+    expect(d, "+38 +39 -39 -38", "+38/0 +39/0 -39/0 -38/0", "off is off")
+    expect(d, "+38 E2 -38 D2", "+38/0 -38/0", "turned on with a key down")
+    expect(d, "+50 E2 -50 D2", "+50/0 -50/1", "turned on with Shift down")
+    test_expect(quiet(d.s), "nothing stays down after switching")
+}
+
+fn bounce_cases(d: *Desk) {
+    expect(d, "E4 +38 -38 +38 -38", "+38/0 -38/0", "a quick second press is dropped")
+    expect(d, "b +38 -38", "+38/0 -38/0", "a later one counts")
+    test_expect(accessx_deadline(d.s) == -1, "no timer for bounce keys")
+    expect(d, "b +38 -38 +39 -39 +38 -38", "+38/0 -38/0 +39/0 -39/0 +38/0 -38/0", "another key between")
+    expect(d, "b +38 -38 +38 b +39 -39 -38 b", "+38/0 -38/0 +39/0 -39/0", "a dropped key that stays down stays dropped")
+    expect(d, "+50 -50 +50 +38 -38 -50 b", "+50/0 -50/1 +38/0 -38/0", "a dropped Shift does not count")
+    expect(d, "+38 +38 -38 b", "+38/0 -38/0 +38/0 -38/0", "repeat goes on")
+    expect(d, "+38 -38 +38 D4 -38 +38 -38", "+38/0 -38/0 +38/0 -38/0", "turned off with a dropped key down")
+    expect(d, "+38 E4 -38 +38 -38 D4", "+38/0 -38/0", "turned on with a key down")
+    expect(d, "+38 -38 +38 -38", "+38/0 -38/0 +38/0 -38/0", "off is off")
+    test_expect(quiet(d.s), "nothing stays down")
+    expect(d, "E6 +38 -38 +38 t -38 +38 t -38 b +38 t -38 D6", "+38/0 -38/0 +38/0 -38/0", "both: only an accepted key starts the bounce time")
+    test_expect(quiet(d.s), "nothing stays down after both")
+}
+
+fn sticky_cases(d: *Desk) {
+    let s = d.s
+    expect(d, "E8 +50 -50 +38 -38 +38 -38", "+50/0 -50/1 +38/1 -38/0 +38/0 -38/0", "a tap counts for one key")
+    expect(d, "+50 -50 +50 -50 +38 -38 +38 -38", "+50/0 -50/1 +50/1 -50/1 +38/1 -38/1 +38/1 -38/1", "two taps lock")
+    expect(d, "+50 -50 +38 -38", "+50/1 -50/1 +38/0 -38/0", "a third unlocks")
+    expect(d, "+50 -50 +37 -37 +38 -38", "+50/0 -50/1 +37/1 -37/5 +38/5 -38/0", "two modifiers for one key")
+    expect(d, "+50 -50 +37 -37 +50 -50 +38 -38", "+50/0 -50/1 +37/1 -37/5 +50/5 -50/5 +38/5 -38/1", "one locked, one not")
+    expect(d, "+50 -50", "+50/1 -50/1", "unlock")
+    expect(d, "+50 +38 -38 -50", "+50/0 +38/1 -38/1 -50/1", "held as usual")
+    test_expect(quiet(s), "leaves nothing")
+    expect(d, "+50 +37 -37 -50", "+50/0 +37/1 -37/5 -50/1", "two held together")
+    test_expect(quiet(s), "leave nothing either")
+    play(d, "+50 -50 B1")
+    test_expect(quiet(s), "a click uses it")
+    play(d, "+50 B1 -50")
+    test_expect(quiet(s), "a click with Shift held")
+    play(d, "+50 -50 D8")
+    test_expect(quiet(s), "turned off with a latch")
+    play(d, "E8 +50 -50 +50 -50")
+    test_expect(s.locked_mods == 1, "locked")
+    play(d, "D8")
+    test_expect(quiet(s), "turned off with a lock")
+    play(d, "E8 +50 D8")
+    test_expect(s.base_mods == 1, "turned off with Shift down")
+    play(d, "-50")
+    test_expect(quiet(s), "and released")
+    play(d, "+50 E8 -50 D8")
+    test_expect(quiet(s), "turned on with Shift down")
+    play(d, "E8 +66 -66 +50 -50 D8")
+    test_expect(s.locked_mods == 2 && s.latched_mods == 0, "Caps Lock has its own key and stays")
+    play(d, "+66 -66")
+    test_expect(quiet(s), "until it is pressed")
+    expect(d, "E10 +50 -50 t +50 t -50 +38 t -38 D10", "+50/0 -50/1 +38/1 -38/0", "with slow keys only a held Shift counts")
+    test_expect(quiet(s), "sticky leaves nothing")
+}
+
+fn window(s: *Server, c: *Client, id: u32) -> bool {
+    var q: [36]u8
+    q[0] = 1
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 16, 50, c.big)
+    write16(q[..], 18, 50, c.big)
+    write32(q[..], 28, 2048, c.big)
+    write32(q[..], 32, 3, c.big)
+    handle_window(s, c, q[..])
+    q[0] = 8
+    handle_window(s, c, q[..8])
+    return find_window(s, id) != null
+}
+
+fn focus_cases(d: *Desk) {
+    let s = d.s
+    var out: StrBuf
+    strbuf_init(&out, 64)
+    defer strbuf_free(&out)
+    let first = d.c.base + 2
+    let second = d.fake.base + 2
+    test_expect(window(s, d.c, first) && window(s, d.fake, second), "two windows")
+    s.windows[0].masks[0] = 0
+    focus(s, d.control, first)
+    play(d, "E2")
+    play(d, "+38")
+    focus(s, d.control, second)
+    d.c.out_len = 0
+    d.fake.out_len = 0
+    play(d, "t -38 D2")
+    test_expect(str_equal(heard(d.fake, &out), "+38/0 -38/0") && d.c.out_len == 0, "a slow key goes where the focus is when it counts")
+    play(d, "E8 +50 -50 +50 -50")
+    focus(s, d.control, first)
+    d.c.out_len = 0
+    play(d, "+38 -38")
+    test_expect(str_equal(heard(d.c, &out), "+38/1 -38/1"), "a sticky lock is the keyboard's, not the window's")
+    play(d, "D8 E4 +38")
+    focus(s, d.control, second)
+    play(d, "-38 +38 -38 D4")
+    test_expect(quiet(s), "focus changes leave nothing down")
+    focus(s, d.control, 1)
+    s.windows[0].masks[0] = 3
+}
+
+fn grab_cases(d: *Desk) {
+    let s = d.s
+    expect(d, "", "", "start")
+    grab(s, d.c)
+    expect(d, "E8 +50 -50 +38 -38", "", "sticky keys behind a frozen keyboard")
+    ungrab(s, d.c)
+    var out: StrBuf
+    strbuf_init(&out, 64)
+    defer strbuf_free(&out)
+    test_expect(str_equal(heard(d.c, &out), "+50/0 -50/1 +38/1 -38/0") && quiet(s), "arrive as typed")
+    grab(s, d.c)
+    play(d, "+50 -50 +50 -50 D8")
+    ungrab(s, d.c)
+    test_expect(quiet(s), "turned off while they wait")
+    grab(s, d.c)
+    play(d, "+50 -50 E8")
+    ungrab(s, d.c)
+    test_expect(quiet(s), "turned on while they wait")
+    grab(s, d.c)
+    play(d, "+50 E8 D8 -50")
+    ungrab(s, d.c)
+    test_expect(quiet(s), "turned on and off while one is down")
+    grab(s, d.c)
+    play(d, "E2 +38 t +39 -39 -38 D2")
+    ungrab(s, d.c)
+    test_expect(str_equal(heard(d.c, &out), "+38/0 -38/0") && quiet(s), "a slow key behind a frozen keyboard")
+    grab(s, d.c)
+    play(d, "E4 +38 -38 +38 -38 D4")
+    ungrab(s, d.c)
+    test_expect(str_equal(heard(d.c, &out), "+38/0 -38/0") && quiet(s), "a bounced key behind a frozen keyboard")
+
+    var q: [16]u8
+    q[0] = 33
+    write32(q[..], 4, ROOT, d.c.big)
+    q[10] = A
+    q[11] = 1
+    q[12] = 1
+    request(s, d.c, q[..])
+    play(d, "E2 +38")
+    test_expect(s.keyboard_grab == -1, "a waiting key starts no passive grab")
+    play(d, "t")
+    test_expect(s.keyboard_grab == 0, "an accepted one does")
+    play(d, "-38")
+    test_expect(s.keyboard_grab == -1 && quiet(s), "and its release ends it")
+    play(d, "+38 -38 t D2")
+    test_expect(s.keyboard_grab == -1 && quiet(s), "a brushed one never does")
+    let state = s.input as *InputState
+    play(d, "E2 +39")
+    state.keyboard.deadline_ns = 1
+    guarded_discard(state)
+    state.keyboard.deadline_ns = 0
+    expect(d, "t -39 +39 t -39 D2", "+39/0 -39/0", "a waiting key is discarded with the keys of a guarded grab")
+    q[0] = 34
+    q[1] = A
+    q[10] = 0
+    write16(q[..], 2, 3, d.c.big)
+    handle_input(s, d.c, q[..12])
+    test_expect(quiet(s), "grabs leave nothing down")
+}
+
+fn client_cases(d: *Desk) {
+    let s = d.s
+    play(d, "E2")
+    xtest(s, d.fake, 2, A)
+    test_expect(accessx_deadline(s) != -1, "slow keys hold back XTEST keys too")
+    input_disconnect(s, 1)
+    test_expect(accessx_deadline(s) != -1, "another client goes")
+    input_disconnect(s, 2)
+    expect(d, "t", "", "the sender is gone and so is its key")
+    test_expect(quiet(s), "nothing down")
+    play(d, "+38")
+    input_disconnect(s, 2)
+    expect(d, "t -38", "+38/0 -38/0", "a hardware key is no client's")
+    play(d, "D2 E4")
+    xtest(s, d.fake, 2, A)
+    xtest(s, d.fake, 3, A)
+    xtest(s, d.fake, 2, A)
+    input_disconnect(s, 2)
+    expect(d, "b +38 -38", "+38/0 -38/0", "a dropped press without a release does not disable the key")
+    play(d, "D4 E8")
+    xtest(s, d.fake, 2, SHIFT)
+    xtest(s, d.fake, 3, SHIFT)
+    test_expect(s.latched_mods == 1, "sticky keys see XTEST keys")
+    play(d, "D8")
+    test_expect(quiet(s), "clients leave nothing down")
+}
+
+fn raw_cases(d: *Desk) {
+    let s = d.s
+    let c = d.fake
+    var q: [8]u8
+    q[0] = 134
+    q[1] = 47
+    write16(q[..], 4, 2, c.big)
+    write16(q[..], 6, 1, c.big)
+    request(s, c, q[..])
+    var m: [20]u8
+    m[0] = 134
+    m[1] = 46
+    write32(m[..], 4, ROOT, c.big)
+    write16(m[..], 8, 1, c.big)
+    write16(m[..], 12, 3, c.big)
+    write16(m[..], 14, 1, c.big)
+    write32(m[..], 16, 0x6000, false)
+    request(s, c, m[..])
+    c.out_len = 0
+    play(d, "E2 +38")
+    test_expect(c.out_len == 32 && read16(c.output[0..32], 8, c.big) == 13, "raw listeners hear the key at once")
+    play(d, "t")
+    test_expect(c.out_len == 32, "and only once")
+    play(d, "-38")
+    test_expect(c.out_len == 64 && read16(c.output[0..64], 40, c.big) == 14, "with its release")
+    play(d, "+38 -38 D2 E4 +39 -39 +39 -39 D4")
+    test_expect(c.out_len == 64 + 6 * 32, "also of keys that never count")
+    test_expect(quiet(s), "raw leaves nothing down")
+}
+
+fn reset_cases(d: *Desk) {
+    let s = d.s
+    play(d, "E14 +50 t -50 +39 t -39 b +50 t -50 b +50 t -50 +38")
+    test_expect(accessx_deadline(s) != -1 && s.locked_mods == 1, "a waiting key and a lock")
+    for i in 0..3 { s.clients[i].active = false }
+    s.reset_pending = true
+    test_expect(reset_session(s), "the last client is gone")
+    let state = s.input as *InputState
+    test_expect(quiet(s) && state.control.accessx == 0 && state.control.slow_delay == 300 && state.control.bounce_delay == 300,
+        "a new session starts without them")
+    d.c.active = true
+    s.windows[0].masks[0] = 3
+    expect(d, "-38 +38 -38 +38 -38", "+38/0 -38/0 +38/0 -38/0", "and types")
+}
+
+fn native_cases() {
+    let n = heap_alloc_zeroed(sizeof(NativeInput)) as *NativeInput
+    if n == null { test_expect(false, "native input"); return }
+    defer heap_free(n as *u8)
+    var d: Desk
+    if !open_desk(&d, false) { test_expect(false, "native desk"); return }
+    defer server_free(d.s)
+    let session = heap_alloc_zeroed(sizeof(Seat)) as *Seat
+    if session == null { test_expect(false, "session"); return }
+    defer heap_free(session as *u8)
+    session.enabled = true
+    n.session = session
+    n.server = d.s
+    let a = native_source(n, 10, true)
+    play(&d, "E2")
+    native_key(n, a, 30, true)
+    test_expect(n.repeat_code == 0 && native_input_tick(n) == -1, "a waiting key does not wake the repeat timer")
+    play(&d, "t")
+    let delay = native_input_tick(n)
+    test_expect(n.repeat_code == A && delay > 400 && delay <= 500, "repeat starts when it counts")
+    native_key(n, a, 31, true)
+    test_expect(n.repeat_code == A && native_input_tick(n) > 0, "a brushed key does not end it")
+    native_key(n, a, 31, false)
+    d.c.out_len = 0
+    n.deadline = 1
+    native_input_tick(n)
+    test_expect(d.c.out_len == 64, "it repeats")
+    native_key(n, a, 30, false)
+    test_expect(native_input_tick(n) == -1 && quiet(d.s), "until its release")
+    native_key(n, a, 30, true)
+    native_key(n, a, 30, false)
+    play(&d, "t D2 E4")
+    test_expect(native_input_tick(n) == -1 && quiet(d.s), "too short")
+    native_key(n, a, 30, true)
+    native_key(n, a, 30, false)
+    native_key(n, a, 30, true)
+    test_expect(native_input_tick(n) == -1 && !input_key_down(d.s, A), "a bounced key does not repeat")
+    native_remove(n, a)
+    play(&d, "D4 E2")
+    let b = native_source(n, 20, true)
+    native_key(n, b, 30, true)
+    native_remove(n, b)
+    play(&d, "t")
+    test_expect(native_input_tick(n) == -1 && quiet(d.s), "a keyboard unplugged with a key waiting")
+}
+
+fn main() -> i64 {
+    let orders: [2]bool = [false, true]
+    for big in orders {
+        request_cases(big)
+        off_cases(big)
+        var d: Desk
+        if !open_desk(&d, big) { return 1 }
+        slow_cases(&d)
+        bounce_cases(&d)
+        sticky_cases(&d)
+        grab_cases(&d)
+        client_cases(&d)
+        raw_cases(&d)
+        focus_cases(&d)
+        reset_cases(&d)
+        server_free(d.s)
+    }
+    native_cases()
+    return test_finish()
+}

@@ -1,0 +1,156 @@
+// Slow, bounce and sticky keys, the AccessX controls of the X Keyboard
+// Extension. Everything here is off until a client turns a control on.
+//
+// A key event passes this filter once, before grabs and focus see it. Bounce
+// keys drop a quick second press of the key released last. Slow keys hold a
+// press back until the key has been down for the delay. Sticky keys are part of
+// the modifier transition in xkb.fsc. XTEST and hardware keys are treated alike.
+import std.os
+import core.model
+import input.input
+import input.layout
+import input.xi
+import input.xkb
+
+const ACCESSX_SLOW: u8 = 2
+const ACCESSX_BOUNCE: u8 = 4
+const ACCESSX_STICKY: u8 = 8
+const ACCESSX_ALL: u8 = 14
+// AccessXOptions: a second tap of a sticky modifier locks it.
+const ACCESSX_LATCH_TO_LOCK: u16 = 0x80
+
+struct AccessX {
+    // The press that slow keys hold back. Only the newest key waits.
+    waiting: DeviceEvent, due_ns: i64,
+    // The key released last, which bounce keys watch.
+    bounce: u8, bounce_ns: i64,
+    // Physically down, but no client heard of the press.
+    dropped: [32]u8, dropped_count: i64,
+    // The last press let through late, for the repeat timer of the backend.
+    started: u8, started_ns: i64,
+}
+
+// Also true with the controls off while a key they held back is still down.
+fn accessx_watching(state: *InputState) -> bool {
+    return (state.control.accessx & (ACCESSX_SLOW | ACCESSX_BOUNCE)) != 0 ||
+        state.accessx.waiting.detail != 0 || state.accessx.dropped_count != 0
+}
+
+fn accessx_dropped(state: *InputState, code: u8) -> bool {
+    return (state.accessx.dropped[code >> 3] & (1u8 << (code & 7))) != 0
+}
+
+fn accessx_drop(state: *InputState, code: u8, dropped: bool) {
+    if accessx_dropped(state, code) == dropped { return }
+    state.accessx.dropped[code >> 3] ^= 1u8 << (code & 7)
+    if dropped { state.accessx.dropped_count += 1 } else { state.accessx.dropped_count -= 1 }
+}
+
+// True for a key that is down without a press having been delivered.
+fn accessx_withheld(state: *InputState, code: u8) -> bool {
+    return code != 0 && (state.accessx.waiting.detail == code || accessx_dropped(state, code))
+}
+
+fn accessx_released(state: *InputState, code: u8) {
+    if (state.control.accessx & ACCESSX_BOUNCE) == 0 { return }
+    state.accessx.bounce = code
+    state.accessx.bounce_ns = os_clock_ns() + state.control.bounce_delay as i64 * 1000000
+}
+
+// Raw listeners hear the physical key at once, also when nobody else will.
+fn accessx_raw(s: *Server, event: *DeviceEvent, time: u32) {
+    xi_raw(s, event, 0, 0, time, true)
+}
+
+// Returns true when the event ends here, dropped or held back.
+fn accessx_filter(s: *Server, state: *InputState, event: *DeviceEvent, time: u32) -> bool {
+    let code = event.detail
+    let ax = &state.accessx
+    if code < 8 { return false }
+    if input_held_key_down(s, state, code) {
+        // Repeats, and the release of a key that clients know is down.
+        if event.kind == 3 { accessx_released(state, code) }
+        return false
+    }
+    if event.kind == 3 {
+        if ax.waiting.detail == code { ax.waiting = DeviceEvent {} }
+        else if accessx_dropped(state, code) { accessx_drop(state, code, false); accessx_released(state, code) }
+        else { return false }
+        accessx_raw(s, event, time)
+        return true
+    }
+    if ax.waiting.detail == code { return true }
+    let on = state.control.accessx
+    // Whoever pressed it before is gone without a release.
+    accessx_drop(state, code, false)
+    if (on & ACCESSX_BOUNCE) != 0 {
+        if ax.bounce == code && os_clock_ns() < ax.bounce_ns {
+            accessx_drop(state, code, true)
+            accessx_raw(s, event, time)
+            return true
+        }
+        ax.bounce = 0
+    }
+    if (on & ACCESSX_SLOW) == 0 { return false }
+    if ax.waiting.detail != 0 { accessx_drop(state, ax.waiting.detail, true) }
+    accessx_raw(s, event, time)
+    ax.waiting = event[0]
+    ax.waiting.raw_posted = true
+    ax.waiting.accepted = true
+    ax.due_ns = os_clock_ns() + state.control.slow_delay as i64 * 1000000
+    return true
+}
+
+// -1 without a waiting key, so the server sleeps as long as it always did.
+fn accessx_deadline(s: *Server) -> i64 {
+    if s.input == null { return -1 }
+    let state = s.input as *InputState
+    if state.accessx.waiting.detail == 0 { return -1 }
+    return state.accessx.due_ns
+}
+
+fn accessx_expire(s: *Server) {
+    let due = accessx_deadline(s)
+    if due < 0 { return }
+    let now = os_clock_ns()
+    if now < due { return }
+    let state = s.input as *InputState
+    var event = state.accessx.waiting
+    state.accessx.waiting = DeviceEvent {}
+    state.accessx.started = event.detail
+    state.accessx.started_ns = now
+    input_inject(s, &event)
+}
+
+// A client that is gone cannot release its key any more.
+fn accessx_disconnect(state: *InputState, slot: i64) {
+    if state.accessx.waiting.detail != 0 && state.accessx.waiting.sender == slot + 1 { state.accessx.waiting = DeviceEvent {} }
+}
+
+// A key that slow keys hold back stays held back when they go off: it still
+// arrives after its delay, or never if it is released first.
+fn accessx_changed(s: *Server, state: *InputState, before: u8) {
+    let off = before & ~state.control.accessx
+    if (off & ACCESSX_BOUNCE) != 0 { state.accessx.bounce = 0 }
+    if (off & ACCESSX_STICKY) != 0 { xkb_sticky_off(s, state) }
+}
+
+// A sticky modifier also counts for the next click, and holding it for a click
+// is an ordinary use of it. Latches from a layout or a client are not touched.
+fn accessx_button(s: *Server, state: *InputState, button: u8, kind: u8) {
+    if (state.control.accessx & ACCESSX_STICKY) == 0 { return }
+    let queued = &state.held_keyboard
+    if kind == 4 {
+        for code in 8..256 {
+            if state.held_kind[code] == LAYOUT_ACTION_STICKY { state.chorded[code] = 1 }
+            if queued.live && queued.held_kind[code] == LAYOUT_ACTION_STICKY { queued.chorded[code] = 1 }
+        }
+        return
+    }
+    let used = state.sticky & s.latched_mods
+    if used == 0 { return }
+    queued.latched &= ~used
+    state.sticky &= ~used
+    xkb_change_mods(s, s.base_mods, s.latched_mods & ~used, s.locked_mods,
+        state.latched_group, state.locked_group, button, kind, 0)
+}

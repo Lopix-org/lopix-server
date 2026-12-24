@@ -10,6 +10,7 @@ import core.windows
 import input.xi
 import protocol.wire
 import input.xkb
+import input.accessx
 import input.layout
 import graphics.regions
 import graphics.colors
@@ -55,11 +56,16 @@ struct DeviceEvent {
     scroll_axis: u8, time: u32, scroll_delta: f64,
     emulated: bool, raw_posted: bool, timed: bool, source_sent: bool,
     source_x: i64, source_y: i64, source_pos: bool, scroll_source_done: bool,
+    // The slot of an XTEST client plus one, 0 for hardware.
+    sender: i64,
+    // Past slow and bounce keys. For a queued press: sticky keys were on.
+    accepted: bool, sticky: bool,
 }
 
 struct KeyboardControl {
     leds: u32, click: u8, bell: u8, pitch: u16, duration: u16,
     auto_repeat: u8, repeats: [32]u8, repeat_delay: u16, repeat_interval: u16, groups_wrap: u8,
+    accessx: u8, slow_delay: u16, bounce_delay: u16,
 }
 
 struct HeldKeyboard {
@@ -67,10 +73,11 @@ struct HeldKeyboard {
     base: u8, latched: u8, locked: u8, group: u8,
     latched_group: i16, locked_group: u8,
     held_mods: [256]u8, held_kind: [256]u8, held_group: [256]u16,
-    chorded: [256]u8, unlock_on_release: [256]u8,
+    chorded: [256]u8, unlock_on_release: [256]u8, sticky: u8,
 }
 
 struct InputState {
+    accessx: AccessX, sticky: u8,
     starts: [MAX_CLIENTS]StartSet, click: StartPending,
     silent_down: [256]bool,
     lease_down: [256]bool,
@@ -116,7 +123,7 @@ fn input_init(s: *Server) -> bool {
     state.denominator = 1
     state.control = KeyboardControl {
         bell: 50, pitch: 400, duration: 100, auto_repeat: 1,
-        repeat_delay: 500, repeat_interval: 33,
+        repeat_delay: 500, repeat_interval: 33, slow_delay: 300, bounce_delay: 300,
     }
     for key in 8..256 {
         if key_modifier(state, key) == 0 { state.control.repeats[key >> 3] |= 1u8 << (key & 7) }
@@ -153,12 +160,14 @@ fn guarded_discard(state: *InputState) {
             // a pointer grab also freezes the keyboard.
             if event.kind == 2 { event.discard_press = true }
         }
+        if state.accessx.waiting.detail != 0 { state.accessx.waiting.discard_press = true }
     }
 }
 
 fn input_disconnect(s: *Server, slot: i64) {
     if s.input == null { return }
     let state = s.input as *InputState
+    accessx_disconnect(state, slot)
     state.starts[slot] = StartSet {}
     if state.click.panel != null && state.click.panel.owner == slot { start_cancel(s) }
     if s.keyboard_grab == slot { guarded_discard(state) }
@@ -1374,6 +1383,7 @@ fn input_held_keyboard_clear(state: *InputState) {
     state.held_keyboard.group = 0
     state.held_keyboard.latched_group = 0
     state.held_keyboard.locked_group = 0
+    state.held_keyboard.sticky = 0
     state.held_keys_live = false
 }
 
@@ -1389,6 +1399,7 @@ fn input_held_keyboard_ensure(s: *Server, state: *InputState) {
     q.group = state.group
     q.latched_group = state.latched_group
     q.locked_group = state.locked_group
+    q.sticky = state.sticky
     mem_copy_bytes(&q.held_mods[0], &state.held_mods[0], 256)
     mem_copy_bytes(&q.held_kind[0], &state.held_kind[0], 256)
     mem_copy_bytes(&q.held_group[0] as *u8, &state.held_group[0] as *u8, 512)
@@ -1559,6 +1570,7 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
     }
     stored.time = time
     stored.timed = true
+    stored.sticky = (state.control.accessx & ACCESSX_STICKY) != 0
     if release {
         if state.held_count >= INPUT_HELD_CAPACITY {
             if !state.held_compact_blocked {
@@ -1641,7 +1653,7 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
     }
     if key {
         input_held_key_set(state, event.detail, kind == 2)
-        if key_transition { xkb_queued_key_transition(s, state, event.detail, kind) }
+        if key_transition { xkb_queued_key_transition(s, state, event.detail, kind, stored.sticky) }
     } else if kind == 4 || kind == 5 {
         if event.detail >= 1 && event.detail <= INPUT_BUTTONS as u8 {
             input_held_button_set(state, event.detail, kind == 4)
@@ -1687,6 +1699,8 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     let key = kind == 2 || kind == 3
     var time: u32
     if event.timed { time = event.time } else { time = now_ms() }
+    if key && !event.accepted && !state.draining && accessx_watching(state) &&
+       accessx_filter(s, state, event, time) { return true }
     if input_frozen(state, key) { return input_frozen_inject(s, state, event, time) }
     state.current_replay_valid = false
     if kind == 6 {
@@ -1739,7 +1753,9 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         else if !event.source_sent { input_source_event(s, true, kind, code, time, event, false) }
         if kind == 3 { state.silent_down[code] = false; state.lease_down[code] = false }
         if kind == 2 { s.keys[code >> 3] |= bit } else { s.keys[code >> 3] &= ~bit }
-        xkb_key_transition(s, code, kind)
+        // A press from before sticky keys were turned on stays an ordinary one.
+        let sticky = (state.control.accessx & ACCESSX_STICKY) != 0 && (!state.draining || event.sticky)
+        xkb_key_transition(s, code, kind, sticky)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true, time) }
         input_step_trigger(s, state, true, sent, before_pointer, before_keyboard, snap)
         state.current_replay_valid = false
@@ -1769,6 +1785,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
             if kind == 4 { s.input_state |= bit } else { s.input_state &= ~bit }
             xkb_state_notify(s, 0x2000, logical, kind)
         }
+        if logical != 0 { accessx_button(s, state, logical, kind) }
         if kind == 5 && (state.pointer.passive || state.pointer.implicit) {
             if !input_any_button_down(state) { input_stop_grab(s, false, time) }
         }
@@ -2178,7 +2195,7 @@ fn input_xtest(s: *Server, c: *Client, q: []const u8) {
             if kind == 6 && root != ROOT && root != 0 { send_error(c, 129, 3, root); return }
             let delay = read32(q, 8, c.big)
             var event = DeviceEvent {
-                kind: kind, detail: detail,
+                kind: kind, detail: detail, sender: c.slot + 1,
                 x: (read16(q, 24, c.big) as i16) as i64,
                 y: (read16(q, 26, c.big) as i16) as i64,
             }

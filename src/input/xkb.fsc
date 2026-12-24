@@ -6,6 +6,7 @@ import protocol.wire
 import input.input
 import core.properties
 import input.layout
+import input.accessx
 
 const XKB_OP: u8 = 137
 const XKB_EVENT: u8 = 67
@@ -836,6 +837,10 @@ fn xkb_select(c: *Client, q: []const u8) {
     }
 }
 
+fn xkb_enabled(control: *KeyboardControl) -> u32 {
+    return (control.auto_repeat | control.accessx) as u32
+}
+
 fn xkb_set_controls(s: *Server, c: *Client, q: []const u8) {
     let affect = read32(q, 24, c.big)
     let enabled = read32(q, 28, c.big)
@@ -844,8 +849,9 @@ fn xkb_set_controls(s: *Server, c: *Client, q: []const u8) {
     let interval = read16(q, 38, c.big)
     let state = s.input as *InputState
     var next = state.control
-    // RepeatKeys, PerKeyRepeat, GroupsWrap, and repeat enabled status.
-    if (change & ~0xc8000001u32) != 0 || (affect & ~1u32) != 0 {
+    // RepeatKeys, SlowKeys, BounceKeys, PerKeyRepeat, GroupsWrap, and whether
+    // repeat, slow, bounce and sticky keys are on.
+    if (change & ~0xc8000007u32) != 0 || (affect & ~15u32) != 0 {
         send_error(c, XKB_OP, 2, change)
         return
     }
@@ -858,7 +864,19 @@ fn xkb_set_controls(s: *Server, c: *Client, q: []const u8) {
         next.repeat_delay = delay
         next.repeat_interval = interval
     } else if delay != 0 || interval != 0 { send_error(c, XKB_OP, 8, 0); return }
-    if (affect & 1) != 0 { next.auto_repeat = enabled as u8 }
+    let slow = read16(q, 40, c.big)
+    let bounce = read16(q, 42, c.big)
+    if (change & 2) != 0 {
+        if slow == 0 { send_error(c, XKB_OP, 2, 0); return }
+        next.slow_delay = slow
+    } else if slow != 0 { send_error(c, XKB_OP, 8, 0); return }
+    if (change & 4) != 0 {
+        if bounce == 0 { send_error(c, XKB_OP, 2, 0); return }
+        next.bounce_delay = bounce
+    } else if bounce != 0 { send_error(c, XKB_OP, 8, 0); return }
+    let accessx = affect as u8 & ACCESSX_ALL
+    next.accessx = (next.accessx & ~accessx) | (enabled as u8 & accessx)
+    if (affect & 1) != 0 { next.auto_repeat = enabled as u8 & 1 }
     if (change & 0x40000000) != 0 { mem_copy_bytes(&next.repeats[0], q.ptr + 68, 32) }
     if (change & 0x08000000) != 0 {
         let wrap = q[19]
@@ -1340,7 +1358,7 @@ fn xkb_reload_notify(s: *Server, old_repeats: *const u8, group_changed: bool) {
             ce[8] = KBD
             ce[9] = groups
             write32(ce[..], 12, 0x40000000, c.big)
-            write32(ce[..], 16, state.control.auto_repeat as u32, c.big)
+            write32(ce[..], 16, xkb_enabled(&state.control), c.big)
             ce[26] = XKB_OP
             ce[27] = 23
             send_event(c, ce[..])
@@ -1531,7 +1549,10 @@ fn xkb_request(s: *Server, c: *Client, q: []const u8) {
             b[10] = state.control.groups_wrap
             write16(b[..], 20, state.control.repeat_delay, c.big)
             write16(b[..], 22, state.control.repeat_interval, c.big)
-            write32(b[..], 56, state.control.auto_repeat as u32, c.big)
+            write16(b[..], 24, state.control.slow_delay, c.big)
+            write16(b[..], 26, state.control.bounce_delay, c.big)
+            write16(b[..], 38, ACCESSX_LATCH_TO_LOCK, c.big)
+            write32(b[..], 56, xkb_enabled(&state.control), c.big)
             mem_copy_bytes(&b[60], &state.control.repeats[0], 32)
             pos = 92
         }
@@ -1603,7 +1624,8 @@ fn xkb_group(state: *InputState, value: i64) -> u8 {
     return ((value % n + n) % n) as u8
 }
 
-fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, lock: u8, code: u8, kind: u8) {
+fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, lock: u8, code: u8, kind: u8,
+                   minor: u8) {
     let state = s.input as *InputState
     let effective = xkb_group(state, lock as i64 + group as i64)
     var changed: u16
@@ -1624,7 +1646,7 @@ fn xkb_change_mods(s: *Server, base: u8, latched: u8, locked: u8, group: i16, lo
     state.locked_group = lock
     state.group = effective
     s.input_state = (s.input_state & 0xff00) | mask as u16
-    xkb_state_notify(s, changed, code, kind)
+    xkb_state_event(s, changed, code, kind, minor)
     if ((previous ^ locked) & 18) != 0 {
         let leds = state.control.leds
         let caps = ((locked & 2) >> 1) as u32
@@ -1643,9 +1665,11 @@ fn xkb_explicit_state(s: *Server, state: *InputState,
     var lock = state.locked_group
     if lock_group != 0 { lock = xkb_group(state, group_lock as i64) }
     if latch_group != 0 { group = group_latch }
-    xkb_change_mods(s, s.base_mods, latched, locked, group, lock, 0, 0)
+    state.sticky &= ~(affect_locks | affect_latches)
+    xkb_change_mods(s, s.base_mods, latched, locked, group, lock, 0, 0, 5)
     if state.held_keyboard.live {
         let queued = &state.held_keyboard
+        queued.sticky &= ~(affect_locks | affect_latches)
         var q_group = queued.latched_group
         var q_lock = queued.locked_group
         if lock_group != 0 { q_lock = xkb_group(state, group_lock as i64) }
@@ -1693,21 +1717,24 @@ fn xkb_state_event(s: *Server, changed: u16, code: u8, kind: u8, minor: u8) {
 struct XkbKeyTransition {
     keys: *u8,
     held_mods: *u8, held_kind: *u8, held_group: *u16,
-    chorded: *u8, unlock_on_release: *u8,
+    chorded: *u8, unlock_on_release: *u8, sticky: *u8,
     base: u8, latched: u8, locked: u8, active: u8, group: u8,
     latched_group: i16, locked_group: u8,
 }
 
 fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransition,
-                            code: u8, kind: u8) {
+                            code: u8, kind: u8, sticky: bool) {
     var latched = kt.latched
     var locked = kt.locked
     var latched_group = kt.latched_group
     if kind == 2 {
         // A key pressed while a modifier action key is held turns that key
         // into a chord: its release neither latches nor clears locks.
+        var other_modifier: bool
         for k in 8..256 {
-            if k as u8 != code && (kt.keys[k >> 3] & (1u8 << (k & 7))) != 0 { kt.chorded[k] = 1 }
+            if k as u8 == code || (kt.keys[k >> 3] & (1u8 << (k & 7))) == 0 { continue }
+            kt.chorded[k] = 1
+            if kt.held_mods[k] != 0 { other_modifier = true }
         }
         kt.chorded[code] = 0
         // Hold the action selected on press for this group and shift level,
@@ -1721,6 +1748,11 @@ fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransitio
         let group_value = layout_group_action_value(group_action)
         kt.held_mods[code] = mods
         kt.held_kind[code] = act_kind
+        if sticky && act_kind == LAYOUT_ACTION_SET {
+            kt.held_kind[code] = LAYOUT_ACTION_STICKY
+            // Two modifiers held together are an ordinary chord, not two taps.
+            if other_modifier { kt.chorded[code] = 1 }
+        }
         kt.held_group[code] = group_action
         if act_kind == LAYOUT_ACTION_LOCK {
             // SA_LockMods sets the lock on press. A key which was already
@@ -1757,43 +1789,75 @@ fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransitio
                 latched |= latch
             } else if act_kind == LAYOUT_ACTION_SET {
                 locked &= ~held
+            } else if act_kind == LAYOUT_ACTION_STICKY {
+                // The first tap latches, the second locks, the third unlocks.
+                let unlocked = locked & held
+                let twice = latched & held & ~unlocked
+                locked = (locked & ~unlocked) | twice
+                latched = (latched & ~held) | (held & ~unlocked & ~twice)
+                kt.sticky[0] |= held
             }
         }
     }
     kt.latched = latched
     kt.locked = locked
+    kt.sticky[0] &= latched | locked
     kt.latched_group = latched_group
     kt.base = input_depressed_modifiers_for(kt.keys, kt.held_mods)
     kt.group = xkb_group(state, kt.locked_group as i64 + latched_group as i64)
 }
 
-fn xkb_key_transition(s: *Server, code: u8, kind: u8) {
+fn xkb_key_transition(s: *Server, code: u8, kind: u8, sticky: bool) {
     let state = s.input as *InputState
     var kt = XkbKeyTransition {
         keys: &s.keys[0],
         held_mods: &state.held_mods[0], held_kind: &state.held_kind[0],
         held_group: &state.held_group[0],
         chorded: &state.chorded[0], unlock_on_release: &state.unlock_on_release[0],
+        sticky: &state.sticky,
         base: s.base_mods, latched: s.latched_mods, locked: s.locked_mods,
         active: s.input_state as u8, group: state.group,
         latched_group: state.latched_group, locked_group: state.locked_group,
     }
-    xkb_key_transition_apply(s, state, &kt, code, kind)
-    xkb_change_mods(s, kt.base, kt.latched, kt.locked, kt.latched_group, kt.locked_group, code, kind)
+    xkb_key_transition_apply(s, state, &kt, code, kind, sticky)
+    xkb_change_mods(s, kt.base, kt.latched, kt.locked, kt.latched_group, kt.locked_group, code, kind, 5)
 }
 
-fn xkb_queued_key_transition(s: *Server, state: *InputState, code: u8, kind: u8) {
+// Sticky keys go off: what they latched or locked goes with them, and a
+// modifier that is still down ends with its release. Caps Lock and Num Lock
+// have keys of their own and stay.
+fn xkb_sticky_off(s: *Server, state: *InputState) {
+    let ours = state.sticky
+    state.sticky = 0
+    for code in 8..256 {
+        if state.held_kind[code] == LAYOUT_ACTION_STICKY { state.held_kind[code] = LAYOUT_ACTION_SET }
+    }
+    let queued = &state.held_keyboard
+    if queued.live {
+        queued.latched &= ~queued.sticky
+        queued.locked &= ~queued.sticky
+        queued.sticky = 0
+        for code in 8..256 {
+            if queued.held_kind[code] == LAYOUT_ACTION_STICKY { queued.held_kind[code] = LAYOUT_ACTION_SET }
+        }
+    }
+    xkb_change_mods(s, s.base_mods, s.latched_mods & ~ours, s.locked_mods & ~ours,
+        state.latched_group, state.locked_group, 0, 0, 7)
+}
+
+fn xkb_queued_key_transition(s: *Server, state: *InputState, code: u8, kind: u8, sticky: bool) {
     let q = &state.held_keyboard
     var kt = XkbKeyTransition {
         keys: &state.held_keys[0],
         held_mods: &q.held_mods[0], held_kind: &q.held_kind[0],
         held_group: &q.held_group[0],
         chorded: &q.chorded[0], unlock_on_release: &q.unlock_on_release[0],
+        sticky: &q.sticky,
         base: q.base, latched: q.latched, locked: q.locked,
         active: (q.base | q.latched | q.locked) as u8, group: q.group,
         latched_group: q.latched_group, locked_group: q.locked_group,
     }
-    xkb_key_transition_apply(s, state, &kt, code, kind)
+    xkb_key_transition_apply(s, state, &kt, code, kind, sticky)
     q.base = kt.base
     q.latched = kt.latched
     q.locked = kt.locked
@@ -1846,10 +1910,13 @@ fn xkb_apply_control(s: *Server, next: *KeyboardControl, major: u8, minor: u8) {
     let old = &state.control
     var changed: u32
     let led_changes = old.leds ^ next.leds
-    let enabled_changes = (old.auto_repeat ^ next.auto_repeat) as u32
+    let enabled_changes = xkb_enabled(old) ^ xkb_enabled(next)
+    let accessx = old.accessx
     if enabled_changes != 0 { changed |= 0x80000000 }
     if old.groups_wrap != next.groups_wrap { changed |= 0x08000000 }
     if old.repeat_delay != next.repeat_delay || old.repeat_interval != next.repeat_interval { changed |= 1 }
+    if old.slow_delay != next.slow_delay { changed |= 2 }
+    if old.bounce_delay != next.bounce_delay { changed |= 4 }
     if mem_cmp_bytes(&old.repeats[0], &next.repeats[0], 32) != 0 { changed |= 0x40000000 }
     state.control = next[0]
     if (changed & 0x08000000) != 0 {
@@ -1871,10 +1938,11 @@ fn xkb_apply_control(s: *Server, next: *KeyboardControl, major: u8, minor: u8) {
         b[8] = KBD
         b[9] = layout_groups(&state.profile)
         write32(b[..], 12, changed, c.big)
-        write32(b[..], 16, next.auto_repeat as u32, c.big)
+        write32(b[..], 16, xkb_enabled(next), c.big)
         write32(b[..], 20, enabled_changes, c.big)
         b[26] = major
         b[27] = minor
         send_event(c, b[..])
     }
+    if accessx != next.accessx { accessx_changed(s, state, accessx) }
 }

@@ -1,0 +1,142 @@
+// Slow, bounce and sticky keys with Xlib and XTEST clients on a private
+// headless server, with the real timer.
+import std.testing
+import std.env
+import std.os
+import std.process
+import app_display as app
+
+struct KeyEvent {
+    kind: i32, serial: u64, synthetic: i32, display: *void, window: u64, root: u64,
+    child: u64, time: u64, x: i32, y: i32, root_x: i32, root_y: i32, state: u32, code: u32, same: i32,
+}
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32,
+    border: u32, black: u64, white: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, win: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, win: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, win: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libX11.so.6" fn XQueryKeymap(d: *void, keys: *u8) -> i32
+extern "libX11.so.6" fn XkbChangeEnabledControls(d: *void, device: u32, affect: u32, values: u32) -> i32
+extern "libX11.so.6" fn XkbAllocKeyboard() -> *u64
+extern "libX11.so.6" fn XkbGetControls(d: *void, which: u64, desc: *u64) -> i32
+extern "libX11.so.6" fn XkbSetControls(d: *void, which: u64, desc: *u64) -> i32
+extern "libX11.so.6" fn XkbFreeKeyboard(desc: *u64, which: u32, all: i32)
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, key: u32, down: i32, delay: u64) -> i32
+
+const DELAY = 200u64
+
+fn key(d: *void, code: u32, down: i32) { XTestFakeKeyEvent(d, code, down, 0); XSync(d, 0) }
+fn tap(d: *void, code: u32) { key(d, code, 1); key(d, code, 0) }
+fn turn(d: *void, which: u32, on: bool) {
+    var value: u32
+    if on { value = which }
+    XkbChangeEnabledControls(d, 256, which, value)
+    XSync(d, 0)
+}
+
+// The next key event is this one: kind 2 press or 3 release, key and state.
+fn next_is(d: *void, kind: i32, code: u32, state: u32) -> bool {
+    var data: [24]u64
+    let until = os_clock_ns() + 8000000000
+    while XPending(d) == 0 {
+        let left = (until - os_clock_ns()) / 1000000
+        if left <= 0 { return false }
+        var p = PollFd { fd: XConnectionNumber(d), events: 1 }
+        @syscall(7, &p, 1, left)
+    }
+    XNextEvent(d, &data[0])
+    let e = (&data[0]) as *KeyEvent
+    return e.kind == kind && e.code == code && e.state == state
+}
+fn typed(d: *void, code: u32, state: u32, after: u32) -> bool {
+    return next_is(d, 2, code, state) && next_is(d, 3, code, after)
+}
+
+fn exercise(opts: *ProcOpts, d: *void) {
+    let _ = opts
+    let root = XDefaultRootWindow(d)
+    let win = XCreateSimpleWindow(d, root, 0, 0, 100, 100, 0, 0, 0)
+    XMapWindow(d, win)
+    XSync(d, 0)
+    XSetInputFocus(d, win, 1, 0)
+    XSync(d, 1)
+    XSelectInput(d, win, 3)
+    XSync(d, 0)
+
+    // XkbControls follows dpy, flags and device in the description.
+    let desc = XkbAllocKeyboard()
+    if desc == null { test_expect(false, "keyboard description"); return }
+    defer XkbFreeKeyboard(desc, 0, 1)
+    *((desc as *u8 + 10) as *u16) = 256
+    test_expect(XkbGetControls(d, 0xf8001fff, desc) == 0 && desc[2] != 0, "Xlib reads the controls")
+    if desc[2] == 0 { return }
+    let ctrls = desc[2] as *u8
+    let slow = (ctrls + 20) as *u16
+    test_expect(slow[0] == 300 && slow[1] == 300, "and both delays")
+    slow[0] = DELAY as u16
+    slow[1] = 60000
+    test_expect(XkbSetControls(d, 6, desc) != 0, "Xlib sets them")
+    XSync(d, 0)
+    slow[0] = 1
+    test_expect(XkbGetControls(d, 6, desc) == 0 && slow[0] == DELAY as u16, "they stay set")
+
+    tap(d, 38)
+    test_expect(typed(d, 38, 0, 0), "ordinary typing")
+
+    turn(d, 2, true)
+    tap(d, 38)
+    let start = os_clock_ns()
+    key(d, 39, 1)
+    test_expect(next_is(d, 2, 39, 0), "slow keys let only the held key through")
+    test_expect(os_clock_ns() - start >= DELAY as i64 * 1000000, "after its delay")
+    key(d, 39, 0)
+    test_expect(next_is(d, 3, 39, 0), "and release it at once")
+    var name: [32]u8
+    env_get("DISPLAY", name[..])
+    let gone = XOpenDisplay(&name[0])
+    test_expect(gone != null, "a second client")
+    if gone != null {
+        // The server presses the other key itself, long after the first is due.
+        key(gone, 38, 1)
+        XCloseDisplay(gone)
+        XTestFakeKeyEvent(d, 39, 1, DELAY * 2)
+        test_expect(next_is(d, 2, 39, 0), "a client that closes leaves no key behind")
+        key(d, 39, 0)
+        test_expect(next_is(d, 3, 39, 0), "the next client types on")
+    }
+    turn(d, 2, false)
+
+    turn(d, 4, true)
+    tap(d, 38)
+    tap(d, 38)
+    tap(d, 39)
+    turn(d, 4, false)
+    test_expect(typed(d, 38, 0, 0) && typed(d, 39, 0, 0), "bounce keys drop the second press")
+
+    turn(d, 8, true)
+    tap(d, 50)
+    tap(d, 38)
+    tap(d, 38)
+    test_expect(typed(d, 50, 0, 1) && typed(d, 38, 1, 0) && typed(d, 38, 0, 0), "sticky Shift counts for one key")
+    tap(d, 50)
+    tap(d, 50)
+    turn(d, 8, false)
+    tap(d, 38)
+    test_expect(typed(d, 50, 0, 1) && typed(d, 50, 1, 1) && typed(d, 38, 0, 0), "a sticky lock ends with sticky keys")
+    var keys: [32]u8
+    var down: u8
+    XQueryKeymap(d, &keys[0])
+    for k in keys { down |= k }
+    test_expect(down == 0 && XPending(d) == 0, "nothing stays down and nothing else arrives")
+}
+
+fn main() -> i64 { return app.app_display_size(true, false, exercise, "--layout", "us", "640", "480") }
