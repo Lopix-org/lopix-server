@@ -29,10 +29,12 @@ UNIT_NAMES += host_switch_cases
 UNIT_NAMES += host_pointer_cases
 UNIT_NAMES += direct_cases
 UNIT_NAMES += output_color_cases
+UNIT_NAMES += dpms_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
 build/test-live: tests/damage_live.fsc
+build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
@@ -56,6 +58,15 @@ build/test-%: tests/%.fsc $(SOURCES) Makefile | build
 
 RENDER_NODE ?=
 RENDER_ARG = $(if $(RENDER_NODE),--render-node "$(RENDER_NODE)")
+
+# DPMS through the KMS code with a stand-in for libdrm and no DRM device.
+.PHONY: test-power-kms
+build/drm-stand-in.so: tests/drm_stand_in.fsc tests/drm_stand_state.fsc Makefile | build
+	$(COMPILE) --shared $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
+build/test-power_kms: tests/drm_stand_state.fsc
+test-power-kms: build/test-power_kms build/drm-stand-in.so
+	@echo "build/test-power_kms"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 20 build/test-power_kms
+
 .PHONY: test integration
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
@@ -83,6 +94,7 @@ two-outputs: $(BINARY) build/test-two_outputs_live
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
+test-software: test-power-kms
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
@@ -849,6 +861,8 @@ include tests/vkms/xhost.mk
 
 include tests/vkms/live.mk
 
+# VKMS_POWER=1 checks DPMS on both virtual outputs in place of the layouts.
+VKMS_POWER ?= 0
 .PHONY: dual
 dual: private VM_DIR = build/dual
 dual: private VM_CHECK = /usr/bin/xrandr
@@ -862,6 +876,9 @@ ifneq ($(strip $(COMPOSITE)),)
 	cp "$(COMPOSITE)" $(VKMS_ROOT)/bin/lopix-composite
 endif
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
+ifeq ($(VKMS_POWER),1)
+	touch $(VKMS_ROOT)/check-power
+endif
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	$(VM_RUN) -- timeout -k 2 55 $(VM_QEMU) -m 640M -display none > $(VM_DIR)/console.log 2>&1 || { tail -n 40 $(VM_DIR)/console.log; exit 1; }
 	tail -n 35 $(VM_DIR)/console.log

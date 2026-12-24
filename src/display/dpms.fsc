@@ -1,0 +1,118 @@
+// DPMS 1.1. Outputs have two physical states, lit and dark, so every level
+// other than On switches them off. The display driver does the switching: a
+// server without one reports that it is not capable. Nothing turns off until
+// a client enables the extension and forces a level or sets a time.
+import std.os
+import core.model
+import protocol.wire
+
+const DPMS_OPCODE: u8 = 151
+const POWER_ON: u16 = 0
+const POWER_OFF: u16 = 3
+
+struct Power {
+    enabled: bool, level: u16, armed: i64,
+    // Seconds without input before standby, suspend and off. Zero is never.
+    timeouts: [3]u16,
+}
+
+// The outputs of a headless server exist only in the protocol.
+fn power_virtual(s: *Server, on: bool) -> bool { return true }
+
+fn power_set(s: *Server, level: u16) -> bool {
+    let p = &s.power
+    let on = level == POWER_ON
+    if on != (p.level == POWER_ON) && s.power_driver != null {
+        // A driver retries a failed wake itself, so the state is On anyway.
+        // After a failed switch-off the client must use another way, and the
+        // server stays not capable until the outputs are acquired again.
+        if !s.power_driver(s, on) && !on { s.power_driver = null }
+    }
+    if !on && s.power_driver == null { return false }
+    p.level = level
+    if on { p.armed = os_clock_ns() }
+    return true
+}
+
+// Input, a mode change, a new monitor and the end of a session come here.
+fn power_wake(s: *Server) {
+    if s.power.level != POWER_ON { power_set(s, POWER_ON) }
+}
+
+// The driver has just taken or released its outputs, and they are lit or
+// restored. Keep what the client configured.
+fn power_attach(s: *Server, driver: fn(*Server, bool) -> bool) {
+    s.power_driver = driver
+    s.power.level = POWER_ON
+    s.power.armed = os_clock_ns()
+}
+
+// The delay in milliseconds, 0 after a change and -1 without a deadline.
+fn power_tick(s: *Server) -> i64 {
+    let p = &s.power
+    // XScreenSaverSuspend also holds these timers.
+    if !p.enabled || s.power_driver == null || s.saver.inhibitors != 0 { return -1 }
+    var since = p.armed
+    if since < s.saver.last_input { since = s.saver.last_input }
+    if since < s.saver.armed { since = s.saver.armed }
+    let now = os_clock_ns()
+    var level = p.level
+    var next: i64 = -1
+    for i in 0..3 {
+        if p.timeouts[i] == 0 || i + 1 <= p.level as i64 { continue }
+        let left = since + p.timeouts[i] as i64 * 1000000000 - now
+        if left <= 0 { level = (i + 1) as u16 }
+        else if next < 0 || left < next { next = left }
+    }
+    if level != p.level { power_set(s, level); return 0 }
+    if next < 0 { return -1 }
+    return (next + 999999) / 1000000
+}
+
+fn power_timeouts(s: *Server, c: *Client, q: []const u8) {
+    var next: [3]u16
+    var least: u16
+    for i in 0..3 {
+        next[i] = read16(q, 4 + i * 2, c.big)
+        if next[i] == 0 { continue }
+        if next[i] < least { send_error(c, DPMS_OPCODE, 2, next[i] as u32); return }
+        least = next[i]
+    }
+    s.power.timeouts = next
+    s.power.armed = os_clock_ns()
+}
+
+fn power_force(s: *Server, c: *Client, level: u16) {
+    if level > POWER_OFF { send_error(c, DPMS_OPCODE, 2, level as u32); return }
+    if !s.power.enabled || s.power_driver == null || !power_set(s, level) {
+        send_error(c, DPMS_OPCODE, 8, 0)
+    }
+}
+
+fn dpms_request(s: *Server, c: *Client, q: []const u8) {
+    let sizes: [8]i64 = [8, 4, 4, 12, 4, 4, 8, 4]
+    let minor = q[1]
+    if minor > 7 { send_error(c, DPMS_OPCODE, 1, 0); return }
+    if q.len != sizes[minor] { send_error(c, DPMS_OPCODE, 16, 0); return }
+    let p = &s.power
+    if minor == 3 { power_timeouts(s, c, q); return }
+    if minor == 4 {
+        if !p.enabled && s.power_driver != null { p.enabled = true; p.armed = os_clock_ns() }
+        return
+    }
+    if minor == 5 { power_wake(s); p.enabled = false; return }
+    if minor == 6 { power_force(s, c, read16(q, 4, c.big)); return }
+    var b: [32]u8
+    reply_header(c, b[..], 0, 0)
+    if minor == 0 {
+        write16(b[..], 8, 1, c.big)
+        write16(b[..], 10, 1, c.big)
+    } else if minor == 1 { b[8] = (s.power_driver != null) as u8 }
+    else if minor == 2 {
+        for i in 0..3 { write16(b[..], 8 + i * 2, p.timeouts[i], c.big) }
+    } else {
+        write16(b[..], 8, p.level, c.big)
+        b[10] = p.enabled as u8
+    }
+    send_bytes(c, b[..])
+}

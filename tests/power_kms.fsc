@@ -1,0 +1,141 @@
+// DPMS through the real KMS code, with tests/drm_stand_in.fsc preloaded in
+// the place of libdrm. Run it only with that stand-in: make test-power-kms.
+import std.io
+import std.os
+import std.dynlib
+import std.testing
+import core.model
+import display.dpms
+import display.frameclock
+import display.monitors
+import display.modes as rr
+import backends.native.kms
+import backends.native.native_display
+import backends.native.direct
+import drm_stand_state as fake
+
+const BLUE: u32 = 0x3366cc
+
+fn head(k: *Kms, st: *MonState, id: u32, pixels: *u32) {
+    let m = Mode { clock: 25175, width: 8, h_start: 9, h_end: 10, h_total: 800, height: 4, v_start: 5, v_end: 6, v_total: 525 }
+    k.fd = 1000
+    k.connector = id
+    k.previous.id = id
+    k.port_kind = 15
+    k.port_number = id
+    k.known = true
+    k.active = true
+    k.mode = m
+    k.available[0] = m
+    k.mode_count = 1
+    k.count = 1
+    var timing = kms_timing(&k.mode)
+    k.options = rr.DisplayModes { native: true }
+    k.options.entries[0] = rr.mode_from_timing(&timing)
+    k.options.entries[0].id = 70 + id
+    for i in 0..2 {
+        k.screens[i] = ScanBuffer { id: id * 10 + i as u32, pitch: 32, size: 128, pixels: pixels + i * 32, valid: true }
+    }
+    k.poll_ns = os_clock_ns() + 60000000000
+    st.list = k.options
+    st.panel.connection = CONNECTED
+    frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
+}
+
+fn drop(k: *Kms) { for i in 0..2 { k.screens[i].pixels = null } }
+
+fn main() -> i64 {
+    let lib = dynlib_open("build/drm-stand-in.so", 2)
+    if lib == null { io_eprintln("no libdrm stand-in"); return 1 }
+    defer dynlib_close(lib)
+    let find = dynlib_sym(lib, "stand_in_state") as extern fn() -> *fake.StandIn
+    let io = find()
+    // Prove the preload before the KMS code can reach the real library.
+    io.no_master = true
+    let absent = drmIsMaster(-1)
+    io.no_master = false
+    if absent != 0 || drmIsMaster(-1) != 1 { io_eprintln("libdrm stand-in is not preloaded"); return 1 }
+
+    let s = server_new(8, 4)
+    if s == null { return 1 }
+    var a: [64]u32
+    var b: [64]u32
+    var n: NativeDisplay
+    let k = &n.output
+    let p = &n.second
+    k[0] = Kms { peer: p, clock: &s.frame_clock }
+    p[0] = Kms { peer: k, secondary: true, clock: &s.frame_clock2 }
+    head(k, &s.monitor, 1, &a[0])
+    head(p, &s.monitor2, 2, &b[0])
+    s.dual = true
+    s.native_ctx = k as *void
+    s.native_select = kms_select
+    s.native_select2 = kms_select2
+    io.mode = (&k.mode as *fake.StandMode)[0]
+    for i in 0..2 {
+        io.links[i] = fake.StandConnector { id: (i + 1) as u32, kind: 15, number: (i + 1) as u32, connection: 1, count: 1 }
+    }
+    io.fbs = [10, 20]
+    s.windows[0].background = BLUE
+    power_attach(s, kms_power)
+    test_expect(power_set(s, 3) && io.fbs[0] == 0 && io.fbs[1] == 0 && k.dark && p.dark, "both CRTCs off")
+    test_expect(!s.frame_clock.active && !s.frame_clock2.active, "Present goes on without vblanks")
+    test_expect(k.active && !k.disabled && s.monitor.list.current == 0 && s.monitor.panel.connection == CONNECTED,
+        "RandR keeps the output")
+    s.repaint = true
+    kms_latch_damage(k, s)
+    let now = os_clock_ns()
+    tick_head(s, k, &s.monitor, now)
+    tick_head(s, p, &s.monitor2, now)
+    test_expect(io.flips == 0 && k.active && p.active && k.scene_dirty, "drawing neither flips nor retires a dark head")
+    test_expect(!direct_scene(s, k, null) && power_set(s, 3) && io.sets == 2, "already off")
+
+    // Old pixels must not come back for a moment.
+    for i in 0..64 { a[i] = 0xdead01; b[i] = 0xdead02 }
+    power_wake(s)
+    test_expect(io.fbs[0] == 10 && io.fbs[1] == 20 && !k.dark && !p.dark, "both CRTCs on again")
+    test_expect(a[31] != 0xdead01 && b[31] != 0xdead02, "the picture is painted before the output is lit")
+    test_expect(s.frame_clock.active && s.frame_clock2.active, "vblanks drive Present again")
+    tick_head(s, k, &s.monitor, now)
+    test_expect(io.flips == 1 && k.active, "presenting goes on")
+    k.pending = false
+
+    io.refuse_off = 2
+    test_expect(!power_set(s, 3) && io.fbs[0] == 10 && io.fbs[1] == 20 && s.power.level == 0 && s.power_driver == null,
+        "half a switch-off is undone, and the display is not capable")
+    io.refuse_off = 0
+    power_attach(s, kms_power)
+    io.no_master = true
+    test_expect(!power_set(s, 3) && io.fbs[0] == 10, "no switch-off without the device")
+    io.no_master = false
+    power_attach(s, kms_power)
+
+    p.disabled = true
+    io.fbs[1] = 0
+    test_expect(power_set(s, 3) && !p.dark, "an output that RandR disabled is left alone")
+    power_wake(s)
+    test_expect(io.fbs[0] == 10 && io.fbs[1] == 0, "and stays disabled")
+    p.disabled = false
+    io.fbs[1] = 20
+
+    // A wake that fails must end in a new acquisition, not in a dark output.
+    test_expect(power_set(s, 3), "off before a failed wake")
+    io.refuse_on = 1
+    power_wake(s)
+    test_expect(s.power.level == 0 && k.relight && k.poll_ns == 0 && io.fbs[1] == 20, "a failed wake is noted")
+    drop(k)
+    tick_head(s, k, &s.monitor, now)
+    test_expect(!k.active && !k.dark && !k.relight && k.known, "the head is retired to be acquired again")
+    io.refuse_on = 0
+
+    test_expect(power_set(s, 3) && p.dark, "off with one head")
+    p.previous.fb = 77
+    p.assigned = true
+    drop(p)
+    kms_retire(p, true)
+    test_expect(io.fbs[1] == 77, "release restores the console of a dark output")
+    s.native_ctx = null
+    k.fd = -1
+    server_free(s)
+    return test_finish()
+}

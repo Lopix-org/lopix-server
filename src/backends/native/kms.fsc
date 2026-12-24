@@ -73,6 +73,8 @@ struct Kms {
     port_kind: u32, port_number: u32, known: bool, mode_count: i32,
     fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
     available: [rr.MAX_MODES]Mode, options: rr.DisplayModes, count: i64, disabled: bool,
+    // Switched off by DPMS, and a wake that failed and needs a new head.
+    dark: bool, relight: bool,
     mm_w: u32, mm_h: u32, subpixel: u8, unplugged: bool,
     screens: [2]ScanBuffer, front: i64, active: bool, pending: bool, sent_ns: i64,
     staging: *u32, capacity: i64,
@@ -520,6 +522,61 @@ fn kms_activate(k: *Kms, s: *Server) -> bool {
     return true
 }
 
+// Switch one CRTC off like a disabled output, but keep its mode, buffers and
+// RandR state. The Present clock goes on at the same rate without vblanks.
+fn kms_darken(k: *Kms) -> bool {
+    if k.fd < 0 || !k.active || k.disabled || k.dark { return true }
+    if drmIsMaster(k.fd as i32) != 1 || !kms_finish_flip(k) || !kms_modeset(k, 0, null) { return false }
+    k.dark = true
+    frame_detach(k.clock)
+    return true
+}
+
+// Nothing scans out a dark head's buffers. Paint the front one first, so the
+// picture from before the switch-off is never shown again.
+fn kms_lighten(k: *Kms, s: *Server) {
+    if !k.dark { return }
+    k.dark = false
+    k.scene_dirty = true
+    for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
+    var list = &s.monitor.list
+    if k.secondary { list = &s.monitor2.list }
+    let front = &k.screens[k.front]
+    let view = rr.mode_active(&k.options)
+    let root = &s.windows[0]
+    var ready = drmIsMaster(k.fd as i32) == 1 && kms_connected(k)
+    if ready && view != null && view.scale != 0 {
+        ready = list.x as u32 + view.width as u32 <= root.width as u32 &&
+            list.y as u32 + view.height as u32 <= root.height as u32 &&
+            scale_paint(k, s, front, list.x, list.y, view, &k.mode)
+    } else if ready {
+        ready = list.x as u32 + k.mode.width as u32 <= root.width as u32 &&
+            list.y as u32 + k.mode.height as u32 <= root.height as u32
+        if ready { kms_paint(k, s, front, list.x, list.y, &k.mode) }
+    }
+    if ready && kms_modeset(k, front.id, &k.mode) {
+        var timing = kms_timing(&k.mode)
+        frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
+        return
+    }
+    // The next tick retires this head and acquires it again.
+    k.relight = true
+    k.poll_ns = 0
+}
+
+fn kms_power(s: *Server, on: bool) -> bool {
+    let k = s.native_ctx as *Kms
+    if k == null { return false }
+    if !on {
+        direct_leave(s)
+        if s.direct_failed { return false }
+        if kms_darken(k) && (k.peer == null || kms_darken(k.peer)) { return true }
+    }
+    kms_lighten(k, s)
+    if k.peer != null { kms_lighten(k.peer, s) }
+    return on
+}
+
 fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
     var pos: i64
     while pos < events.len {
@@ -736,7 +793,7 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
 }
 
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
-    if k.pending || !k.active || k.disabled { return KMS_PRESENT_IDLE }
+    if k.pending || !k.active || k.disabled || k.dark { return KMS_PRESENT_IDLE }
     let dirty = k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty)
     let scene = k.scene_dirty || s.repaint
     if !scene && !dirty { return KMS_PRESENT_IDLE }
