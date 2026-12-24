@@ -1,5 +1,6 @@
 // Transport scheduler cases: request order, bounded quotas, slice yields,
 // incomplete input, grabs and sync/wake blocking without socket I/O.
+import std.math
 import std.mem
 import std.os
 import std.testing
@@ -221,8 +222,76 @@ fn timing_cases() {
         "delayed sequence schedules each request independently")
 }
 
+// A client that sends small requests faster than they run, as a window that
+// is scrolled quickly does.
+fn flood_cases() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "transport flood display"); return }
+    defer server_free(s)
+    var fds: [2]i32
+    if @syscall(53, 1, 0x80801, 0, &fds[0]) != 0 { test_expect(false, "transport flood sockets"); return }
+    let peer = fds[1] as i64
+    defer os_close(peer)
+    let c = &s.clients[0]
+    c.fd = fds[0] as i64
+    c.active = true
+    let block = heap_alloc_zeroed(65536)
+    if block == null { test_expect(false, "transport flood block"); return }
+    defer heap_free(block)
+    noop_requests(block, 16384)
+    var sent: i64
+    var most: i64
+    for turn in 0..1000 {
+        let n = os_write(peer, block, 65536)
+        if n > 0 { sent += n }
+        if (watch_flags(s, c) & 1) != 0 { receive(c) }
+        if c.failed { break }
+        most = max_i64(most, c.in_len - c.start)
+        // Other clients use up most slices.
+        var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: 0 }
+        if turn % 8 == 7 { budget.deadline_ns = os_clock_ns() + 10000000000 }
+        run_batch(s, c, &budget)
+    }
+    test_expect(!c.failed && c.reason == null, "a fast client keeps its connection")
+    test_expect(most >= INPUT_PAUSE && most <= INPUT_PAUSE + 65536, "input behind a complete request stays bounded")
+    test_expect(sent < 65536 * 20, "the client itself has to wait")
+    var left: i64 = 100000
+    let last = (sent / 4) % 65536
+    while left > 0 && (c.start != c.in_len || c.seq as i64 != last) {
+        left -= 1
+        if (watch_flags(s, c) & 1) != 0 { receive(c) }
+        var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+        run_batch(s, c, &budget)
+    }
+    test_expect(left > 0 && !c.failed, "every request of the burst runs")
+
+    // A single large request must still arrive in one piece.
+    c.start = 0
+    c.large = true
+    c.in_len = INPUT_PAUSE
+    mem_set_bytes(c.input, 0, 8)
+    c.input[0] = 127
+    write32(c.input[0..8], 4, ((INPUT_PAUSE + 4) / 4) as u32, false)
+    test_expect((watch_flags(s, c) & 1) != 0, "an incomplete large request is read on")
+    write32(c.input[0..8], 4, (INPUT_PAUSE / 4) as u32, false)
+    test_expect((watch_flags(s, c) & 1) == 0, "a complete large request runs first")
+    c.start = c.in_len
+    test_expect((watch_flags(s, c) & 1) != 0, "reading goes on after the request")
+
+    c.start = 0
+    c.in_len = 4
+    noop_requests(c.input, 1)
+    @syscall(48, peer, 1)
+    receive(c)
+    test_expect(!c.failed, "the last request of a client that left still runs")
+    c.start = c.in_len
+    receive(c)
+    test_expect(c.failed && c.reason == null, "then its connection ends without a complaint")
+}
+
 fn main() -> i64 {
     scheduler_cases()
+    flood_cases()
     timing_cases()
     return test_finish()
 }

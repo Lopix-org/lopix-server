@@ -43,6 +43,11 @@ const BATCH_QUOTA: i64 = 1
 const BATCH_YIELD: i64 = 2
 const BATCH_EXPIRED: i64 = 3
 
+// Stop reading a client while this much of its input waits behind a complete
+// request. Its socket fills up, and the client itself has to wait.
+const INPUT_PAUSE: i64 = 262144
+const RECEIVED_PAUSE: i64 = 32
+
 struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64 }
 
 fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
@@ -91,6 +96,46 @@ fn accept_client(s: *Server, ep: i64, listener: i64) {
     os_close(fd)
 }
 
+// A complete request is in the buffer. Only more bytes can finish another one.
+fn request_waits(c: *Client) -> bool {
+    let n = c.in_len - c.start
+    if !c.active || n < 4 { return false }
+    let b = c.input[c.start..c.in_len]
+    var len = read16(b, 2, c.big) as i64 * 4
+    if len == 0 {
+        if !c.large { return true }
+        if n < 8 { return false }
+        len = read32(b, 4, c.big) as i64 * 4
+        if len > MAX_REQUEST { return true }
+    }
+    return n >= len
+}
+
+// A client can draw faster than a software server paints. Without this limit
+// the unread requests of a busy client grow until its buffer has no room left.
+fn input_full(c: *Client) -> bool {
+    return (c.in_len - c.start >= INPUT_PAUSE || c.received_count >= RECEIVED_PAUSE) && request_waits(c)
+}
+
+// Requests of this client can run now: nothing else holds it back.
+fn may_run(s: *Server, c: *Client) -> bool {
+    return !c.closing && !c.sync_wait && c.wake_ns == 0 && c.out_len <= MAX_OUTPUT / 2 &&
+        (s.grab < 0 || s.grab == c.slot || !c.active || c.impervious)
+}
+
+fn watch_flags(s: *Server, c: *Client) -> u32 {
+    var flags: u32
+    if may_run(s, c) && !input_full(c) { flags = 1 }
+    if c.out_len > 0 { flags |= 4 }
+    return flags
+}
+
+// End of file, a broken pipe and a reset are a client that left by itself.
+fn socket_failed(c: *Client, result: i64) {
+    if result == 0 || result == -32 || result == -104 { c.failed = true }
+    else { client_fail(c, "its socket failed") }
+}
+
 fn receive(c: *Client) {
     if c.start > 0 {
         c.in_len -= c.start
@@ -99,12 +144,12 @@ fn receive(c: *Client) {
     }
     if c.in_len == c.in_cap {
         let previous = c.in_cap
-        if previous < 0 || previous > MAX_REQUEST / 2 { c.failed = true; return }
+        if previous < 0 || previous > MAX_REQUEST / 2 { client_fail(c, "no room for its request"); return }
         var cap: i64 = 8192
         if previous > 0 { cap = previous * 2 }
         // recvmsg fills a nested iovec outside the verifier. Start with defined bytes.
         let data = heap_alloc_zeroed(cap)
-        if data == null { c.failed = true; return }
+        if data == null { client_fail(c, "no memory for its request"); return }
         if c.input != null {
             mem_copy_bytes(data, c.input, c.in_len)
             heap_free(c.input)
@@ -116,7 +161,9 @@ fn receive(c: *Client) {
     if n > 65536 { n = 65536 }
     let got = receive_packet(c, c.input + c.in_len, n)
     if got > 0 { c.in_len += got }
-    else if got != -11 && got != -4 { c.failed = true }
+    // It sent its last requests and left. They run first.
+    else if got == 0 && request_waits(c) { return }
+    else if got != -11 && got != -4 { socket_failed(c, got) }
 }
 
 fn flush_client(c: *Client) {
@@ -124,7 +171,7 @@ fn flush_client(c: *Client) {
         // MSG_NOSIGNAL avoids process-wide signal handling for broken sockets.
         let n = send_packet(c)
         if n > 0 { c.written += n }
-        else if n != -11 && n != -4 { c.failed = true }
+        else if n != -11 && n != -4 { socket_failed(c, n) }
     }
     if c.written == c.out_len {
         c.out_len = 0
@@ -306,6 +353,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
                 c.minor = b[1] as u16
                 send_error(c, b[0], 16, 0)
                 c.closing = true
+                c.reason = "its request is longer than the server allows"
                 return BATCH_IDLE
             }
             skip = 4
@@ -403,9 +451,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             let throttled = c.out_len > MAX_OUTPUT / 2
             flush_client(c)
             if throttled && c.out_len <= MAX_OUTPUT / 2 { poll_now = true }
-            var flags: u32 = 1
-            if c.closing || c.sync_wait || c.wake_ns != 0 || c.out_len > MAX_OUTPUT / 2 || (s.grab >= 0 && s.grab != i && c.active && !c.impervious) { flags = 0 }
-            if c.out_len > 0 { flags |= 4 }
+            let flags = watch_flags(s, c)
             if c.failed {
                 server_disconnect(s, i)
                 watched_fd[i] = -1
@@ -414,6 +460,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             if watched_fd[i] != c.fd || watched_flags[i] != flags {
                 if !watch_fd(ep, 3, c.fd, flags, i as u64) {
+                    client_fail(c, "its socket cannot be watched")
                     server_disconnect(s, i)
                     watched_fd[i] = -1
                     poll_now = true
@@ -450,7 +497,8 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             if token == TOKEN_ABSTRACT { accept_client(s, ep, abstract); continue }
             let c = &s.clients[token as i64]
             if (events[i].flags & 1) != 0 && !c.closing { receive(c) }
-            else if (events[i].flags & 24) != 0 { c.failed = true }
+            // Reading may be paused when the client leaves. Its requests run first.
+            else if (events[i].flags & 24) != 0 && !(request_waits(c) && may_run(s, c)) { c.failed = true }
         }
         if host_ready && s.nested {
             if !host_events(s, host) { return 0 }
@@ -500,7 +548,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             if s.grab != grab_before { poll_now = true }
             if !c.failed && !c.active {
-                if os_clock_ns() >= c.deadline { c.failed = true }
+                if os_clock_ns() >= c.deadline { client_fail(c, "it did not finish its connection setup in time") }
             }
             if c.failed {
                 server_disconnect(s, i)
