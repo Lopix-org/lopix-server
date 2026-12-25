@@ -1,0 +1,319 @@
+// RECORD as programs use it: libXtst alone on both sides, against a real server.
+// Keys and buttons under a full-screen window, a grab and a frozen device; two
+// recorders at once, one that does not read, and one that dies.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.testing
+import capture_live as live
+import present_live as xp
+import process_stats
+
+struct Range {
+    requests: [2]u8, replies: [2]u8,
+    ext_requests: [2]u8, ext_request_minors: [2]u16, ext_replies: [2]u8, ext_reply_minors: [2]u16,
+    delivered: [2]u8, devices: [2]u8, errors: [2]u8, started: i32, died: i32,
+}
+struct Datum { base: u64, time: u64, sequence: u64, category: i32, swapped: i32, data: *u8, length: u64 }
+struct Info { client: u64, count: u64, ranges: **Range }
+struct State { enabled: i32, flags: i32, count: u64, info: **Info }
+struct Attributes {
+    pixmap: u64, background: u64, border_pixmap: u64, border: u64, bit_gravity: i32, win_gravity: i32, backing: i32,
+    planes: u64, pixel: u64, save_under: i32, mask: i64, propagate: i64, redirect: i32, colormap: u64, cursor: u64,
+}
+extern "libXtst.so.6" fn XRecordQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
+extern "libXtst.so.6" fn XRecordCreateContext(d: *void, flags: i32, clients: *u64, n: i32, ranges: **Range, m: i32) -> u64
+extern "libXtst.so.6" fn XRecordGetContext(d: *void, ctx: u64, state: **State) -> i32
+extern "libXtst.so.6" fn XRecordFreeState(state: *State)
+extern "libXtst.so.6" fn XRecordEnableContextAsync(d: *void, ctx: u64, call: fn(*Ear, *Datum), closure: *Ear) -> i32
+extern "libXtst.so.6" fn XRecordProcessReplies(d: *void)
+extern "libXtst.so.6" fn XRecordFreeData(data: *Datum)
+extern "libXtst.so.6" fn XRecordDisableContext(d: *void, ctx: u64) -> i32
+extern "libXtst.so.6" fn XRecordFreeContext(d: *void, ctx: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, down: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pointer: i32, keyboard: i32, time: u64) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, pointer: i32, keyboard: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XAllowEvents(d: *void, mode: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCreateWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, depth: i32, class: u32, visual: *void, mask: u64, a: *Attributes) -> u64
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XGetWindowAttributes(d: *void, w: u64, out: *u8) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(call: fn(*void, *void) -> i32) -> *void
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, atom: u64, kind: u64, format: i32, mode: i32, data: *const u8, count: i32) -> i32
+extern "libX11.so.6" fn XGrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XNoOp(d: *void) -> i32
+
+const HEARD = 4096
+
+struct Heard { category: i32, kind: u8, detail: u8, base: u64, time: u64, sequence: u64, x: i16, y: i16, length: u64, extra: u32 }
+
+// One recorder: two connections, as the extension wants it.
+struct Ear { control: *void, data: *void, ctx: u64, list: [HEARD]Heard, count: i64, ended: bool, began: bool }
+
+fn heard(ear: *Ear, d: *Datum) {
+    if d.category == 4 { ear.began = true }
+    else if d.category == 5 { ear.ended = true }
+    else if ear.count < HEARD {
+        var h = Heard { category: d.category, base: d.base, time: d.time, sequence: d.sequence, length: d.length }
+        if d.data != null && d.length > 0 {
+            h.kind = d.data[0]
+            h.detail = d.data[1]
+            if d.length >= 7 {
+                h.x = (d.data[20] as u16 | d.data[21] as u16 << 8) as i16
+                h.y = (d.data[22] as u16 | d.data[23] as u16 << 8) as i16
+            }
+            if d.length >= 3 { mem_copy_bytes((&h.extra) as *u8, d.data + 8, 4) }
+        }
+        ear.list[ear.count] = h
+        ear.count += 1
+    }
+    XRecordFreeData(d)
+}
+
+fn ear_open(ear: *Ear, flags: i32, range: Range) -> bool {
+    ear.control = xp.XOpenDisplay(&live.display[0])
+    ear.data = xp.XOpenDisplay(&live.display[0])
+    if ear.control == null || ear.data == null { return false }
+    var one = range
+    var ranges = &one
+    var all: u64 = 3
+    ear.ctx = XRecordCreateContext(ear.control, flags, &all, 1, &ranges, 1)
+    xp.XSync(ear.control, 0)
+    ear.count = 0
+    ear.began = false
+    ear.ended = false
+    return ear.ctx != 0 && XRecordEnableContextAsync(ear.data, ear.ctx, heard, ear) != 0 && listen(ear, 0, true)
+}
+
+// Until it has heard this many, or began. Then a moment more must bring nothing.
+fn listen(ear: *Ear, count: i64, start: bool) -> bool {
+    let until = os_clock_ns() + 3 * live.SECOND
+    while os_clock_ns() < until {
+        XRecordProcessReplies(ear.data)
+        if start && ear.began { return true }
+        if !start && ear.count >= count { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+fn ear_close(ear: *Ear) {
+    XRecordDisableContext(ear.control, ear.ctx)
+    xp.XSync(ear.control, 0)
+    let until = os_clock_ns() + 3 * live.SECOND
+    while !ear.ended && os_clock_ns() < until { XRecordProcessReplies(ear.data); os_sleep_ms(1) }
+    test_expect(ear.ended, "the end is told")
+    XRecordFreeContext(ear.control, ear.ctx)
+    // Its data connection is an ordinary one again.
+    test_expect(XInternAtom(ear.data, "PRIMARY", 0) == 1, "and the connection goes on")
+    xp.XCloseDisplay(ear.data)
+    xp.XCloseDisplay(ear.control)
+}
+
+fn same(ear: *Ear, from: i64, want: []const i64, what: *const u8) {
+    var good = listen(ear, from + want.len / 2, false) && ear.count == from + want.len / 2
+    if good { for i in 0..want.len / 2 { let h = &ear.list[from + i]; if h.kind as i64 != want[2 * i] || h.detail as i64 != want[2 * i + 1] { good = false } } }
+    if !good {
+        for i in from..ear.count { io_print_i64(ear.list[i].kind as i64); io_print(":"); io_print_i64(ear.list[i].detail as i64); io_print(" ") }
+        io_println("")
+    }
+    test_expect(good, what)
+}
+
+fn quiet(d: *void, e: *void) -> i32 { return 0 }
+
+fn play(d: *void) {
+    XTestFakeKeyEvent(d, 38, 1, 0)
+    XTestFakeKeyEvent(d, 38, 0, 0)
+    XTestFakeButtonEvent(d, 1, 1, 0)
+    XTestFakeButtonEvent(d, 1, 0, 0)
+    XTestFakeMotionEvent(d, 0, 33, 44, 0)
+    XTestFakeMotionEvent(d, 0, 55, 66, 0)
+    xp.XSync(d, 0)
+}
+
+const PLAYED: [12]i64 = [2, 38, 3, 38, 4, 1, 5, 1, 6, 0, 6, 0]
+
+fn devices(d: *void, root: u64) {
+    var ear: Ear
+    var second: Ear
+    test_expect(ear_open(&ear, 0, Range { devices: [2, 6] }), "a recorder of the devices")
+    test_expect(ear_open(&second, 1, Range { devices: [2, 3], delivered: [2, 6] }), "and another one")
+    play(d)
+    same(&ear, 0, PLAYED[..], "keys, buttons and motion")
+    test_expect(ear.list[0].base == 0 && ear.list[4].x == 33 && ear.list[4].y == 44 && ear.list[5].x == 55, "from no client, with their place")
+    same(&second, 0, [2, 38, 3, 38][..], "the other one has its own ranges")
+
+    // A program in full screen that takes all input for itself.
+    let game = xp.XOpenDisplay(&live.display[0])
+    var a = Attributes { redirect: 1, background: 0x112233 }
+    let w = XCreateWindow(game, root, 0, 0, 320, 200, 0, 0, 1, null, 0x202, &a)
+    XSelectInput(game, w, 0x4f)
+    xp.XMapWindow(game, w)
+    xp.XSync(game, 0)
+    var from = ear.count
+    test_expect(XGrabKeyboard(game, w, 0, 1, 1, 0) == 0 && XGrabPointer(game, w, 0, 0x4c, 1, 1, w, 0, 0) == 0, "a full-screen program with a grab")
+    let at = second.count
+    play(d)
+    same(&ear, from, PLAYED[..], "the same under a grab")
+    // Each key comes from the device first and then as the game gets it.
+    same(&second, at, [2, 38, 2, 38, 3, 38, 3, 38, 4, 1, 5, 1, 6, 0, 6, 0][..], "devices before what is delivered")
+    test_expect(second.list[at].base == 0 && second.list[at + 1].base != 0 && second.list[at + 1].time != 0, "and who got it")
+    XUngrabKeyboard(game, 0)
+    XUngrabPointer(game, 0)
+
+    // The devices are frozen: nobody gets anything until the program allows it.
+    from = ear.count
+    test_expect(XGrabKeyboard(game, w, 0, 0, 0, 0) == 0 && XGrabPointer(game, w, 0, 0x4c, 0, 0, 0, 0, 0) == 0, "a grab that freezes")
+    xp.XSync(game, 0)
+    play(d)
+    same(&ear, from, PLAYED[..], "frozen devices are recorded at once")
+    XAllowEvents(game, 6, 0)
+    XUngrabKeyboard(game, 0)
+    XUngrabPointer(game, 0)
+    xp.XSync(game, 0)
+    from = ear.count
+    XTestFakeKeyEvent(d, 39, 1, 0)
+    XTestFakeKeyEvent(d, 39, 0, 0)
+    xp.XSync(d, 0)
+    same(&ear, from, [2, 39, 3, 39][..], "and not again when they thaw")
+
+    // While another program holds the server.
+    from = ear.count
+    XGrabServer(d)
+    play(d)
+    same(&ear, from, PLAYED[..], "a grab of the server stops nothing")
+    XUngrabServer(d)
+    from = ear.count
+    live.XWarpPointer(d, 0, root, 0, 0, 0, 0, 12, 13)
+    xp.XSync(d, 0)
+    same(&ear, from, [6, 0][..], "a program moves the pointer")
+    test_expect(ear.list[from].x == 12 && ear.list[from].y == 13, "to there")
+    ear_close(&ear)
+    ear_close(&second)
+    xp.XCloseDisplay(game)
+}
+
+fn find(ear: *Ear, category: i32, kind: u8, base: u64) -> *Heard {
+    for i in 0..ear.count { let h = &ear.list[i]; if h.category == category && (category > 1 || h.kind == kind) && (base == 0 || h.base == base) { return h } }
+    return null
+}
+
+fn protocol(d: *void, root: u64) {
+    var ear: Ear
+    test_expect(ear_open(&ear, 7, Range { requests: [3, 127], replies: [3, 127], ext_requests: [129, 129], ext_request_minors: [0, 9],
+        ext_replies: [128, 255], ext_reply_minors: [0, 65535], delivered: [2, 127], errors: [1, 255], started: 1, died: 1 }), "a recorder of the protocol")
+    let c = xp.XOpenDisplay(&live.display[0])
+    let atom = XInternAtom(c, "LOPIX_RECORDED", 0)
+    XSetErrorHandler(quiet)
+    var out: [256]u8
+    XGetWindowAttributes(c, 0x7777, &out[0])
+    let w = xp.XCreateSimpleWindow(c, root, 0, 0, 300, 250, 0, 0, 0)
+    XSelectInput(c, w, 0x20000)
+    xp.XMapWindow(c, w)
+    // 300 000 bytes, which needs BIG-REQUESTS.
+    let data = heap_alloc_zeroed(300000)
+    defer heap_free(data)
+    XChangeProperty(c, w, atom, 19, 8, 0, data, 300000)
+    xp.XSync(c, 0)
+    xp.XCloseDisplay(c)
+    let until = os_clock_ns() + 3 * live.SECOND
+    while find(&ear, 3, 0, 0) == null && os_clock_ns() < until { XRecordProcessReplies(ear.data); os_sleep_ms(1) }
+    let start = find(&ear, 2, 0, 0)
+    test_expect(start != null && start.kind == 1 && start.length > 30, "a new client and its setup")
+    if start == null { return }
+    let who = start.base
+    let ask = find(&ear, 1, 16, who)
+    test_expect(ask != null && ask.sequence != 0 && ask.time != 0, "a request")
+    var answer = false
+    for i in 0..ear.count { let h = &ear.list[i]; if h.category == 0 && h.kind == 1 && h.base == who && h.extra as u64 == atom { answer = true } }
+    test_expect(answer, "its reply")
+    let error = find(&ear, 0, 0, who)
+    test_expect(error != null && error.detail == 3, "an error")
+    test_expect(find(&ear, 0, 19, who) != null, "an event")
+    let big = find(&ear, 1, 18, who)
+    test_expect(big != null && big.length as i64 == (300000 + 28) / 4, "a long request")
+    let last = find(&ear, 3, 0, who)
+    test_expect(last != null && last.sequence > ask.sequence, "and its end")
+    for i in 0..ear.count { let h = &ear.list[i]; if h.category == 1 && h.kind > 127 && h.kind != 129 { test_expect(false, "an extension that nobody asked for") } }
+    var state: *State
+    test_expect(XRecordGetContext(ear.control, ear.ctx, &state) != 0 && state.enabled == 1 && state.flags == 7 && state.count > 2 &&
+        state.info[0].count == 1 && state.info[0].ranges[0].devices[1] == 0 && state.info[0].ranges[0].ext_reply_minors[1] == 65535, "what the context is")
+    if state != null { XRecordFreeState(state) }
+    ear_close(&ear)
+}
+
+// A recorder of everything that never reads. The others go on, and in the end the
+// server gives up on it.
+fn deaf(d: *void, root: u64) {
+    var good: Ear
+    var bad: Ear
+    let all = Range { requests: [0, 127], delivered: [2, 127], devices: [2, 6] }
+    test_expect(ear_open(&bad, 0, all), "one that will not read")
+    test_expect(ear_open(&good, 0, Range { devices: [2, 3] }), "one that reads")
+    let pid = proc_pid(live.server)
+    var before: i64
+    var now: i64
+    let _ = read_process_rss_kb(pid, &before)
+    var longest: i64
+    for round in 0..60 {
+        let t = os_clock_ns()
+        for i in 0..20000 { XNoOp(d) }
+        XTestFakeKeyEvent(d, 38, 1, 0)
+        XTestFakeKeyEvent(d, 38, 0, 0)
+        xp.XSync(d, 0)
+        longest = max_i64(longest, os_clock_ns() - t)
+        XRecordProcessReplies(good.data)
+    }
+    test_expect(listen(&good, 120, false) && good.count == 120, "the other one misses nothing")
+    test_expect(read_process_rss_kb(pid, &now) && now < before + 120000, "and the server does not grow without end")
+    test_expect(longest < live.SECOND, "nobody waits for it")
+    var state: *State
+    test_expect(XRecordGetContext(bad.control, bad.ctx, &state) != 0 && state.enabled == 0, "it is not recorded for any more")
+    if state != null { XRecordFreeState(state) }
+    ear_close(&good)
+    xp.XCloseDisplay(bad.control)
+}
+
+fn hang() {
+    var ear: Ear
+    if !ear_open(&ear, 0, Range { requests: [0, 127], devices: [2, 6] }) { return }
+    io_print("+")
+    os_sleep_ms(60000)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    live.program = argv[0]
+    if argc > 2 { mem_copy_bytes(&live.display[0], argv[2], min_i64(str_len(argv[2]) + 1, 31)); hang(); return 0 }
+    if !live.start("cpu", 320, 200) { return 1 }
+    let d = xp.XOpenDisplay(&live.display[0])
+    if d == null { return 1 }
+    let root = xp.XDefaultRootWindow(d)
+    var major: i32
+    var minor: i32
+    test_expect(XRecordQueryVersion(d, &major, &minor) != 0 && major == 1 && minor == 13, "RECORD 1.13")
+    devices(d, root)
+    protocol(d, root)
+    // One that is killed while it records.
+    let p = live.other("hang", "", "")
+    var byte: u8
+    test_expect(p != null && proc_read_stdout(p, &byte, 1) == 1, "a recorder")
+    play(d)
+    live.end(p)
+    play(d)
+    devices(d, root)
+    deaf(d, root)
+    xp.XCloseDisplay(d)
+    var status: ProcStatus
+    @syscall(62, proc_pid(live.server), 15)
+    test_expect(proc_wait(live.server, &status) == 0 && status.exited && status.exit_code == 0, "a clean end")
+    return test_finish()
+}

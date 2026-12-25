@@ -1,0 +1,262 @@
+// Lines, polygons and thin arcs against the slow and simple way: walk step by
+// step, count all crossings of a row, sample each angle, and ask for each pixel
+// whether it is inside the clip. Random, and the same in every run.
+import std.testing
+import std.mem
+import std.math
+import core.model
+import graphics.curves
+import graphics.draw
+import graphics.lines
+import graphics.paint
+import graphics.render
+import protocol.wire
+
+const WIDTH = 70
+const HEIGHT = 50
+const COUNT = WIDTH * HEIGHT
+
+var seed: u64 = 7
+fn dice(n: i64) -> i64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    return ((seed >> 33) % n as u64) as i64
+}
+fn between(low: i64, high: i64) -> i64 { return low + dice(high - low + 1) }
+
+struct Board {
+    fast: [COUNT]u32, slow: [COUNT]u32,
+    gc: GraphicsContext, clip: ClipList, rects: [5]ClipRect, dashes: DashList, lengths: [6]u8,
+    curves: [CURVE_SLOTS]Curve, client: *Client, paint: Paint,
+}
+
+fn board_surface(b: *Board) -> Surface { return Surface { pixels: &b.fast[0], width: WIDTH, height: HEIGHT, depth: 24 } }
+
+// Other clips, dashes and raster operations.
+fn board_change(b: *Board) {
+    picture_free_clip(b.clip.region)
+    b.gc = GraphicsContext { depth: 24 }
+    let v = &b.gc.values
+    v[0] = 3
+    if dice(2) == 0 { v[0] = dice(16) as u32 }
+    v[1] = 0xffffffff
+    if dice(4) == 0 { v[1] = dice(1 << 24) as u32 }
+    v[2] = dice(1 << 24) as u32
+    v[3] = dice(1 << 24) as u32
+    v[5] = dice(3) as u32
+    v[6] = dice(4) as u32
+    v[9] = dice(2) as u32
+    v[20] = dice(40) as u32
+    v[21] = between(1, 9) as u32
+    b.dashes = DashList { refs: 1, count: between(1, 3) * 2, lengths: &b.lengths[0] }
+    for i in 0..b.dashes.count { b.lengths[i] = between(1, 7) as u8; b.dashes.period += b.lengths[i] as i64 }
+    if dice(2) == 0 { b.gc.dashes = &b.dashes }
+    b.clip = ClipList { refs: 1, count: dice(6), rects: &b.rects[0] }
+    for i in 0..b.clip.count {
+        b.rects[i] = ClipRect { x: between(-10, 60) as i16, y: between(-10, 40) as i16, width: dice(40) as u16, height: dice(30) as u16 }
+    }
+    if dice(3) != 0 { b.gc.clip = &b.clip }
+    v[17] = (between(-5, 5) & 65535) as u32
+    v[18] = (between(-5, 5) & 65535) as u32
+}
+
+fn slow_point(b: *Board, x: i64, y: i64, odd: bool) {
+    if x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT { return }
+    let v = &b.gc.values
+    if b.gc.clip != null {
+        var inside = false
+        for i in 0..b.clip.count {
+            let r = &b.rects[i]
+            let u = x - draw_signed(v[17]) - r.x as i64
+            let w = y - draw_signed(v[18]) - r.y as i64
+            if u >= 0 && w >= 0 && u < r.width as i64 && w < r.height as i64 { inside = true }
+        }
+        if !inside { return }
+    }
+    var pixel = v[2]
+    if odd { pixel = v[3] }
+    let at = &b.slow[y * WIDTH + x]
+    let mask = v[1] & 0xffffff
+    at[0] = (at[0] & ~mask) | (raster_op(v[0], pixel, at[0]) & mask)
+}
+
+fn slow_odd(b: *Board, distance: i64) -> bool {
+    var rest = distance + b.gc.values[20] as i64
+    if b.gc.dashes != null { rest %= b.dashes.period } else { rest %= 2 * b.gc.values[21] as i64 }
+    var odd = false
+    var i: i64
+    loop {
+        var span = b.gc.values[21] as i64
+        if b.gc.dashes != null { span = b.lengths[i] as i64 }
+        if rest < span { return odd }
+        rest -= span
+        odd = !odd
+        i += 1
+        if i == b.dashes.count { i = 0 }
+    }
+}
+
+fn slow_step(b: *Board, x: i64, y: i64, distance: i64) {
+    let odd = b.gc.values[5] != 0 && slow_odd(b, distance)
+    if !odd || b.gc.values[5] == 2 { slow_point(b, x, y, odd) }
+}
+
+fn slow_line(b: *Board, x1: i64, y1: i64, x2: i64, y2: i64, last: bool, offset: i64) {
+    let dx = abs_i64(x2 - x1)
+    let dy = abs_i64(y2 - y1)
+    var sx: i64 = 1
+    var sy: i64 = 1
+    if x2 < x1 { sx = -1 }
+    if y2 < y1 { sy = -1 }
+    var x = x1
+    var y = y1
+    var error = dx - dy
+    var n = max_i64(dx, dy)
+    if last && b.gc.values[6] != 0 { n += 1 }
+    for i in 0..n {
+        slow_step(b, x, y, offset + i)
+        let twice = 2 * error
+        if twice >= -dy { x += sx; error -= dy }
+        if twice <= dx { y += sy; error += dx }
+    }
+}
+
+fn board_open(b: *Board, d: *Surface) {
+    b.paint = Paint {}
+    test_expect(paint_open(&b.paint, d, &b.gc, DrawBox { right: WIDTH, bottom: HEIGHT }), "drawing opened")
+}
+
+fn board_same(b: *Board, what: *const u8) {
+    paint_close(&b.paint)
+    test_expect(mem_cmp_bytes(&b.fast[0] as *u8, &b.slow[0] as *u8, COUNT * 4) == 0, what)
+}
+
+fn line_case(b: *Board) {
+    var d = board_surface(b)
+    var far: i64
+    if dice(4) == 0 { far = 30000 }
+    let x1 = between(-20 - far, 90 + far)
+    let y1 = between(-20 - far, 70 + far)
+    var x2 = between(-20 - far, 90 + far)
+    var y2 = between(-20 - far, 70 + far)
+    if dice(6) == 0 { x2 = x1 }
+    if dice(6) == 0 { y2 = y1 }
+    let last = dice(2) == 0
+    let offset = dice(100)
+    board_open(b, &d)
+    draw_line(&b.paint, x1, y1, x2, y2, last, offset)
+    slow_line(b, x1, y1, x2, y2, last, offset)
+    board_same(b, "a line has the pixels of the slow way")
+}
+
+fn polygon_case(b: *Board) {
+    var d = board_surface(b)
+    // More edges than are kept in order, sometimes.
+    var n = between(3, 9)
+    if dice(4) == 0 { n = between(30, 90) }
+    var q: [16 + 90 * 4]u8
+    q[0] = 69
+    var xs: [91]i64
+    var ys: [91]i64
+    for i in 0..n {
+        xs[i] = between(-30, 100)
+        ys[i] = between(-30, 80)
+        if i > 0 && dice(5) == 0 { ys[i] = ys[i - 1] }
+        write16(q[..], 16 + i * 4, xs[i] as i16 as u16, false)
+        write16(q[..], 18 + i * 4, ys[i] as i16 as u16, false)
+    }
+    xs[n] = xs[0]
+    ys[n] = ys[0]
+    board_open(b, &d)
+    draw_polygon(b.client, q[..16 + n * 4], &b.paint)
+    for y in 0..HEIGHT {
+        var over: [91]i64
+        var count: i64
+        for i in 0..n { if (ys[i] <= y) != (ys[i + 1] <= y) { over[count] = i; count += 1 } }
+        if count == 0 { continue }
+        for x in 0..WIDTH {
+            var winding: i64
+            for k in 0..count {
+                let i = over[k]
+                // Whether the crossing is at x or left of it, without division.
+                let side = (xs[i + 1] - xs[i]) * (y - ys[i]) - (x - xs[i]) * (ys[i + 1] - ys[i])
+                if ys[i + 1] > ys[i] { if side <= 0 { winding += 1 } }
+                else if side >= 0 { winding -= 1 }
+            }
+            if (winding & 1) != 0 || (b.gc.values[9] == 1 && winding != 0) { slow_point(b, x, y, false) }
+        }
+    }
+    board_same(b, "a polygon has the pixels of the slow way")
+}
+
+fn slow_arc(b: *Board, x: i64, y: i64, w: i64, h: i64, a1: i64, a2: i64) {
+    let rx = w as f64 * 0.5
+    let ry = h as f64 * 0.5
+    let cx = x as f64 + rx
+    let cy = y as f64 + ry
+    let start = a1 as f64 * MATH_TAU / 23040.0
+    let sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
+    let bound = max_i64(rx as i64, ry as i64) + 1
+    let n = 1 + (abs_f64(sweep) * (2 * bound) as f64) as i64
+    var px = floor_f64(cx + rx * cos_f64(start) + 0.5) as i64
+    var py = floor_f64(cy - ry * sin_f64(start) + 0.5) as i64
+    var distance: i64
+    for i in 1..n + 1 {
+        let angle = start + sweep * (i as f64) / (n as f64)
+        let u = floor_f64(cx + rx * cos_f64(angle) + 0.5) as i64
+        let v = floor_f64(cy - ry * sin_f64(angle) + 0.5) as i64
+        if u == px && v == py { continue }
+        slow_step(b, px, py, distance)
+        distance += 1
+        px = u
+        py = v
+    }
+    if abs_i64(a2) < 23040 && b.gc.values[6] != 0 { slow_step(b, px, py, distance) }
+}
+
+fn arc_case(b: *Board) {
+    var d = board_surface(b)
+    let w = dice(60)
+    let h = dice(60)
+    // Quarters end on the edge of a pixel. So the place decides about them.
+    var a1 = between(-23040, 23040)
+    var a2 = between(-23000, 23000)
+    if dice(2) == 0 { a1 = between(-4, 4) * 5760; a2 = between(-3, 3) * 5760 }
+    if a2 == 0 { a2 = 640 }
+    if dice(6) == 0 && b.gc.values[5] != 0 { a2 = 23040 }
+    var q: [24]u8
+    q[0] = 68
+    write16(q[..], 16, w as u16, false)
+    write16(q[..], 18, h as u16, false)
+    write16(q[..], 20, a1 as i16 as u16, false)
+    write16(q[..], 22, a2 as i16 as u16, false)
+    // The later ones come from the list that is kept.
+    for i in 0..3 {
+        let x = between(-30, 60)
+        let y = between(-30, 40)
+        write16(q[..], 12, x as i16 as u16, false)
+        write16(q[..], 14, y as i16 as u16, false)
+        board_open(b, &d)
+        draw_arcs(b.client, q[..], &b.paint, b.curves[..])
+        slow_arc(b, x, y, w, h, a1, a2)
+        board_same(b, "an arc has the pixels of the slow way")
+    }
+}
+
+fn main() -> i64 {
+    let b = heap_alloc_zeroed(sizeof(Board)) as *Board
+    defer heap_free(b as *u8)
+    let client = heap_alloc_zeroed(sizeof(Client)) as *Client
+    defer heap_free(client as *u8)
+    test_expect(b != null && client != null, "memory for the test")
+    if b == null || client == null { return test_finish() }
+    b.client = client
+    for i in 0..1500 {
+        board_change(b)
+        line_case(b)
+        polygon_case(b)
+        arc_case(b)
+    }
+    picture_free_clip(b.clip.region)
+    curves_free(b.curves[..])
+    return test_finish()
+}

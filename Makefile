@@ -28,6 +28,8 @@ clean:
 
 UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases transport_cases first_frame_cases
 UNIT_NAMES += paint_cases
+UNIT_NAMES += visible_cases
+UNIT_NAMES += line_cases
 UNIT_NAMES += host_switch_cases
 UNIT_NAMES += host_pointer_cases
 UNIT_NAMES += direct_cases
@@ -45,6 +47,7 @@ UNIT_NAMES += barrier_cases
 UNIT_NAMES += pen_cases
 UNIT_NAMES += console_cases
 UNIT_NAMES += capture_cases
+UNIT_NAMES += record_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -53,8 +56,9 @@ build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
+build/test-draw build/test-arc_cases build/test-regions_cases build/test-dri3_cases: tests/paint_kit.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
+build/test-visible_cases build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
 build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
@@ -95,7 +99,7 @@ test-power-kms: build/test-power_kms build/drm-stand-in.so
 
 # Late, lost, refused and doubled page flips through the same stand-in.
 .PHONY: test-flip-script
-build/test-flip_cases: tests/beside_cases.fsc tests/flip_script.fsc tests/drm_stand_state.fsc
+build/test-flip_cases: tests/beside_cases.fsc tests/state_cases.fsc tests/flip_script.fsc tests/drm_stand_state.fsc
 test-flip-script: build/test-flip_cases build/drm-stand-in.so
 	@echo "build/test-flip_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-flip_cases
 
@@ -138,6 +142,14 @@ capture-live: $(BINARY) build/test-capture_live
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
 test-software: capture-live
+
+# The RECORD extension, by programs that have libXtst alone.
+.PHONY: record-live
+build/test-record_live: client/capture.fsc tests/capture_live.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+record-live: $(BINARY) build/test-record_live
+	@echo "build/test-record_live"; $(SOFTWARE_SESSION) timeout 60 build/test-record_live
+
+test-software: record-live
 
 # What 60 pictures a second cost beside XGetImage and MIT-SHM, about 3 minutes.
 CAPTURE_SIZES ?= "1920 1080" "3840 2160"

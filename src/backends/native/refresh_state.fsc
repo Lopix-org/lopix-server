@@ -1,0 +1,151 @@
+// What a person can be told about an output that can wait for frames: whether it
+// does so now, whether the frames of the full-screen program go to it without a
+// copy, and if not, why. Settings shows it as one line of plain words.
+//
+// Nothing here decides anything. vrr.fsc and direct.fsc do that, and this file asks
+// the same questions again for the last frame that was copied. It looks at one frame
+// in 100 ms at most, and the property is only filled when a client reads it, so a
+// game pays nothing for it.
+//
+// The rates reported to clients stay fixed.
+import std.math
+import core.model
+import core.windows
+import display.composite
+import display.coverage
+import display.frameclock
+import display.modes as rr
+import display.monitors
+import display.output_vrr
+import display.present
+import backends.native.direct
+import backends.native.kms
+import backends.native.pointer
+import backends.native.vrr
+
+// Whether the output waits for frames.
+const REFRESH_READY: u32 = 0        // nothing in full screen shows frames now
+const REFRESH_ON: u32 = 1
+const REFRESH_SWITCHED: u32 = 2     // VariableRefresh is 0
+const REFRESH_UNASKED: u32 = 3      // the program in full screen does not ask for it
+const REFRESH_SMALL: u32 = 4        // a window that asks does not cover the output
+const REFRESH_SHARED: u32 = 5       // another output shows a part of the same place
+const REFRESH_REFUSED: u32 = 6      // the driver said no
+const REFRESH_COVERED: u32 = 7      // other windows are in the picture too
+
+// How the frames of that program get to it.
+const FRAMES_NONE: u32 = 0          // there were none in the last second
+const FRAMES_DIRECT: u32 = 1
+// Copied, and why.
+const FRAMES_SMALL: u32 = 2         // the window does not cover the output
+const FRAMES_SHARED: u32 = 3        // another output shows a part of it
+const FRAMES_COVERED: u32 = 4       // other windows are in the picture too
+const FRAMES_SCALED: u32 = 5        // the output has a scaled mode
+const FRAMES_COLORS: u32 = 6        // gamma or a color transform
+const FRAMES_OFF: u32 = 7           // direct scanout is off, by option or for this card
+const FRAMES_POINTER: u32 = 8       // the server paints the pointer
+const FRAMES_PAUSED: u32 = 9        // it was interrupted a moment ago
+const FRAMES_HURRY: u32 = 10        // the program does not wait for the refresh
+const FRAMES_IMAGE: u32 = 11        // the monitor cannot show this kind of image
+
+const COPY_LOOK_NS: i64 = 100000000
+const COPY_FRESH_NS: i64 = 1000000000
+
+// The last frame that was copied and came from a program that asks for variable
+// refresh or covers the output.
+struct CopyNote { window: u32, at: i64, look: i64, why: u32 }
+
+struct RefreshState { refresh: u32, frames: u32, least: u32, most: u32 }
+
+// A frame is about to be copied.
+fn refresh_copied(s: *Server, job: *PresentJob, now: i64) {
+    let k = direct_head(s, job)
+    if k == null || job.pixmap == null { return }
+    let note = &direct_on(s, k).copied
+    if note.window == job.target.window && now < note.look { note.at = now; return }
+    let w = find_window(s, job.target.window)
+    // A compositor's own frames are nobody's game.
+    if w == null || !kms_lit(k) || window_in_overlay(w) { return }
+    let area = kms_area(s, k)
+    var x: i64
+    var y: i64
+    window_origin(w, &x, &y)
+    let covers = cover_holds(w, x, y, &area)
+    // Browsers and others show frames in windows too, and nobody asks about them.
+    if !covers && vrr_word(s, w) != 1 { return }
+    note[0] = CopyNote { window: w.id, at: now, look: now + COPY_LOOK_NS, why: FRAMES_SMALL }
+    if covers { note.why = refresh_why(s, k, w, job, now) }
+}
+
+// In the order in which a person can do something about it.
+fn refresh_why(s: *Server, k: *Kms, w: *Window, job: *PresentJob, now: i64) -> u32 {
+    let area = kms_area(s, k)
+    let d = direct_on(s, k)
+    let view = rr.mode_active(&k.options)
+    if !kms_unshared(s, k) { return FRAMES_SHARED }
+    if !window_alone(s, w, &area) { return FRAMES_COVERED }
+    if view != null && view.scale != 0 { return FRAMES_SCALED }
+    if s.outputs[k.index].monitor.correction.active || k.transformed { return FRAMES_COLORS }
+    if !s.direct_enabled { return FRAMES_OFF }
+    if pointer_spot(k, s).here && !pointer_fits(k, s, now) { return FRAMES_POINTER }
+    if now < d.barred { return FRAMES_PAUSED }
+    if job.hurry && !(job.tear && vrr_tears(k)) { return FRAMES_HURRY }
+    return FRAMES_IMAGE
+}
+
+fn refresh_now(s: *Server, number: i64, now: i64) -> RefreshState {
+    var state: RefreshState
+    let vrr = &s.outputs[number].vrr
+    if vrr.choice == VRR_NEVER { state.refresh = REFRESH_SWITCHED }
+    let owner = s.native_ctx as *Kms
+    if owner == null || number >= kms_count(owner) || s.present == null { return state }
+    let k = kms_at(owner, number)
+    if !kms_lit(k) { return state }
+    let range = refresh_range(s.outputs[number].edid[..s.outputs[number].edid_length], frame_rate(k.clock))
+    state.least = range.least
+    state.most = range.most
+
+    let d = direct_on(s, k)
+    var program: *Window
+    if direct_hides(s, k) {
+        state.frames = FRAMES_DIRECT
+        var frame = &d.front
+        if frame.job == null { frame = &d.next }
+        program = find_window(s, frame.job.target.window)
+    } else if d.copied.window != 0 && now - d.copied.at < COPY_FRESH_NS {
+        program = find_window(s, d.copied.window)
+        if program != null { state.frames = d.copied.why }
+    }
+    if k.vrr.on { state.refresh = REFRESH_ON; return state }
+    if vrr.choice == VRR_NEVER || program == null { return state }
+    match state.frames {
+        FRAMES_SMALL => { state.refresh = REFRESH_SMALL; return state }
+        FRAMES_SHARED => { state.refresh = REFRESH_SHARED; return state }
+        FRAMES_COVERED => { state.refresh = REFRESH_COVERED; return state }
+        _ => {}
+    }
+    if k.vrr.refused { state.refresh = REFRESH_REFUSED }
+    else if !vrr_allows(s, k, program) { state.refresh = REFRESH_UNASKED }
+    return state
+}
+
+struct RefreshRange { least: u32, most: u32 }
+
+// The rates that the monitor names in its EDID, up to that of the mode in use, in
+// whole Hz. Zeros when it names none.
+fn refresh_range(edid: []const u8, rate: FrameRate) -> RefreshRange {
+    if edid.len < 128 || rate.denominator == 0 { return RefreshRange {} }
+    for i in 0..4 {
+        let d = edid[54 + i * 18..72 + i * 18]
+        // Display range limits. Two bits add 255 to the rates that need more room.
+        if d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0xfd { continue }
+        var least = d[5] as i64
+        var most = d[6] as i64
+        if (d[4] & 2) != 0 { most += 255 }
+        if (d[4] & 3) == 3 { least += 255 }
+        most = min_i64(most, ((rate.numerator + rate.denominator / 2) / rate.denominator) as i64)
+        if least == 0 || least >= most { return RefreshRange {} }
+        return RefreshRange { least: least as u32, most: most as u32 }
+    }
+    return RefreshRange {}
+}

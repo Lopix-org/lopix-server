@@ -11,6 +11,7 @@ import core.model
 import protocol.wire
 import core.windows
 import graphics.draw
+import graphics.paint
 
 const SHM_OPCODE: u8 = 133
 const SHM_COMPLETION: u8 = 66
@@ -327,70 +328,57 @@ fn shm_put(c: *Client, s: *Server, seg: *ShmSegment, d: *Surface, q: []const u8)
     let stride = image_stride(width, packed)
     let layer_bytes = stride * height
     if !shm_check(seg, c, offset, layer_bytes * layers, false) { return }
-    var area = DrawBox { left: max_i64(0, dx), top: max_i64(0, dy),
-        right: min_i64(dx + sw, d.width), bottom: min_i64(dy + sh, d.height) }
-    let replace = (packed == 24 || packed == 32) && draw_replace(d, gc, &area)
-    let start_x = area.left - dx
-    let start_y = area.top - dy
-    let end_x = area.right - dx
-    let end_y = area.bottom - dy
-    if start_x < end_x && start_y < end_y && replace {
-        let count = end_x - start_x
-        let pitch = surface_pitch(d)
+    var p: Paint
+    defer paint_close(&p)
+    if !paint_open(&p, d, gc, DrawBox { left: max_i64(0, dx), top: max_i64(0, dy), right: min_i64(dx + sw, d.width), bottom: min_i64(dy + sh, d.height) }) {
+        shm_error(c, 11, 0)
+        return
+    }
+    let area = p.bounds
+    if !box_empty(area) {
+        // Columns of the image that are used, as its rows have them.
+        let first = sx + area.left - dx
+        let end = sx + area.right - dx
         let mask = depth_mask(d.depth)
-        // SysV attachments remain pinned. A file can shrink at any time,
-        // so read each visible span into scratch space with positional I/O.
-        var scratch: *u8
-        if seg.fd >= 0 {
-            if count <= 0 || count > DRAW_DIMENSION_LIMIT { shm_error(c, 11, 0); return }
-            scratch = heap_alloc(count * 4)
-            if scratch == null { shm_error(c, 11, 0); return }
-        }
-        defer heap_free(scratch)
-        for y in start_y..end_y {
-            let pos = offset + (sy + y) * stride + (sx + start_x) * 4
-            var src = scratch
-            if seg.fd < 0 { src = seg.address + pos }
-            else if !shm_transfer(seg, pos, scratch[0..count*4], false) {
-                shm_error(c, 10, 0)
-                return
-            }
-            draw_transfer_row(d.pixels + (dy + y) * pitch + (dx + start_x), src, count, mask, seg.fd < 0)
-        }
-    } else if start_x < end_x && start_y < end_y {
-        // Copy at most one row per plane. The wire stride is based on total
-        // width, even when a client asks to transfer a small subrectangle.
+        var from = PaintSource { pitch: 0, dx: -area.left, mask: mask, foreign: seg.fd < 0 }
         let row_bytes = stride * layers
         if row_bytes <= 0 || row_bytes > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
-        let temp = heap_alloc(row_bytes)
-        if temp == null { shm_error(c, 11, 0); return }
-        defer heap_free(temp)
-        let row = temp[0..row_bytes]
-        for y in start_y..end_y {
-            for p in 0..layers {
-                let pos = offset + p * layer_bytes + (sy + y) * stride
-                if !shm_transfer(seg, pos, row[(p * stride)..((p + 1) * stride)], false) {
-                    shm_error(c, 10, 0)
-                    return
+        if packed >= 24 && seg.fd < 0 {
+            from.pixels = (seg.address + offset) as *const u32
+            from.pitch = stride / 4
+            from.dx = sx - dx
+            from.dy = sy - dy
+            paint_picture(&p, &from, area.left, area.top, area.right, area.bottom)
+            if notify == 1 { shm_completion(c, drawable, seg.id, offset) }
+            return
+        }
+        // SysV attachments remain pinned. A file can shrink at any time, so
+        // each row is read into scratch space with positional I/O.
+        var scratch: *u8
+        var pixels: *u32
+        defer heap_free(scratch)
+        defer heap_free(pixels as *u8)
+        scratch = heap_alloc(row_bytes)
+        if scratch == null { shm_error(c, 11, 0); return }
+        if packed < 24 {
+            if width <= 0 || width > 65535 { return }
+            pixels = heap_alloc(width * 4) as *u32
+            if pixels == null { shm_error(c, 11, 0); return }
+        }
+        for y in area.top..area.bottom {
+            let line = offset + (sy + y - dy) * stride
+            if packed >= 24 {
+                let pos = line + first * 4
+                if !shm_transfer(seg, pos, scratch[0..(end - first) * 4], false) { shm_error(c, 10, 0); return }
+                from.pixels = scratch as *const u32
+            } else {
+                for n in 0..layers {
+                    if !shm_transfer(seg, line + n * layer_bytes, scratch[n * stride..(n + 1) * stride], false) { shm_error(c, 10, 0); return }
                 }
+                image_unpack(scratch[0..row_bytes], 0, 0, format, packed, layers, stride, gc, pixels, first, end)
+                from.pixels = pixels + first
             }
-            for x in start_x..end_x {
-                let column = sx + x
-                var value: u32
-                if packed == 1 {
-                    for p in 0..layers {
-                        let bit = (row[p * stride + column / 8] >> (column & 7)) & 1
-                        value = (value << 1) | bit as u32
-                    }
-                    if format == 0 {
-                        if value != 0 { value = gc.values[2] }
-                        else { value = gc.values[3] }
-                    }
-                } else if packed == 4 || packed == 8 { value = row[column] as u32 }
-                else if packed == 16 { value = read16(row, column * 2, false) as u32 }
-                else { value = read32(row, column * 4, false) }
-                draw_pixel(d, gc, dx + x, dy + y, value)
-            }
+            paint_picture(&p, &from, area.left, y, area.right, y + 1)
         }
     }
     if notify == 1 { shm_completion(c, drawable, seg.id, offset) }
@@ -475,14 +463,7 @@ fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
                             draw_word_row(staged + j * width, (staged + j * width) as *const u8, width, mask)
                         }
                     }
-                } else {
-                    for j in 0..rows {
-                        let base = j * width
-                        for i in 0..width {
-                            staged[base + i] = draw_read(d, x + i, y + done + j) & mask
-                        }
-                    }
-                }
+                } else { shm_error(c, 11, 0); return }
                 for j in 0..rows {
                     let row = buffer[j * stride .. (j + 1) * stride]
                     if !shm_transfer(seg, position, row, true) { shm_error(c, 10, 0); return }
@@ -501,30 +482,27 @@ fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
             }
         } else {
             let row = buffer[0..stride]
-            var plane: i64 = 32
-            for p in 0..layers {
-                var selected = mask
-                if format == 1 {
-                    // XYPixmap orders the selected planes from most significant
-                    // to least significant, independently of machine byte order.
-                    loop {
-                        plane -= 1
-                        selected = 1u32 << plane
-                        if (mask & selected) != 0 { break }
+            let room = image_block(width, height)
+            let count = room * width
+            if count <= 0 || count > DRAW_PIXEL_LIMIT { shm_error(c, 11, 0); return }
+            let words = heap_alloc(count * 4) as *u32
+            if words == null { shm_error(c, 11, 0); return }
+            defer heap_free(words as *u8)
+            for top in 0..height by room {
+                let rows = min_i64(room, height - top)
+                if !surface_read(d, x, y + top, width, rows, words) { shm_error(c, 11, 0); return }
+                // XYPixmap has the planes from the highest one down.
+                var start = position
+                for bit in 0..32 rev {
+                    var flag = 1u32 << bit
+                    if format == 2 { flag = mask } else if (mask & flag) == 0 { continue }
+                    for j in 0..rows {
+                        mem_set_bytes(buffer, 0, stride)
+                        image_pack(row, words + j * width, width, flag, format == 1 || d.depth == 1, d.depth)
+                        if !shm_transfer(seg, start + (top + j) * stride, row, true) { shm_error(c, 10, 0); return }
                     }
-                }
-                for j in 0..height {
-                    mem_set_bytes(buffer, 0, stride)
-                    for i in 0..width {
-                        let pixel = draw_read(d, x + i, y + j) & selected
-                        if format == 1 || d.depth == 1 {
-                            if pixel != 0 { row[i / 8] |= 1u8 << (i & 7) }
-                        } else if d.depth == 4 || d.depth == 8 { row[i] = pixel as u8 }
-                        else if d.depth == 16 { write16(row, i * 2, pixel as u16, false) }
-                        else { write32(row, i * 4, pixel, false) }
-                    }
-                    if !shm_transfer(seg, position, row, true) { shm_error(c, 10, 0); return }
-                    position += stride
+                    if format == 2 { break }
+                    start += stride * height
                 }
             }
         }
