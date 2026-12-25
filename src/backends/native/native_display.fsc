@@ -9,6 +9,8 @@ import backends.native.native_input
 import backends.native.kms
 import backends.native.direct
 import backends.native.flip
+import backends.native.card
+import backends.native.atomic
 import display.scanout
 import display.frameclock
 import display.monitors
@@ -22,6 +24,36 @@ const TOKEN_READY: u64 = TOKEN_OWN | 7
 struct NativeDisplay {
     session: Seat, devices: NativeInput, output: Kms,
     second: Kms, reconnect: i64, cursor: ScanCursor,
+    // `old_way` after the driver refused atomic control. It stays until the
+    // server ends, so the two ways never take turns.
+    card: Card, old_way: bool,
+}
+
+// Restore what was on the screen before, on all outputs in the same moment.
+fn restore_card(n: *NativeDisplay) {
+    let a = &n.output
+    let b = &n.second
+    if !n.card.atomic || a.fd < 0 { return }
+    flip_drain(a)
+    flip_drain(b)
+    var result: i64 = GIVEN_NOT
+    if drmIsMaster(a.fd as i32) == 1 {
+        result = atomic_give_back(&n.card)
+        // For a driver that takes no change during a flip.
+        if result == GIVEN_NOT && (a.pending || b.pending) && flip_finish(a) && flip_finish(b) {
+            result = atomic_give_back(&n.card)
+        }
+    }
+    // On a VT switch the seat has taken the control away already. The console
+    // sets its own picture then, and there is nothing left to do here.
+    let allowed = drmIsMaster(a.fd as i32) == 1
+    if result == GIVEN_NOT && allowed { io_eprintln("KMS could not give the outputs back") }
+    if result == GIVEN_OFF { io_eprintln("KMS switched the outputs off, the picture from before is gone") }
+    for k in [a, b] {
+        if k.active && result != GIVEN_NOT { flip_replaced(k) }
+        // The old calls must not follow on this card.
+        k.active = false
+    }
 }
 
 // Give the card back. Closing it proves that the display reads no image of a
@@ -31,8 +63,10 @@ fn release_output(s: *Server, n: *NativeDisplay) {
     s.native_ctx = null
     power_attach(s, null)
     s.native_flips += n.output.flips + n.second.flips
+    restore_card(n)
     kms_retire(&n.second, true)
     n.second.fd = -1
+    card_close(&n.card)
     kms_close(&n.output, &n.session)
     direct_end(s, &n.output, os_clock_ns())
     n.output.flip = FlipState {}
@@ -44,9 +78,15 @@ fn release_output(s: *Server, n: *NativeDisplay) {
 
 // The clients keep their connections and their windows.
 fn lose_device(s: *Server, n: *NativeDisplay) {
-    io_eprintln("The display device is gone. Trying to open it again")
+    n.reconnect = os_clock_ns()
+    if n.card.refused {
+        io_eprintln("The driver refused atomic control. Using the old calls")
+        n.old_way = true
+    } else {
+        io_eprintln("The display device is gone. Trying to open it again")
+        n.reconnect += 2000000000
+    }
     release_output(s, n)
-    n.reconnect = os_clock_ns() + 2000000000
 }
 
 fn native_close(s: *Server, n: *NativeDisplay) {
@@ -73,16 +113,39 @@ fn publish_head(s: *Server, k: *Kms, st: *MonState) {
     output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel)
 }
 
-fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
+fn open_card(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     let a = &n.output
-    let b = &n.second
-    if !primary_path(s.native_path) || !n.session.enabled || a.fd >= 0 { return false }
     a.fd = seat_open_device(&n.session, s.native_path)
     if a.fd < 0 { return false }
-    if drmIsMaster(a.fd as i32) != 1 || !watch_fd(ep, 1, a.fd, 1, TOKEN_DRM) {
+    if drmIsMaster(a.fd as i32) != 1 || !watch_fd(ep, 1, a.fd, 1, TOKEN_DRM) ||
+       !kms_read_card(&n.card, a.fd as i32, s.old_kms || n.old_way) {
         release_output(s, n)
         return false
     }
+    return true
+}
+
+fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
+    if !primary_path(s.native_path) || !n.session.enabled || n.output.fd >= 0 { return false }
+    let initial = !s.monitor.list.native
+    if !open_card(s, n, ep) { return false }
+    if light_outputs(s, n) { return true }
+    // Atomic control changes nothing when it is refused. Open the card again
+    // for the old calls, which start from what is really there.
+    let again = n.card.atomic && (initial || n.card.refused)
+    release_output(s, n)
+    if !again { return false }
+    n.old_way = true
+    if !open_card(s, n, ep) { return false }
+    if light_outputs(s, n) { return true }
+    release_output(s, n)
+    return false
+}
+
+// Take the outputs of the open card into use. After false nothing is.
+fn light_outputs(s: *Server, n: *NativeDisplay) -> bool {
+    let a = &n.output
+    let b = &n.second
     b.fd = a.fd
     let root = &s.windows[0]
     var w = root.width
@@ -90,21 +153,26 @@ fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     if s.preferred { w = 0; h = 0 }
     let initial = !s.monitor.list.native
     let first = kms_prepare_head(a, s, w, h, &s.monitor.list)
-    if !first && initial { release_output(s, n); return false }
+    if n.card.refused || (!first && initial) { return false }
     var second = kms_prepare_head(b, s, w, h, &s.monitor2.list)
     if initial && !second && s.native_color2 != null {
         io_eprintln("Cannot prepare requested second color output")
-        release_output(s, n)
         return false
     }
+    if n.card.refused { return false }
     let added = second && !s.dual
+    if first && second && !a.disabled && !b.disabled && s.native_color2 == null && !kms_fits(a, b) {
+        // One picture is better than none. RandR can still switch the other on.
+        b.options.current = -1
+        b.disabled = true
+    }
     if first && added { kms_expand_modes(a, &s.monitor.list) }
     var width = w as u32
     var height = h as u32
     if initial {
         width = a.mode.width as u32
         height = a.mode.height as u32
-        if second {
+        if second && !b.disabled {
             let sum = width + b.mode.width as u32
             var rows = height
             if b.mode.height as u32 > rows { rows = b.mode.height as u32 }
@@ -123,14 +191,22 @@ fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     }
     // Both pairs have been allocated. No clients have seen the startup
     // geometry yet. On a failed second modeset restore the original CRTC.
-    if first && !kms_activate(a, s) {
-        if initial || !s.dual { release_output(s, n); return false }
-        kms_retire(a, false)
-    }
-    if second && !kms_activate(b, s) {
-        if initial { release_output(s, n); return false }
-        kms_retire(b, false)
-        second = false
+    if n.card.atomic {
+        var lit = !first && !second
+        if first && second { lit = kms_activate_both(a, b, s) }
+        else if first { lit = kms_activate(a, s) }
+        else if second { lit = kms_activate(b, s) }
+        if !lit { return false }
+    } else {
+        if first && !kms_activate(a, s) {
+            if initial || !s.dual { return false }
+            kms_retire(a, false)
+        }
+        if second && !kms_activate(b, s) {
+            if initial { return false }
+            kms_retire(b, false)
+            second = false
+        }
     }
     if initial {
         root.width = width as u16
@@ -150,6 +226,7 @@ fn acquire_output(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     a.poll_ns = os_clock_ns() + 1000000000
     b.poll_ns = a.poll_ns
     s.preferred = false
+    s.atomic_kms = n.card.atomic
     s.repaint = true
     n.reconnect = 0
     return true
@@ -171,8 +248,8 @@ fn native_resume(s: *Server, n: *NativeDisplay, ep: i64, initial: bool) -> bool 
 }
 
 fn native_open(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
-    n.output = Kms { fd: -1, peer: &n.second, clock: &s.frame_clock, cursor: &n.cursor }
-    n.second = Kms { fd: -1, peer: &n.output, secondary: true, clock: &s.frame_clock2, cursor: &n.cursor }
+    n.output = Kms { fd: -1, card: &n.card, peer: &n.second, clock: &s.frame_clock, cursor: &n.cursor }
+    n.second = Kms { fd: -1, card: &n.card, peer: &n.output, secondary: true, clock: &s.frame_clock2, cursor: &n.cursor }
     n.devices.fd = -1
     if !seat_open(&n.session) || !watch_fd(ep, 1, n.session.fd, 1, TOKEN_SEAT) {
         io_eprintln("Native output requires libseat and an available active seat")
@@ -265,6 +342,11 @@ fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
                     if added { monitor_change(s, st, true, true, true, true) }
                 } else { kms_retire(k, false) }
             } else if k.unplugged && st.list.native { lost_head(s, st) }
+        }
+        if k.card != null && k.card.refused {
+            // With the other output on, atomic control does work.
+            if kms_lit(k.peer) { k.card.refused = false }
+            else { k.flip.gone = true; return 0 }
         }
         k.poll_ns = now + 1000000000
     }

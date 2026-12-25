@@ -13,6 +13,10 @@ import input.xi
 import protocol.wire
 import input.xkb
 import input.accessx
+import input.devices
+import input.touch
+import input.gestures
+import input.barrier_events
 import input.layout
 import graphics.regions
 import graphics.colors
@@ -29,7 +33,7 @@ struct GrabReplay {
     xi_mask: [32]u8, xi_mask_len: i64,
     base_mods: u8, latched_mods: u8, locked_mods: u8, effective_mods: u8,
     latched_group: i16, locked_group: u8, group: u8,
-    root_x: i32, root_y: i32,
+    root_x: i32, root_y: i32, fine_x: f64, fine_y: f64, origin: u16, touch: u32, axes: [4]f32,
     emulated: bool, source_sent: bool, raw_posted: bool, scroll_source_done: bool,
 }
 
@@ -57,6 +61,15 @@ struct DeviceEvent {
     sender: i64,
     // Past slow and bounce keys. For a queued press: sticky keys were on.
     accepted: bool, sticky: bool,
+    // The slave device behind the event, 0 for the common pointer or keyboard.
+    // Its position has a fraction. A touch that acts as pointer is named, and
+    // the window up to which passive grabs have refused it already.
+    origin: u16, touch: u32, skip: u32, fine_x: f64, fine_y: f64,
+    // Pressure, tilt and distance of a pen.
+    axes: [4]f32,
+    // Moves the pointer to a press that a grab is waiting for. No client gets
+    // it as motion.
+    quiet: bool,
 }
 
 struct KeyboardControl {
@@ -74,6 +87,7 @@ struct HeldKeyboard {
 }
 
 struct InputState {
+    server: *Server,
     accessx: AccessX, sticky: u8,
     starts: [MAX_CLIENTS]*StartSet, click: StartPending,
     silent_down: [256]bool,
@@ -113,6 +127,7 @@ fn input_init(s: *Server) -> bool {
     let state = heap_alloc_zeroed(sizeof(InputState)) as *InputState
     if state == null { return false }
     s.input = state as *void
+    state.server = s
     state.pointer_step_owner = -1
     state.keyboard_step_owner = -1
     input_us_layout(state)
@@ -793,6 +808,7 @@ fn input_unmapped(s: *Server, w: *Window) {
     if s.input == null { return }
     start_invalidate(s, w, true)
     let state = s.input as *InputState
+    gesture_unmapped(s, w)
     if input_contains(w, state.pointer.window) || input_contains(w, state.pointer.confine) { input_stop_grab(s, false, now_ms()) }
     if input_contains(w, state.keyboard.window) { input_stop_grab(s, true, now_ms()) }
     if s.focus > 1 && input_contains(w, find_window(s, s.focus)) {
@@ -814,6 +830,8 @@ fn input_unmapped(s: *Server, w: *Window) {
 
 fn input_forget_window(s: *Server, w: *Window) {
     if s.input == null { return }
+    touch_forget_window(s, w)
+    gesture_forget_window(s, w)
     grabs_forget_window(s, &(s.input as *InputState).passive, w)
 }
 
@@ -871,13 +889,15 @@ fn input_source_event(s: *Server, key: bool, kind: u8, detail: u8, time: u32,
     xi_deliver_source(s, src, p, kind, detail, time, event, held)
 }
 
-fn input_activate_passive(s: *Server, src: *Window, key: bool, detail: u8, t: u32) {
+fn input_activate_passive(s: *Server, src: *Window, key: bool, detail: u8, t: u32, event: *DeviceEvent) {
     let state = s.input as *InputState
     if state.passive.count == 0 { return }
     var candidate: *PassiveGrab
+    var refused = state.replay
+    if refused == null && event != null && event.skip != 0 { refused = find_window(s, event.skip) }
     var at = src
     while at != null {
-        if state.replay != null && input_contains(at, state.replay) { break }
+        if refused != null && input_contains(at, refused) { break }
         let found = grab_match(&state.passive, at, key, detail, s.input_state & 255)
         if found != null { candidate = found }
         at = at.meta.parent
@@ -922,6 +942,13 @@ fn input_capture_replay(s: *Server, state: *InputState, kind: u8, detail: u8, ti
         scroll_source_done: event != null && event.scroll_source_done,
     }
     for i in 0..32 { snap.xi_mask[i] = mask[i] }
+    if event != null {
+        snap.origin = event.origin
+        snap.touch = event.touch
+        snap.fine_x = event.fine_x
+        snap.fine_y = event.fine_y
+        snap.axes = event.axes
+    }
     return snap
 }
 
@@ -980,7 +1007,7 @@ fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEve
         }
         if !blocked {
             let before = input_owner(s, key)
-            input_activate_passive(s, current_src, key, detail, t)
+            input_activate_passive(s, current_src, key, detail, t, event)
             let after = input_owner(s, key)
             if after >= 0 && after != before {
                 activated = true
@@ -1128,13 +1155,18 @@ fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
 }
 
 fn input_motion(s: *Server, x: i64, y: i64, t: u32) {
+    input_motion_event(s, x, y, t, null)
+}
+
+// Only a device of its own passes its event. Its axes may change in place.
+fn input_motion_event(s: *Server, x: i64, y: i64, t: u32, from: *DeviceEvent) {
     let state = s.input as *InputState
     var next_x = x
     var next_y = y
     if !input_confine(s, state.pointer.confine, &next_x, &next_y) { return }
     let pre_x = s.pointer_x as i64
     let pre_y = s.pointer_y as i64
-    if next_x == pre_x && next_y == pre_y { return }
+    if next_x == pre_x && next_y == pre_y && from == null { return }
     let before = pointer_window(s)
     if s.xi != null {
         let axes = s.xi as *XiState
@@ -1148,10 +1180,21 @@ fn input_motion(s: *Server, x: i64, y: i64, t: u32) {
         kind: 6, detail: 0, x: next_x, y: next_y,
         source_x: pre_x, source_y: pre_y, source_pos: true,
     }
+    if from != null {
+        motion.origin = from.origin
+        motion.touch = from.touch
+        motion.emulated = from.emulated
+        motion.fine_x = from.fine_x
+        motion.fine_y = from.fine_y
+        motion.axes = from.axes
+        motion.source_pos = false
+        if from.quiet { return }
+    }
     input_deliver_event(s, 6, 0, t, &motion)
 }
 
 fn input_frozen(state: *InputState, key: bool) -> bool {
+    if gesture_frozen(state.server, key) { return true }
     if key {
         if state.click.panel != null { return true }
         if state.pointer.sync_keyboard && !state.pointer.thaw_keyboard { return true }
@@ -1380,7 +1423,7 @@ fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: *co
 // queue. Scroll, warps, buttons and keys remain barriers and exact events.
 fn input_held_motion(event: *DeviceEvent) -> bool {
     return event.kind == 6 && event.detail <= 1 && event.scroll_axis == 0 &&
-        !event.warp && !event.emulated
+        !event.warp && (!event.emulated || event.touch != 0)
 }
 
 fn input_held_pointer_ensure(s: *Server, state: *InputState) {
@@ -1515,7 +1558,8 @@ fn input_compact_held(s: *Server) -> bool {
     var changed: bool
     for i in 0..state.held_count {
         let event = &state.held[i]
-        if input_held_motion(event) && out > 0 && input_held_motion(&state.held[out - 1]) {
+        if input_held_motion(event) && out > 0 && input_held_motion(&state.held[out - 1]) &&
+           event.origin == state.held[out - 1].origin && event.touch == state.held[out - 1].touch {
             state.held[out - 1] = event[0]
             changed = true
         } else {
@@ -1620,6 +1664,8 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
         input_held_pointer_ensure(s, state)
         state.held_x = move_x
         state.held_y = move_y
+        if event.detail == 1 { barriers_moved(s, event.x, event.y) }
+        else { barriers_moved(s, event.x - raw_x, event.y - raw_y) }
     }
     var source_event: bool
     var key_transition = false
@@ -1633,7 +1679,7 @@ fn input_frozen_inject(s: *Server, state: *InputState, event: *DeviceEvent, time
             input_held_button_ensure(s, state)
             source_event = true
         }
-    } else if motion && (move_x != raw_x || move_y != raw_y) {
+    } else if motion && (move_x != raw_x || move_y != raw_y || event.origin != 0) {
         source_detail = 0
         source_event = true
     }
@@ -1719,6 +1765,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     if key && !event.accepted && !state.draining && accessx_watching(state) &&
        accessx_filter(s, state, event, time) { return true }
     if input_frozen(state, key) { return input_frozen_inject(s, state, event, time) }
+    if !key { device_follow(s, event.origin) }
     state.current_replay_valid = false
     if kind == 6 {
         if event.scroll_axis != 0 {
@@ -1728,13 +1775,20 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         var x = event.x
         var y = event.y
         if event.detail == 1 { x += s.pointer_x as i64; y += s.pointer_y as i64 }
+        let want_x = x
+        let want_y = y
         // A program recentering its cursor did not move the physical mouse.
         // Keep driver axes independent of cursor confinement and screen edges.
         if !event.warp { xi_raw(s, event, x - s.pointer_x as i64, y - s.pointer_y as i64, time, false) }
         if event.detail == 1 && !event.warp { regions_constrain(s, &x, &y) }
         let previous_suppress = state.suppress_source
         if event.source_sent { state.suppress_source = true }
-        input_motion(s, x, y, time)
+        var from: *DeviceEvent
+        if event.origin != 0 { from = event }
+        let old_x = s.pointer_x as i64
+        let old_y = s.pointer_y as i64
+        input_motion_event(s, x, y, time, from)
+        barriers_moved(s, want_x - old_x, want_y - old_y)
         state.suppress_source = previous_suppress
         return true
     }
@@ -1816,6 +1870,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
 fn input_drain(s: *Server) {
     let state = s.input as *InputState
     if state.draining { return }
+    touch_thawed(s)
     state.draining = true
     var key_at: i64
     var pointer_at: i64
@@ -2082,10 +2137,16 @@ fn input_allow(s: *Server, c: *Client, q: []const u8) {
         let old_window = grab.window
         state.replay = old_window
         input_stop_grab(s, key, now)
+        if !key && saved.touch != 0 && touch_replayed(s, old_window) {
+            state.replay = null
+            input_drain(s)
+            return
+        }
         var replay_event = DeviceEvent {
             kind: saved.kind, detail: saved.detail, time: saved.time, timed: true,
             emulated: saved.emulated, raw_posted: saved.raw_posted, source_sent: true,
-            scroll_source_done: saved.scroll_source_done,
+            scroll_source_done: saved.scroll_source_done, origin: saved.origin, touch: saved.touch,
+            fine_x: saved.fine_x, fine_y: saved.fine_y, axes: saved.axes,
         }
         state.replay_delivery = saved
         state.replay_delivery_valid = true

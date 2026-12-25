@@ -1,0 +1,243 @@
+// A touchscreen, a drawing tablet and a touchpad of the guest's own kernel.
+// Its libinput classifies them and recognizes the gestures, and libXi reports
+// what reaches a client. Run only inside the diskless VKMS guest.
+import std.os
+import std.fs
+import std.io
+import std.mem
+import guest_devices
+import scroll
+
+extern "libX11.so.6" fn XDisplayWidth(d: *void, screen: i32) -> i32
+extern "libX11.so.6" fn XDisplayHeight(d: *void, screen: i32) -> i32
+
+struct AbsSetup { code: u16, value: i32, low: i32, high: i32, fuzz: i32, flat: i32, resolution: i32 }
+struct Axis { code: u16, high: i32, resolution: i32 }
+
+// What a client saw, one bit for each expected step.
+struct Seen { bits: u32, last_x: f64, last_y: f64, pressure: f64, tilt: f64, source: i32 }
+
+fn control(fd: i64, request: i64, value: i64) -> bool { return @syscall(16, fd, request, value) == 0 }
+
+fn create(name: *const u8, product: u16, property: i64, keys: []const u16, axes: []const Axis) -> i64 {
+    let fd = os_open("/dev/uinput", 0x80801, 0)
+    if fd < 0 { return -1 }
+    var ok = control(fd, 0x40045564, 1) && control(fd, 0x40045564, 3) && control(fd, 0x4004556e, property)
+    for key in keys { ok = ok && control(fd, 0x40045565, key as i64) }
+    for axis in axes {
+        var setup = AbsSetup { code: axis.code, high: axis.high, resolution: axis.resolution }
+        // Tilt goes both ways, and a tracking ID can be -1.
+        if axis.code == 26 || axis.code == 27 { setup.low = -axis.high }
+        ok = ok && control(fd, 0x40045567, axis.code as i64) && @syscall(16, fd, 0x401c5504, &setup) == 0
+    }
+    var device = DeviceSetup { bus: 3, vendor: 1, product: product, version: 1 }
+    mem_copy_bytes(&device.name[0], name, str_len(name))
+    if ok && @syscall(16, fd, 0x405c5503, &device) == 0 && control(fd, 0x5501, 0) { return fd }
+    os_close(fd)
+    return -1
+}
+
+// One frame of kind, code and value triples.
+fn report(fd: i64, items: []const i32) -> bool {
+    var events: [32]KernelInput
+    let count = items.len / 3
+    for i in 0..count {
+        events[i] = KernelInput { kind: items[i * 3] as u16, code: items[i * 3 + 1] as u16, value: items[i * 3 + 2] }
+    }
+    let bytes = (count + 1) * sizeof(KernelInput)
+    return os_write(fd, &events[0] as *u8, bytes) == bytes
+}
+
+fn read_events(d: *void, seen: *Seen) {
+    XSync(d, 0)
+    while XPending(d) > 0 {
+        var event: [24]u64
+        XNextEvent(d, &event[0])
+        let cookie = &event[0] as *WheelCookie
+        if cookie.kind != 35 || XGetEventData(d, cookie) == 0 { continue }
+        let e = cookie.data as *WheelMotion
+        seen.bits |= 1u32 << (cookie.event & 31)
+        if cookie.event != 11 && cookie.event != 1 {
+            seen.source = e.source
+            seen.last_x = e.root_x
+            seen.last_y = e.root_y
+            // Gestures have other fields behind the position.
+            if cookie.event <= 20 && e.axes.bytes > 0 && e.axes.bits[0] == 0x3f {
+                if e.axes.values[2] > seen.pressure { seen.pressure = e.axes.values[2] }
+                seen.tilt = e.axes.values[3]
+            }
+        }
+        XFreeEventData(d, cookie)
+    }
+}
+
+// Let the client see everything in the mask, up to two seconds.
+fn wait_events(d: *void, seen: *Seen, mask: u32) -> bool {
+    for attempt in 0..100 {
+        read_events(d, seen)
+        if (seen.bits & mask) == mask { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn result(ok: bool, what: *const u8, seen: *Seen) -> bool {
+    io_print("Guest ")
+    io_print(what)
+    if ok { io_print(" passed, events ") } else { io_print(" FAILED, events ") }
+    io_print_i64(seen.bits as i64)
+    io_print(" source ")
+    io_print_i64(seen.source as i64)
+    io_print(" at ")
+    io_print_i64(seen.last_x as i64)
+    io_print(",")
+    io_print_i64(seen.last_y as i64)
+    io_print(" pressure ")
+    io_print_i64(seen.pressure as i64)
+    io_print(" tilt ")
+    io_print_i64(seen.tilt as i64)
+    io_println("")
+    return ok
+}
+
+fn near(value: f64, wanted: f64) -> bool { return value > wanted - 2.0 && value < wanted + 2.0 }
+
+// The last event was at this part of the screen.
+fn placed(d: *void, seen: *Seen, u: f64, v: f64) -> bool {
+    return near(seen.last_x, u * XDisplayWidth(d, 0) as f64) && near(seen.last_y, v * XDisplayHeight(d, 0) as f64)
+}
+
+fn touchscreen(d: *void) -> bool {
+    let keys: [1]u16 = [0x14a]
+    let axes: [5]Axis = [
+        Axis { code: 0, high: 4095, resolution: 20 }, Axis { code: 1, high: 4095, resolution: 20 },
+        Axis { code: 47, high: 9 }, Axis { code: 53, high: 4095, resolution: 20 },
+        Axis { code: 54, high: 4095, resolution: 20 },
+    ]
+    let more: [6]Axis = [axes[0], axes[1], axes[2], axes[3], axes[4], Axis { code: 57, high: 65535 }]
+    let fd = create("Guest Glass", 11, 1, keys[..], more[..])
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var seen: Seen
+    if !wait_events(d, &seen, 1u32 << 11) { return result(false, "touchscreen hotplug", &seen) }
+    seen = Seen {}
+    let down: [21]i32 = [3, 47, 0, 3, 57, 1, 3, 53, 1024, 3, 54, 1024, 1, 0x14a, 1, 3, 0, 1024, 3, 1, 1024]
+    let move: [12]i32 = [3, 53, 2048, 3, 54, 3072, 3, 0, 2048, 3, 1, 3072]
+    let up: [6]i32 = [3, 57, -1, 1, 0x14a, 0]
+    var ok = report(fd, down[..]) && wait_events(d, &seen, 1u32 << 18) && report(fd, move[..]) &&
+        wait_events(d, &seen, 1u32 << 19) && report(fd, up[..]) && wait_events(d, &seen, 1u32 << 20)
+    ok = ok && placed(d, &seen, 0.5, 0.75)
+    return result(ok, "touchscreen", &seen)
+}
+
+fn tablet(d: *void) -> bool {
+    let keys: [5]u16 = [0x140, 0x141, 0x14a, 0x14b, 0x14c]
+    let axes: [6]Axis = [
+        Axis { code: 0, high: 20000, resolution: 100 }, Axis { code: 1, high: 15000, resolution: 100 },
+        Axis { code: 24, high: 8191 }, Axis { code: 25, high: 63 },
+        Axis { code: 26, high: 60, resolution: 57 }, Axis { code: 27, high: 60, resolution: 57 },
+    ]
+    let fd = create("Guest Slate", 12, 0, keys[..], axes[..])
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var seen: Seen
+    if !wait_events(d, &seen, 1u32 << 11) { return result(false, "tablet hotplug", &seen) }
+    var ok = true
+    var pen: i32
+    for tool in [0x140, 0x141] {
+        seen = Seen {}
+        let enter: [18]i32 = [1, tool as i32, 1, 3, 0, 5000, 3, 1, 7500, 3, 25, 30, 3, 26, 20, 3, 27, -10]
+        let press: [12]i32 = [3, 25, 0, 3, 24, 4000, 1, 0x14a, 1, 3, 0, 5100]
+        let draw: [6]i32 = [3, 0, 10000, 3, 24, 7000]
+        let lift: [9]i32 = [3, 24, 0, 1, 0x14a, 0, 3, 25, 20]
+        let leave: [15]i32 = [1, tool as i32, 0, 3, 0, 0, 3, 1, 0, 3, 25, 0, 3, 26, 0]
+        ok = ok && report(fd, enter[..])
+        // A pen above the tablet is never quite still.
+        for step in 1..12 {
+            os_sleep_ms(10)
+            ok = ok && report(fd, [3, 0, 5000 + step as i32 * 8, 3, 25, 30 - step as i32][..])
+        }
+        ok = ok && wait_events(d, &seen, 1u32 << 6)
+        ok = ok && report(fd, press[..]) && wait_events(d, &seen, 1u32 << 4)
+        let tilt = seen.tilt
+        for step in 0..6 { ok = ok && report(fd, draw[..]); os_sleep_ms(10); read_events(d, &seen) }
+        ok = ok && report(fd, lift[..]) && wait_events(d, &seen, 1u32 << 5) && report(fd, leave[..])
+        ok = ok && near(tilt, 20.0) && seen.pressure > 40000.0 && placed(d, &seen, 0.5, 0.5)
+        if tool == 0x140 { pen = seen.source; ok = result(ok, "pen", &seen) }
+        else { ok = result(ok && seen.source == pen + 1, "eraser", &seen) }
+        os_sleep_ms(80)
+        read_events(d, &seen)
+    }
+    return ok
+}
+
+// Fingers side by side, all moving to the right.
+fn swipe(fd: i64, x: i32) -> bool {
+    var items: [36]i32
+    for i in 0..3 {
+        let values: [9]i32 = [3, 47, i as i32, 3, 53, x + i as i32 * 700, 3, 54, 1500]
+        for j in 0..9 { items[i * 9 + j] = values[j] }
+    }
+    items[27] = 3; items[28] = 0; items[29] = x
+    items[30] = 3; items[31] = 1; items[32] = 1500
+    return report(fd, items[..33])
+}
+
+fn touchpad(d: *void) -> bool {
+    let keys: [5]u16 = [0x110, 0x145, 0x14a, 0x14d, 0x14e]
+    let axes: [6]Axis = [
+        Axis { code: 0, high: 5000, resolution: 45 }, Axis { code: 1, high: 3000, resolution: 45 },
+        Axis { code: 47, high: 4 }, Axis { code: 53, high: 5000, resolution: 45 },
+        Axis { code: 54, high: 3000, resolution: 45 }, Axis { code: 57, high: 65535 },
+    ]
+    let fd = create("Guest Touchpad", 13, 0, keys[..], axes[..])
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var seen: Seen
+    if !wait_events(d, &seen, 1u32 << 11) { return result(false, "touchpad hotplug", &seen) }
+    os_sleep_ms(50)
+    seen = Seen {}
+    var down: [48]i32
+    for i in 0..3 {
+        let values: [12]i32 = [3, 47, i as i32, 3, 57, 10 + i as i32, 3, 53, 1000 + i as i32 * 700, 3, 54, 1500]
+        for j in 0..12 { down[i * 12 + j] = values[j] }
+    }
+    let buttons: [12]i32 = [1, 0x14a, 1, 1, 0x14e, 1, 3, 0, 1000, 3, 1, 1500]
+    for j in 0..12 { down[36 + j] = buttons[j] }
+    var ok = report(fd, down[..])
+    for step in 1..30 {
+        os_sleep_ms(12)
+        ok = ok && swipe(fd, 1000 + step as i32 * 60)
+        read_events(d, &seen)
+    }
+    let up: [24]i32 = [3, 47, 0, 3, 57, -1, 3, 47, 1, 3, 57, -1, 3, 47, 2, 3, 57, -1, 1, 0x14a, 0, 1, 0x14e, 0]
+    ok = ok && report(fd, up[..]) && wait_events(d, &seen, 0xc0000001)
+    return result(ok, "three-finger swipe", &seen)
+}
+
+// The mask bits of these events, with the end of a swipe in the fifth byte.
+// Bit 0 of the summary stands for that event 32.
+fn guest_touch() -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") { return false }
+    let d = XOpenDisplay(":72")
+    if d == null { return false }
+    defer { let _ = XCloseDisplay(d) }
+    var major = 2i32
+    var minor = 4i32
+    if XIQueryVersion(d, &major, &minor) != 0 || minor != 4 { return false }
+    let root = XDefaultRootWindow(d)
+    var bits: [5]u8 = [0x70, 0, 0x1c, 0xc0, 1]
+    var master = WheelMask { device: 2, bytes: 5, bits: &bits[0] }
+    XISelectEvents(d, root, &master, 1)
+    var all: [2]u8 = [0, 8]
+    var hierarchy = WheelMask { device: 0, bytes: 2, bits: &all[0] }
+    XISelectEvents(d, root, &hierarchy, 1)
+    XSync(d, 0)
+    let ok = touchscreen(d) && tablet(d) && touchpad(d)
+    // The next press belongs to the caller's client. Closing the connection
+    // alone could reach the server after that press.
+    bits = [0, 0, 0, 0, 0]
+    XISelectEvents(d, root, &master, 1)
+    XSync(d, 1)
+    return ok
+}

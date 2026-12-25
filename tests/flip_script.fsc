@@ -17,6 +17,8 @@ import std.io
 import std.mem
 import std.os
 import std.testing
+import backends.native.atomic
+import backends.native.card
 import backends.native.direct
 import backends.native.flip
 import backends.native.kms
@@ -35,6 +37,7 @@ import display.present_job
 import gpu.dri3
 import gpu.gbm
 import graphics.draw
+import graphics.image
 import graphics.pixman
 import graphics.regions
 import protocol.dispatch
@@ -63,7 +66,7 @@ struct Cue { kind: u8, ms: i64 }
 struct Answer { at: i64, kind: u8, head: i64, fb: u32, tag: u64, live: bool }
 struct Stage {
     s: *Server, n: NativeDisplay, io: *fake.StandIn, app: *Client, other: *Client, window: *Window,
-    images: [IMAGES]*Pixmap, buffers: [IMAGES]DriBuffer, fences: [IMAGES]u32, fired: [IMAGES]bool, dri: DriState,
+    images: [IMAGES]*Pixmap, pictures: [IMAGES]*Image, buffers: [IMAGES]DriBuffer, fences: [IMAGES]u32, fired: [IMAGES]bool, dri: DriState,
     results: [16]i64, read: i64,
     cues: [12]Cue, cue_count: i64, cue: i64, refuse_sets: i64, shut: i64,
     showing: [2]u32, next: [2]u32, write_fd: i64,
@@ -73,6 +76,8 @@ struct Stage {
     silent: bool, own: [4]*u32,
 }
 var stage: Stage
+// The next stages control the display by atomic commits.
+var by_atomic: bool
 
 fn note(word: *const u8, fb: u32) {
     if stage.log.len > 0 { strbuf_push_byte(&stage.log, 32) }
@@ -235,6 +240,23 @@ fn output(k: *Kms, st: *MonState, id: u32, fd: i64) -> bool {
     return true
 }
 
+// The card was dark, and the first pictures are on it now.
+fn take_card(io: *fake.StandIn, dual: bool) -> bool {
+    let n = &stage.n
+    fake.stand_card(io, true)
+    for i in 0..4 { io.fbs_known[i] = FB_OWN + (i as u32 / 2) * 10 + i as u32 % 2 }
+    if !kms_read_card(&n.card, n.output.fd as i32, false) || !n.card.atomic { return false }
+    io.unlisted = true
+    let heads = [&n.output, &n.second]
+    for i in 0..(1 + dual as i64) {
+        let k = heads[i]
+        k.card = &n.card
+        let first: [1]AtomicSet = [AtomicSet { k: k, fb: k.screens[0].id, mode: &k.mode }]
+        if !atomic_claim(k) || kms_set(first[..]) != 0 { return false }
+    }
+    return io.old_calls == 0
+}
+
 // One screen of 8x4, two heads when `dual`, a client with a window over all
 // of it and images A, B and C, and a second client that wants an answer.
 fn open_stage(io: *fake.StandIn, dual: bool) -> bool {
@@ -261,8 +283,11 @@ fn open_stage(io: *fake.StandIn, dual: bool) -> bool {
         stage.showing[1] = FB_OWN + 10
         s.dual = true
     }
-    io[0] = fake.StandIn { on_flip: on_flip, on_set: on_set }
+    io[0] = fake.StandIn {}
     io.mode = (&k.mode as *fake.StandMode)[0]
+    if by_atomic && !take_card(io, dual) { return false }
+    io.on_flip = on_flip
+    io.on_set = on_set
     for i in 0..2 {
         io.links[i] = fake.StandConnector { id: i as u32 + 1, kind: 15, number: i as u32 + 1, connection: 1, count: 1 }
     }
@@ -301,6 +326,7 @@ fn open_stage(io: *fake.StandIn, dual: bool) -> bool {
         pm.dma = buf as *void
         pm.refs += 1 // the stage lets go of it last
         stage.images[i] = pm
+        stage.pictures[i] = pm.image
         stage.fences[i] = c.base + 20 + i as u32
         sync.counter_top = 9 + i
         sync.counters[8 + i] = SyncCounter { id: stage.fences[i], owner: 0, fence: true, shared_fd: -1 }
@@ -319,6 +345,7 @@ fn close_stage() {
     let real = (os_clock_ns() - stage.begin) / MS
     test_expect(real < 150, "none of this waited for the display")
     release_output(s, n)
+    test_expect(!by_atomic || (stage.io.old_calls == 0 && stage.io.bad_blob == 0), "the two ways never mix")
     s.dri3 = null
     for i in 0..IMAGES {
         if stage.images[i] == null { continue }

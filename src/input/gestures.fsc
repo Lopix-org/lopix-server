@@ -1,0 +1,284 @@
+// Pinch and swipe gestures of touchpads (XI 2.4). The clients that get one are
+// chosen when it begins: an active grab, else the first passive grab from the
+// root, else the nearest selection. A synchronous grab may pass it on.
+import core.model
+import core.windows
+import display.dpms
+import display.saver
+import input.devices
+import input.grabs
+import input.input
+import input.touch
+import input.xi
+import protocol.wire
+
+const GESTURE_PINCH = 27u8
+const GESTURE_SWIPE = 30u8
+const GESTURE_BITS = 0xf8000000u32
+const GESTURE_PINCH_BITS = 0x38000000u32
+// The last swipe event is bit 32. It is wanted whenever these two are.
+const GESTURE_SWIPE_BITS = 0xc0000000u32
+const GESTURE_FINGERS = 5u8
+
+struct GestureStep {
+    dx: f64, dy: f64, raw_dx: f64, raw_dy: f64, scale: f64, angle: f64,
+}
+
+struct Gesture {
+    // The device that makes it, 0 when there is none.
+    owner: u16, kind: u8, fingers: u32, leaf: u32,
+    to: i64, window: u32,
+    // A client that took it from the slave, independent of the grabs.
+    source_to: i64, source: u32,
+    scale: f64,
+    // A synchronous grab has not decided. The movement adds up meanwhile.
+    waiting: bool, freeze_keyboard: bool, moved: bool, ended: bool, cancelled: bool,
+    on: u32, held: GestureStep,
+}
+
+fn gesture_bits(kind: u8) -> u32 {
+    if kind == GESTURE_PINCH { return GESTURE_PINCH_BITS }
+    return GESTURE_SWIPE_BITS
+}
+
+// The second word of a mask holds only the end of a swipe, and the three
+// events of a gesture come together.
+fn gesture_mask_ok(low: u32, high: u32) -> bool {
+    let pinch = low & GESTURE_PINCH_BITS
+    let swipe = low & GESTURE_SWIPE_BITS
+    if pinch != 0 && pinch != GESTURE_PINCH_BITS { return false }
+    if high == 0 { return swipe == 0 }
+    return high == 1 && swipe == GESTURE_SWIPE_BITS
+}
+
+fn gesture_wanted(s: *Server, slot: i64, mask: u32, kind: u8) -> bool {
+    let bits = gesture_bits(kind)
+    return s.clients[slot].active && (s.xi as *XiState).minor[slot] >= 4 && (mask & bits) == bits
+}
+
+fn gesture_packet(s: *Server, g: *Gesture, slot: i64, window: u32, device: u16, stage: u8, step: *GestureStep) {
+    let w = find_window(s, window)
+    let c = &s.clients[slot]
+    if w == null || !c.active { return }
+    var b: [104]u8
+    var x: i64
+    var y: i64
+    input_xy(s, w, &x, &y)
+    write32(b[..], 16, g.fingers, c.big)
+    write32(b[..], 20, ROOT, c.big)
+    write32(b[..], 24, w.id, c.big)
+    write32(b[..], 28, input_child(w, find_window(s, g.leaf)), c.big)
+    write32(b[..], 32, s.pointer_x as u32 << 16, c.big)
+    write32(b[..], 36, s.pointer_y as u32 << 16, c.big)
+    write32(b[..], 40, x as u32 << 16, c.big)
+    write32(b[..], 44, y as u32 << 16, c.big)
+    device_fp16(b[..], 48, step.dx, c.big)
+    device_fp16(b[..], 52, step.dy, c.big)
+    device_fp16(b[..], 56, step.raw_dx, c.big)
+    device_fp16(b[..], 60, step.raw_dy, c.big)
+    var at = 64
+    if g.kind == GESTURE_PINCH {
+        device_fp16(b[..], 64, step.scale, c.big)
+        device_fp16(b[..], 68, step.angle, c.big)
+        at = 72
+    }
+    write16(b[..], at, g.owner, c.big)
+    xi_modifiers(s, b[..], at + 4, c.big, false)
+    if stage == 2 && g.cancelled { write32(b[..], at + 24, 1, c.big) }
+    xi_event_header(c, b[..at + 28], g.kind + stage, device, now_ms())
+    send_event(c, b[..at + 28])
+}
+
+fn gesture_send(s: *Server, g: *Gesture, stage: u8, step: *GestureStep) {
+    if g.window != 0 { gesture_packet(s, g, g.to, g.window, XI_MASTER_POINTER, stage, step) }
+}
+
+// With owner_events a client's own selection below the grab window comes first.
+fn gesture_window(s: *Server, slot: i64, leaf: *Window, grab: *Window, owner_events: bool, kind: u8) -> *Window {
+    var at = leaf
+    while owner_events && at != null {
+        if gesture_wanted(s, slot, xi_mask(at, slot, XI_MASTER_POINTER), kind) { return at }
+        at = at.meta.parent
+    }
+    return grab
+}
+
+fn gesture_selected(s: *Server, leaf: *Window, device: u16, kind: u8, to: *i64) -> u32 {
+    var at = leaf
+    while at != null {
+        if at.meta.xi != null {
+            for k in 0..at.meta.xi.count {
+                let e = &at.meta.xi.items[k]
+                if gesture_wanted(s, e.slot, xi_entry_mask(e, device), kind) { to[0] = e.slot; return at.id }
+            }
+        }
+        at = at.meta.parent
+    }
+    return 0
+}
+
+// Choose the client below a grab that passed the gesture on, or below nothing.
+fn gesture_choose(s: *Server, g: *Gesture, below: *Window) {
+    let state = s.input as *InputState
+    let leaf = find_window(s, g.leaf)
+    g.window = 0
+    g.waiting = false
+    if leaf == null { return }
+    if below == null && s.pointer_grab >= 0 {
+        // Without gesture events in its mask nobody gets the gesture.
+        let active = &state.pointer
+        if !active.xi || !gesture_wanted(s, s.pointer_grab, active.xi_mask, g.kind) { return }
+        g.to = s.pointer_grab
+        g.window = gesture_window(s, g.to, leaf, active.window, active.owner_events, g.kind).id
+        return
+    }
+    var found: *PassiveGrab
+    var detail = 5u8
+    if g.kind == GESTURE_SWIPE { detail = 6 }
+    var at = leaf
+    while at != null {
+        if below != null && input_contains(at, below) { break }
+        let match_here = grab_match(&state.passive, at, true, detail, s.input_state & 255)
+        if match_here != null { found = match_here }
+        at = at.meta.parent
+    }
+    if found != null {
+        if !gesture_wanted(s, found.owner as i64, found.xi_mask, g.kind) { return }
+        g.to = found.owner as i64
+        g.on = found.window.id
+        g.window = gesture_window(s, g.to, leaf, found.window, found.owner_events, g.kind).id
+        g.waiting = found.sync_pointer
+        g.freeze_keyboard = found.sync_keyboard
+        return
+    }
+    g.window = gesture_selected(s, leaf, XI_MASTER_POINTER, g.kind, &g.to)
+}
+
+fn gesture_wake(s: *Server) {
+    guarded_expire(s)
+    power_wake(s)
+    saver_reset(s)
+}
+
+fn gesture_begin(s: *Server, owner: u16, kind: u8, fingers: i64) {
+    let g = &s.devices.gesture
+    // The first device keeps the master, and one gesture is at a time.
+    if s.xi == null || g.owner != 0 || owner == 0 || fingers < 1 { return }
+    gesture_wake(s)
+    let leaf = pointer_window(s)
+    g[0] = Gesture { owner: owner, kind: kind, fingers: fingers as u32, leaf: leaf.id, scale: 1.0 }
+    var start = GestureStep { scale: 1.0 }
+    g.source = gesture_selected(s, leaf, owner, kind, &g.source_to)
+    if g.source != 0 { gesture_packet(s, g, g.source_to, g.source, owner, 0, &start) }
+    gesture_choose(s, g, null)
+    gesture_send(s, g, 0, &start)
+}
+
+fn gesture_update(s: *Server, owner: u16, step: *GestureStep) {
+    let g = &s.devices.gesture
+    if g.owner == 0 || g.owner != owner || g.ended { return }
+    gesture_wake(s)
+    g.scale = step.scale
+    if g.source != 0 { gesture_packet(s, g, g.source_to, g.source, owner, 1, step) }
+    if g.waiting {
+        g.moved = true
+        g.held.dx += step.dx
+        g.held.dy += step.dy
+        g.held.raw_dx += step.raw_dx
+        g.held.raw_dy += step.raw_dy
+        g.held.angle += step.angle
+        g.held.scale = step.scale
+        return
+    }
+    gesture_send(s, g, 1, step)
+}
+
+fn gesture_finish(s: *Server, g: *Gesture) {
+    var last = GestureStep { scale: g.scale }
+    gesture_send(s, g, 2, &last)
+    g[0] = Gesture {}
+}
+
+fn gesture_end(s: *Server, owner: u16, cancelled: bool) {
+    let g = &s.devices.gesture
+    if g.owner == 0 || g.owner != owner || g.ended { return }
+    gesture_wake(s)
+    g.cancelled = cancelled
+    g.ended = true
+    if g.source != 0 {
+        var last = GestureStep { scale: g.scale }
+        gesture_packet(s, g, g.source_to, g.source, owner, 2, &last)
+        g.source = 0
+    }
+    if !g.waiting { gesture_finish(s, g) }
+}
+
+// The device is gone, and with it every reason to wait.
+fn gesture_drop(s: *Server, owner: u16) {
+    let g = &s.devices.gesture
+    if g.owner == 0 || g.owner != owner { return }
+    if g.ended { gesture_finish(s, g) } else { g.waiting = false; gesture_end(s, owner, true) }
+    if s.input != null { input_drain(s) }
+}
+
+fn gesture_catch_up(s: *Server, g: *Gesture) {
+    if g.waiting { return }
+    if g.moved { gesture_send(s, g, 1, &g.held) }
+    g.moved = false
+    g.held = GestureStep {}
+    if g.ended { gesture_finish(s, g) }
+}
+
+// AllowEvents from the client whose grab froze the pointer. In the modes of the
+// core request: 0 and 1 thaw the pointer, 2 replays, 3 to 5 are the keyboard's.
+fn gesture_allow(s: *Server, slot: i64, mode: u8) {
+    let g = &s.devices.gesture
+    if g.owner == 0 || !g.waiting || g.to != slot { return }
+    if mode == 3 || mode == 4 { g.freeze_keyboard = false; return }
+    if mode == 5 { return }
+    if mode >= 6 { g.freeze_keyboard = false }
+    g.waiting = false
+    if mode == 2 {
+        let cancelled = g.cancelled
+        var last = GestureStep { scale: 1.0 }
+        g.cancelled = false
+        gesture_send(s, g, 2, &last)
+        g.cancelled = cancelled
+        gesture_choose(s, g, find_window(s, g.on))
+        gesture_send(s, g, 0, &last)
+    }
+    gesture_catch_up(s, g)
+    if !g.waiting { input_drain(s) }
+}
+
+fn gesture_frozen(s: *Server, key: bool) -> bool {
+    let g = &s.devices.gesture
+    return g.waiting && (!key || g.freeze_keyboard)
+}
+
+fn gesture_disconnect(s: *Server, slot: i64) {
+    let g = &s.devices.gesture
+    if g.owner == 0 { return }
+    if g.source != 0 && g.source_to == slot { g.source = 0 }
+    if g.window != 0 && g.to == slot { gesture_unheard(s, g) }
+}
+
+// Nobody is left to hear the rest.
+fn gesture_unheard(s: *Server, g: *Gesture) {
+    g.window = 0
+    g.waiting = false
+    if g.ended { g[0] = Gesture {} }
+}
+
+// A grab window that is no longer on the screen lets go of the pointer.
+fn gesture_unmapped(s: *Server, w: *Window) {
+    let g = &s.devices.gesture
+    if g.owner != 0 && g.waiting && input_contains(w, find_window(s, g.on)) { gesture_unheard(s, g) }
+}
+
+fn gesture_forget_window(s: *Server, w: *Window) {
+    let g = &s.devices.gesture
+    if g.owner == 0 { return }
+    if g.source == w.id { g.source = 0 }
+    if g.window == w.id || (g.waiting && g.on == w.id) { gesture_unheard(s, g) }
+}

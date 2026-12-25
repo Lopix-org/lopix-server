@@ -1,0 +1,412 @@
+// Touchscreens and tablet tools. Each is a slave device of its own next to the
+// two fixed slaves, which stand for every keyboard and every ordinary pointer.
+// The table belongs to the hardware, so it outlives a protocol reset.
+import std.math
+import std.mem
+import core.model
+import core.windows
+import core.properties
+import input.input
+import input.gestures
+import input.pens
+import input.touch
+import input.xi
+import protocol.wire
+import display.monitors
+
+const DEVICE_FIRST = 6u16
+const DEVICE_LIMIT = 16
+const DEVICE_TOUCH = 1u8
+// Makes only gestures here. Its motion, buttons and scrolling come from
+// XI_POINTER like those of every mouse, so a program does not take the mouse
+// for a touchpad.
+const DEVICE_PAD = 2u8
+const DEVICE_PEN = 3u8
+const DEVICE_ERASER = 4u8
+const DEVICE_NAME = 80
+const DEVICE_BUTTONS = 3
+// Positions cover the whole root, whatever part of it the device maps to.
+const DEVICE_RANGE = 65535.0
+
+struct InputDevice {
+    kind: u8, touches: u8, name: [DEVICE_NAME]u8,
+    vendor: u32, product: u32,
+    // From the device's unit square to the unit square of the root.
+    matrix: [9]f64, mapped: bool,
+    x: f64, y: f64,
+    // Pressure, tilt on both axes and distance of a pen, as in its valuators.
+    axes: [4]f32,
+}
+
+struct InputDevices {
+    list: [DEVICE_LIMIT]InputDevice,
+    // The slave that last drove the master pointer. 0 stands for XI_POINTER.
+    source: u16,
+    touches: [TOUCH_LIMIT]Touch, live: i64, next_touch: u32, injecting: bool,
+    gesture: Gesture,
+}
+
+fn device_find(s: *Server, id: u16) -> *InputDevice {
+    if id < DEVICE_FIRST || id >= XI_SLOTS as u16 { return null }
+    let d = &s.devices.list[(id - DEVICE_FIRST) as i64]
+    if d.kind == 0 { return null }
+    return d
+}
+
+fn device_present(s: *Server, id: u16) -> bool {
+    return id < DEVICE_FIRST || device_find(s, id) != null
+}
+
+fn device_source(s: *Server) -> u16 {
+    if s.devices.source == 0 { return XI_POINTER }
+    return s.devices.source
+}
+
+fn device_identity(d: *InputDevice) {
+    d.mapped = false
+    for i in 0..9 { d.matrix[i] = 0.0 }
+    d.matrix[0] = 1.0
+    d.matrix[4] = 1.0
+    d.matrix[8] = 1.0
+}
+
+fn device_matrix_atom(s: *Server) -> u32 {
+    return atom_intern(s, "Coordinate Transformation Matrix"[..], false)
+}
+
+fn device_product_atom(s: *Server) -> u32 {
+    return atom_intern(s, "Device Product ID"[..], false)
+}
+
+// The two properties every device of this table has.
+fn device_describe(s: *Server, id: u16) {
+    let d = device_find(s, id)
+    if d == null || s.xi == null { return }
+    device_identity(d)
+    var product: [8]u8
+    write32(product[..], 0, d.vendor, false)
+    write32(product[..], 4, d.product, false)
+    let _ = xi_property_put(s, id, device_product_atom(s), 19, 32, product[..])
+    if d.kind == DEVICE_PAD { return }
+    var matrix: [36]u8
+    for i in [0, 4, 8] { write32(matrix[..], i * 4, 0x3f800000, false) }
+    let _ = xi_property_put(s, id, device_matrix_atom(s), atom_intern(s, "FLOAT"[..], false), 32, matrix[..])
+}
+
+// A new generation of clients starts with fresh properties.
+fn devices_reset(s: *Server) {
+    s.devices.source = 0
+    for i in 0..DEVICE_LIMIT { device_describe(s, DEVICE_FIRST + i as u16) }
+}
+
+// Check and take a new matrix. The reply is an X error code, or zero.
+fn device_matrix_change(s: *Server, id: u16, kind: u32, format: u8, mode: u8, data: []const u8, big: bool) -> u8 {
+    let d = device_find(s, id)
+    if d == null || d.kind == DEVICE_PAD { return 0 }
+    if mode != 0 || format != 32 || data.len != 36 || kind != atom_intern(s, "FLOAT"[..], false) { return 8 }
+    var next: [9]f64
+    for i in 0..9 {
+        var bits = read32(data, i * 4, big)
+        if (bits & 0x7f800000) == 0x7f800000 { return 2 }
+        next[i] = (&bits as *f32)[0] as f64
+        if next[i] > 65536.0 || next[i] < -65536.0 { return 2 }
+    }
+    // Only maps of the plane. Such a device has no perspective.
+    if next[6] != 0.0 || next[7] != 0.0 || next[8] != 1.0 { return 2 }
+    device_identity(d)
+    for i in 0..9 { if next[i] != d.matrix[i] { d.mapped = true } }
+    for i in 0..9 { d.matrix[i] = next[i] }
+    return 0
+}
+
+fn device_clamp(value: f64, size: f64) -> f64 {
+    if !(value > 0.0) { return 0.0 }
+    let last = size - 1.0 / 256.0
+    if value > last { return last }
+    return value
+}
+
+// Where a point of the device's unit square lies on the root. Without a matrix
+// the rule is the one of other absolute pointers: a single native output is
+// covered exactly, everything else as a whole.
+fn device_map(s: *Server, d: *InputDevice, u: f64, v: f64, x: *f64, y: *f64) {
+    let root = &s.windows[0]
+    let width = root.width as f64
+    let height = root.height as f64
+    let list = &s.monitor.list
+    if d.mapped {
+        x[0] = (d.matrix[0] * u + d.matrix[1] * v + d.matrix[2]) * width
+        y[0] = (d.matrix[3] * u + d.matrix[4] * v + d.matrix[5]) * height
+    } else if !s.dual && list.native && list.current >= 0 {
+        let mode = &list.entries[list.current]
+        x[0] = list.x as f64 + u * mode.width as f64
+        y[0] = list.y as f64 + v * mode.height as f64
+    } else {
+        x[0] = u * width
+        y[0] = v * height
+    }
+    x[0] = device_clamp(x[0], width)
+    y[0] = device_clamp(y[0], height)
+}
+
+fn device_fp16(b: []u8, off: i64, value: f64, big: bool) {
+    var scaled = value * 65536.0
+    if scaled < 0.0 { scaled -= 0.5 } else { scaled += 0.5 }
+    write32(b, off, (scaled as i64) as u32, big)
+}
+
+fn device_pen(d: *InputDevice) -> bool { return d != null && (d.kind == DEVICE_PEN || d.kind == DEVICE_ERASER) }
+
+// The valuators of one event: the mask word and the values behind it.
+fn device_axes(s: *Server, event: *DeviceEvent, x: f64, y: f64, b: []u8, off: i64, big: bool) -> i64 {
+    let root = &s.windows[0]
+    b[off] = 3
+    xi_axis(b, off + 4, x * DEVICE_RANGE / root.width as f64, big)
+    xi_axis(b, off + 12, y * DEVICE_RANGE / root.height as f64, big)
+    if !device_pen(device_find(s, event.origin)) { return 20 }
+    b[off] = 0x3f
+    for i in 0..4 { xi_axis(b, off + 20 + i * 8, event.axes[i] as f64, big) }
+    return 4 + 8 * PEN_AXES
+}
+
+fn device_classes(s: *Server, b: []u8, id: u16, big: bool, minor: u16, count: *u16) -> i64 {
+    let d = device_find(s, id)
+    let state = s.xi as *XiState
+    var off: i64
+    if d.kind == DEVICE_PAD {
+        if minor < 4 { return 0 }
+        count[0] = 1
+        return device_gesture_class(b, id, big)
+    }
+    write16(b, 0, 1, big)
+    let pen = device_pen(d)
+    var buttons = DEVICE_BUTTONS
+    var axes = 2
+    if pen { buttons = PEN_BUTTONS; axes = PEN_AXES }
+    write16(b, 2, (3 + buttons) as u16, big)
+    write16(b, 4, id, big)
+    write16(b, 6, buttons as u16, big)
+    var held: [32]u8
+    xi_physical_mask(s, false, held[..])
+    if device_source(s) == id {
+        b[8] = held[0] & 14
+        if pen { b[8] = held[0]; b[9] = held[1] & 1 }
+    }
+    for i in 0..buttons { write32(b, 12 + i * 4, state.labels[i], big) }
+    off += 12 + 4 * buttons
+    let labels: [2]*const u8 = ["Abs MT Position X", "Abs MT Position Y"]
+    let root = &s.windows[0]
+    for i in 0..axes {
+        var label = pen_label(i)
+        if !pen { label = labels[i] }
+        write16(b, off, 2, big)
+        write16(b, off + 2, 11, big)
+        write16(b, off + 4, id, big)
+        write16(b, off + 6, i as u16, big)
+        write32(b, off + 8, atom_intern(s, label[0..str_len(label)], false), big)
+        var value = d.x * DEVICE_RANGE / root.width as f64
+        if i == 1 { value = d.y * DEVICE_RANGE / root.height as f64 }
+        if i >= 2 { value = d.axes[i - 2] as f64 }
+        var low = 0.0
+        var high = DEVICE_RANGE
+        if pen_tilt(i) { low = -64.0; high = 64.0 }
+        xi_axis(b, off + 12, low, big)
+        xi_axis(b, off + 20, high, big)
+        xi_axis(b, off + 28, value, big)
+        b[off + 40] = 1
+        off += 44
+    }
+    count[0] = 1 + axes as u16
+    if d.kind == DEVICE_TOUCH && minor >= 2 {
+        write16(b, off, 8, big)
+        write16(b, off + 2, 2, big)
+        write16(b, off + 4, id, big)
+        b[off + 6] = 1
+        b[off + 7] = d.touches
+        off += 8
+        count[0] += 1
+    }
+    return off
+}
+
+fn device_info(s: *Server, b: []u8, id: u16, big: bool, minor: u16) -> i64 {
+    let d = device_find(s, id)
+    let len = str_len(&d.name[0])
+    write16(b, 0, id, big)
+    write16(b, 2, 3, big)
+    write16(b, 4, XI_MASTER_POINTER, big)
+    write16(b, 8, len as u16, big)
+    b[10] = 1
+    mem_copy_bytes(b.ptr + 12, &d.name[0], len)
+    let off = 12 + pad4(len)
+    var count: u16
+    let used = device_classes(s, b[off..], id, big, minor, &count)
+    write16(b, 6, count, big)
+    return off + used
+}
+
+// Does this client want the event on any window?
+fn device_wanted(s: *Server, slot: i64, device: u16, mask: u32) -> bool {
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.meta.xi != null && (xi_mask(w, slot, device) & mask) != 0 { return true }
+    }
+    return false
+}
+
+// Reason 1 is another slave behind the master, 2 a change of the device itself.
+fn device_changed(s: *Server, device: u16, reason: u8) {
+    let state = s.xi as *XiState
+    let time = now_ms()
+    var source = device
+    if device == XI_MASTER_POINTER { source = device_source(s) }
+    for k in 0..s.live_count {
+        let slot = s.live[k] as i64
+        let c = &s.clients[slot]
+        if !c.active || !device_wanted(s, slot, device, 2) { continue }
+        var b: [1024]u8
+        var count: u16
+        let used = xi_pointer_classes(s, b[32..], device, c.big, state.minor[slot], &count)
+        xi_event_header(c, b[..32 + used], 1, device, time)
+        write16(b[..], 16, count, c.big)
+        write16(b[..], 18, source, c.big)
+        b[20] = reason
+        send_event(c, b[..32 + used])
+    }
+}
+
+// The master pointer follows another slave. Its classes change with it, and
+// each interested client hears that before the first event with the new axes.
+fn device_follow(s: *Server, origin: u16) {
+    var next = origin
+    if next == XI_POINTER { next = 0 }
+    if s.devices.source == next { return }
+    s.devices.source = next
+    if s.xi == null { return }
+    device_changed(s, XI_MASTER_POINTER, 1)
+    if next == 0 { device_baseline(s, now_ms()) }
+}
+
+// Back on the common pointer, clients know its wheel axes only from the new
+// classes, and many wait for a first sample. Give them one, as on Enter, so
+// that the next wheel step is not lost.
+fn device_baseline(s: *Server, time: u32) {
+    if s.pointer_grab >= 0 { return }
+    let state = s.xi as *XiState
+    let p = pointer_window(s)
+    var at = p
+    while at != null {
+        var found = false
+        if at.meta.xi != null {
+            for k in 0..at.meta.xi.count {
+                let e = &at.meta.xi.items[k]
+                if !s.clients[e.slot].active || state.minor[e.slot] == 0 ||
+                   (xi_entry_mask(e, XI_MASTER_POINTER) & 64) == 0 { continue }
+                var enter = DeviceEvent { kind: 7 }
+                xi_packet(s, &s.clients[e.slot], at, input_child(at, p), XI_MASTER_POINTER, XI_POINTER,
+                    6, 0, 0, time, &enter)
+                found = true
+            }
+        }
+        if found { return }
+        at = at.meta.parent
+    }
+}
+
+// The first touchpad, for the gesture class of the master pointer.
+fn device_pad(s: *Server) -> u16 {
+    for i in 0..DEVICE_LIMIT { if s.devices.list[i].kind == DEVICE_PAD { return DEVICE_FIRST + i as u16 } }
+    return 0
+}
+
+// Gestures join or leave the classes of the master pointer.
+fn device_pad_changed(s: *Server, before: u16) {
+    if device_pad(s) == before || s.devices.source != 0 || s.xi == null { return }
+    device_changed(s, XI_MASTER_POINTER, 2)
+    device_baseline(s, now_ms())
+}
+
+fn device_gesture_class(b: []u8, id: u16, big: bool) -> i64 {
+    write16(b, 0, 9, big)
+    write16(b, 2, 2, big)
+    write16(b, 4, id, big)
+    b[6] = GESTURE_FINGERS
+    return 8
+}
+
+fn device_hierarchy(s: *Server, changed: u16, flags: u32) {
+    let time = now_ms()
+    for k in 0..s.live_count {
+        let slot = s.live[k] as i64
+        let c = &s.clients[slot]
+        if !c.active || !device_wanted(s, slot, 0, 0x800) { continue }
+        var b: [32 + 12 * XI_SLOTS]u8
+        var off = 32
+        for i in 2..XI_SLOTS {
+            let id = i as u16
+            if id != changed && !device_present(s, id) { continue }
+            write16(b[..], off, id, c.big)
+            var attachment = XI_MASTER_POINTER
+            var role = 3u8
+            if id < XI_POINTER { attachment = 5 - id; role = (id - 1) as u8 }
+            if id == XI_KEYBOARD { attachment = XI_MASTER_KEYBOARD; role = 4 }
+            write16(b[..], off + 2, attachment, c.big)
+            b[off + 4] = role
+            b[off + 5] = device_present(s, id) as u8
+            if id == changed { write32(b[..], off + 8, flags, c.big) }
+            off += 12
+        }
+        xi_event_header(c, b[..off], 11, 0, time)
+        write32(b[..], 16, flags, c.big)
+        write16(b[..], 20, ((off - 32) / 12) as u16, c.big)
+        send_event(c, b[..off])
+    }
+}
+
+// Zero when the table is full. The device then stays unknown to clients.
+fn device_pad_before(s: *Server, added: u16) -> u16 {
+    let pad = device_pad(s)
+    if pad == added { return 0 }
+    return pad
+}
+
+fn device_add(s: *Server, kind: u8, name: []const u8, touches: i64, vendor: u32, product: u32) -> u16 {
+    for i in 0..DEVICE_LIMIT {
+        let d = &s.devices.list[i]
+        if d.kind != 0 { continue }
+        d[0] = InputDevice { kind: kind, vendor: vendor, product: product }
+        d.touches = max_i64(0, min_i64(255, touches)) as u8
+        for j in 0..min_i64(name.len, DEVICE_NAME - 1) { d.name[j] = name[j] }
+        let id = DEVICE_FIRST + i as u16
+        let pad = device_pad_before(s, id)
+        device_describe(s, id)
+        // SlaveAdded and DeviceEnabled.
+        device_hierarchy(s, id, 0x44)
+        device_pad_changed(s, pad)
+        return id
+    }
+    return 0
+}
+
+// Events that still wait for a grab go on as those of the common pointer.
+fn device_disown(s: *Server, id: u16) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    for i in 0..state.held_count { if state.held[i].origin == id { state.held[i].origin = 0 } }
+    if state.pointer.replay.origin == id { state.pointer.replay.origin = 0 }
+}
+
+fn device_remove(s: *Server, id: u16) {
+    let d = device_find(s, id)
+    if d == null { return }
+    let pad = device_pad(s)
+    touch_drop_device(s, id)
+    gesture_drop(s, id)
+    device_disown(s, id)
+    if s.devices.source == id { device_follow(s, 0) }
+    d.kind = 0
+    if s.xi != null { xi_forget_device(s, id) }
+    // SlaveRemoved and DeviceDisabled.
+    device_hierarchy(s, id, 0x88)
+    device_pad_changed(s, pad)
+}
