@@ -9,6 +9,8 @@ import core.windows
 import graphics.pixman
 import graphics.image
 import graphics.packed
+import graphics.render_device
+import graphics.renderer
 import graphics.colors
 import graphics.regions
 import display.composite
@@ -298,29 +300,50 @@ fn view_finish(v: *PictureView, write_back: bool) {
     plane_finish(&v.alpha, write_back)
 }
 
+// Whether anything but its size limits the picture.
+fn picture_clipped(p: *Picture, dst: bool) -> bool {
+    return p.clip != null || (dst && p.window != null && (p.window.shape != null || (has_inferiors(p.window) && p.attr[8] == 0)))
+}
+
+// Cuts a region down to where the picture may be read, or drawn to.
+fn picture_clip_region(p: *Picture, region: *PxRegion, dst: bool) -> bool {
+    if p.clip != null {
+        var part: PxRegion
+        pixman_region32_init(&part)
+        defer pixman_region32_fini(&part)
+        if pixman_region32_copy(&part, p.clip) == 0 { return false }
+        pixman_region32_translate(&part, p.attr[4] as i16 as i32, p.attr[5] as i16 as i32)
+        if pixman_region32_intersect(region, region, &part) == 0 { return false }
+    }
+    if !dst || p.window == null { return true }
+    if p.window.shape != null && !shape_intersect(p.window, region) { return false }
+    if !has_inferiors(p.window) || p.attr[8] != 0 { return true }
+    let overlay = composite_overlay(p.window)
+    if overlay != null && !shape_subtract_child(overlay, region) { return false }
+    var w = p.window.meta.top
+    while w != null {
+        if w.mapped && !w.input_only && !composite_manual(w) && !shape_subtract_child(w, region) { return false }
+        w = w.meta.below
+    }
+    return true
+}
+
 fn picture_clip_to_image(p: *Picture, image: *void, width: i64, height: i64, dst: bool) -> bool {
-    let clip_children = dst && p.window != null && has_inferiors(p.window) && p.attr[8] == 0
-    let shaped = dst && p.window != null && p.window.shape != null
-    if p.clip == null && !clip_children && !shaped { return true }
+    if !picture_clipped(p, dst) { return true }
     var region: PxRegion
     pixman_region32_init_rect(&region, 0, 0, width as u32, height as u32)
     defer pixman_region32_fini(&region)
     if p.clip != null {
-        if pixman_region32_copy(&region, p.clip) == 0 { return false }
-        pixman_region32_translate(&region, p.attr[4] as i16 as i32, p.attr[5] as i16 as i32)
         pixman_image_set_has_client_clip(image, 1)
         pixman_image_set_source_clipping(image, 1)
-    }
-    if shaped && !shape_intersect(p.window, &region) { return false }
-    if clip_children {
-        let overlay = composite_overlay(p.window)
-        if overlay != null && !shape_subtract_child(overlay, &region) { return false }
-        var w = p.window.meta.top
-        while w != null {
-            if w.mapped && !w.input_only && !composite_manual(w) && !shape_subtract_child(w, &region) { return false }
-            w = w.meta.below
+        // A source with a transform has its clip outside its own size too.
+        if !dst {
+            if pixman_region32_copy(&region, p.clip) == 0 { return false }
+            pixman_region32_translate(&region, p.attr[4] as i16 as i32, p.attr[5] as i16 as i32)
+            return pixman_image_set_clip_region32(image, &region) != 0
         }
     }
+    if !picture_clip_region(p, &region, dst) { return false }
     return pixman_image_set_clip_region32(image, &region) != 0
 }
 
@@ -542,6 +565,9 @@ fn render_composite(s: *Server, c: *Client, q: []const u8) {
     if mask_id != 0 && mask == null { render_error(c, BAD_PICTURE, mask_id); return }
     if target == null { render_error(c, BAD_PICTURE, dst_id); return }
     if target.source != null { render_error(c, 8, dst_id); return }
+    let place: [8]i64 = [render_i16(c, q, 20) as i64, render_i16(c, q, 22) as i64, render_i16(c, q, 24) as i64, render_i16(c, q, 26) as i64,
+        render_i16(c, q, 28) as i64, render_i16(c, q, 30) as i64, read16(q, 32, c.big) as i64, read16(q, 34, c.big) as i64]
+    if s.images.renderer.draws && device_composite(s, q[4], source, mask, target, &place) { return }
     var src: PictureView
     var alpha: PictureView
     var dst: PictureView
@@ -566,6 +592,7 @@ fn render_fill(s: *Server, c: *Client, q: []const u8) {
     if target == null { render_error(c, BAD_PICTURE, dst_id); return }
     if target.source != null { render_error(c, 8, dst_id); return }
     let color = render_color(c, q, 12)
+    if s.images.renderer.draws && device_rectangles(s, c, q, target, &color) { return }
     let src = pixman_image_create_solid_fill(&color)
     if src == null { render_error(c, 11, 0); return }
     defer pixman_image_unref(src)
@@ -693,6 +720,10 @@ struct GlyphRun {
     left: i64, top: i64, right: i64, bottom: i64,
     x0: i64, y0: i64, source_x: i64, source_y: i64,
     source: *void, target: *void, mask: *void,
+    // Only for the renderer: the boxes of all glyphs, how many there are, and
+    // whether two lie over each other or have different kinds of masks.
+    spread: *PxRegion, glyphs: i64, mixed: bool, words: bool,
+    brush: *Brush, from: *Picture,
 }
 
 // The first pass validates all entries and computes the ink extents. The
@@ -743,6 +774,15 @@ fn glyph_walk(s: *Server, c: *Client, q: []const u8, run: *GlyphRun, draw_pass: 
                 run.top = min_i64(run.top, top)
                 run.right = max_i64(run.right, right)
                 run.bottom = max_i64(run.bottom, bottom)
+            } else if run.spread != null {
+                let words = render_depth(name.set.format) >= 16
+                if run.glyphs != 0 && words != run.words { run.mixed = true }
+                run.words = words
+                run.glyphs += 1
+                let box = PxBox { x1: left as i32, y1: top as i32, x2: right as i32, y2: bottom as i32 }
+                if !run.mixed && (run.glyphs > 1024 || !glyph_apart(run.spread, box)) { run.mixed = true }
+            } else if run.brush != null {
+                if !device_glyph(s, run, g, left, top, render_depth(name.set.format) >= 16) { return false }
             } else if left < run.right && top < run.bottom && right > run.left && bottom > run.top {
                 if run.mask == null {
                     pixman_image_composite32(q[4] as u32, run.source, g.image, run.target,
@@ -759,6 +799,74 @@ fn glyph_walk(s: *Server, c: *Client, q: []const u8, run: *GlyphRun, draw_pass: 
     return true
 }
 
+// Adds a box, unless something is there already.
+fn glyph_apart(spread: *PxRegion, box: PxBox) -> bool {
+    if box.x1 >= box.x2 || box.y1 >= box.y2 { return true }
+    if pixman_region32_contains_rectangle(spread, &box) != 0 { return false }
+    var part: PxRegion
+    pixman_region32_init_rect(&part, box.x1, box.y1, (box.x2 - box.x1) as u32, (box.y2 - box.y1) as u32)
+    let ok = pixman_region32_union(spread, spread, &part) != 0
+    pixman_region32_fini(&part)
+    return ok
+}
+
+struct GlyphMask { image: *void, pixels: *u8, stride: i64 }
+
+// One mask for the whole run.
+fn glyph_mask(s: *Server, c: *Client, q: []const u8, run: *GlyphRun, format: u32, out: *GlyphMask) -> bool {
+    let width = run.right - run.left
+    let height = run.bottom - run.top
+    out.stride = image_stride(width, render_depth(format))
+    if render_depth(format) <= 8 && format != RF_A1 { out.stride = image_stride(width, 8) }
+    let bytes = out.stride * height
+    if bytes <= 0 || bytes > GLYPH_BYTES_LIMIT { return false }
+    out.pixels = heap_alloc_zeroed(bytes)
+    if out.pixels == null { return false }
+    out.image = pixman_image_create_bits(px_format(format), width as i32, height as i32, out.pixels as *u32, out.stride as i32)
+    if out.image == null { return false }
+    run.mask = out.image
+    let ok = glyph_walk(s, c, q, run, true)
+    run.mask = null
+    return ok
+}
+
+fn glyph_mask_free(mask: *GlyphMask) {
+    if mask.image != null { pixman_image_unref(mask.image) }
+    heap_free(mask.pixels)
+}
+
+// Text for the renderer. The first pass over the glyphs is done.
+fn glyph_device(s: *Server, c: *Client, q: []const u8, source: *Picture, target: *Picture, format: u32, given: *const GlyphRun) -> bool {
+    if !device_renders(q[4], source, null, target) { return false }
+    let image = device_image(target)
+    var run = given[0]
+    run.left = max_i64(run.left, 0)
+    run.top = max_i64(run.top, 0)
+    run.right = min_i64(run.right, image.width)
+    run.bottom = min_i64(run.bottom, image.height)
+    if run.left >= run.right || run.top >= run.bottom { return true }
+    var spread: PxRegion
+    pixman_region32_init(&spread)
+    defer pixman_region32_fini(&spread)
+    var kind = format
+    if format == 0 {
+        run.spread = &spread
+        if !glyph_walk(s, c, q, &run, true) { return false }
+        run.spread = null
+        if run.mixed { return run.glyphs <= LAYERS_LIMIT && device_glyphs(s, c, q, source, target, &run) }
+        kind = RF_A8
+        if run.words { kind = RF_ARGB }
+    }
+    // Such masks have their own bits.
+    if kind == RF_A1 || kind == RF_RGB565 || kind == RF_A4 { return false }
+    var mask: GlyphMask
+    defer glyph_mask_free(&mask)
+    if !glyph_mask(s, c, q, &run, kind, &mask) { return false }
+    var where: *PxRegion
+    if format == 0 { where = &spread }
+    return device_text(s, q[4], source, target, &run, where, mask.pixels, mask.stride, kind == RF_A8, kind)
+}
+
 fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     let src_id = read32(q, 8, c.big)
     let dst_id = read32(q, 12, c.big)
@@ -772,6 +880,7 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     var run = GlyphRun { left: 65536, top: 65536, source_x: render_i16(c, q, 24) as i64,
         source_y: render_i16(c, q, 26) as i64 }
     if !glyph_walk(s, c, q, &run, false) { return }
+    if s.images.renderer.draws && glyph_device(s, c, q, source, target, format, &run) { return }
     var src: PictureView
     var dst: PictureView
     defer view_finish(&src, false)
@@ -906,17 +1015,18 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
             shapes[i * words + k] = read32(q, pos, c.big) as i32
         }
     }
-    var src: PictureView
-    var dst: PictureView
-    defer view_finish(&src, false)
-    defer view_finish(&dst, true)
-    if !view_open(s, source, &src, false) || !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
     var mask = PX_A8
     if format == RF_A1 || (format == 0 && target.attr[9] == 0) { mask = PX_A1 }
     var anchor: i64
     if traps { anchor = 2 }
     let x = render_i16(c, q, 20) - (shapes[anchor] >> 16)
     let y = render_i16(c, q, 22) - (shapes[anchor + 1] >> 16)
+    if s.images.renderer.draws && device_shapes(s, q[4], source, target, traps, mask, x, y, count, words, shapes, format == 0) { return }
+    var src: PictureView
+    var dst: PictureView
+    defer view_finish(&src, false)
+    defer view_finish(&dst, true)
+    if !view_open(s, source, &src, false) || !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
     var batch = count
     if format == 0 { batch = 1 }
     var index: i64

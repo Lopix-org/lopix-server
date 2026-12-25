@@ -18,11 +18,13 @@ import gpu.gbm
 import backends.native.direct
 import gpu.timeline
 import display.frameclock
+import display.present_device
 import display.present_job
 import std.math
 import display.present_wait
 import graphics.transfer
 import graphics.pixman
+import graphics.renderer
 import graphics.regions
 
 const PRESENT_OPCODE: u8 = 144
@@ -39,6 +41,9 @@ struct PresentJob {
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
     x: i32, y: i32, update: PxRegion, whole: bool, steps: PresentSteps, waiting: PresentWait,
+    // Where the frame is when the renderer copies it, and whether only the
+    // processor may do that.
+    flight: u8, plain: bool,
 }
 struct PresentState {
     direct: DirectState,
@@ -212,7 +217,8 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
         let job = state.queue[i]
         // The display may still read this very image for an earlier frame.
         // Then the job keeps it until present_poll_ns finds it free.
-        if present_unlink(job, slot, window) && !direct_shares(&state.direct, job) { present_discard(s, job); continue }
+        // The renderer too may still read it.
+        if present_unlink(job, slot, window) && job.flight == FLIGHT_NONE && !direct_shares(&state.direct, job) { present_discard(s, job); continue }
         state.queue[n] = job
         n += 1
     }
@@ -533,6 +539,14 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let now_us = (now_ns / 1000) as u64
     for i in 0..state.count {
         let job = state.queue[i]
+        if job.flight == FLIGHT_LANDED { present_landed_end(s, job); progressed = true; continue }
+        if job.flight == FLIGHT_SENT {
+            job.waiting.holds = true
+            holding = true
+            state.queue[n] = job
+            n += 1
+            continue
+        }
         if job.steps.cancelled {
             if !direct_shares(&state.direct, job) { present_discard(s, job); progressed = true; continue }
             direct_leave(s)
@@ -571,7 +585,13 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             if direct == DIRECT_WAIT { job.waiting.holds = true }
             else {
                 if job.pixmap != null { direct_leave(s) }
-                if present_complete(s, job, now_ns, &wait) { present_free(s, job); progressed = true; continue }
+                let sent = present_send(s, job)
+                if sent != RENDER_NO {
+                    job.waiting.holds = true
+                    // Its result wakes the loop, and so do results that it
+                    // waits for. A request that goes first may not.
+                    if sent == RENDER_WAIT { wait = present_later(now_ns, WAIT_POLL_NS) }
+                } else if present_complete(s, job, now_ns, &wait) { present_free(s, job); progressed = true; continue }
             }
         }
         if job.waiting.holds { holding = true }

@@ -15,7 +15,9 @@ import std.math
 import core.model
 import graphics.draw
 import graphics.packed
+import graphics.pixman
 import graphics.renderer
+import graphics.stream
 import gpu.dri3
 import gpu.gbm
 
@@ -25,7 +27,22 @@ const IMAGE_LIMIT_LEAST = 2 * 1024 * 1024 * 1024
 
 // What the pictures of one client take. It stays until the last of them is
 // gone, which can be after the client.
-struct Account { all: *Images, open: bool, uses: i64, owned: i64, imported: i64, device: i64, jobs: i64 }
+struct Account { all: *Images, open: bool, uses: i64, owned: i64, imported: i64, device: i64, jobs: i64, pin: Pin }
+
+// Keeps drawing in main memory for a while, longer each time the contents had
+// to come back for it. See stream_bounced.
+struct Pin { until_ns: i64, count: i64 }
+
+// Which parts of an image differ between main memory and the device.
+struct ImageParts {
+    // What main memory lacks, and what was drawn after the contents that are
+    // on their way there.
+    behind: PxRegion, fresh: PxRegion,
+    // The device has all of the newest contents but these, when `partial`.
+    ahead: PxRegion, partial: bool,
+}
+// A region of more boxes than this becomes the box around them.
+const IMAGE_BOXES = 32
 
 struct Image {
     all: *Images, account: *Account, refs: i64,
@@ -41,6 +58,14 @@ struct Image {
     buffer: *DriBuffer, node_device: u64, node: u64,
     // The image on the device, and a second place for its next contents.
     copy: *DeviceCopy, spare: *DeviceCopy,
+    // Only with a renderer that draws in order, see graphics/stream.fsc.
+    parts: *ImageParts, drawn_ns: i64, used: i64, pin: Pin,
+    // These contents are on their way back to main memory.
+    saving: u64,
+    // A request waits for this image since then.
+    asked_ns: i64,
+    // The window whose contents these are. It knows the pixels too.
+    window: *Window,
     // Made from the pictures of windows again whenever one of them changes.
     derived: bool,
     // The newest contents were lost with the device.
@@ -53,6 +78,74 @@ struct Images {
     owned: i64, imported: i64, device: i64, owned_limit: i64, imported_limit: i64,
     owned_peak: i64, imported_peak: i64, refused: i64,
     packed: PackedImages, renderer: Renderer,
+    // Reading takes the last complete contents of main memory and waits for
+    // nothing, because the screen is being painted.
+    peek: bool,
+    // The request that runs writes to this image in this box only.
+    area_of: *Image, area: PxBox,
+}
+
+// One more box for a region of an image.
+fn parts_add(region: *PxRegion, image: *const Image, box: PxBox) {
+    var part: PxRegion
+    pixman_region32_init_rect(&part, box.x1, box.y1, (box.x2 - box.x1) as u32, (box.y2 - box.y1) as u32)
+    parts_join(region, image, &part)
+    pixman_region32_fini(&part)
+}
+
+fn parts_join(region: *PxRegion, image: *const Image, more: *const PxRegion) {
+    var count: i32
+    if pixman_region32_union(region, region, more) == 0 { parts_whole(region, image); return }
+    let _ = pixman_region32_rectangles(region, &count)
+    if count as i64 <= IMAGE_BOXES { return }
+    let around = pixman_region32_extents(region)[0]
+    pixman_region32_fini(region)
+    pixman_region32_init_rect(region, around.x1, around.y1, (around.x2 - around.x1) as u32, (around.y2 - around.y1) as u32)
+}
+
+fn parts_whole(region: *PxRegion, image: *const Image) {
+    pixman_region32_fini(region)
+    pixman_region32_init_rect(region, 0, 0, image.width as u32, image.height as u32)
+}
+
+fn parts_none(region: *PxRegion) {
+    pixman_region32_fini(region)
+    pixman_region32_init(region)
+}
+
+fn parts_free(image: *Image) {
+    let p = image.parts
+    if p == null { return }
+    pixman_region32_fini(&p.behind)
+    pixman_region32_fini(&p.fresh)
+    pixman_region32_fini(&p.ahead)
+    image.parts = null
+    heap_free(p as *u8)
+}
+
+// Main memory was written after it had these contents.
+fn parts_memory_wrote(image: *Image, before: u64) {
+    let p = image.parts
+    parts_none(&p.behind)
+    if image.device == before { p.partial = true; parts_none(&p.ahead) }
+    if !p.partial { return }
+    let all = image.all
+    if all.area_of != image { p.partial = false; return }
+    var box = all.area
+    box.x1 = max_i64(0, box.x1 as i64) as i32
+    box.y1 = max_i64(0, box.y1 as i64) as i32
+    box.x2 = min_i64(image.width, box.x2 as i64) as i32
+    box.y2 = min_i64(image.height, box.y2 as i64) as i32
+    if box.x1 < box.x2 && box.y1 < box.y2 { parts_add(&p.ahead, image, box) }
+}
+
+// The device wrote this region.
+fn parts_device_wrote(image: *Image, region: *const PxRegion) {
+    let p = image.parts
+    if p == null { return }
+    parts_join(&p.behind, image, region)
+    if image.saving != 0 { parts_join(&p.fresh, image, region) }
+    p.partial = false
 }
 
 fn images_init(all: *Images) {
@@ -208,6 +301,8 @@ fn image_bind(image: *Image, buf: *DriBuffer) -> bool {
 // Main memory becomes a buffer of the server that clients can open. The caller
 // has opened the image for writing and copied its pixels.
 fn image_promote(image: *Image, buf: *DriBuffer) -> bool {
+    // A renderer that was given up may still read the old pixels.
+    if image.all.renderer.lost && image.refs != 1 { return false }
     let before = image.bytes
     // Nothing is on the device now that image_open made it old.
     image_drop_copies(image)
@@ -263,11 +358,31 @@ fn image_changed(image: *Image) {
 // stays as it is and the answer is false.
 fn image_open(image: *Image, write: bool) -> bool {
     let r = &image.all.renderer
+    if image.all.peek && !write { return true }
+    image.asked_ns = 0
     if r.open != 0 { renderer_settle(r, image, write) }
-    if image.memory != image.serial && !renderer_fetch(r, image) { return false }
+    if image.memory != image.serial {
+        if write { stream_bounced(image) }
+        if !renderer_fetch(r, image) { return false }
+    }
     if write {
+        let before = image.serial
         image_changed(image)
         image.memory = image.serial
+        if image.parts != null { parts_memory_wrote(image, before) }
     }
     return true
+}
+
+// The same for a write that stays in this box.
+fn image_open_area(image: *Image, area: PxBox) -> bool {
+    let all = image.all
+    let of = all.area_of
+    let box = all.area
+    all.area_of = image
+    all.area = area
+    let opened = image_open(image, true)
+    all.area_of = of
+    all.area = box
+    return opened
 }

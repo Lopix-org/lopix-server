@@ -1,0 +1,159 @@
+// Known colors through every step before a renderer is trusted: loading,
+// filling, copying by boxes and bringing back, then graphics buffers in each
+// layout that clients may use. A layout that fails is left to the processor.
+import std.mem
+import std.os
+import gpu.dri3
+import gpu.gbm
+import graphics.gles
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+
+const PROOF_W = 61
+const PROOF_H = 35
+
+// All values of all four bytes come up, and neighbours differ in each.
+fn proof_pixel(x: i64, y: i64) -> u32 {
+    let n = (y * PROOF_W + x) as u32
+    return (n & 255) | ((n * 7 + 3) & 255) << 8 | ((n * 13 + 101) & 255) << 16 | ((n * 29 + 57) & 255) << 24
+}
+
+// The program of a proof runs through gles_run like every other job.
+struct Proof {
+    // Rows are longer than the image, and what is between must never show.
+    from: [35 * 64]u32, back: [35 * 61]u32,
+    a: DeviceCopy, b: DeviceCopy, c: DeviceCopy, d: DeviceCopy,
+    boxes: [3]PxBox,
+}
+
+fn gles_prove(g: *Gles) -> *const u8 {
+    let p = heap_alloc_zeroed(sizeof(Proof)) as *Proof
+    if p == null { return "main memory is full" }
+    defer heap_free(p as *u8)
+    let copies: [4]*DeviceCopy = [&p.a, &p.b, &p.c, &p.d]
+    for copy in copies { copy[0] = DeviceCopy { width: PROOF_W, height: PROOF_H, depth: 32 } }
+    defer { for copy in copies { gles_drop(g, copy) } }
+    for i in 0..PROOF_H * 64 { p.from[i] = 0xdeadbeef }
+    for y in 0..PROOF_H { for x in 0..PROOF_W { p.from[y * 64 + x] = proof_pixel(x, y) } }
+    if !proof_images(g, p) {
+        if g.lost != null { return g.lost }
+        return "it draws wrong colors"
+    }
+    for depth in 0..2 {
+        let list = &g.wanted[depth]
+        for i in 0..list.count {
+            if !proof_buffer(g, p, 24 + depth as u8 * 8, list.ids[i]) { continue }
+            let into = &g.accepted[depth]
+            into.ids[into.count] = list.ids[i]
+            into.count += 1
+        }
+    }
+    if g.lost != null { return g.lost }
+    // Errors of layouts that do not work are no concern any more.
+    for i in 0..16 { if g.gl.error() == 0 { break } }
+    // A graphics card that can read no buffer of a client is of no use.
+    if !g.software && g.accepted[0].count == 0 { return "it reads no graphics buffer of a client" }
+    return null
+}
+
+fn proof_in(box: PxBox, x: i64, y: i64) -> bool {
+    return x >= box.x1 as i64 && x < box.x2 as i64 && y >= box.y1 as i64 && y < box.y2 as i64
+}
+
+fn proof_images(g: *Gles, p: *Proof) -> bool {
+    let whole = PxBox { x2: PROOF_W as i32, y2: PROOF_H as i32 }
+    p.boxes[0] = PxBox { x1: 0, y1: 0, x2: 1, y2: 1 }
+    p.boxes[1] = PxBox { x1: 5, y1: 3, x2: 17, y2: 20 }
+    p.boxes[2] = PxBox { x1: 60, y1: 30, x2: 61, y2: 35 }
+    let a = RenderInput { copy: &p.a }
+    let b = RenderInput { copy: &p.b }
+    let c = RenderInput { copy: &p.c }
+    // Into a, with two boxes and a corner of one color on top.
+    let fill = RenderCommand { kind: RENDER_FILL, base: RenderInput { copy: &p.a, load: &p.from[0], pitch: 64 }, output: a,
+        boxes: &p.boxes[0], count: 3, pixel: 0x80c0ff3f }
+    // All of b in another color, then most of a moved by 4 and 2, over a copy of b.
+    let clear = RenderCommand { kind: RENDER_FILL, output: b, boxes: &whole, count: 1, pixel: 0x01020304 }
+    let part = PxBox { x1: 4, y1: 2, x2: PROOF_W as i32, y2: 33 }
+    let copy = RenderCommand { kind: RENDER_COPY, source: a, base: b, output: c, boxes: &part, count: 1, dx: 4, dy: 2 }
+    if !gles_run(g, &fill) || !gles_run(g, &clear) || !gles_run(g, &copy) || !proof_save(g, p, &p.c) { return false }
+    for y in 0..PROOF_H {
+        for x in 0..PROOF_W {
+            var want: u32 = 0x01020304
+            if proof_in(part, x, y) {
+                want = proof_pixel(x - 4, y - 2)
+                for i in 0..3 { if proof_in(p.boxes[i], x - 4, y - 2) { want = 0x80c0ff3f } }
+            }
+            if p.back[y * PROOF_W + x] != want { return false }
+        }
+    }
+    // A source that the device sees for the first time.
+    let fresh = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.d, load: &p.from[0], pitch: 64 }, output: c, boxes: &whole, count: 1 }
+    if !gles_run(g, &fresh) || !proof_save(g, p, &p.c) { return false }
+    for i in 0..PROOF_W * PROOF_H { if p.back[i] != proof_pixel(i % PROOF_W, i / PROOF_W) { return false } }
+    return true
+}
+
+fn proof_save(g: *Gles, p: *Proof, copy: *DeviceCopy) -> bool {
+    mem_set_bytes(&p.back[0] as *u8, 0x5a, PROOF_W * PROOF_H * 4)
+    let save = RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: copy, pitch: PROOF_W }, save: &p.back[0] }
+    return gles_run(g, &save)
+}
+
+// The processor writes a buffer of this layout and the device reads it.
+fn proof_buffer(g: *Gles, p: *Proof, depth: u8, modifier: u64) -> bool {
+    var buf = DriBuffer { fd: -1, layout: DriLayout { width: PROOF_W as u32, height: PROOF_H as u32, depth: depth, modifier: modifier, count: 1 } }
+    var bo: *void
+    if g.software { if !proof_memory(p, &buf) { return false } }
+    else { bo = proof_card(g, p, &buf) ; if bo == null { return false } }
+    var held = DeviceCopy { width: PROOF_W, height: PROOF_H, depth: depth }
+    let whole = PxBox { x2: PROOF_W as i32, y2: PROOF_H as i32 }
+    let copy = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &held, buffer: &buf }, output: RenderInput { copy: &p.b }, boxes: &whole, count: 1 }
+    var same = gles_run(g, &copy) && proof_save(g, p, &p.b)
+    // The driver may keep the unused byte of 24 bits to itself.
+    var mask: u32 = 0xffffffff
+    if depth == 24 { mask = 0xffffff }
+    if same { for i in 0..PROOF_W * PROOF_H { if ((p.back[i] ^ proof_pixel(i % PROOF_W, i / PROOF_W)) & mask) != 0 { same = false; break } } }
+    gles_drop(g, &held)
+    os_close(buf.fd)
+    if bo != null { gbm_bo_destroy(bo) }
+    return same
+}
+
+fn proof_card(g: *Gles, p: *Proof, buf: *DriBuffer) -> *void {
+    let layout = &buf.layout
+    let format = dri3_format(layout.depth)
+    var bo: *void
+    if layout.modifier == DRM_MOD_INVALID { bo = gbm_bo_create(g.device, layout.width, layout.height, format, GBM_RENDERING) }
+    else { bo = gbm_bo_create_with_modifiers2(g.device, layout.width, layout.height, format, &layout.modifier, 1, GBM_RENDERING) }
+    if bo == null { return null }
+    var stride: u32
+    var map: *void
+    let to = gbm_bo_map(bo, 0, 0, layout.width, layout.height, 2, &stride, &map) // write
+    if to == null { gbm_bo_destroy(bo); return null }
+    for y in 0..PROOF_H { mem_copy_bytes(to + y * stride as i64, &p.from[y * 64] as *u8, PROOF_W * 4) }
+    gbm_bo_unmap(bo, map)
+    if layout.modifier == DRM_MOD_INVALID { layout.strides[0] = gbm_bo_get_stride(bo) }
+    else {
+        layout.count = gbm_bo_get_plane_count(bo) as i64
+        if layout.count < 1 || layout.count > 4 { gbm_bo_destroy(bo); return null }
+        for i in 0..layout.count {
+            layout.strides[i] = gbm_bo_get_stride_for_plane(bo, i as i32)
+            layout.offsets[i] = gbm_bo_get_offset(bo, i as i32)
+        }
+    }
+    buf.fd = gbm_bo_get_fd(bo) as i64
+    if buf.fd < 0 { gbm_bo_destroy(bo); return null }
+    return bo
+}
+
+// Without a graphics card a file in main memory stands for the buffer.
+fn proof_memory(p: *Proof, buf: *DriBuffer) -> bool {
+    let bytes = PROOF_H * 256
+    buf.fd = @syscall(319, "proof", 1)
+    if buf.fd < 0 { return false }
+    buf.layout.strides[0] = 256
+    if @syscall(77, buf.fd, bytes) == 0 && os_write(buf.fd, &p.from[0] as *u8, bytes) == bytes { return true }
+    os_close(buf.fd)
+    return false
+}

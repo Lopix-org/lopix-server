@@ -7,7 +7,7 @@ COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
 FLAGS_USED := build/flags
 $(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
 MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
-SOURCES := $(shell find src -type f -name '*.fsc')
+SOURCES := $(shell find src -type f -name '*.fsc' -o -name '*.frag')
 BINARY := build/lopix-server
 
 .PHONY: all check clean
@@ -52,8 +52,8 @@ build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-image_cases build/test-renderer_cases: tests/picture_script.fsc
-build/test-renderer_cases: tests/fake_renderer.fsc
+build/test-image_cases build/test-renderer_cases build/test-gles_cases: tests/picture_script.fsc
+build/test-renderer_cases build/test-gles_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
@@ -133,6 +133,28 @@ present-metrics: $(BINARY) build/test-present_metrics
 	@echo "build/test-present_metrics"; $(SOFTWARE_SESSION) timeout 45 build/test-present_metrics
 
 test-software: present-metrics
+
+# Drawing with OpenGL ES in Mesa's software driver, compared with the processor.
+.PHONY: gles-software
+gles-software: $(BINARY) build/test-gles_cases
+	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
+	@$(SOFTWARE_SESSION) env __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null timeout 20 build/test-gles_cases no-driver
+	@$(SOFTWARE_SESSION) timeout 5 $(BINARY) :9 --headless --software --renderer=fast > /dev/null 2>&1; \
+	    test $$? = 2 || { echo "an unknown --renderer has to be refused"; exit 1; }
+
+test-software: gles-software
+
+# OpenGL ES on a real graphics card, about a minute and nothing on the screen.
+# Only this render node is there, neither a display node nor the user's session:
+#   make gpu-check RENDER_NODE=/dev/dri/renderD128
+.PHONY: gpu-check
+gpu-check: $(BINARY) build/test-gpu_check
+	@test -n "$(RENDER_NODE)" || { echo "Name the graphics card, for example RENDER_NODE=/dev/dri/renderD128"; exit 2; }
+	@bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
+	    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /sys /sys --proc /proc \
+	    --dev /dev --dev-bind "$(RENDER_NODE)" "$(RENDER_NODE)" --tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix \
+	    --setenv PATH /usr/bin --setenv HOME /tmp --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
+	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check timeout 150 /tmp/gpu_check /tmp/lopix-server "$(RENDER_NODE)"
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.
@@ -374,6 +396,7 @@ build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
+build/test-gpu_check: tests/dri3_live.fsc tests/metrics_report.fsc tests/present_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
@@ -491,6 +514,8 @@ endif
 endif
 VIRGL_RAM = 1792M
 VENUS_ROOT ?= $(if $(wildcard build/venus/usr/lib/libvulkan_virtio.so),$(CURDIR)/build/venus)
+# The server finds these by itself when it draws with OpenGL ES.
+GLES_LIBS = /usr/lib/libEGL.so.1 /usr/lib/libGLESv2.so.2
 VIRGL_LIBS = /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/lib/dri/virtio_gpu_dri.so
 ifeq ($(VIRGL_VULKAN),1)
 ifneq ($(VKMS_TOOLS),)
@@ -556,8 +581,8 @@ endif
 VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_APP_TEST)
 virgl: $(VIRGL_APP_TEST)
 endif
-virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT)
-virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-virtual_monitor
+virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT) build/test-gpu_check $(GLES_LIBS)
+virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-gpu_check build/test-virtual_monitor
 	$(VM_BASE)
 	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d
 	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
@@ -565,6 +590,8 @@ virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-virt
 	cp -L /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 $(VKMS_ROOT)/usr/lib/
 	cp /usr/share/glvnd/egl_vendor.d/50_mesa.json $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d/
 	cp $(VIRGL_CLIENT) $(VKMS_ROOT)/bin/test-virgl
+	cp build/test-gpu_check $(VKMS_ROOT)/bin/gpu-check
+	cp -L $(GLES_LIBS) $(VKMS_ROOT)/usr/lib/
 ifeq ($(VIRGL_VULKAN),1)
 	mkdir -p $(VKMS_ROOT)/usr/share/vulkan/icd.d
 	cp /usr/bin/timeout /usr/bin/vkcube $(VKMS_ROOT)/bin/
@@ -640,6 +667,7 @@ endif
 	  > build/virgl/console.log 2>&1 || { tail -n 35 build/virgl/console.log; exit 1; }
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
+	grep -q '^LOPIX_VIRGL_GLES_PASS' build/virgl/console.log
 	grep -q '^Lopix display check passed' build/virgl/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/virgl/console.log
 	grep -q '^Virtual monitor verified chart bars' build/virgl/console.log

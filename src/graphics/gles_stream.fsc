@@ -1,0 +1,295 @@
+// The commands of graphics/stream.fsc in OpenGL ES.
+//
+// The shaders count in whole numbers, with the same steps and the same rounding
+// as pixman: a byte times a byte is divided by 255 and rounded before the next
+// step. So a pixel is the same on every device. A command either reads the
+// target from a copy of that part of it, or leaves the last step to the blending
+// of the device. That is quicker, and only used for the simple kinds when
+// gles_probe.fsc has seen it do all pairs of bytes right.
+import std.math
+import graphics.gles
+import graphics.gles_calls
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+
+// Textures that belong to no image, as large as the largest use so far.
+const SCRATCH_SOURCE = 0
+const SCRATCH_MASK = 1
+const SCRATCH_BYTES = 2
+// What is below, for a command that reads its target.
+const SCRATCH_UNDER = 3
+
+struct GlesScratch { texture: u32, frame: u32, width: i64, height: i64 }
+
+const GL_R8: u32 = 0x8229
+const GL_RED: u32 = 0x1903
+const GL_BLEND: u32 = 0x0be2
+const GL_ONE: u32 = 1
+const GL_ONE_LESS_ALPHA: u32 = 0x0303
+const GL_ALPHA: u32 = 0x0302
+
+const GLES_UNIFORMS = 12
+
+const GLES_HEAD: [3]*const u8 = ["#version 300 es\nprecision highp float; precision highp int;\n", "#define EXACT\n", ""]
+const GLES_SOURCES: [4]*const u8 = ["#define SOURCE ivec4(0)\n", "#define SOURCE u[4]\n",
+    "#define SOURCE at(t0, u[0], u[1], spot + u[0].xy)\n", "#define SOURCE moved(t0, u[0], u[1], u[2], u[3].xy + spot.x * u[2].xz + spot.y * u[2].yw)\n"]
+const GLES_MASKS: [4]*const u8 = ["", "#define MASK u[9]\n",
+    "#define MASK at(t1, u[5], u[6], spot + u[5].xy)\n", "#define MASK moved(t1, u[5], u[6], u[7], u[8].xy + spot.x * u[7].xz + spot.y * u[7].yw)\n"]
+// Colors are blue, green, red and alpha from 0 to 255. The uniforms are, for the
+// source from 0 and the mask from 5: offset and size, format with repeat and
+// filter, matrix, base, color. Then 10: operator, format of the target and
+// whether the mask has a value for each color. 11: where the copy of the target
+// begins.
+const GLES_BLEND = @embed_bytes("gles_blend.frag")
+
+fn gles_program(g: *Gles, source: i64, mask: i64, exact: bool) -> u32 {
+    let gl = &g.gl
+    let key = source + mask * 4 + exact as i64 * 16
+    if g.programs[key] != 0 { return g.programs[key] }
+    let texts: [5]*const u8 = [GLES_HEAD[0], GLES_HEAD[2 - exact as i64], GLES_SOURCES[source], GLES_MASKS[mask], GLES_BLEND.ptr]
+    let sizes: [5]i32 = [-1, -1, -1, -1, GLES_BLEND.len as i32]
+    let program = gles_link(g, &texts[0], &sizes[0], 5)
+    if program == 0 { return 0 }
+    gl.program_use(program)
+    gl.uniform_one(gl.uniform_find(program, "t0"), 0)
+    gl.uniform_one(gl.uniform_find(program, "t1"), 1)
+    gl.uniform_one(gl.uniform_find(program, "t2"), 2)
+    g.places[key] = gl.uniform_find(program, "u")
+    g.programs[key] = program
+    return program
+}
+
+fn gles_scratch(g: *Gles, which: i64, width: i64, height: i64) -> *GlesScratch {
+    let gl = &g.gl
+    let s = &g.scratch[which]
+    if s.texture != 0 && s.width >= width && s.height >= height { gl.texture(GL_TEXTURE_2D, s.texture); return s }
+    let wide = min_i64(g.side, max_i64(s.width, (width + 255) & ~255))
+    let high = min_i64(g.side, max_i64(s.height, (height + 255) & ~255))
+    gles_scratch_free(g, which)
+    if width > wide || height > high { return null }
+    var format = GL_RGBA8
+    if which == SCRATCH_BYTES { format = GL_R8 }
+    gles_new_texture(g, &s.texture)
+    gl.texture_storage(GL_TEXTURE_2D, 1, format, wide as i32, high as i32)
+    if which == SCRATCH_UNDER {
+        gl.frames(1, &s.frame)
+        gl.frame(GL_FRAME_DRAW, s.frame)
+        gl.frame_texture(GL_FRAME_DRAW, 0x8ce0, GL_TEXTURE_2D, s.texture, 0)
+        if gl.frame_status(GL_FRAME_DRAW) != 0x8cd5 { gles_scratch_free(g, which); return null }
+    }
+    s.width = wide
+    s.height = high
+    return s
+}
+
+fn gles_scratch_free(g: *Gles, which: i64) {
+    let s = &g.scratch[which]
+    if s.frame != 0 { g.gl.frames_free(1, &s.frame) }
+    if s.texture != 0 { g.gl.textures_free(1, &s.texture) }
+    s[0] = GlesScratch {}
+}
+
+fn gles_stream_shut(g: *Gles) {
+    for i in 0..4 { gles_scratch_free(g, i) }
+    for i in 0..32 { if g.programs[i] != 0 { g.gl.program_free(g.programs[i]) } }
+}
+
+fn gles_around(boxes: *const PxBox, count: i64) -> PxBox {
+    var all = boxes[0]
+    for i in 1..count {
+        let b = boxes[i]
+        all.x1 = min_i64(all.x1 as i64, b.x1 as i64) as i32
+        all.y1 = min_i64(all.y1 as i64, b.y1 as i64) as i32
+        all.x2 = max_i64(all.x2 as i64, b.x2 as i64) as i32
+        all.y2 = max_i64(all.y2 as i64, b.y2 as i64) as i32
+    }
+    return all
+}
+
+fn gles_stream(g: *Gles, d: *const RenderDraw) -> bool {
+    let gl = &g.gl
+    if d.count <= 0 { return true }
+    let around = gles_around(d.boxes, d.count)
+    let width = around.x2 - around.x1
+    let height = around.y2 - around.y1
+    // Making a texture changes what is bound, so all of them are made first.
+    let to = RenderInput { copy: d.copy }
+    let output = gles_texture(g, &to)
+    if output == null || output.frame == 0 { return false }
+    if d.kind == DRAW_LOAD { return gles_load_boxes(g, d) }
+    if d.kind == DRAW_FILL {
+        gl.frame(GL_FRAME_DRAW, output.frame)
+        gles_clear_boxes(g, d.pixel, d.boxes, d.count)
+        return true
+    }
+    if d.kind == DRAW_COPY {
+        let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+        let source = gles_texture(g, &from)
+        if source == null { return false }
+        if source.frame == 0 {
+            // A graphics buffer is only a texture, with colors in another order.
+            gl.program_use(g.program)
+            gl.uniform_pair(g.offset, d.dx, d.dy)
+            gl.frame(GL_FRAME_DRAW, output.frame)
+            gl.viewport(0, 0, d.copy.width as i32, d.copy.height as i32)
+            gles_draw_boxes(g, d.boxes, d.count)
+            return true
+        }
+        var frame = source.frame
+        var dx = d.dx
+        var dy = d.dy
+        if source == output {
+            let held = gles_scratch(g, SCRATCH_UNDER, width as i64, height as i64)
+            if held == null || gl.error() != 0 { return false }
+            gles_blit(g, output.frame, held.frame, PxBox { x2: width, y2: height }, dx - around.x1, dy - around.y1)
+            frame = held.frame
+            dx = around.x1
+            dy = around.y1
+        }
+        for i in 0..d.count { gles_blit(g, frame, output.frame, d.boxes[i], dx, dy) }
+        return true
+    }
+    return d.kind == DRAW_BLEND && gles_blend(g, d, output, around)
+}
+
+// The box is in the target, dx and dy the way from the source.
+fn gles_blit(g: *Gles, from: u32, to: u32, box: PxBox, dx: i32, dy: i32) {
+    let gl = &g.gl
+    gl.frame(GL_FRAME_READ, from)
+    gl.frame(GL_FRAME_DRAW, to)
+    gl.blit(box.x1 - dx, box.y1 - dy, box.x2 - dx, box.y2 - dy, box.x1, box.y1, box.x2, box.y2, 0x4000, 0x2600)
+}
+
+fn gles_clear_boxes(g: *Gles, pixel: u32, boxes: *const PxBox, count: i64) {
+    let gl = &g.gl
+    gl.clear_color((pixel & 255) as f32 / 255.0, ((pixel >> 8) & 255) as f32 / 255.0,
+        ((pixel >> 16) & 255) as f32 / 255.0, (pixel >> 24) as f32 / 255.0)
+    gl.enable(GL_SCISSOR)
+    for i in 0..count {
+        let box = boxes[i]
+        gl.scissor(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+        gl.clear(0x4000)
+    }
+}
+
+fn gles_draw_boxes(g: *Gles, boxes: *const PxBox, count: i64) {
+    let gl = &g.gl
+    gl.enable(GL_SCISSOR)
+    for i in 0..count {
+        let box = boxes[i]
+        gl.scissor(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+        gl.draw(4, 0, 3)
+    }
+}
+
+// The texture of the target is bound.
+fn gles_load_boxes(g: *Gles, d: *const RenderDraw) -> bool {
+    let gl = &g.gl
+    var from = d.source.pixels as *const u32
+    gl.pixel_store(0x0cf2, 0)
+    for i in 0..d.count {
+        let box = d.boxes[i]
+        let width = box.x2 - box.x1
+        let height = box.y2 - box.y1
+        gl.texture_load(GL_TEXTURE_2D, 0, box.x1, box.y1, width, height, GL_RGBA, GL_UNSIGNED_BYTE, from as *const void)
+        from += width as i64 * height as i64
+    }
+    return true
+}
+
+// The texture that an input reads and its uniforms. Returns which way it is
+// read, or -1.
+fn gles_input(g: *Gles, input: *const DrawInput, u: *[4]i32, scratch: i64, texture: *u32) -> i64 {
+    let gl = &g.gl
+    if input.kind == INPUT_NONE { return 0 }
+    if input.kind == INPUT_COLOR {
+        for i in 0..4 { u[4][i] = ((input.color >> (i as u32 * 8)) & 255) as i32 }
+        return 1
+    }
+    u[0][0] = input.dx
+    u[0][1] = input.dy
+    u[0][2] = input.width as i32
+    u[0][3] = input.height as i32
+    u[1][0] = input.format as i32
+    u[1][1] = input.repeat as i32
+    u[1][2] = input.bilinear as i32
+    for i in 0..4 { u[2][i] = input.matrix[i] }
+    u[3][0] = input.base[0]
+    u[3][1] = input.base[1]
+    if input.kind == INPUT_IMAGE {
+        let from = RenderInput { copy: input.copy, buffer: input.buffer }
+        let image = gles_texture(g, &from)
+        if image == null { return -1 }
+        texture[0] = image.texture
+    } else {
+        var which = scratch
+        var format = GL_RGBA
+        var pitch = input.stride / 4
+        if input.kind == INPUT_BYTES { which = SCRATCH_BYTES; format = GL_RED; pitch = input.stride }
+        let s = gles_scratch(g, which, input.width, input.height)
+        if s == null { return -1 }
+        gl.pixel_store(0x0cf2, pitch as i32)
+        gl.texture_load(GL_TEXTURE_2D, 0, 0, 0, input.width as i32, input.height as i32, format, GL_UNSIGNED_BYTE, input.pixels as *const void)
+        texture[0] = s.texture
+    }
+    if input.moved { return 3 }
+    return 2
+}
+
+// Whether the blending of the device does this operator, with its factors.
+fn gles_factors(op: u8, component: bool, factors: *u32) -> bool {
+    factors[0] = GL_ONE
+    match op {
+        1 => { factors[1] = 0; return true }
+        12 => { factors[1] = GL_ONE; return true }
+        3 => { factors[1] = GL_ONE_LESS_ALPHA }
+        6 => { factors[0] = 0; factors[1] = GL_ALPHA }
+        8 => { factors[0] = 0; factors[1] = GL_ONE_LESS_ALPHA }
+        _ => { return false }
+    }
+    return !component
+}
+
+fn gles_blend(g: *Gles, d: *const RenderDraw, output: *GlesImage, around: PxBox) -> bool {
+    let gl = &g.gl
+    var u: [GLES_UNIFORMS][4]i32
+    var textures: [3]u32
+    var factors: [2]u32
+    let component = d.mask.kind != INPUT_NONE && d.mask.component
+    let exact = !gles_factors(d.op, component, &factors[0]) || (g.careful && d.op != 1)
+    let source = gles_input(g, &d.source, &u[0], SCRATCH_SOURCE, &textures[0])
+    let mask = gles_input(g, &d.mask, &u[5], SCRATCH_MASK, &textures[1])
+    if source < 0 || mask < 0 { return false }
+    if exact {
+        let width = around.x2 - around.x1
+        let height = around.y2 - around.y1
+        let under = gles_scratch(g, SCRATCH_UNDER, width as i64, height as i64)
+        if under == null { return false }
+        gles_blit(g, output.frame, under.frame, PxBox { x2: width, y2: height }, -around.x1, -around.y1)
+        textures[2] = under.texture
+    }
+    u[10][0] = d.op as i32
+    u[10][1] = d.format as i32
+    u[10][2] = component as i32
+    u[11][0] = around.x1
+    u[11][1] = around.y1
+    let program = gles_program(g, source, mask, exact)
+    // Nothing is drawn yet when there was no memory for something.
+    if program == 0 || gl.error() != 0 { return false }
+    gl.program_use(program)
+    gl.uniform_fours(g.places[source + mask * 4 + exact as i64 * 16], GLES_UNIFORMS as i32, &u[0][0])
+    for i in 0..3 {
+        if textures[i] == 0 { continue }
+        gl.unit(0x84c0 + i as u32)
+        gl.texture(GL_TEXTURE_2D, textures[i])
+    }
+    gl.unit(0x84c0)
+    gl.frame(GL_FRAME_DRAW, output.frame)
+    gl.viewport(0, 0, d.copy.width as i32, d.copy.height as i32)
+    if !exact && d.op != 1 { gl.enable(GL_BLEND); gl.blend(factors[0], factors[1]) }
+    gles_draw_boxes(g, d.boxes, d.count)
+    if !exact && d.op != 1 { gl.disable(GL_BLEND) }
+    return true
+}

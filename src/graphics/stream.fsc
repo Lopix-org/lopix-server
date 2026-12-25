@@ -1,0 +1,510 @@
+// Requests that the renderer draws, in the order in which they came.
+//
+// The protocol thread writes down what a request does, sends it and goes on. For
+// everybody else it is done: the image has a new serial, the device has its
+// newest contents, damage and events go out as always. Whoever reads the pixels
+// in main memory later gets them behind all commands that made them.
+//
+// Main memory and the device each know what they lack of an image, so only what
+// changed is loaded or brought back. Pixels from main memory are copied when a
+// command is written, so nobody has to wait before drawing there again.
+//
+// When a command fails, the device leaves out all that follow it. Its images are
+// brought back as they are then, and graphics/stream_memory.fsc does the rest
+// of the commands there. When the device is lost, main memory starts from what
+// it had last. Windows that lack something ask to be drawn again.
+//
+// Images whose newest contents are only on the device come back once when they
+// have not changed for a while. So a lost device takes little with it.
+import std.math
+import std.mem
+import std.os
+import core.model
+import gpu.dri3
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream_memory
+
+// From here on clients that draw have to wait, so that a slow device cannot
+// fall behind for long.
+const STREAM_BUSY = 512
+const STREAM_BUSY_BYTES = 64 * 1024 * 1024
+// The renderer has places for some more, for what one request can cause.
+const STREAM_FULL = 3500
+// So many failures at all, and the renderer gets nothing more.
+const STREAM_FAILURES = 8
+const STREAM_QUIET_NS: i64 = 2000000000
+const STREAM_PIN_NS: i64 = 500000000
+
+const DRAW_LOAD: u8 = 1
+const DRAW_FILL: u8 = 2
+const DRAW_COPY: u8 = 3
+const DRAW_BLEND: u8 = 4
+
+const INPUT_NONE: u8 = 0
+const INPUT_COLOR: u8 = 1
+const INPUT_IMAGE: u8 = 2
+// Pixels of the command itself: words, or bytes of a mask.
+const INPUT_WORDS: u8 = 3
+const INPUT_BYTES: u8 = 4
+
+// How the word of a pixel is read.
+const PIXEL_ARGB: u8 = 0
+const PIXEL_RGB: u8 = 1
+const PIXEL_A8: u8 = 2
+const PIXEL_A4: u8 = 3
+const PIXEL_A1: u8 = 4
+const PIXEL_RGB565: u8 = 5
+
+// Source or mask. Pixel x, y of the target takes x + dx, y + dy from it, or with
+// `moved` the place base + matrix * (x, y) in 16.16.
+struct DrawInput {
+    kind: u8, format: u8, repeat: u8, bilinear: bool, component: bool, moved: bool,
+    dx: i32, dy: i32, base: [2]i32, matrix: [4]i32, color: u32,
+    image: *Image, copy: *DeviceCopy, buffer: *DriBuffer,
+    pixels: *u8, stride: i64, width: i64, height: i64,
+}
+
+struct RenderDraw {
+    command: RenderCommand, next: *RenderDraw, kind: u8, op: u8, format: u8,
+    target: *Image, copy: *DeviceCopy, source: DrawInput, mask: DrawInput,
+    // A copy moves by dx, dy. The boxes of DRAW_LOAD lie one behind the other
+    // in source.pixels.
+    region: PxRegion, boxes: *const PxBox, count: i64, dx: i32, dy: i32, pixel: u32,
+    // The contents of the target before.
+    before: u64, sent_ns: i64, bytes: i64,
+}
+
+struct Stream {
+    // Sent and not known to be done.
+    first: *RenderDraw, last: *RenderDraw, count: i64, bytes: i64,
+    // Done in main memory after a failure. The device may still look at them.
+    kept: *RenderDraw,
+    epoch: u64, heard_ns: i64, failures: i64,
+    // The next look for images that nobody draws to, while there may be some.
+    quiet_ns: i64, restless: bool,
+    // Counts uses of images. Those of the current request are not taken away.
+    uses: i64, begun: i64,
+    // The client's next requests wait for this command, because it reads a
+    // buffer that the client may write again.
+    reads: [CLIENT_SLOTS]u64,
+    // Steps, images that came back for drawing, those that came back because
+    // they were quiet, and the longest wait of the protocol thread.
+    draws: i64, bounced: i64, quiet_bytes: i64, redone: i64, waited_ns: i64,
+}
+
+fn stream_bytes(region: *const PxRegion) -> i64 {
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    var bytes: i64
+    for i in 0..count as i64 { bytes += (boxes[i].x2 as i64 - boxes[i].x1 as i64) * (boxes[i].y2 as i64 - boxes[i].y1 as i64) * 4 }
+    return bytes
+}
+
+fn stream_begin(r: *Renderer) { r.stream.begun = r.stream.uses }
+
+// No more for now, the device has enough to do.
+fn stream_full(r: *Renderer) -> bool {
+    return r.stream.count >= STREAM_BUSY || r.stream.bytes >= STREAM_BUSY_BYTES
+}
+
+// Whether the renderer draws into this image. `asked` when something speaks for
+// it although main memory has the newest contents.
+fn stream_takes(image: *const Image, asked: bool) -> bool {
+    let r = &image.all.renderer
+    if !r.on || !r.draws || r.lost || r.tired || r.resting || image.buffer != null { return false }
+    if image.depth != 32 && image.depth != 24 && image.depth != 8 { return false }
+    if r.side != 0 && (image.width > r.side || image.height > r.side) { return false }
+    if image.pin.until_ns != 0 {
+        if os_clock_ns() < image.pin.until_ns { return false }
+    }
+    if image.memory != image.serial || image.device == image.serial { return true }
+    if image.account.pin.until_ns != 0 && os_clock_ns() < image.account.pin.until_ns { return false }
+    return asked || r.eager
+}
+
+// Whether it can read this one.
+fn stream_reads(image: *const Image) -> bool {
+    let r = &image.all.renderer
+    if r.side != 0 && (image.width > r.side || image.height > r.side) { return false }
+    return image.buffer == null || r.ops.accepts(r.ctx, image.buffer)
+}
+
+// Main memory needed the contents to go on drawing. Such an image stays there
+// for a while, twice as long each time, so that it does not go back and forth
+// with every frame. The same for a client that does it with new images.
+fn stream_bounced(image: *Image) {
+    let r = &image.all.renderer
+    if !r.draws || r.lost || image.derived { return }
+    r.stream.bounced += 1
+    let now = os_clock_ns()
+    let all = image.account
+    stream_pin(&image.pin, now, 0)
+    if now > all.pin.until_ns + 30 * STREAM_PIN_NS { all.pin.count = 0 }
+    stream_pin(&all.pin, now, 4)
+}
+
+fn stream_pin(pin: *Pin, now: i64, free: i64) {
+    pin.count += 1
+    if pin.count <= free { pin.until_ns = 1; if now > 1 { pin.until_ns = now } return }
+    pin.until_ns = now + (STREAM_PIN_NS << min_i64(pin.count - free, 7))
+}
+
+// A new command for the target, which has a copy on the device.
+fn stream_draw(r: *Renderer, kind: u8, target: *Image) -> *RenderDraw {
+    while r.stream.count >= STREAM_FULL && !r.lost { r.waits += 1; renderer_step(target.all) }
+    if r.lost || target.copy == null { return null }
+    let d = heap_alloc_zeroed(sizeof(RenderDraw)) as *RenderDraw
+    if d == null { return null }
+    d.kind = kind
+    d.target = image_hold(target)
+    d.copy = target.copy
+    d.copy.users += 1
+    if target.depth == 24 { d.format = PIXEL_RGB }
+    if target.depth == 8 { d.format = PIXEL_A8 }
+    d.command = RenderCommand { kind: RENDER_DRAW, draw: d }
+    pixman_region32_init(&d.region)
+    return d
+}
+
+fn stream_input(input: *DrawInput, image: *Image) {
+    input.kind = INPUT_IMAGE
+    input.image = image_hold(image)
+    input.copy = image.copy
+    input.copy.users += 1
+    input.buffer = image.buffer
+    input.width = image.width
+    input.height = image.height
+}
+
+fn stream_input_end(input: *DrawInput) {
+    if input.copy != null { stream_let_go(input.image, input.copy) }
+    if input.pixels != null { heap_free(input.pixels) }
+    image_drop(input.image)
+    input[0] = DrawInput {}
+}
+
+fn stream_let_go(image: *Image, copy: *DeviceCopy) {
+    copy.users -= 1
+    if copy.users != 0 || !copy.gone { return }
+    let r = &image.all.renderer
+    r.ops.release(r.ctx, copy)
+}
+
+fn stream_free(@consume d: *RenderDraw) {
+    let target = d.target
+    stream_let_go(target, d.copy)
+    stream_input_end(&d.source)
+    stream_input_end(&d.mask)
+    pixman_region32_fini(&d.region)
+    heap_free(d as *u8)
+    image_drop(target)
+}
+
+fn stream_send(r: *Renderer, @consume d: *RenderDraw) {
+    let st = &r.stream
+    var count: i32
+    d.boxes = pixman_region32_rectangles(&d.region, &count)
+    d.count = count as i64
+    r.clock += 1
+    d.command.id = r.clock
+    d.command.epoch = st.epoch
+    d.sent_ns = os_clock_ns()
+    let target = d.target
+    d.before = target.serial
+    if st.first == null { st.first = d; st.heard_ns = d.sent_ns } else { st.last.next = d }
+    st.last = d
+    st.count += 1
+    st.bytes += d.bytes
+    st.draws += 1
+    r.loaded_bytes += d.bytes
+    if d.kind != DRAW_LOAD || d.source.image != target {
+        // Loading what main memory has is no change.
+        image_changed(target)
+        target.drawn_ns = d.sent_ns
+        st.restless = true
+        parts_device_wrote(target, &d.region)
+    } else if target.parts != null { target.parts.partial = false }
+    target.device = target.serial
+    r.ops.submit(r.ctx, &d.command)
+}
+
+// The device gets the newest contents, of which it may have the most already.
+fn stream_sync(r: *Renderer, image: *Image) -> bool {
+    if !renderer_ensure(r, image) { return false }
+    if image.buffer != null || image.device == image.serial { return true }
+    var region: PxRegion
+    pixman_region32_init_rect(&region, 0, 0, image.width as u32, image.height as u32)
+    defer pixman_region32_fini(&region)
+    if image.parts != null && image.parts.partial && pixman_region32_copy(&region, &image.parts.ahead) == 0 { return false }
+    let d = stream_draw(r, DRAW_LOAD, image)
+    if d == null { return false }
+    if !stream_stage(d, &region, image.pixels, image.width, 0, 0, 0xffffffff) { stream_free(d); return false }
+    // Marks it as the image's own contents.
+    d.source.image = image_hold(image)
+    stream_send(r, d)
+    return true
+}
+
+// Copies the pixels for DRAW_LOAD. The boxes are places in the target, and dx, dy
+// to the left and above are those in `from`.
+fn stream_stage(d: *RenderDraw, region: *const PxRegion, from: *const u32, pitch: i64, dx: i64, dy: i64, mask: u32) -> bool {
+    let bytes = stream_bytes(region)
+    if from == null || bytes < 0 || pixman_region32_copy(&d.region, region) == 0 { return false }
+    d.source.pixels = heap_alloc(bytes + 4)
+    if d.source.pixels == null { return false }
+    d.source.kind = INPUT_WORDS
+    d.bytes = bytes
+    var to = d.source.pixels as *u32
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    for i in 0..count as i64 {
+        let box = boxes[i]
+        let width = box.x2 as i64 - box.x1 as i64
+        for y in box.y1 as i64..box.y2 as i64 {
+            let row = from + (y - dy) * pitch + box.x1 as i64 - dx
+            if mask == 0xffffffff { mem_copy_bytes(to as *u8, row as *const u8, width * 4) }
+            else { for x in 0..width { to[x] = row[x] & mask } }
+            to += width
+        }
+    }
+    return true
+}
+
+// The target is ready for a command that writes this region. What it writes
+// over need not be loaded, when that is all.
+fn stream_target(r: *Renderer, target: *Image, region: *const PxRegion, over: bool) -> bool {
+    if over && target.device != target.serial && target.buffer == null && pixman_region32_contains_rectangle(region, &PxBox { x2: target.width as i32, y2: target.height as i32 }) == 1 {
+        return renderer_ensure(r, target)
+    }
+    return stream_sync(r, target)
+}
+
+// All of these pixels from main memory.
+fn stream_load(r: *Renderer, target: *Image, region: *const PxRegion, from: *const u32, pitch: i64, dx: i64, dy: i64, mask: u32) -> bool {
+    if region.extents.x1 == region.extents.x2 { return true }
+    if !stream_target(r, target, region, true) { return false }
+    let d = stream_draw(r, DRAW_LOAD, target)
+    if d == null { return false }
+    if !stream_stage(d, region, from, pitch, dx, dy, mask) { stream_free(d); return false }
+    stream_send(r, d)
+    return true
+}
+
+fn stream_fill(r: *Renderer, target: *Image, region: *const PxRegion, pixel: u32) -> bool {
+    if region.extents.x1 == region.extents.x2 { return true }
+    if !stream_target(r, target, region, true) { return false }
+    let d = stream_draw(r, DRAW_FILL, target)
+    if d == null { return false }
+    if pixman_region32_copy(&d.region, region) == 0 { stream_free(d); return false }
+    d.pixel = pixel
+    stream_send(r, d)
+    return true
+}
+
+// Each pixel of the region comes from dx, dy to the left and above. The source
+// may be the target. What only main memory has goes straight to the target,
+// unless the device knows the source already.
+fn stream_copy(r: *Renderer, target: *Image, source: *Image, region: *const PxRegion, dx: i64, dy: i64) -> bool {
+    if region.extents.x1 == region.extents.x2 { return true }
+    if source != target && source.buffer == null && source.memory == source.serial && source.device != source.serial &&
+        (source.parts == null || !source.parts.partial) {
+        return stream_load(r, target, region, source.pixels, source.width, dx, dy, 0xffffffff)
+    }
+    if !stream_sync(r, source) || !stream_target(r, target, region, source != target) { return false }
+    let d = stream_draw(r, DRAW_COPY, target)
+    if d == null { return false }
+    if pixman_region32_copy(&d.region, region) == 0 { stream_free(d); return false }
+    stream_input(&d.source, source)
+    d.dx = dx as i32
+    d.dy = dy as i32
+    r.copied_bytes += stream_bytes(region)
+    stream_send(r, d)
+    return true
+}
+
+// The device is through with everything up to this one.
+fn stream_done(r: *Renderer, id: u64) {
+    let st = &r.stream
+    st.heard_ns = os_clock_ns()
+    while st.first != null && st.first.command.id <= id {
+        let d = st.first
+        st.first = d.next
+        st.count -= 1
+        st.bytes -= d.bytes
+        stream_free(d)
+    }
+    var link = &st.kept
+    while link[0] != null {
+        let d = link[0]
+        if d.command.id > id { link = &d.next; continue }
+        link[0] = d.next
+        stream_free(d)
+    }
+}
+
+// The renderer is closed. Nothing looks at the commands any more.
+fn stream_end(r: *Renderer) {
+    r.ops.release = stream_nothing
+    stream_done(r, 0xffffffffffffffff)
+}
+// Its thread has freed all images of the device but what was still in use.
+fn stream_nothing(ctx: *void, copy: *DeviceCopy) { heap_free(copy as *u8) }
+
+// This command failed, and the device leaves out all after it.
+fn stream_failed(all: *Images, id: u64) {
+    let r = &all.renderer
+    stream_done(r, id - 1)
+    if r.lost { return }
+    r.stream.failures += 1
+    r.stream.epoch += 1
+    stream_redo(all)
+    if r.stream.failures == STREAM_FAILURES { renderer_tire(r) }
+}
+
+fn stream_lost(all: *Images) { stream_redo(all) }
+
+// Do what is left in main memory, on the contents that the device had when it
+// stopped.
+fn stream_redo(all: *Images) {
+    let r = &all.renderer
+    let st = &r.stream
+    let first = st.first
+    if first == null { return }
+    let last = st.last
+    var ok = true
+    var d = first
+    while d != null {
+        if ok { ok = stream_shadow(r, d.target, d.copy, d.before) }
+        if ok && d.source.copy != null { ok = stream_shadow(r, d.source.image, d.source.copy, d.source.image.serial) }
+        if ok && d.mask.copy != null { ok = stream_shadow(r, d.mask.image, d.mask.copy, d.mask.image.serial) }
+        // The device went away while it gave its images back. This one did the
+        // rest already.
+        if st.first != first { return }
+        d = d.next
+    }
+    st.first = null
+    st.last = null
+    st.count = 0
+    st.bytes = 0
+    d = first
+    while d != null {
+        if ok { ok = draw_in_memory(d) }
+        if d.source.copy != null && !d.source.copy.exact { d.copy.exact = false }
+        if d.mask.copy != null && !d.mask.copy.exact { d.copy.exact = false }
+        st.redone += 1
+        d = d.next
+    }
+    d = first
+    while d != null {
+        stream_restore(d.target, d.copy, ok)
+        if d.source.copy != null { stream_restore(d.source.image, d.source.copy, ok) }
+        if d.mask.copy != null { stream_restore(d.mask.image, d.mask.copy, ok) }
+        d = d.next
+    }
+    last.next = st.kept
+    st.kept = first
+    r.moved = true
+}
+
+// What the device had of an image. Older contents of main memory stand in when
+// it is gone. `before` are the contents that the command expects.
+fn stream_shadow(r: *Renderer, image: *Image, copy: *DeviceCopy, before: u64) -> bool {
+    if copy.shadow != null { return true }
+    let bytes = copy.width * copy.height * 4
+    if bytes <= 0 { return false }
+    if image.buffer != null { copy.exact = true; return true }
+    let made = heap_alloc(bytes) as *u32
+    if made == null { return false }
+    copy.shadow = made
+    copy.exact = true
+    if !r.lost && stream_fetch(r, image, copy, made) { return true }
+    copy.exact = image.memory == before
+    if image.pixels != null { mem_copy_bytes(made as *u8, image.pixels as *u8, bytes) }
+    return true
+}
+
+// Waits for the contents of a copy as they are on the device now.
+fn stream_fetch(r: *Renderer, image: *Image, copy: *DeviceCopy, to: *u32) -> bool {
+    let job = &r.jobs[RENDER_LAST]
+    while job.state != JOB_FREE && !r.lost { renderer_step(image.all) }
+    if r.lost || job.held { return false }
+    let before = r.stream.epoch
+    job[0] = RenderJob { source: image_hold(image), command: RenderCommand { kind: RENDER_SAVE,
+        source: RenderInput { copy: copy, pitch: copy.width }, save: heap_alloc(copy.width * copy.height * 4) as *u32 } }
+    pixman_region32_init(&job.region)
+    // The job lands here and not in the image, whose serial it does not have.
+    if job.command.save == null { image_drop(image); job[0] = RenderJob {}; return false }
+    job.shadow = to
+    renderer_send(r, job)
+    while job.state == JOB_SENT && !r.lost { r.waits += 1; renderer_step(image.all) }
+    return !r.lost && r.stream.epoch == before
+}
+
+fn stream_restore(image: *Image, copy: *DeviceCopy, ok: bool) {
+    if copy.shadow == null { return }
+    let shadow = copy.shadow
+    copy.shadow = null
+    if image.copy == copy {
+        if image.memory != image.serial {
+            if image.pixels != null { mem_copy_bytes(image.pixels as *u8, shadow as *u8, image.width * image.height * 4) }
+            image.memory = image.serial
+            if !ok || !copy.exact { image.lost = true }
+        }
+        image.device = 0
+        if image.parts != null {
+            image.parts.partial = false
+            parts_none(&image.parts.behind)
+        }
+    }
+    heap_free(shadow as *u8)
+}
+
+// Room for one more image: those that main memory has as well, the longest
+// unused first.
+fn stream_evict(all: *Images, bytes: i64) {
+    let r = &all.renderer
+    while bytes > r.limit - all.device {
+        var oldest: *Image
+        var image = all.copies
+        while image != null {
+            if image.memory == image.serial && image.copy.users == 0 && image.used <= r.stream.begun && image.saving == 0 &&
+                (oldest == null || image.used < oldest.used) && !renderer_conflict(r, image, true) { oldest = image }
+            image = image.next
+        }
+        if oldest == null { return }
+        image_drop_copies(oldest)
+    }
+}
+
+// Bring back images that nobody has drawn to for a while, one at a time.
+fn stream_quiet(all: *Images) {
+    let r = &all.renderer
+    if !r.draws || !r.stream.restless || r.lost || r.resting { return }
+    let now = os_clock_ns()
+    if now < r.stream.quiet_ns { return }
+    if r.stream.first != null { r.stream.quiet_ns = now + STREAM_QUIET_NS / 8; return }
+    r.stream.quiet_ns = 0
+    var image = all.copies
+    while image != null {
+        if image.memory != image.serial && !image.derived {
+            let at = image.drawn_ns + STREAM_QUIET_NS
+            if at <= now && image.saving == 0 {
+                let before = image.saving
+                if renderer_save(r, image, false) && image.saving != before { r.stream.quiet_bytes += renderer_saving_bytes(r, image) }
+                r.stream.quiet_ns = now + STREAM_QUIET_NS / 100
+                return
+            }
+            let next = max_i64(at, now + STREAM_QUIET_NS / 8)
+            if r.stream.quiet_ns == 0 || next < r.stream.quiet_ns { r.stream.quiet_ns = next }
+        }
+        image = image.next
+    }
+    r.stream.restless = r.stream.quiet_ns != 0
+}
+
+fn stream_deadline(r: *Renderer) -> i64 {
+    if !r.draws || r.lost || !r.stream.restless { return -1 }
+    return r.stream.quiet_ns
+}

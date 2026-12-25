@@ -6,6 +6,7 @@ import std.mem
 import std.os
 import std.testing
 import core.model
+import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.pixman
@@ -14,10 +15,11 @@ import graphics.renderer
 const JUNK: u32 = 0x5a5a5a5a
 
 struct Fake {
-    waiting: [RENDER_JOBS + 1]*const RenderCommand, count: i64,
+    waiting: [RENDER_PLACES]*const RenderCommand, count: i64,
     // Results wait for `allowed`, unless the server blocks for them.
     manual: bool, allowed: i64,
-    // The last command first.
+    // The last command first, unless contents are on their way back. A real
+    // one runs them in order.
     backwards: bool,
     // This many drawing commands fail, or all that bring something back.
     fails: i64, no_saves: bool, silent: bool,
@@ -28,18 +30,22 @@ struct Fake {
     images: i64, blocked: i64, ran: i64, closed: bool,
     // Results are not there before this time.
     ready_ns: i64,
+    // A timer that tells the loop of new results.
+    wake: i64,
 }
 
 fn fake_attach(s: *Server, f: *Fake, limit: i64) {
     f[0] = Fake {}
-    renderer_attach(s, RendererOps { submit: fake_submit, next: fake_next, release: fake_release, close: fake_close }, f as *void, -1, limit)
+    renderer_attach(s, RendererOps { submit: fake_submit, next: fake_next, release: fake_release, accepts: fake_accepts, close: fake_close }, f as *void, -1, limit)
 }
 
 fn fake_submit(ctx: *void, command: *const RenderCommand) {
     let f = ctx as *Fake
-    test_expect(!f.closed && f.count <= RENDER_JOBS, "a place for the command")
+    test_expect(!f.closed && f.count < RENDER_PLACES, "a place for the command")
     f.waiting[f.count] = command
     f.count += 1
+    let soon: [4]i64 = [0, 0, 0, 1000000]
+    if f.wake > 0 { let _ = @syscall(286, f.wake, 0, &soon, null) }
 }
 
 fn fake_next(ctx: *void, wait_ns: i64, out: *RenderResult) -> bool {
@@ -52,7 +58,10 @@ fn fake_next(ctx: *void, wait_ns: i64, out: *RenderResult) -> bool {
         if f.manual { f.allowed -= 1 }
     } else { f.blocked += 1 }
     var at: i64
-    if f.backwards { at = f.count - 1 }
+    if f.backwards {
+        at = f.count - 1
+        for i in 0..f.count { if f.waiting[i].kind == RENDER_SAVE { at = 0 } }
+    }
     let command = f.waiting[at]
     f.count -= 1
     for i in at..f.count { f.waiting[i] = f.waiting[i + 1] }
@@ -67,6 +76,8 @@ fn fake_next(ctx: *void, wait_ns: i64, out: *RenderResult) -> bool {
     if f.count == 0 { fake_sweep(f) }
     return true
 }
+
+fn fake_accepts(ctx: *void, buf: *DriBuffer) -> bool { return true }
 
 fn fake_release(ctx: *void, copy: *DeviceCopy) {
     let f = ctx as *Fake
@@ -85,11 +96,12 @@ fn fake_sweep(f: *Fake) {
     f.gone_count = 0
 }
 
-fn fake_close(ctx: *void) {
+fn fake_close(ctx: *void) -> bool {
     let f = ctx as *Fake
     f.count = 0
     fake_sweep(f)
     f.closed = true
+    return true
 }
 
 // The pixels of an image of the device, with what is to be loaded.
@@ -122,7 +134,7 @@ fn fake_run(f: *Fake, c: *const RenderCommand, ok: bool) {
         return
     }
     // A graphics buffer is only a name here.
-    if c.output.copy == null { return }
+    if c.output.buffer != null || c.source.buffer != null { return }
     let base = fake_pixels(f, &c.base, false)
     let output = fake_pixels(f, &c.output, true)
     if output == null { return }
@@ -151,6 +163,12 @@ fn fake_spoil(s: *Server) {
         }
         image = image.next
     }
+}
+
+// Let everything run and be heard of.
+fn fake_finish(s: *Server, f: *Fake) {
+    if f != null { f.manual = false }
+    while renderer_busy(s) { let _ = renderer_poll(s) }
 }
 
 struct Heard { count: i64, good: i64, last: u64, ordered: bool }

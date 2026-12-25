@@ -1,0 +1,194 @@
+// Which requests and which painting have to wait for the renderer.
+//
+// A request that needs pixels of an image which a job still writes, or which
+// only the device has, stays in its client's input, and the contents are asked
+// for. Everybody else goes on. A request that is not known here waits until no
+// job is left. All of this only saves waiting: image_open keeps the rules for
+// what is not foreseen, such as the tile of a graphics context.
+import std.os
+import backends.native.direct
+import core.model
+import core.windows
+import display.composite
+import display.scanout
+import graphics.draw
+import graphics.image
+import graphics.regions
+import graphics.render
+import graphics.renderer
+import graphics.shm
+import protocol.wire
+
+// So long the screen keeps the old picture while newer contents are on their
+// way. Then it shows the last complete ones that main memory has.
+const PAINT_PATIENCE_NS: i64 = 16000000
+
+struct Gate { s: *Server, r: *Renderer, held: bool }
+
+fn gate_all(g: *Gate) { if g.r.pending != 0 { g.held = true } }
+
+fn gate_image(g: *Gate, image: *Image, write: bool) {
+    if image == null { return }
+    let r = g.r
+    var busy: bool
+    if r.pending != 0 {
+        // Jobs that nobody heard of yet count as well. So damage comes in the
+        // order of the drawing.
+        for i in 0..RENDER_JOBS {
+            let job = &r.jobs[i]
+            if job.state == JOB_FREE { continue }
+            if image_same_storage(job.target, image) || (write && job.source != null && image_same_storage(job.source, image)) { busy = true; break }
+        }
+    }
+    if !busy {
+        if image.memory == image.serial || r.lost { return }
+        // The time is up. Then the request waits for the pixels itself.
+        if image.asked_ns != 0 && !renderer_yields(image.asked_ns) { return }
+        let _ = renderer_save(r, image, false)
+    }
+    if image.asked_ns == 0 || (busy && !renderer_yields(image.asked_ns)) { image.asked_ns = os_clock_ns() }
+    g.held = true
+}
+
+fn gate_window(g: *Gate, w: *Window, write: bool) {
+    if w == null { return }
+    // The name of a backing and its window follow each other when a job is
+    // published. Until then nothing may come between them.
+    if g.r.pending != 0 && renderer_derived(g.r) { g.held = true; return }
+    gate_image(g, w.image, write)
+}
+
+fn gate_pixmap(g: *Gate, pm: *Pixmap, write: bool) {
+    if pm == null { return }
+    if pm.backing != null && g.r.pending != 0 {
+        for i in 0..RENDER_JOBS {
+            let job = &g.r.jobs[i]
+            if job.state == JOB_FREE { continue }
+            if job.target.derived { g.held = true; return }
+            var at = find_window(g.s, job.drawable)
+            while at != null {
+                if at == pm.backing.window { g.held = true; return }
+                at = at.meta.parent
+            }
+        }
+    }
+    gate_image(g, pm.image, write)
+    // Drawing to the name of a backing also draws to the window.
+    if write && pm.backing != null && pm.backing.window != null { gate_image(g, pm.backing.window.image, true) }
+}
+
+fn gate_drawable(g: *Gate, id: u32, write: bool) {
+    let w = find_window(g.s, id)
+    if w == null { gate_pixmap(g, pixmap_lookup(g.s, id), write); return }
+    // Reading a window can take in the windows inside.
+    if !write && w.meta.top != null { gate_scene(g); return }
+    gate_window(g, w, write)
+}
+
+fn gate_picture(g: *Gate, id: u32, write: bool) {
+    let p = render_picture(g.s, id)
+    if p == null { return }
+    if p.window != null { gate_window(g, p.window, write) }
+    else { gate_pixmap(g, p.pixmap, write) }
+}
+
+// Everything that can be seen.
+fn gate_scene(g: *Gate) {
+    gate_all(g)
+    if g.held || g.s.images.copies == null { return }
+    for i in 0..g.s.window_top {
+        let w = &g.s.windows[i]
+        if w.id != 0 && w.image != null && w.image.memory != w.image.serial && window_viewable(w) { gate_image(g, w.image, false) }
+    }
+}
+
+fn gate_word(c: *Client, q: []const u8, at: i64) -> u32 {
+    if at + 4 > q.len { return 0 }
+    return read32(q, at, c.big)
+}
+
+fn gate_core(g: *Gate, c: *Client, op: u8, q: []const u8) {
+    let first = gate_word(c, q, 4)
+    match op {
+        // ConfigureWindow. Only a new size needs the old pixels.
+        12 => {
+            gate_all(g)
+            if q.len >= 12 && (read16(q, 8, c.big) & 12) != 0 { gate_window(g, find_window(g.s, first), false) }
+        }
+        // Pixmaps and graphics contexts. The name of a backing counts as a
+        // drawing until it is gone.
+        53, 55, 56, 57, 58, 59, 60 => {}
+        54 => {
+            let pm = pixmap_lookup(g.s, first)
+            if pm != null && pm.backing != null { gate_pixmap(g, pm, true) }
+        }
+        61, 64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77 => { gate_drawable(g, first, true) }
+        62, 63 => {
+            gate_drawable(g, first, false)
+            gate_drawable(g, gate_word(c, q, 8), true)
+        }
+        73 => { gate_drawable(g, first, false) }
+        _ => { gate_all(g) }
+    }
+}
+
+fn gate_render(g: *Gate, c: *Client, minor: u8, q: []const u8) {
+    match minor {
+        // Versions, formats, pictures, glyphs and sources without pixels.
+        0, 1, 2, 4, 5, 6, 7, 17, 18, 19, 20, 22, 28, 29, 30, 33, 34, 35, 36 => {}
+        8 => {
+            gate_picture(g, gate_word(c, q, 8), false)
+            gate_picture(g, gate_word(c, q, 12), false)
+            gate_picture(g, gate_word(c, q, 16), true)
+        }
+        10, 11, 12, 13, 23, 24, 25 => {
+            gate_picture(g, gate_word(c, q, 8), false)
+            gate_picture(g, gate_word(c, q, 12), true)
+        }
+        26 => { gate_picture(g, gate_word(c, q, 8), true) }
+        27 => { gate_picture(g, gate_word(c, q, 8), false) }
+        32 => { gate_picture(g, gate_word(c, q, 4), true) }
+        _ => { gate_all(g) }
+    }
+}
+
+// Whether this request has to stay where it is for now.
+fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
+    let r = &s.images.renderer
+    if !r.on || (r.pending == 0 && s.images.copies == null) || direct_ignores(op) { return false }
+    var g = Gate { s: s, r: r }
+    if op < 128 { gate_core(&g, c, op, q) }
+    else if op == RENDER_OPCODE { gate_render(&g, c, minor, q) }
+    else if op == SHM_OPCODE && (minor == 3 || minor == 4) { gate_drawable(&g, gate_word(c, q, 4), minor == 3) }
+    // Regions, and what is still to be repaired of a drawable.
+    else if op == FIXES_OPCODE && minor >= 5 && minor <= 20 {}
+    else if op == DAMAGE_OPCODE && minor <= 3 {}
+    else { gate_all(&g) }
+    // Frames that are not sent yet let it go first, or it could wait for ever.
+    if g.held && (r.asked_ns == 0 || !renderer_yields(r.asked_ns)) && r.pending != 0 {
+        r.asked_ns = os_clock_ns()
+        r.asked_slot = c.slot
+    } else if !g.held && r.asked_slot == c.slot { r.asked_ns = 0 }
+    return g.held
+}
+
+// Whether the screen should keep its picture a little longer, because newer
+// contents are on their way to main memory. Asks for them.
+fn renderer_paint_waits(s: *Server) -> bool {
+    let r = &s.images.renderer
+    if !r.on || s.images.copies == null { return false }
+    var stale: bool
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.id == 0 || w.image == null || w.image.memory == w.image.serial ||
+           !window_viewable(w) || composite_manual_hidden(w) { continue }
+        stale = true
+        let _ = renderer_save(r, w.image, false)
+    }
+    if !stale { r.paint_ns = 0; return false }
+    let now = os_clock_ns()
+    if r.paint_ns == 0 { r.paint_ns = now }
+    if now - r.paint_ns < PAINT_PATIENCE_NS { return true }
+    r.owed = true
+    return false
+}

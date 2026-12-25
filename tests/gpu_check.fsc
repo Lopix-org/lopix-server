@@ -1,0 +1,251 @@
+// Whether the server's OpenGL ES renderer works on one graphics card:
+//   gpu_check SERVER RENDER_NODE [SECONDS]
+// Nothing is shown. The server has no monitor, and the card's display node is
+// never opened. First every layout of buffers that the server offers is
+// presented and read back, and compared pixel by pixel. Then full frames go
+// through for a while, and the counters of the server must show that none of
+// their pixels passed the processor.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import dri3_live as x
+import gpu.gbm as g
+import metrics_report
+import present_live as p
+
+const DISPLAY = ":74"
+const AUTH = "/tmp/lopix-gpu-check-auth"
+const WIDE = 1920
+const HIGH = 1080
+
+struct Frame { bo: *void, pixmap: u32, width: i64, height: i64, seed: i64, busy: bool }
+
+struct Check { d: *void, c: *void, root: u64, device: *void, window: u64, done: i64, skipped: i64 }
+
+fn color(px: i64, y: i64, seed: i64) -> u32 { return ((px * 0x010307 + y * 0x112b0d + seed * 0x5bd1e9) & 0xffffff) as u32 }
+
+fn fails(why: *const u8) -> bool {
+    io_print("GPU check: ")
+    io_println(why)
+    return false
+}
+
+fn frame_make(k: *Check, f: *Frame, width: i64, height: i64, seed: i64, modifiers: *const u64, count: u32) -> bool {
+    f.width = width
+    f.height = height
+    f.seed = seed
+    f.bo = g.gbm_bo_create_with_modifiers2(k.device, width as u32, height as u32, g.DRM_XRGB8888, modifiers, count, g.GBM_RENDERING)
+    if f.bo == null { return fails("the card makes no buffer of a layout that the server offers") }
+    var stride: u32
+    var map: *void
+    let to = g.gbm_bo_map(f.bo, 0, 0, width as u32, height as u32, 2, &stride, &map)
+    if to == null { return fails("a buffer cannot be written") }
+    for y in 0..height {
+        let row = (to + y * stride as i64) as *u32
+        for i in 0..width { row[i] = color(i, y, seed) }
+    }
+    g.gbm_bo_unmap(f.bo, map)
+    let planes = g.gbm_bo_get_plane_count(f.bo) as i64
+    if planes < 1 || planes > 4 { return fails("a buffer with an unknown layout") }
+    var fds: [4]i32
+    var strides: [4]u32
+    var offsets: [4]u32
+    for i in 0..planes {
+        fds[i] = g.gbm_bo_get_fd_for_plane(f.bo, i as i32)
+        if fds[i] < 0 { return fails("a buffer cannot be shared") }
+        strides[i] = g.gbm_bo_get_stride_for_plane(f.bo, i as i32)
+        offsets[i] = g.gbm_bo_get_offset(f.bo, i as i32)
+    }
+    f.pixmap = x.xcb_generate_id(k.c)
+    // XCB closes the descriptors.
+    let cookie = x.xcb_dri3_pixmap_from_buffers_checked(k.c, f.pixmap, k.root as u32, planes as u8, width as u16, height as u16,
+        strides[0], offsets[0], strides[1], offsets[1], strides[2], offsets[2], strides[3], offsets[3], 24, 32,
+        g.gbm_bo_get_modifier(f.bo), &fds[0])
+    if !x.live_dri_checked(k.c, cookie) { return fails("the server refuses a buffer") }
+    return true
+}
+
+fn frame_free(k: *Check, f: *Frame) {
+    if f.pixmap != 0 { let _ = x.live_dri_checked(k.c, x.xcb_free_pixmap_checked(k.c, f.pixmap)) }
+    if f.bo != null { g.gbm_bo_destroy(f.bo) }
+    f[0] = Frame {}
+}
+
+// Take events. A frame is free again when the server says so.
+fn listen(k: *Check, frames: []Frame) {
+    var raw: [24]u64
+    while p.XPending(k.d) > 0 {
+        p.XNextEvent(k.d, &raw[0])
+        let cookie = &raw[0] as *p.Cookie
+        if cookie.kind != 35 || p.XGetEventData(k.d, cookie) == 0 { continue }
+        let n = cookie.data as *p.Notice
+        if cookie.event == 1 { k.done += 1; if n.mode != 0 { k.skipped += 1 } }
+        // libXpresent keeps the pixmap where a completion has its time.
+        if cookie.event == 2 { for i in 0..frames.len { if frames[i].pixmap as u64 == n.ust { frames[i].busy = false } } }
+        p.XFreeEventData(k.d, cookie)
+    }
+}
+
+fn wait_for(k: *Check, frames: []Frame, done: i64) -> bool {
+    let until = os_clock_ns() + 5000000000
+    while k.done < done || frames[0].busy {
+        if os_clock_ns() > until { return fails("a frame did not end") }
+        listen(k, frames)
+        os_sleep_ms(1)
+    }
+    return true
+}
+
+fn present(k: *Check, f: *Frame, serial: i64, px: i64, y: i64) {
+    f.busy = true
+    // At once, without waiting for the next refresh.
+    p.XPresentPixmap(k.d, k.window, f.pixmap as u64, serial as u32, 0, 0, px as i32, y as i32, 0, 0, 0, 1, 0, 0, 0, null, 0)
+    p.XSync(k.d, 0)
+}
+
+// The window shows this frame at px, y and `under` around it.
+fn same(k: *Check, f: *Frame, width: i64, height: i64, px: i64, y: i64, under: *Frame) -> bool {
+    let image = p.XGetImage(k.d, k.window, 0, 0, width as u32, height as u32, 0xffffff, 2)
+    if image == null { return fails("the window cannot be read") }
+    defer p.XDestroyImage(image)
+    for row in 0..height {
+        for i in 0..width {
+            var want = color(i, row, under.seed)
+            if i >= px && i < px + f.width && row >= y && row < y + f.height { want = color(i - px, row - y, f.seed) }
+            if p.XGetPixel(image, i as i32, row as i32) != want as u64 { return fails("the window shows wrong pixels") }
+        }
+    }
+    return true
+}
+
+fn layouts(k: *Check, list: []const u64) -> bool {
+    let width = 333
+    let height = 217
+    k.window = p.XCreateSimpleWindow(k.d, k.root, 5, 7, width as u32, height as u32, 0, 0, 0)
+    p.XMapWindow(k.d, k.window)
+    p.XPresentSelectInput(k.d, k.window, 6)
+    for i in 0..list.len {
+        var whole: [1]Frame
+        var part: [1]Frame
+        defer frame_free(k, &whole[0])
+        defer frame_free(k, &part[0])
+        if !frame_make(k, &whole[0], width, height, i * 2 + 1, &list[i], 1) || !frame_make(k, &part[0], 101, 67, i * 2 + 2, &list[i], 1) { return false }
+        present(k, &whole[0], 1, 0, 0)
+        if !wait_for(k, whole[..], i * 2 + 1) || !same(k, &whole[0], width, height, 0, 0, &whole[0]) { return false }
+        present(k, &part[0], 2, 39, 53)
+        if !wait_for(k, part[..], i * 2 + 2) || !same(k, &part[0], width, height, 39, 53, &whole[0]) { return false }
+    }
+    return true
+}
+
+fn frames(k: *Check, list: []const u64, seconds: i64) -> bool {
+    k.window = p.XCreateSimpleWindow(k.d, k.root, 0, 0, WIDE, HIGH, 0, 0, 0)
+    p.XMapWindow(k.d, k.window)
+    p.XPresentSelectInput(k.d, k.window, 6)
+    var chain: [3]Frame
+    defer { for i in 0..3 { frame_free(k, &chain[i]) } }
+    // The driver takes the layout it likes best.
+    for i in 0..3 { if !frame_make(k, &chain[i], WIDE, HIGH, i + 1, list.ptr, list.len as u32) { return false } }
+    let start = os_clock_ns()
+    var sent: i64
+    while os_clock_ns() - start < seconds * 1000000000 {
+        listen(k, chain[..])
+        var free: *Frame
+        for i in 0..3 { if !chain[i].busy { free = &chain[i]; break } }
+        if free == null {
+            if os_clock_ns() - start > (seconds + 5) * 1000000000 { return fails("no frame comes back") }
+            var idle = g.DmaPoll { fd: XConnectionNumber(k.d), events: 1 }
+            let _ = @syscall(7, &idle, 1, 100)
+            continue
+        }
+        sent += 1
+        present(k, free, sent, 0, 0)
+    }
+    let until = os_clock_ns() + 5000000000
+    while k.done < sent { if os_clock_ns() > until { return fails("the last frames did not end") } listen(k, chain[..]); os_sleep_ms(1) }
+    if k.skipped != 0 || sent < 10 { return fails("frames were left out") }
+    io_print("GPU check: ")
+    io_print_i64(sent)
+    io_print(" frames of 1920x1080, ")
+    io_print_i64(sent * 1000000000 / (os_clock_ns() - start))
+    io_println(" in a second")
+    return true
+}
+
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+
+fn client(node: *const u8, seconds: i64) -> bool {
+    var k = Check { d: p.XOpenDisplay(DISPLAY), c: x.xcb_connect(DISPLAY, null) }
+    if k.d == null || k.c == null || x.xcb_connection_has_error(k.c) != 0 { return fails("no connection to the server") }
+    defer p.XCloseDisplay(k.d)
+    defer x.xcb_disconnect(k.c)
+    k.root = p.XDefaultRootWindow(k.d)
+    let fd = g.gbm_open_device(node, -1)
+    if fd < 0 { return fails("the render node cannot be opened") }
+    defer os_close(fd)
+    k.device = g.gbm_create_device(fd as i32)
+    if k.device == null { return fails("GBM does not know this card") }
+    defer g.gbm_device_destroy(k.device)
+    let r = x.xcb_dri3_get_supported_modifiers_reply(k.c, x.xcb_dri3_get_supported_modifiers(k.c, k.root as u32, 24, 32), null)
+    if r == null { return fails("the server offers no graphics buffers") }
+    defer x.xcb_release_reply(r as *void)
+    let count = r[3] as i64
+    let list = x.xcb_dri3_get_supported_modifiers_screen_modifiers(r)
+    if count < 1 || count > 64 || list == null { return fails("the server offers no graphics buffers") }
+    if seconds != 0 { return frames(&k, list[0..count], seconds) }
+    if !layouts(&k, list[0..count]) { return false }
+    io_print("GPU check: ")
+    io_print_i64(count)
+    io_println(" layouts of buffers show the right pixels")
+    return true
+}
+
+// One server, one client, and the report of the server at the end.
+fn session(server: *const u8, node: *const u8, seconds: i64) -> bool {
+    if fs_exists(AUTH) { let _ = fs_unlink(AUTH) }
+    let args: [14]*const u8 = [server, DISPLAY, "--headless", "--render-node", node, "--renderer=gles", "--metrics-v1", "--no-reset",
+        "--width", "1920", "--height", "1080", "--auth-out", AUTH]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { return fails("the server does not start") }
+    var byte: u8
+    for i in 0..512 { if proc_read_stdout(child, &byte, 1) != 1 || byte == 10 { break } }
+    var ok: bool
+    if byte == 10 { let _ = env_set("XAUTHORITY", AUTH); ok = client(node, seconds) }
+    else { ok = fails("the server does not start") }
+    @syscall(62, proc_pid(child), 15)
+    var text: [2048]u8
+    var n: i64
+    while n < 2047 {
+        let got = proc_read_stdout(child, &text[n], 2047 - n)
+        if got <= 0 { break }
+        n += got
+    }
+    var status: ProcStatus
+    if proc_wait(child, &status) != 0 || !status.exited || status.exit_code != 0 { return fails("the server did not end well") }
+    var r: MetricsLine
+    if n < 2 || !metrics_parse(&r, &text[0], n - 1) { return fails("the server gave no report") }
+    if !ok { return false }
+    let copies = metrics_value(&r, "present_gpu_copies")
+    let frames = metrics_value(&r, "present_copy")
+    if copies == 0 { return fails("the processor drew everything, see the reason above") }
+    if copies != frames || metrics_value(&r, "present_cpu_bytes") != 0 || metrics_value(&r, "cpu_map_reads") != 0 { return fails("some frames went through the processor") }
+    if seconds != 0 && metrics_value(&r, "cpu_readback_bytes") != 0 { return fails("pixels came back that nobody asked for") }
+    return true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 3 { io_println("Usage: gpu_check SERVER RENDER_NODE [SECONDS]"); return 2 }
+    var seconds: i64 = 40
+    if argc > 3 {
+        seconds = 0
+        for i in 0..str_len(argv[3]) { seconds = seconds * 10 + argv[3][i] as i64 - 48 }
+        if seconds < 1 || seconds > 600 { return 2 }
+    }
+    if !session(argv[1], argv[2], 0) || !session(argv[1], argv[2], seconds) { io_println("GPU check FAILED"); return 1 }
+    io_println("GPU check passed: the card draws the right pixels, and no pixel of a frame passed the processor")
+    return 0
+}

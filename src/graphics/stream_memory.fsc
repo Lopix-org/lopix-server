@@ -1,0 +1,163 @@
+// The commands of graphics/stream.fsc done by the processor, after the device
+// has failed. Each image is a row of words in main memory, DeviceCopy.shadow.
+import std.math
+import std.mem
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+
+fn draw_in_memory(d: *RenderDraw) -> bool {
+    let to = d.copy.shadow
+    let pitch = d.copy.width
+    if to == null || pitch <= 0 { return false }
+    if d.kind == DRAW_BLEND { return blend_in_memory(d, to, pitch) }
+    var from: RenderRows
+    defer renderer_rows_end(&from)
+    var held: *u32
+    defer heap_free(held as *u8)
+    if d.kind == DRAW_COPY {
+        if !rows_in_memory(&d.source, &from) { return false }
+        if d.source.copy == d.copy {
+            // Onto itself: from what was there before.
+            let bytes = pitch * d.copy.height * 4
+            held = heap_alloc(bytes) as *u32
+            if held == null { return false }
+            mem_copy_bytes(held as *u8, to as *u8, bytes)
+            from.pixels = held
+        }
+    }
+    var load = d.source.pixels as *u32
+    for i in 0..d.count {
+        let box = d.boxes[i]
+        let x = box.x1 as i64
+        let width = box.x2 as i64 - x
+        for y in box.y1 as i64..box.y2 as i64 {
+            let row = to + y * pitch + x
+            if d.kind == DRAW_FILL { for k in 0..width { row[k] = d.pixel } }
+            else if d.kind == DRAW_LOAD { mem_copy_bytes(row as *u8, load as *u8, width * 4); load += width }
+            else { mem_copy_bytes(row as *u8, (from.pixels + (y - d.dy as i64) * from.pitch + x - d.dx as i64) as *u8, width * 4) }
+        }
+    }
+    return true
+}
+
+// Where the pixels of an image are now.
+fn rows_in_memory(input: *DrawInput, rows: *RenderRows) -> bool {
+    if input.buffer != null { return renderer_rows(input.image, true, rows) }
+    rows[0] = RenderRows { pixels: input.copy.shadow, pitch: input.width }
+    return rows.pixels != null
+}
+
+fn format_in_memory(format: u8) -> u32 {
+    match format {
+        PIXEL_ARGB => { return PX_ARGB }
+        PIXEL_RGB => { return PX_RGB }
+        PIXEL_RGB565 => { return PX_RGB565 }
+        PIXEL_A1 => { return PX_A1 }
+        _ => { return PX_A8 }
+    }
+}
+
+// Pixman reads tight rows of bytes where an image has words.
+fn pack_in_memory(from: *const u32, pitch: i64, width: i64, height: i64, format: u8) -> *u8 {
+    let stride = image_stride(width, 16)
+    let rows = heap_alloc_zeroed(stride * height + 4)
+    if rows == null { return null }
+    for y in 0..height {
+        let row = rows + stride * y
+        for x in 0..width {
+            let pixel = from[y * pitch + x]
+            if format == PIXEL_A1 { row[x / 8] |= (pixel as u8 & 1) << (x & 7) }
+            else if format == PIXEL_A4 { row[x] = ((pixel & 15) * 17) as u8 }
+            else if format == PIXEL_RGB565 { (row as *u16)[x] = pixel as u16 }
+            else { row[x] = pixel as u8 }
+        }
+    }
+    return rows
+}
+
+struct InputInMemory { image: *void, rows: RenderRows, packed: *u8 }
+
+fn input_in_memory(input: *DrawInput, out: *InputInMemory) -> bool {
+    if input.kind == INPUT_COLOR {
+        let c = input.color
+        let color = PxColor { red: ((c >> 16 & 255) * 257) as u16, green: ((c >> 8 & 255) * 257) as u16,
+            blue: ((c & 255) * 257) as u16, alpha: ((c >> 24) * 257) as u16 }
+        out.image = pixman_image_create_solid_fill(&color)
+    } else if input.kind == INPUT_IMAGE {
+        if !rows_in_memory(input, &out.rows) { return false }
+        var bits = out.rows.pixels
+        var stride = out.rows.pitch * 4
+        if input.format != PIXEL_ARGB && input.format != PIXEL_RGB {
+            out.packed = pack_in_memory(bits, out.rows.pitch, input.width, input.height, input.format)
+            if out.packed == null { return false }
+            bits = out.packed as *u32
+            stride = image_stride(input.width, 16)
+        }
+        out.image = pixman_image_create_bits(format_in_memory(input.format), input.width as i32, input.height as i32, bits, stride as i32)
+    } else { out.image = pixman_image_create_bits(format_in_memory(input.format), input.width as i32, input.height as i32, input.pixels as *u32, input.stride as i32) }
+    if out.image == null { return false }
+    if input.moved {
+        // The place of the first pixel is in base, half a pixel ahead.
+        var m: [9]i32
+        m[0] = input.matrix[0]
+        m[1] = input.matrix[1]
+        m[3] = input.matrix[2]
+        m[4] = input.matrix[3]
+        m[8] = 65536
+        m[2] = input.base[0] - ((m[0] as i64 * 32768 + m[1] as i64 * 32768 + 32768) >> 16) as i32
+        m[5] = input.base[1] - ((m[3] as i64 * 32768 + m[4] as i64 * 32768 + 32768) >> 16) as i32
+        if pixman_image_set_transform(out.image, &m[0]) == 0 { return false }
+    }
+    var filter: u32 = 3
+    if input.bilinear { filter = 4 }
+    pixman_image_set_repeat(out.image, input.repeat as u32)
+    if input.component { pixman_image_set_component_alpha(out.image, 1) }
+    return pixman_image_set_filter(out.image, filter, null, 0) != 0
+}
+
+fn input_in_memory_end(input: *InputInMemory) {
+    if input.image != null { pixman_image_unref(input.image) }
+    heap_free(input.packed)
+    renderer_rows_end(&input.rows)
+}
+
+fn blend_in_memory(d: *RenderDraw, to: *u32, pitch: i64) -> bool {
+    let height = d.copy.height
+    var source: InputInMemory
+    var mask: InputInMemory
+    defer input_in_memory_end(&source)
+    defer input_in_memory_end(&mask)
+    if !input_in_memory(&d.source, &source) || (d.mask.kind != INPUT_NONE && !input_in_memory(&d.mask, &mask)) { return false }
+    var bits = to
+    var stride = pitch * 4
+    var packed: *u8
+    defer heap_free(packed)
+    if d.format == PIXEL_A8 {
+        packed = pack_in_memory(to, pitch, pitch, height, PIXEL_A8)
+        if packed == null { return false }
+        bits = packed as *u32
+        stride = image_stride(pitch, 16)
+    }
+    let target = pixman_image_create_bits(format_in_memory(d.format), pitch as i32, height as i32, bits, stride as i32)
+    if target == null { return false }
+    defer pixman_image_unref(target)
+    for i in 0..d.count {
+        let box = d.boxes[i]
+        var at: [2]i32 = [box.x1, box.y1]
+        var from: [2]i32 = [box.x1, box.y1]
+        if d.source.moved { from = at } else { from[0] += d.source.dx; from[1] += d.source.dy }
+        if !d.mask.moved { at[0] += d.mask.dx; at[1] += d.mask.dy }
+        pixman_image_composite32(d.op as u32, source.image, mask.image, target, from[0], from[1], at[0], at[1],
+            box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+    }
+    if packed == null { return true }
+    for i in 0..d.count {
+        let box = d.boxes[i]
+        for y in box.y1 as i64..box.y2 as i64 { for x in box.x1 as i64..box.x2 as i64 { to[y * pitch + x] = packed[y * stride + x] as u32 } }
+    }
+    return true
+}

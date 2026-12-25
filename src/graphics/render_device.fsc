@@ -1,0 +1,429 @@
+// RENDER requests for the renderer. render.fsc has done all checks of a request
+// when it asks here, and does it in main memory when the answer is no.
+//
+// The renderer draws the operators from Clear to Add, on pixmaps and windows of
+// 8, 24 and 32 bits, with plain colors, pictures, any repeat, nearest and
+// bilinear filters, transforms that keep parallels, masks and clips. Gradients
+// and other transforms are drawn by pixman into the pixels that go with the
+// command, and so are the masks of shapes and text. Everything else is for
+// main memory: the operators that pixman counts with fractions, alpha maps,
+// and targets with fewer bits.
+//
+// A picture goes to the renderer when its contents are there already, or when
+// what it is made of is: the named pixmaps of a compositor, or something that
+// only the device has. Others stay in main memory, where their client put them.
+import std.math
+import std.mem
+import core.model
+import core.windows
+import display.composite
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.render
+import graphics.renderer
+import graphics.stream
+import protocol.wire
+
+// The largest picture that pixman may draw for one command.
+const AID_LIMIT = 4 * 1024 * 1024
+// Shapes or glyphs that lie over each other are drawn one after the other.
+const LAYERS_LIMIT = 64
+
+fn device_image(p: *Picture) -> *Image {
+    if p == null { return null }
+    if p.window != null { return p.window.image }
+    if p.pixmap != null { return p.pixmap.image }
+    return null
+}
+
+// Something of this picture is on the device, or is made for a compositor.
+fn device_asks(p: *Picture) -> bool {
+    let image = device_image(p)
+    return image != null && (image.derived || image.memory != image.serial)
+}
+
+fn device_reads(p: *Picture, target: *const Image) -> bool {
+    if p.alpha != null { return false }
+    if p.source != null { return true }
+    let image = device_image(p)
+    if image == null {
+        return p.window != null && p.window.pixels == null
+    }
+    return stream_reads(image) && (target == null || !image_same_storage(image, target))
+}
+
+// Whether the renderer does this. Changes nothing.
+fn device_renders(op: u8, source: *Picture, mask: *Picture, target: *Picture) -> bool {
+    if op > 12 || target == null || target.alpha != null || target.source != null { return false }
+    let image = device_image(target)
+    if image == null || !image.all.renderer.draws { return false }
+    if source != null && !device_reads(source, image) { return false }
+    if mask != null && !device_reads(mask, image) { return false }
+    let asked = device_asks(source) || device_asks(mask) || (target.window != null && target.window.id == OVERLAY_ID)
+    return stream_takes(image, asked)
+}
+
+// The region of a picture where it may be read, or drawn to with `dst`.
+fn device_clip(p: *Picture, region: *PxRegion, dx: i32, dy: i32) -> bool {
+    if p == null || p.clip == null { return true }
+    var part: PxRegion
+    pixman_region32_init(&part)
+    defer pixman_region32_fini(&part)
+    if pixman_region32_copy(&part, p.clip) == 0 { return false }
+    pixman_region32_translate(&part, p.attr[4] as i16 as i32 + dx, p.attr[5] as i16 as i32 + dy)
+    return pixman_region32_intersect(region, region, &part) != 0
+}
+
+struct Brush {
+    r: *Renderer, target: *Picture, image: *Image, op: u8,
+    // Where drawing may go at all.
+    clip: PxRegion,
+    first: *RenderDraw, last: *RenderDraw, count: i64,
+}
+
+fn brush_start(s: *Server, b: *Brush, target: *Picture, op: u8) -> bool {
+    b.r = &s.images.renderer
+    b.target = target
+    b.op = op
+    b.image = device_image(target)
+    stream_begin(b.r)
+    pixman_region32_init_rect(&b.clip, 0, 0, b.image.width as u32, b.image.height as u32)
+    return picture_clip_region(target, &b.clip, true)
+}
+
+// Sends what was collected, or nothing at all when a part of it is missing.
+fn brush_end(b: *Brush, ok: bool) -> bool {
+    pixman_region32_fini(&b.clip)
+    let good = ok && !b.r.lost
+    var d = b.first
+    while d != null {
+        let next = d.next
+        d.next = null
+        if good { stream_send(b.r, d) } else { stream_free(d) }
+        d = next
+    }
+    b.first = null
+    return good
+}
+
+// One command for a rectangle of the target. Its inputs come next. Null with
+// `none` when nothing of it is seen.
+fn brush_draw(b: *Brush, x: i64, y: i64, width: i64, height: i64, none: *bool) -> *RenderDraw {
+    none[0] = false
+    var region: PxRegion
+    pixman_region32_init_rect(&region, x as i32, y as i32, width as u32, height as u32)
+    defer pixman_region32_fini(&region)
+    if width <= 0 || height <= 0 { none[0] = true; return null }
+    if pixman_region32_intersect(&region, &region, &b.clip) == 0 { return null }
+    if region.extents.x1 == region.extents.x2 { none[0] = true; return null }
+    if b.first == null && !stream_target(b.r, b.image, &region, b.op == 1) { return null }
+    let d = stream_draw(b.r, DRAW_BLEND, b.image)
+    if d == null { return null }
+    if pixman_region32_copy(&d.region, &region) == 0 { stream_free(d); return null }
+    d.op = b.op
+    return d
+}
+
+fn brush_add(b: *Brush, d: *RenderDraw) {
+    if b.first == null { b.first = d } else { b.last.next = d }
+    b.last = d
+    b.count += 1
+}
+
+fn color_word(c: *const PxColor) -> u32 {
+    return (c.alpha as u32 >> 8) << 24 | (c.red as u32 >> 8) << 16 | (c.green as u32 >> 8) << 8 | c.blue as u32 >> 8
+}
+
+fn pixel_format(format: u32) -> u8 {
+    match format {
+        RF_ARGB => { return PIXEL_ARGB }
+        RF_RGB => { return PIXEL_RGB }
+        RF_A8 => { return PIXEL_A8 }
+        RF_A4 => { return PIXEL_A4 }
+        RF_A1 => { return PIXEL_A1 }
+        _ => { return PIXEL_RGB565 }
+    }
+}
+
+// Pixel 0, 0 of the target takes x, y of the picture.
+fn device_input(s: *Server, b: *Brush, d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -> bool {
+    if !device_clip(p, &d.region, -x as i32, -y as i32) { return false }
+    input.repeat = p.attr[0] as u8
+    input.component = p.attr[12] != 0
+    input.dx = x as i32
+    input.dy = y as i32
+    if p.source != null && p.source.kind == 33 {
+        input.kind = INPUT_COLOR
+        input.color = color_word(&p.source.solid)
+        return true
+    }
+    if p.source != null { return input_aid(s, d, input, p, x, y) }
+    if p.window != null && !draw_fill_window(s, p.window) { return false }
+    let image = device_image(p)
+    if image == null || !stream_reads(image) { return false }
+    if p.transformed && !input_moves(d, input, p, x, y) {
+        // Pixman needs it in main memory.
+        if image.memory != image.serial { return false }
+        return input_aid(s, d, input, p, x, y)
+    }
+    if !stream_sync(b.r, image) { return false }
+    input.format = pixel_format(p.format)
+    input.bilinear = input.moved && p.filter == 4
+    stream_input(input, image)
+    return true
+}
+
+// Whether the transform keeps parallels and its numbers stay in range.
+fn input_moves(d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -> bool {
+    let m = &p.matrix[0]
+    if m[6] != 0 || m[7] != 0 || m[8] != 65536 { return false }
+    let limit: i64 = 1 << 30
+    for i in 0..2 {
+        let a = m[i * 3] as i64
+        let c = m[i * 3 + 1] as i64
+        let base = a * x + c * y + m[i * 3 + 2] as i64 + ((a * 32768 + c * 32768 + 32768) >> 16)
+        for corner in 0..4 {
+            var u = d.region.extents.x1 as i64
+            var v = d.region.extents.y1 as i64
+            if (corner & 1) != 0 { u = d.region.extents.x2 as i64 }
+            if (corner & 2) != 0 { v = d.region.extents.y2 as i64 }
+            let at = base + a * u + c * v
+            if at <= -limit || at >= limit { return false }
+        }
+        if base != (base as i32) as i64 || abs_i64(a) >= limit || abs_i64(c) >= limit { return false }
+        input.base[i] = base as i32
+        input.matrix[i * 2] = a as i32
+        input.matrix[i * 2 + 1] = c as i32
+    }
+    input.moved = true
+    return true
+}
+
+// Pixman draws what the command reads.
+fn input_aid(s: *Server, d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -> bool {
+    let box = d.region.extents
+    let width = box.x2 as i64 - box.x1 as i64
+    let height = box.y2 as i64 - box.y1 as i64
+    if width <= 0 || height <= 0 { return true }
+    if width * height > AID_LIMIT || !input_words(d, input, box, false) { return false }
+    // Its clip is in the region of the command already.
+    var plain = p[0]
+    plain.clip = null
+    var view: PictureView
+    defer view_finish(&view, false)
+    if !view_open(s, &plain, &view, false) { return false }
+    let to = pixman_image_create_bits(PX_ARGB, width as i32, height as i32, input.pixels as *u32, input.stride as i32)
+    if to == null { return false }
+    defer pixman_image_unref(to)
+    pixman_image_set_component_alpha(view.color.image, 0)
+    pixman_image_composite32(1, view.color.image, null, to, (x + box.x1 as i64) as i32, (y + box.y1 as i64) as i32, 0, 0, 0, 0, width as i32, height as i32)
+    return true
+}
+
+// Room for pixels of this box that go with the command: words, or bytes.
+fn input_words(d: *RenderDraw, input: *DrawInput, box: PxBox, bytes: bool) -> bool {
+    let width = box.x2 as i64 - box.x1 as i64
+    let height = box.y2 as i64 - box.y1 as i64
+    let r = &d.target.all.renderer
+    if width <= 0 || height <= 0 || width > DRAW_DIMENSION_LIMIT || height > DRAW_DIMENSION_LIMIT { return false }
+    if r.side != 0 && (width > r.side || height > r.side) { return false }
+    input.kind = INPUT_WORDS
+    input.format = PIXEL_ARGB
+    input.stride = width * 4
+    if bytes { input.kind = INPUT_BYTES; input.format = PIXEL_A8; input.stride = pad4(width) }
+    let size = input.stride * height
+    input.pixels = heap_alloc_zeroed(size)
+    if input.pixels == null { return false }
+    d.bytes += size
+    input.width = width
+    input.height = height
+    input.dx = -box.x1
+    input.dy = -box.y1
+    input.repeat = 0
+    return true
+}
+
+fn device_composite(s: *Server, op: u8, source: *Picture, mask: *Picture, target: *Picture, place: *const [8]i64) -> bool {
+    if !device_renders(op, source, mask, target) { return false }
+    var b: Brush
+    var none: bool
+    if !brush_start(s, &b, target, op) { return brush_end(&b, false) }
+    let x = place[4]
+    let y = place[5]
+    let d = brush_draw(&b, x, y, place[6], place[7], &none)
+    if d == null { return brush_end(&b, none) }
+    brush_add(&b, d)
+    var ok = device_input(s, &b, d, &d.source, source, place[0] - x, place[1] - y)
+    if ok && mask != null { ok = device_input(s, &b, d, &d.mask, mask, place[2] - x, place[3] - y) }
+    return brush_finish(&b, d, ok)
+}
+
+// Rectangles of one color. Those that lie over each other come one by one.
+fn device_rectangles(s: *Server, c: *Client, q: []const u8, target: *Picture, color: *const PxColor) -> bool {
+    if !device_renders(q[4], null, null, target) { return false }
+    var b: Brush
+    var ok = brush_start(s, &b, target, q[4])
+    var d: *RenderDraw
+    for off in 20..q.len by 8 {
+        if !ok { break }
+        var none: bool
+        let next = brush_draw(&b, render_i16(c, q, off) as i64, render_i16(c, q, off + 2) as i64,
+            read16(q, off + 4, c.big) as i64, read16(q, off + 6, c.big) as i64, &none)
+        if next == null { ok = none; continue }
+        next.source.kind = INPUT_COLOR
+        next.source.color = color_word(color)
+        ok = brush_join(&b, &d, next)
+    }
+    return brush_end(&b, ok)
+}
+
+// Makes one command of two that differ only in their boxes.
+fn brush_join(b: *Brush, d: **RenderDraw, @consume next: *RenderDraw) -> bool {
+    var both: PxRegion
+    pixman_region32_init(&both)
+    defer pixman_region32_fini(&both)
+    if d[0] != null && pixman_region32_intersect(&both, &d[0].region, &next.region) != 0 && both.extents.x1 == both.extents.x2 {
+        let ok = pixman_region32_union(&d[0].region, &d[0].region, &next.region) != 0
+        stream_free(next)
+        return ok
+    }
+    brush_add(b, next)
+    d[0] = next
+    return b.count <= LAYERS_LIMIT
+}
+
+// Drawing where the mask is empty changes nothing with these.
+fn op_leaves(op: u8) -> bool { return op == 2 || op == 3 || op == 4 || op == 8 || op == 9 || op == 11 || op == 12 }
+
+// Trapezoids or triangles: pixman makes the mask, as it does for itself.
+fn device_shapes(s: *Server, op: u8, source: *Picture, target: *Picture, traps: bool, mask: u32, x: i32, y: i32, count: i64, words: i64, shapes: *i32, one_by_one: bool) -> bool {
+    if !op_leaves(op) || !device_renders(op, source, null, target) { return false }
+    if one_by_one && count > LAYERS_LIMIT { return false }
+    var b: Brush
+    var ok = brush_start(s, &b, target, op)
+    var batch = count
+    if one_by_one { batch = 1 }
+    var index: i64
+    while ok && index < count {
+        let data = shapes + index * words
+        index += batch
+        var around: PxBox
+        shapes_around(data, batch, traps, &around)
+        var none: bool
+        let d = brush_draw(&b, around.x1 as i64, around.y1 as i64, around.x2 as i64 - around.x1 as i64, around.y2 as i64 - around.y1 as i64, &none)
+        if d == null { ok = none; continue }
+        brush_add(&b, d)
+        ok = device_input(s, &b, d, &d.source, source, x as i64, y as i64) && shapes_mask(d, traps, mask, batch, data)
+    }
+    return brush_end(&b, ok)
+}
+
+fn shapes_mask(d: *RenderDraw, traps: bool, format: u32, count: i64, data: *i32) -> bool {
+    let box = d.region.extents
+    if box.x1 == box.x2 { return true }
+    if !input_words(d, &d.mask, box, true) { return false }
+    let to = pixman_image_create_bits(PX_A8, d.mask.width as i32, d.mask.height as i32, d.mask.pixels as *u32, d.mask.stride as i32)
+    let white = PxColor { red: 65535, green: 65535, blue: 65535, alpha: 65535 }
+    let all = pixman_image_create_solid_fill(&white)
+    if to != null && all != null {
+        if traps { pixman_composite_trapezoids(12, all, to, format, 0, 0, -box.x1, -box.y1, count as i32, data) }
+        else { pixman_composite_triangles(12, all, to, format, 0, 0, -box.x1, -box.y1, count as i32, data) }
+    }
+    if to != null { pixman_image_unref(to) }
+    if all != null { pixman_image_unref(all) }
+    return to != null && all != null
+}
+
+// A box around the shapes, which may be too large. A line of a trapezoid can
+// reach far beyond its points, so the box is as wide as it gets then.
+fn shapes_around(data: *const i32, count: i64, traps: bool, out: *PxBox) {
+    var left: i64 = 1 << 40
+    var top = left
+    var right = -left
+    var bottom = -left
+    for i in 0..count {
+        if traps {
+            let t = data + i * 10
+            top = min_i64(top, t[0] as i64)
+            bottom = max_i64(bottom, t[1] as i64)
+            for side in 0..2 {
+                let line = t + 2 + side * 4
+                for at in 0..2 {
+                    var px = line[0] as i64
+                    let dy = line[3] as i64 - line[1] as i64
+                    if dy != 0 { px += ((t[at] as i64 - line[1] as i64) as f64 * (line[2] as i64 - line[0] as i64) as f64 / dy as f64) as i64 }
+                    left = min_i64(left, px - 65536)
+                    right = max_i64(right, px + 65536)
+                }
+            }
+        } else {
+            let t = data + i * 6
+            for at in 0..3 {
+                left = min_i64(left, t[at * 2] as i64)
+                right = max_i64(right, t[at * 2] as i64)
+                top = min_i64(top, t[at * 2 + 1] as i64)
+                bottom = max_i64(bottom, t[at * 2 + 1] as i64)
+            }
+        }
+    }
+    let far: i64 = 32767 * 65536
+    out[0] = PxBox { x1: (max_i64(left, 0) >> 16) as i32, y1: (max_i64(top, 0) >> 16) as i32,
+        x2: ((min_i64(right, far) >> 16) + 1) as i32, y2: ((min_i64(bottom, far) >> 16) + 1) as i32 }
+    if out.x1 > out.x2 || out.y1 > out.y2 { out[0] = PxBox {} }
+}
+
+// Text with one mask for all of it, which render.fsc has made. `spread` limits
+// it to the boxes of the glyphs.
+fn device_text(s: *Server, op: u8, source: *Picture, target: *Picture, run: *const GlyphRun, spread: *const PxRegion, pixels: *const u8, stride: i64, bytes: bool, format: u32) -> bool {
+    var b: Brush
+    var none: bool
+    if !brush_start(s, &b, target, op) { return brush_end(&b, false) }
+    if spread != null && pixman_region32_intersect(&b.clip, &b.clip, spread) == 0 { return brush_end(&b, false) }
+    let d = brush_draw(&b, run.left, run.top, run.right - run.left, run.bottom - run.top, &none)
+    if d == null { return brush_end(&b, none) }
+    brush_add(&b, d)
+    let box = PxBox { x1: run.left as i32, y1: run.top as i32, x2: run.right as i32, y2: run.bottom as i32 }
+    let ok = device_input(s, &b, d, &d.source, source, run.source_x - run.x0, run.source_y - run.y0) && input_words(d, &d.mask, box, bytes)
+    if ok {
+        d.mask.component = !bytes
+        if format == RF_RGB { d.mask.format = PIXEL_RGB }
+        for y in 0..d.mask.height { mem_copy_bytes(d.mask.pixels + y * d.mask.stride, pixels + y * stride, min_i64(stride, d.mask.stride)) }
+    }
+    return brush_finish(&b, d, ok)
+}
+
+// The clips of the inputs may leave nothing.
+fn brush_finish(b: *Brush, d: *RenderDraw, ok: bool) -> bool {
+    if ok && d.region.extents.x1 == d.region.extents.x2 { let _ = brush_end(b, false); return !b.r.lost }
+    return brush_end(b, ok)
+}
+
+// Each glyph for itself, because they lie over each other.
+fn device_glyphs(s: *Server, c: *Client, q: []const u8, source: *Picture, target: *Picture, run: *GlyphRun) -> bool {
+    var b: Brush
+    var ok = brush_start(s, &b, target, q[4])
+    run.brush = &b
+    run.from = source
+    ok = ok && glyph_walk(s, c, q, run, true)
+    run.brush = null
+    return brush_end(&b, ok)
+}
+
+fn device_glyph(s: *Server, run: *GlyphRun, g: *RenderGlyph, left: i64, top: i64, words: bool) -> bool {
+    var none: bool
+    let d = brush_draw(run.brush, left, top, g.width as i64, g.height as i64, &none)
+    if d == null { return none }
+    brush_add(run.brush, d)
+    if !device_input(s, run.brush, d, &d.source, run.from, run.source_x - run.x0, run.source_y - run.y0) { return false }
+    let box = PxBox { x1: left as i32, y1: top as i32, x2: left as i32 + g.width as i32, y2: top as i32 + g.height as i32 }
+    if !input_words(d, &d.mask, box, !words) { return false }
+    var format = PX_A8
+    if words { format = PX_ARGB; d.mask.component = true }
+    let to = pixman_image_create_bits(format, g.width as i32, g.height as i32, d.mask.pixels as *u32, d.mask.stride as i32)
+    if to == null { return false }
+    pixman_image_composite32(12, g.image, null, to, 0, 0, 0, 0, 0, 0, g.width as i32, g.height as i32)
+    pixman_image_unref(to)
+    return true
+}

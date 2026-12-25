@@ -1,0 +1,193 @@
+// The same random drawing on a server with a renderer and on one without. All
+// that a client can read has to be the same.
+import std.mem
+import std.os
+import std.testing
+import core.model
+import core.windows
+import display.composite
+import fake_renderer
+import graphics.draw
+import graphics.gles
+import graphics.image
+import graphics.render
+import graphics.render_gate
+import graphics.renderer
+import picture_script
+import protocol.wire
+
+const ROOMY = 1 << 30
+
+fn wide(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y & 0xffff) << 16 }
+
+// The same drawing on two servers. One of them gives part of it to the device,
+// which fails now and then. Whatever is read has to be the same.
+struct Dice { state: u64 }
+
+fn roll(d: *Dice, sides: i64) -> i64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    return (d.state >> 33) as i64 % sides
+}
+
+// `fake` is false for a renderer that works by itself.
+struct Pair { fake: bool, with: *Server, without: *Server, f: Fake, dice: Dice, jobs: i64, differ: i64, name: u32, held: i64, beside: i64 }
+
+fn both(p: *Pair, op: u8, data: u8, words: []const i64) {
+    ask(p.without, &p.without.clients[0], op, data, words)
+    asked(p, op, data, words)
+}
+
+fn asked(p: *Pair, op: u8, data: u8, words: []const i64) {
+    let c = &p.with.clients[0]
+    var q: [80]u8
+    let len = 4 + words.len * 4
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i] as u32, false) }
+    var tries: i64
+    while renderer_blocks(p.with, c, op, data, q[..len]) && tries < 1000 {
+        tries += 1
+        p.held += 1
+        p.f.manual = false
+        if !p.fake { let nap: [2]i64 = [0, 50000]; let _ = @syscall(35, &nap[0], 0) }
+        let _ = renderer_poll(p.with)
+    }
+    if tries == 1000 { p.differ += 1 }
+    if renderer_busy(p.with) { p.beside += 1 }
+    fake_spoil(p.with)
+    ask(p.with, c, op, data, words)
+}
+
+fn same(p: *Pair, id: u32, width: i64, height: i64) {
+    both(p, 73, 2, [id as i64, 0, wide(width, height), 0xffffffff][..])
+    let a = &p.without.clients[0]
+    let b = &p.with.clients[0]
+    var equal = a.out_len == b.out_len && a.out_len == 32 + width * height * 4
+    // All but the number of the request.
+    if equal { for i in 4..a.out_len { if a.output[i] != b.output[i] { equal = false; break } } }
+    if !equal { p.differ += 1 }
+}
+
+fn step(p: *Pair) {
+    let d = &p.dice
+    let c = &p.with.clients[0]
+    let base = c.base as i64
+    let gc = base + GC as i64
+    // Two pixmaps, a window and the name of its contents.
+    let things: [4]i64 = [base + 1, base + 2, base + 3, p.name as i64]
+    let id = things[roll(d, 4)]
+    let from = things[roll(d, 4)]
+    let at = Spot { x: roll(d, 14), y: roll(d, 10), w: 1 + roll(d, 16), h: 1 + roll(d, 12) }
+    let x = roll(d, 6)
+    let y = roll(d, 6)
+    let color = roll(d, 0x1000000)
+    if roll(d, 9) == 0 { p.f.fails = 1 }
+    p.f.backwards = roll(d, 2) == 0
+    p.f.manual = roll(d, 2) == 0
+    p.f.allowed = roll(d, 3)
+    let what = roll(d, 14)
+    if what < 7 {
+        // Straight to both, so that jobs pile up.
+        ask(p.without, &p.without.clients[0], 56, 0, [gc, 4, color][..])
+        ask(p.with, c, 56, 0, [gc, 4, color][..])
+        var result: i64
+        fake_spoil(p.with)
+        if what < 4 { result = device_fill(p.with, 0, id as u32, at, color as u32, null) }
+        else { result = device_copy(p.with, 0, from as u32, id as u32, at, x, y, null) }
+        // A client whose job does not fit waits, and here it draws itself.
+        let plain = result != RENDER_SENT
+        if !plain { p.jobs += 1 }
+        let rect: [4]i64 = [id, gc, wide(at.x, at.y), wide(at.w, at.h)]
+        let area: [6]i64 = [from, id, gc, wide(x, y), wide(at.x, at.y), wide(at.w, at.h)]
+        if what < 4 {
+            ask(p.without, &p.without.clients[0], 70, 0, rect[..])
+            if plain { asked(p, 70, 0, rect[..]) }
+        } else {
+            ask(p.without, &p.without.clients[0], 62, 0, area[..])
+            if plain { asked(p, 62, 0, area[..]) }
+        }
+    } else if what == 7 {
+        both(p, 72, 2, [id, gc, wide(2, 1), wide(at.x, at.y), 24 << 8, color, color / 3][..])
+    } else if what == 8 {
+        // Tiled with a pixmap that the device may have drawn.
+        both(p, 56, 0, [base + 91, 1024, base + 2][..])
+        both(p, 70, 0, [base + 1, base + 91, wide(at.x, at.y), wide(at.w, at.h)][..])
+    } else if what == 9 {
+        // Through a clip mask, which is a copy of the pixmap's bits.
+        let sent = device_fill(p.with, 0, c.base + 4, at, 1, null)
+        both(p, 56, 0, [base + 93, 4, 1][..])
+        ask(p.without, &p.without.clients[0], 70, 0, [base + 4, base + 93, wide(at.x, at.y), wide(at.w, at.h)][..])
+        if sent != RENDER_SENT { asked(p, 70, 0, [base + 4, base + 93, wide(at.x, at.y), wide(at.w, at.h)][..]) }
+        both(p, 56, 0, [base + 92, 4 | 1 << 19, color, base + 4][..])
+        both(p, 70, 0, [id, base + 92, 0, wide(12, 12)][..])
+    } else if what == 10 {
+        both(p, RENDER_OPCODE, 8, [3, base + 101, base + 105, base + 103, 0, wide(x, y), wide(at.x, at.y), wide(at.w, at.h)][..])
+    } else if what == 11 {
+        // The window gets other pixels, the old ones keep their name.
+        both(p, 12, 0, [base + 3, 12, 12 + x, 10 + y][..])
+        same(p, p.name, 8, 8)
+        both(p, 54, 0, [p.name as i64][..])
+        p.name += 1
+        both(p, COMPOSITE_OPCODE, 6, [base + 3, p.name as i64][..])
+    } else if what == 12 {
+        both(p, 61, 0, [base + 3, wide(x, y), wide(at.w, at.h)][..])
+    } else {
+        both(p, 65, 0, [id, gc, 0, wide(at.w, at.h)][..])
+    }
+    if roll(d, 3) == 0 { let _ = renderer_poll(p.with) }
+    if roll(d, 4) == 0 { same(p, things[roll(d, 3)] as u32, 8, 8) }
+    if roll(d, 12) == 0 { same(p, ROOT, 64, 48) }
+}
+
+fn prepare(s: *Server) {
+    let c = person(s, 0)
+    let base = c.base as i64
+    context(s, c)
+    pixmap(s, c, c.base + 1, 16, 12)
+    pixmap(s, c, c.base + 2, 16, 12)
+    ask(s, c, 53, 1, [base + 4, ROOT as i64, wide(16, 12)][..])
+    ask(s, c, 53, 8, [base + 5, ROOT as i64, wide(16, 12)][..])
+    // Its bits do not move when the size changes.
+    ask(s, c, 1, 24, [base + 3, ROOT as i64, wide(2, 1), wide(14, 12), 1 << 16, VISUAL as i64, 2 | 16, 0x40, 1][..])
+    ask(s, c, 8, 0, [base + 3][..])
+    ask(s, c, 55, 0, [base + 91, ROOT as i64, 256, 1][..])
+    ask(s, c, 55, 0, [base + 92, ROOT as i64, 0][..])
+    ask(s, c, 55, 0, [base + 93, base + 4, 4, 1][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 101, base + 1, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 103, base + 3, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 105, base + 5, RF_A8 as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, base + 105, 0, 0x8080 << 16, 0, wide(9, 9)][..])
+    ask(s, c, COMPOSITE_OPCODE, 1, [base + 3, 0][..])
+    ask(s, c, COMPOSITE_OPCODE, 6, [base + 3, base + 1000][..])
+    test_expect(!c.request_error && pixmap_lookup(s, c.base + 1000) != null, "the scene is ready")
+}
+
+fn compared(seed: i64, steps: i64, fake: bool) {
+    let p = heap_alloc_zeroed(sizeof(Pair)) as *Pair
+    if p == null { test_expect(false, "pair"); return }
+    defer heap_free(p as *u8)
+    p.fake = fake
+    p.with = server_new(64, 48)
+    p.without = server_new(64, 48)
+    if p.with == null || p.without == null { test_expect(false, "displays"); return }
+    p.dice.state = seed as u64
+    if fake { fake_attach(p.with, &p.f, ROOMY) }
+    else if !gles_start(p.with, GLES_ON, true) { test_expect(false, "OpenGL ES in software"); return }
+    prepare(p.with)
+    prepare(p.without)
+    p.name = p.with.clients[0].base + 1000
+    for i in 0..steps {
+        step(p)
+        if p.differ != 0 { break }
+    }
+    fake_finish(p.with, &p.f)
+    let base = p.with.clients[0].base
+    same(p, base + 1, 16, 12)
+    same(p, base + 2, 16, 12)
+    same(p, ROOT, 64, 48)
+    test_expect(p.differ == 0, "the device changes nothing that is read")
+    test_expect(p.with.images.renderer.open_peak > 2, "several jobs at once")
+    test_expect(p.jobs * 4 > steps && !p.with.images.renderer.lost && !p.with.images.renderer.tired, "and it did a good part of the work")
+    test_expect(p.held * 30 > steps && p.beside * 30 > steps, "some requests waited, others went on beside the jobs")
+    server_free(p.without)
+    server_free(p.with)
+    if fake { test_expect(p.f.closed && p.f.images == 0, "the renderer has nothing left") }
+}
