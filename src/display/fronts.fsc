@@ -1,0 +1,113 @@
+// The images of games that monitors show by themselves (backends/native/direct.fsc),
+// for those who read the screen. The window has no copy of such an image, so its pixels
+// are read from there and the game stays on the monitor.
+//
+// The renderer reads later than the request that asked for it. The game must not draw
+// into an image before that, so it gets the image back when the last step that reads it
+// is done. Nobody waits for that: until then the frame is on a list here.
+import std.math
+import backends.native.direct
+import core.model
+import core.windows
+import display.composite
+import display.present
+import display.present_job
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+
+// The frame that a monitor shows in place of this window's own pixels.
+fn front_of(s: *Server, w: *Window) -> *PresentJob {
+    let state = s.present as *PresentState
+    if state == null || w == null { return null }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job != null && !d.leaving && !job.steps.cancelled && job.target.window == w.id { return job }
+    }
+    return null
+}
+
+// Its rows for the processor, until dri3_finish.
+fn front_rows(pm: *Pixmap, pixels: **u32, pitch: *i64) -> bool {
+    let buf = pm.dma as *DriBuffer
+    if buf.mapping != null {
+        // Open for reading for as long as the monitor has it, see direct_acquire.
+        pixels[0] = (buf.mapping + buf.layout.offsets[0] as i64) as *u32
+        pitch[0] = buf.layout.strides[0] as i64 / 4
+        return true
+    }
+    if !dri3_map(pm, true) { return false }
+    pixels[0] = pm.surface.pixels
+    pitch[0] = surface_pitch(&pm.surface)
+    return true
+}
+
+// The renderer can read this one, or it is quicker for it than for the processor.
+fn front_far(s: *Server, job: *PresentJob) -> bool {
+    let buf = job.pixmap.dma as *DriBuffer
+    let r = &s.images.renderer
+    return buf.mapping == null && r.on && r.draws && !r.lost && !buf.failed && job.pixmap.image != null && r.ops.accepts(r.ctx, buf)
+}
+
+// The outputs whose image cannot be read, one bit each. Their games have to be copied.
+fn fronts_closed(s: *Server) -> u32 {
+    let state = s.present as *PresentState
+    if state == null { return 0 }
+    var closed: u32
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job == null || d.leaving || job.steps.cancelled || front_far(s, job) { continue }
+        let buf = job.pixmap.dma as *DriBuffer
+        if buf.mapping != null { continue }
+        let good = dri3_map(job.pixmap, true)
+        dri3_finish(s)
+        if !good { closed |= 1u32 << i }
+    }
+    return closed
+}
+
+// The step that the renderer got last reads the image of this frame.
+fn front_read(s: *Server, job: *PresentJob) { job.read = s.images.renderer.clock }
+
+fn front_busy(s: *Server, job: *PresentJob) -> bool {
+    let r = &s.images.renderer
+    return job.read != 0 && r.on && !r.lost && r.stream.first != null && r.stream.first.command.id <= job.read
+}
+
+// The monitor is through with this frame, and all that was to be done with it. The game
+// has heard so from direct_give_back, unless the renderer still read it then.
+fn front_back(s: *Server, @consume job: *PresentJob) {
+    if job.read == 0 { present_free(s, job); return }
+    let state = s.present as *PresentState
+    job.after = state.behind
+    state.behind = job
+}
+
+// Frames whose last step is done go back. Runs after each look at the renderer.
+fn fronts_tick(s: *Server) {
+    let state = s.present as *PresentState
+    if state == null || state.behind == null { return }
+    var link = &state.behind
+    while link[0] != null {
+        let job = link[0]
+        if front_busy(s, job) { link = &job.after; continue }
+        link[0] = job.after
+        present_signal(s, job)
+        present_free(s, job)
+    }
+}
+
+// The session ends, and with it all that would wait for these.
+fn fronts_end(s: *Server) {
+    let state = s.present as *PresentState
+    while state.behind != null {
+        let job = state.behind
+        state.behind = job.after
+        present_signal(s, job)
+        present_free(s, job)
+    }
+}

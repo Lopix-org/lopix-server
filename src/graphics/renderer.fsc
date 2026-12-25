@@ -31,13 +31,16 @@ import core.model
 import core.windows
 import display.composite
 import display.composite_device
+import display.fronts
 import display.scene_part
 import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.pixman
+import graphics.read
 import graphics.recover
 import graphics.render_gate
+import graphics.shm_memory
 import graphics.show
 import graphics.stream
 import graphics.transfer
@@ -150,6 +153,9 @@ struct RenderJob {
     // The contents go here and not to the image.
     shadow: *u32,
     drawable: u32, done: fn(*Server, *RenderJob, bool), data: *void,
+    // A RENDER_SAVE that goes straight into the memory of a client, and whoever waits
+    // for it. See graphics/read.fsc.
+    memory: *ShmMemory, reader: *Reader,
 }
 
 // A job to be. The region is in the target. `drawable` names the window or
@@ -469,7 +475,7 @@ fn renderer_take(all: *Images, result: *const RenderResult) {
     r.moved = true
     if job.command.kind == RENDER_SAVE {
         r.open -= 1
-        renderer_saved(r, job, result.ok)
+        if job.memory != null { r.saved_bytes += job.save_bytes; read_result(job.reader, result.ok) } else { renderer_saved(r, job, result.ok) }
         renderer_free(job)
         if !result.ok && !result.skipped { renderer_lose(all, "it cannot give its pictures back") }
         return
@@ -649,7 +655,12 @@ fn renderer_lose(all: *Images, why: *const u8) {
         if job.state != JOB_SENT { continue }
         job.held = true
         job.state = JOB_FAILED
-        if job.command.kind == RENDER_SAVE { job.state = JOB_FREE; r.open -= 1 }
+        if job.command.kind == RENDER_SAVE {
+            job.state = JOB_FREE
+            r.open -= 1
+            read_result(job.reader, false)
+            job.reader = null
+        }
     }
 }
 
@@ -731,7 +742,10 @@ fn renderer_fetch(r: *Renderer, image: *Image) -> bool {
 
 // Give back all that a job holds.
 fn renderer_free(job: *RenderJob) {
-    if job.command.save != null {
+    if job.memory != null {
+        memory_drop(job.memory)
+        pixman_region32_fini(&job.region)
+    } else if job.command.save != null {
         job.source.all.owned -= job.save_bytes
         job.source.all.server.owned -= job.save_bytes
         heap_free(job.command.save as *u8)
@@ -854,6 +868,8 @@ fn renderer_poll(s: *Server) -> bool {
     }
     if r.lost { renderer_expose_lost(s) }
     if r.lost || r.tired || s.images.recovery.left != null { recover_tick(s) }
+    fronts_tick(s)
+    read_tick(s)
     if r.owed && r.moved { r.owed = false; s.repaint = true }
     let moved = r.moved
     r.moved = false
@@ -876,6 +892,13 @@ fn renderer_oldest(r: *Renderer) -> i64 {
 
 // When renderer_poll has to run again without a wake: 0 at once, -1 never.
 fn renderer_deadline(s: *Server) -> i64 {
+    let due = renderer_wakes(s)
+    let idle = read_deadline(s)
+    if due < 0 || (idle >= 0 && idle < due) { return idle }
+    return due
+}
+
+fn renderer_wakes(s: *Server) -> i64 {
     if !s.images.renderer.on { return -1 }
     let due = renderer_due(s)
     let again = recover_deadline(&s.images)

@@ -1,0 +1,90 @@
+// Memory that the server shares with a client, or keeps for one of its replies.
+//
+// The renderer may still write into it when the client has given the segment up or is
+// gone, so it goes with the last user.
+//
+// A mapping is used only where the client cannot take the pages away: a SysV segment
+// has one size for ever, and a file is mapped when it is sealed against shrinking. The
+// client may write at any time. So nothing that decides something is read from here
+// twice, and nothing that the server has written is taken for what is there.
+import core.model
+import std.mem
+import std.os
+
+const MEMORY_SYSV: u8 = 1
+const MEMORY_FILE: u8 = 2
+const MEMORY_HEAP: u8 = 3
+
+struct ShmMemory { kind: u8, refs: i64, address: *u8, guard: i64, pages: i64 }
+
+// A mapping is foreign to the FicshScript memory runtime. In --memory=full builds, the
+// runtime treats an address within 256 bytes after a live heap allocation as a redzone
+// overread, but accepts an untracked foreign mapping. Linux places later mmap
+// allocations top-down, so a large runtime heap mapping can otherwise end exactly at
+// the start of a segment. A PROT_NONE guard page at address - page separates each
+// mapping from the full-memory runtime heap end by at least a page, independent of
+// whether a later heap allocation lands above or below the segment.
+//
+// The guard and the rounded data pages are reserved together. A file is mapped over the
+// data pages in one step. For a SysV segment they are unmapped first, and shmat without
+// SHM_REMAP fails when another mapping has taken the place in between.
+fn memory_map(kind: u8, source: i64, bytes: i64, readonly: bool) -> *ShmMemory {
+    let page = os_page_size()
+    let pages = ((bytes + page - 1) / page) * page
+    let guard = @syscall(9, 0, pages + page, 0, 0x22, -1, 0) // PROT_NONE, private and anonymous
+    if guard <= 0 { return null }
+    let target = guard + page
+    var at: i64
+    if kind == MEMORY_SYSV {
+        var flags: i64
+        if readonly { flags = 4096 } // SHM_RDONLY
+        if @syscall(11, target, pages) != 0 { @syscall(11, guard, pages + page); return null }
+        at = @syscall(30, source, target, flags)
+        if at != target {
+            if at > 0 { @syscall(67, at) }
+            @syscall(11, guard, page)
+            return null
+        }
+    } else {
+        var how: i64 = 3
+        if readonly { how = 1 }
+        at = @syscall(9, target, pages, how, 0x11, source, 0) // MAP_SHARED | MAP_FIXED
+        if at != target { @syscall(11, guard, pages + page); return null }
+    }
+    let m = heap_alloc_zeroed(sizeof(ShmMemory)) as *ShmMemory
+    if m == null { memory_unmap(kind, target, guard, pages); return null }
+    m[0] = ShmMemory { kind: kind, refs: 1, address: at as *u8, guard: guard, pages: pages }
+    return m
+}
+
+fn memory_unmap(kind: u8, address: i64, guard: i64, pages: i64) {
+    if kind == MEMORY_SYSV { @syscall(67, address); @syscall(11, guard, os_page_size()) }
+    else { @syscall(11, guard, pages + os_page_size()) }
+}
+
+// Whether the size of this file can only grow, whoever has it.
+fn memory_stays(fd: i64) -> bool {
+    let seals = @syscall(72, fd, 1034) // F_GET_SEALS
+    return seals >= 0 && (seals & 2) != 0 // F_SEAL_SHRINK
+}
+
+fn memory_heap(bytes: i64) -> *ShmMemory {
+    // No answer is longer than what a client may have waiting.
+    if bytes <= 0 || bytes > MAX_OUTPUT { return null }
+    let m = heap_alloc_zeroed(sizeof(ShmMemory)) as *ShmMemory
+    if m == null { return null }
+    let address = heap_alloc(bytes)
+    if address == null { heap_free(m as *u8); return null }
+    m[0] = ShmMemory { kind: MEMORY_HEAP, refs: 1, address: address }
+    return m
+}
+
+fn memory_hold(m: *ShmMemory) -> *ShmMemory { m.refs += 1; return m }
+
+fn memory_drop(@consume m: *ShmMemory) {
+    if m == null { return }
+    m.refs -= 1
+    if m.refs != 0 { return }
+    if m.kind == MEMORY_HEAP { heap_free(m.address) } else { memory_unmap(m.kind, m.address as i64, m.guard, m.pages) }
+    heap_free(m as *u8)
+}

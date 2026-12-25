@@ -1,7 +1,10 @@
 // MIT-SHM 1.2, Linux x86-64. No shared pixmap support is advertised.
-// SysV segments have immutable sizes and an attached mapping pins the object.
-// File-backed images are copied with positional I/O, so a concurrent shrink
-// becomes a short read/write or an error instead of SIGBUS in the server.
+// SysV segments have immutable sizes and an attached mapping pins the object. Files
+// that are sealed against shrinking are mapped as well, those of CreateSegment for
+// one. All others are copied with positional I/O, so a concurrent shrink becomes a
+// short read/write or an error instead of SIGBUS in the server.
+//
+// GetImage writes a picture straight into the segment, see graphics/read.fsc.
 import core.slots
 import std.os
 import std.fs
@@ -12,6 +15,8 @@ import protocol.wire
 import core.windows
 import graphics.draw
 import graphics.paint
+import graphics.read
+import graphics.shm_memory
 
 const SHM_OPCODE: u8 = 133
 const SHM_COMPLETION: u8 = 66
@@ -25,8 +30,6 @@ const SHM_STAGE_BYTES = 65536
 const SHM_READ_DIRECT: u8 = 1
 const SHM_READ_TREE: u8 = 2
 const SHM_READ_SCALAR: u8 = 3
-// PROT_NONE private anonymous mapping for the SysV guard reservation.
-const MAP_PRIVATE_ANON = 0x22
 
 struct ShmReadPlan {
     path: u8,
@@ -42,8 +45,8 @@ struct ShmSegment {
     fd: i64,
     sysv: i64,
     uid: u32,
-    address: *u8,
-    guard: i64,
+    // Null for a file that can shrink.
+    memory: *ShmMemory, address: *u8,
 }
 
 struct ShmState {
@@ -79,8 +82,7 @@ fn shm_has_id(s: *Server, id: u32) -> bool {
 
 fn shm_drop(seg: *ShmSegment) {
     if seg.id == 0 { return }
-    if seg.address != null { @syscall(67, seg.address) } // shmdt
-    if seg.guard != 0 { @syscall(11, seg.guard, os_page_size()) }
+    memory_drop(seg.memory)
     if seg.fd >= 0 { os_close(seg.fd) }
     seg[0] = ShmSegment {}
 }
@@ -149,61 +151,36 @@ fn shm_check(seg: *ShmSegment, c: *Client, offset: i64, bytes: i64, write: bool)
         return false
     }
     if seg.fd >= 0 {
-        if shm_file_size(seg.fd, seg.readonly) < offset + bytes { shm_error(c, 10, 0); return false }
+        if seg.memory == null && shm_file_size(seg.fd, seg.readonly) < offset + bytes { shm_error(c, 10, 0); return false }
     } else if shm_sysv_size(seg.sysv, seg.uid) != seg.bytes { shm_error(c, 10, 0); return false }
     return true
 }
 
-// A SysV shmat mapping is foreign to the FicshScript memory runtime. In
-// --memory=full builds, the runtime treats an address within 256 bytes after
-// a live heap allocation as a redzone overread, but accepts an untracked
-// foreign mapping. Linux places later mmap allocations top-down, so a large
-// runtime heap mapping can otherwise end exactly at the start of a SysV
-// segment. A PROT_NONE guard page at seg.address - page separates each
-// validated SysV mapping from the full-memory runtime heap end by at least a
-// page, independent of whether a later heap allocation lands above or below
-// the segment.
-//
-// Reserve the guard and rounded data pages together, unmap the data page,
-// then attach with ordinary shmat at the released target without SHM_REMAP.
-// If another mapping occupies that target in between, shmat without SHM_REMAP
-// fails instead of replacing the new mapping. The addr != target check and
-// every failure path release the guard and partial mapping.
 fn shm_sysv_attach(seg: *ShmSegment, c: *Client, sysv: i64) -> bool {
     let n = shm_sysv_size(sysv, c.uid)
     if n <= 0 { shm_error(c, 10, 0); return false }
     if n > MAX_SEGMENT_BYTES { shm_error(c, 11, 0); return false }
-    var flags: i64
-    if seg.readonly { flags = 4096 } // SHM_RDONLY
-    let page = os_page_size()
-    let map_len = ((n + page - 1) / page) * page
-    let reserve = @syscall(9, 0, map_len + page, 0, MAP_PRIVATE_ANON, -1, 0) // PROT_NONE reservation
-    if reserve <= 0 { shm_error(c, 10, 0); return false }
-    let guard = reserve
-    let target = reserve + page
-    if @syscall(11, target, map_len) != 0 {
-        @syscall(11, reserve, map_len + page)
+    let memory = memory_map(MEMORY_SYSV, sysv, n, seg.readonly)
+    if memory == null || shm_sysv_size(sysv, c.uid) != n {
+        memory_drop(memory)
         shm_error(c, 10, 0)
         return false
     }
-    let addr = @syscall(30, sysv, target, flags) // shmat at the reserved address
-    if addr <= 0 {
-        @syscall(11, guard, page)
-        shm_error(c, 10, 0)
-        return false
-    }
-    if addr != target || shm_sysv_size(sysv, c.uid) != n {
-        @syscall(67, addr)
-        @syscall(11, guard, page)
-        shm_error(c, 10, 0)
-        return false
-    }
-    seg.guard = guard
     seg.sysv = sysv
     seg.uid = c.uid
     seg.bytes = n
-    seg.address = addr as *u8
+    seg.memory = memory
+    seg.address = memory.address
     return true
+}
+
+// A file that nobody can shrink is used like a SysV segment.
+fn shm_file_attach(seg: *ShmSegment) {
+    if !memory_stays(seg.fd) { return }
+    let memory = memory_map(MEMORY_FILE, seg.fd, seg.bytes, seg.readonly)
+    if memory == null { return }
+    seg.memory = memory
+    seg.address = memory.address
 }
 
 fn shm_create(seg: *ShmSegment, c: *Client, size: i64) -> bool {
@@ -225,6 +202,7 @@ fn shm_create(seg: *ShmSegment, c: *Client, size: i64) -> bool {
     }
     seg.fd = fd
     seg.bytes = size
+    shm_file_attach(seg)
     var reply: [32]u8
     reply_header(c, reply[..], 1, 0)
     send_fd(c, client_fd)
@@ -258,6 +236,7 @@ fn shm_attach(s: *Server, c: *Client, q: []const u8, fd: i64) {
         if n > MAX_SEGMENT_BYTES { shm_error(c, 11, 0); return }
         next.fd = fd
         next.bytes = n
+        shm_file_attach(&next)
         keep = true
     } else {
         if !shm_create(&next, c, read32(q, 8, c.big) as i64) { return }
@@ -268,7 +247,7 @@ fn shm_attach(s: *Server, c: *Client, q: []const u8, fd: i64) {
 fn shm_transfer(seg: *ShmSegment, offset: i64, data: []u8, write: bool) -> bool {
     if offset < 0 || data.len > seg.bytes - offset || (write && seg.readonly) { return false }
     if data.len == 0 { return true }
-    if seg.fd < 0 {
+    if seg.address != null {
         if write { mem_copy_bytes(seg.address + offset, data.ptr, data.len) }
         else { mem_copy_bytes(data.ptr, seg.address + offset, data.len) }
         return true
@@ -340,10 +319,10 @@ fn shm_put(c: *Client, s: *Server, seg: *ShmSegment, d: *Surface, q: []const u8)
         let first = sx + area.left - dx
         let end = sx + area.right - dx
         let mask = depth_mask(d.depth)
-        var from = PaintSource { pitch: 0, dx: -area.left, mask: mask, foreign: seg.fd < 0 }
+        var from = PaintSource { pitch: 0, dx: -area.left, mask: mask, foreign: seg.address != null }
         let row_bytes = stride * layers
         if row_bytes <= 0 || row_bytes > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
-        if packed >= 24 && seg.fd < 0 {
+        if packed >= 24 && seg.address != null {
             from.pixels = (seg.address + offset) as *const u32
             from.pitch = stride / 4
             from.dx = sx - dx
@@ -352,7 +331,7 @@ fn shm_put(c: *Client, s: *Server, seg: *ShmSegment, d: *Surface, q: []const u8)
             if notify == 1 { shm_completion(c, drawable, seg.id, offset) }
             return
         }
-        // SysV attachments remain pinned. A file can shrink at any time, so
+        // Mapped segments remain pinned. Another file can shrink at any time, so
         // each row is read into scratch space with positional I/O.
         var scratch: *u8
         var pixels: *u32
@@ -422,7 +401,11 @@ fn shm_read_plan(d: *Surface, format: u8, x: i64, y: i64, width: i64, height: i6
     return ShmReadPlan { path: SHM_READ_SCALAR, rows: 1, bytes: stride }
 }
 
-fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
+fn shm_words(s: *Server, d: *Surface, format: u8, x: i64, y: i64, width: i64, height: i64, mask: u32, seg: *ShmSegment, offset: i64) -> bool {
+    return seg.address != null && read_words(s, d, format, x, y, width, height, mask, (seg.address + offset) as *u32)
+}
+
+fn shm_get(s: *Server, c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
     let x = read16(q, 8, c.big) as i16 as i64
     let y = read16(q, 10, c.big) as i16 as i64
     let width = read16(q, 12, c.big) as i64
@@ -443,7 +426,7 @@ fn shm_get(c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8) {
     }
     let bytes = stride * height * layers
     if !shm_check(seg, c, offset, bytes, true) { return }
-    if bytes > 0 {
+    if bytes > 0 && !read_taken(s, c) && !shm_words(s, d, format, x, y, width, height, mask, seg, offset) {
         if stride <= 0 || stride > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
         let plan = shm_read_plan(d, format, x, y, width, height, stride)
         let stage_bytes = plan.bytes
@@ -541,10 +524,14 @@ fn handle_shm(s: *Server, c: *Client, q: []const u8) -> bool {
             if minor == 2 { shm_drop(seg); return true }
             let drawable = read32(q, 4, c.big)
             var d: Surface
+            // What the gate has looked at needs no wait, see graphics/read.fsc.
+            s.images.peek = minor == 4 && read_ready(s, c)
+            defer s.images.peek = false
+            defer { if minor == 4 { read_end(s, c) } }
             let err = draw_open(s, drawable, &d, minor == 3)
             if err != 0 { shm_error(c, err, drawable); return true }
             if minor == 3 { shm_put(c, s, seg, &d, q) }
-            else { shm_get(c, seg, &d, q) }
+            else { shm_get(s, c, seg, &d, q) }
         }
     }
     return true

@@ -1,0 +1,225 @@
+// Pictures of windows in graphics memory, for programs that put a window on a texture:
+// NameWindowPixmap, then BufferFromPixmap or BuffersFromPixmap of DRI3. This is how a
+// recorder of one window works, and a compositor with OpenGL.
+//
+// The client gets a buffer beside the server's own picture of the window, because it
+// keeps the buffer for as long as it likes. It is brought up to date where the picture
+// has changed, after the requests of a client and after a frame, by the renderer or by
+// the processor, whoever has the newest picture.
+//
+// A client that hears of damage looks at the buffer at once, without another word to the
+// server. So its events and replies stay here until the buffer has what they speak of.
+// Only the newest of them: with a window that never rests, those from before the last
+// copy began go out when that copy is complete.
+import std.math
+import std.mem
+import core.model
+import display.aim
+import display.composite
+import display.composite_device
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+
+// A client with the buffer. The copies that are complete cover the first `good` bytes of
+// all that it gets, the copy under way covers `next`.
+struct LentTo { slot: i64, good: u64, next: u64 }
+
+struct Lent {
+    next: *Lent, back: *CompositeBacking,
+    // The buffer, as an image that nobody but this uses.
+    image: *Image,
+    // Where the buffer is behind, and the picture that this is known for.
+    missing: PxRegion, serial: u64,
+    // The renderer is at it, up to this step.
+    busy: bool, last: u64, epoch: u64,
+    // This renderer was given up in the middle. It may still write there until the next
+    // one begins, so all is brought up to date once more then.
+    left: u64,
+    clients: *LentTo, count: i64, cap: u32,
+}
+
+// Makes the buffer. Tests have no graphics card and put their own here.
+var lend_make: fn(*DriState, u32, u32, u8) -> *DriBuffer = null
+
+fn lend_whole(l: *Lent) {
+    pixman_region32_fini(&l.missing)
+    pixman_region32_init_rect(&l.missing, 0, 0, l.image.width as u32, l.image.height as u32)
+}
+
+fn lend_none(l: *Lent) {
+    pixman_region32_fini(&l.missing)
+    pixman_region32_init(&l.missing)
+}
+
+// The buffer of this picture for one more client, or null.
+fn lend_buffer(s: *Server, c: *Client, pm: *Pixmap) -> *DriBuffer {
+    let back = pm.backing
+    if back.lent == null {
+        let state = s.dri3 as *DriState
+        let d = &back.surface
+        var make = lend_make
+        if make == null { make = dri3_create }
+        let buf = make(state, d.width as u32, d.height as u32, d.depth)
+        if buf == null { return null }
+        // What lies beside the picture is nobody's business.
+        if buf.mapping != null { mem_set_bytes(buf.mapping, 0, buf.bytes) }
+        dri3_end(buf)
+        if buf.failed || !dri3_spare(buf.fd) { dri3_drop(buf); return null }
+        let image = image_of_buffer(&s.images, c.slot, buf, false)
+        if image == null { dri3_drop(buf); return null }
+        image.derived = true
+        let l = heap_alloc_zeroed(sizeof(Lent)) as *Lent
+        if l == null { image_drop(image); return null }
+        let all = s.composite as *CompositeState
+        l[0] = Lent { next: all.lent, back: back, image: image, serial: back.image.serial }
+        pixman_region32_init(&l.missing)
+        lend_whole(l)
+        all.lent = l
+        back.lent = l
+    }
+    let l = back.lent
+    for i in 0..l.count { if l.clients[i].slot == c.slot { return l.image.buffer } }
+    if l.count == l.cap as i64 {
+        var cap: u32 = 2
+        if l.cap != 0 { cap = l.cap * 2 }
+        let more = heap_alloc_zeroed(cap as i64 * sizeof(LentTo)) as *LentTo
+        if more == null { return null }
+        for i in 0..l.count { more[i] = l.clients[i] }
+        if l.clients != null { heap_free(l.clients as *u8) }
+        l.clients = more
+        l.cap = cap
+    }
+    // The answer with the buffer waits for its first contents.
+    let at = lend_position(c)
+    l.clients[l.count] = LentTo { slot: c.slot, good: at, next: at }
+    l.count += 1
+    return back.lent.image.buffer
+}
+
+fn lend_free(s: *Server, back: *CompositeBacking) {
+    let l = back.lent
+    if l == null { return }
+    back.lent = null
+    let all = s.composite as *CompositeState
+    var link = &all.lent
+    while link[0] != l { link = &link[0].next }
+    link[0] = l.next
+    for i in 0..l.count { s.clients[l.clients[i].slot].stop_at = 0 }
+    if l.clients != null { heap_free(l.clients as *u8) }
+    pixman_region32_fini(&l.missing)
+    image_drop(l.image)
+    heap_free(l as *u8)
+}
+
+fn lend_position(c: *Client) -> u64 { return c.passed + c.out_len as u64 }
+
+fn lend_disconnect(s: *Server, slot: i64) {
+    let all = s.composite as *CompositeState
+    if all == null { return }
+    var l = all.lent
+    while l != null {
+        let next = l.next
+        for i in 0..l.count {
+            if l.clients[i].slot != slot { continue }
+            l.count -= 1
+            l.clients[i] = l.clients[l.count]
+            break
+        }
+        // Another client may still have the picture, but nobody has the buffer.
+        if l.count == 0 { lend_free(s, l.back) }
+        l = next
+    }
+}
+
+// The picture has changed in this box only, and was the one with the number `before`.
+fn lend_note(back: *CompositeBacking, before: u64, box: PxBox) {
+    let l = back.lent
+    if l.serial != before { return }
+    l.serial = back.image.serial
+    parts_add(&l.missing, l.image, box)
+}
+
+fn lend_clean(l: *Lent) -> bool { return !l.busy && l.missing.extents.x1 == l.missing.extents.x2 }
+
+// Runs before anything goes out to clients.
+fn lend_tick(s: *Server) {
+    let all = s.composite as *CompositeState
+    if all == null || all.lent == null { return }
+    var l = all.lent
+    while l != null {
+        lend_update(s, l)
+        for i in 0..l.count { s.clients[l.clients[i].slot].stop_at = 0 }
+        l = l.next
+    }
+    l = all.lent
+    while l != null {
+        let clean = lend_clean(l)
+        for i in 0..l.count {
+            let to = &l.clients[i]
+            let c = &s.clients[to.slot]
+            if clean { to.good = lend_position(c); to.next = to.good; continue }
+            if c.stop_at == 0 || to.good < c.stop_at { c.stop_at = to.good + 1 }
+        }
+        l = l.next
+    }
+}
+
+fn lend_update(s: *Server, l: *Lent) {
+    let r = &s.images.renderer
+    let from = l.back.image
+    if l.busy {
+        let good = !r.lost && r.stream.epoch == l.epoch
+        if good && r.stream.first != null && r.stream.first.command.id <= l.last { return }
+        l.busy = false
+        if good { for i in 0..l.count { l.clients[i].good = l.clients[i].next } }
+        else { l.left = r.born; lend_whole(l) }
+    }
+    if l.left != 0 && l.left != r.born { l.left = 0; lend_whole(l) }
+    // Something else than its window has changed it, a client that draws to its name.
+    if from.serial != l.serial { l.serial = from.serial; lend_whole(l) }
+    if l.missing.extents.x1 == l.missing.extents.x2 { return }
+    let buf = l.image.buffer
+    if composite_renders(s) && !buf.failed && (image_far(from) || (from.device == from.serial && !r.eager)) {
+        let known = aim_known(s, buf)
+        if known == AIM_PROVING { return }
+        if aim_fits(buf, known) && lend_device(s, l, known) {
+            l.busy = true
+            l.last = r.clock
+            l.epoch = r.stream.epoch
+            for i in 0..l.count { l.clients[i].next = lend_position(&s.clients[l.clients[i].slot]) }
+            lend_none(l)
+            return
+        }
+    }
+    lend_memory(l)
+    // Also when it failed. There is nothing to wait for then.
+    lend_none(l)
+}
+
+fn lend_device(s: *Server, l: *Lent, known: u8) -> bool {
+    let r = &s.images.renderer
+    stream_begin(r)
+    let onto = aim_onto(s, l.image.buffer, known)
+    if onto == null { return false }
+    return stream_copy(r, onto, l.back.image, &l.missing, 0, 0) && aim_done(s, l.image.buffer, &l.missing)
+}
+
+fn lend_memory(l: *Lent) {
+    let from = l.back.image
+    let buf = l.image.buffer
+    if !image_open(from, false) || !dri3_begin(buf, false) { return }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&l.missing, &count)
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        for y in b.y1 as i64..b.y2 as i64 {
+            mem_copy_bytes((buf.pixels + y * buf.pitch + b.x1 as i64) as *u8, (from.pixels + y * from.width + b.x1 as i64) as *u8, (b.x2 as i64 - b.x1 as i64) * 4)
+        }
+    }
+    dri3_end(buf)
+}

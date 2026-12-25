@@ -46,7 +46,6 @@ UNIT_NAMES += gesture_cases
 UNIT_NAMES += barrier_cases
 UNIT_NAMES += pen_cases
 UNIT_NAMES += console_cases
-UNIT_NAMES += capture_cases
 UNIT_NAMES += record_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
@@ -62,7 +61,6 @@ build/test-visible_cases build/test-image_cases build/test-renderer_cases build/
 build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
-build/test-capture_cases: tests/capture_kit.fsc tests/picture_script.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
@@ -124,28 +122,28 @@ test-plates: build/test-plate_cases build/drm-stand-in.so
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
-# Streams of pictures for recorders: with the renderer, and of a game that the
-# monitor shows by itself.
-.PHONY: test-capture
-build/test-capture_card: tests/capture_kit.fsc tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
-test-capture: build/test-capture_card build/drm-stand-in.so
-	@echo "build/test-capture_card"; list=; for part in 1 2; do \
-	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-capture_card $$part & list="$$list $$!"; done; \
+# Pictures that clients read: with the renderer, and of a game that the monitor
+# shows by itself.
+.PHONY: test-picture
+build/test-picture_card: tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
+test-picture: build/test-picture_card build/drm-stand-in.so
+	@echo "build/test-picture_card"; list=; for part in 1 2 3 4; do \
+	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-picture_card $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
-# The same from outside, by the client file that other programs copy.
-build/test-capture_live: client/capture.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
-.PHONY: capture-live capture-measure
-capture-live: $(BINARY) build/test-capture_live
-	@echo "build/test-capture_live"; list=; for renderer in cpu gles; do \
-	    $(SOFTWARE_SESSION) timeout 60 build/test-capture_live check $$renderer & list="$$list $$!"; done; \
+# The same from outside.
+build/test-picture_live: tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+.PHONY: picture-live picture-measure
+picture-live: $(BINARY) build/test-picture_live
+	@echo "build/test-picture_live"; list=; for renderer in cpu gles; do \
+	    $(SOFTWARE_SESSION) timeout 60 build/test-picture_live check $$renderer & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
-test-software: capture-live
+test-software: picture-live
 
 # The RECORD extension, by programs that have libXtst alone.
 .PHONY: record-live
-build/test-record_live: client/capture.fsc tests/capture_live.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+build/test-record_live: tests/picture_live.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
 record-live: $(BINARY) build/test-record_live
 	@echo "build/test-record_live"; $(SOFTWARE_SESSION) timeout 60 build/test-record_live
 
@@ -158,15 +156,20 @@ crash-live: $(BINARY) build/test-crash_live
 
 test-software: crash-live
 
-# What 60 pictures a second cost beside XGetImage and MIT-SHM, about 3 minutes.
-CAPTURE_SIZES ?= "1920 1080" "3840 2160"
-capture-measure: $(BINARY) build/test-capture_live
-	@set -e; for size in $(CAPTURE_SIZES); do for renderer in cpu gles; do \
-	    $(SOFTWARE_SESSION) timeout 120 build/test-capture_live measure $$renderer $$size; done; done
+# What 60 pictures a second cost, beside Xvfb and an older server: OLD_SERVER=PATH.
+# About a minute for each size.
+PICTURE_SIZES ?= "1920 1080" "3840 2160"
+PICTURE_SERVERS ?= "build/lopix-server cpu" "build/lopix-server gles" "/usr/bin/Xvfb xvfb" $(if $(OLD_SERVER),"build/old-server cpu" "build/old-server gles")
+picture-measure: SOFTWARE_FIXTURES = $(if $(OLD_SERVER),--ro-bind "$(OLD_SERVER)" /work/build/old-server)
+picture-measure: $(BINARY) build/test-picture_live
+	@set -e; for size in $(PICTURE_SIZES); do for one in $(PICTURE_SERVERS); do \
+	    $(SOFTWARE_SESSION) timeout 120 build/test-picture_live measure $$one $$size; done; done
 
 .PHONY: test integration
+# The same computer without its graphics card.
+NO_CARD = bwrap --dev-bind / / --dev /dev --die-with-parent --
 test: check $(UNIT_BINS)
-	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
+	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; $(NO_CARD) "$$binary"; done
 
 integration: $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-groups_live
 	timeout 30 build/test-live $(RENDER_ARG)
@@ -203,20 +206,45 @@ gles-software: $(BINARY) build/test-gles_cases build/test-stream_cases
 
 test-software: gles-software
 
-# OpenGL ES on a real graphics card, about a minute and nothing on the screen.
-# Only this render node is there, neither a display node nor the user's session:
-#   make gpu-check RENDER_NODE=/dev/dri/renderD128
+# DANGER: OpenGL ES and buffers on a real graphics card. The driver or the card can hang
+# from this and take the computer down. Save everything first. One step in each run, in
+# this order. Nothing is on the screen:
+#   make gpu-check RENDER_NODE=/dev/dri/renderD128 I_ACCEPT_THE_CARD_MAY_HANG=1 STEP=import
+# build/gpu-check/steps.log has a line on the disk before everything that could hang.
+# Only this render node is there, neither a display node nor the user's session.
+RENDER_NODE ?=
+STEP ?=
+I_ACCEPT_THE_CARD_MAY_HANG ?=
+GPU_STEPS = import timeline draw-1 draw-2 draw-3 draw-4 screens layouts copy window frames
+GPU_LOG = build/gpu-check/steps.log
+GPU_RUN = /tmp/gpu_check /tmp/lopix-server "$(RENDER_NODE)" $(STEP)
+ifneq ($(filter draw-% screens,$(STEP)),)
+GPU_RUN = /tmp/stream_cases $(patsubst draw-%,%,$(subst screens,5,$(STEP))) card "$(RENDER_NODE)"
+endif
+ifneq ($(filter import timeline,$(STEP)),)
+GPU_RUN = /tmp/$(STEP)
+endif
 .PHONY: gpu-check
-gpu-check: $(BINARY) build/test-gpu_check build/test-stream_cases
-	@test -n "$(RENDER_NODE)" || { echo "Name the graphics card, for example RENDER_NODE=/dev/dri/renderD128"; exit 2; }
+ifeq ($(I_ACCEPT_THE_CARD_MAY_HANG)$(words $(STEP))$(filter $(STEP),$(GPU_STEPS)),11$(STEP))
+gpu-check: $(BINARY) build/test-gpu_check build/test-stream_cases build/test-dri3_cases build/test-timeline_cases
+	@test -c "$(RENDER_NODE)" || { echo "Name the graphics card, for example RENDER_NODE=/dev/dri/renderD128"; exit 2; }
+	@mkdir -p build/gpu-check; touch $(GPU_LOG)
+	@if tail -n 1 $(GPU_LOG) | grep -q '^  \| begins'; then echo "The run before this one did not end. Its last line:"; tail -n 1 $(GPU_LOG); fi
+	@echo "$$(date '+%F %T') $(STEP) begins, $(RENDER_NODE)" >> $(GPU_LOG); sync $(GPU_LOG) build/gpu-check
 	@bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
 	    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /sys /sys --proc /proc \
 	    --dev /dev --dev-bind "$(RENDER_NODE)" "$(RENDER_NODE)" --tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix \
-	    --setenv PATH /usr/bin --setenv HOME /tmp --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
+	    --setenv PATH /usr/bin --setenv HOME /tmp --bind "$(CURDIR)/build/gpu-check" /log --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
 	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check --ro-bind "$(CURDIR)/build/test-stream_cases" /tmp/stream_cases \
-	    sh -c 'timeout 150 /tmp/gpu_check /tmp/lopix-server "$$0" || exit 1; for part in 1 2 3 4 5; do \
-	        timeout 90 /tmp/stream_cases $$part card "$$0" || { echo "GPU check FAILED: the card draws other pixels than the processor"; exit 1; }; done; \
-	        echo "GPU check passed: windows, blur, shadows, text and buffers for a monitor look the same as from the processor"' "$(RENDER_NODE)"
+	    --ro-bind "$(CURDIR)/build/test-dri3_cases" /tmp/import --ro-bind "$(CURDIR)/build/test-timeline_cases" /tmp/timeline \
+	    --setenv I_ACCEPT_THE_CARD_MAY_HANG 1 timeout -k 10 90 $(GPU_RUN); code=$$?; \
+	    echo "$$(date '+%F %T') $(STEP) ended, exit $$code" >> $(GPU_LOG); sync $(GPU_LOG); exit $$code
+else
+gpu-check:
+	@echo "This can hang the graphics card and take the computer down."
+	@echo "It runs only with I_ACCEPT_THE_CARD_MAY_HANG=1, RENDER_NODE=/dev/dri/... and one STEP of: $(GPU_STEPS)"
+	@exit 2
+endif
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.
@@ -291,7 +319,7 @@ test-software: input-devices
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script test-atomic test-heads test-plates test-capture
+test-software: test-power-kms test-flip-script test-atomic test-heads test-plates test-picture
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
@@ -474,7 +502,7 @@ build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
-build/test-gpu_check: tests/dri3_live.fsc tests/metrics_report.fsc tests/present_live.fsc
+build/test-gpu_check: tests/card_pictures.fsc tests/picture_live.fsc tests/dri3_live.fsc tests/metrics_report.fsc tests/present_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
 build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@

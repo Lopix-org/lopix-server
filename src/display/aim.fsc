@@ -1,0 +1,341 @@
+// The renderer paints into buffers in graphics memory that a client can read: the pixmap
+// a recorder has made with DRI3, and the pictures of windows that display/lend.fsc hands
+// out. No pixel passes the processor then.
+//
+// Such a buffer is taken twice. The client's image has it as it is. The twin of that is
+// for drawing: the renderer takes its bytes in the order of its own images, like those
+// of a buffer for a monitor (graphics/gles_screen.fsc). Whether colors come out right
+// that way depends on the driver and on the layout. So a small buffer of the same layout
+// is tried first, and with red and blue turned if that is wrong. What the driver cannot
+// do at all is left to the processor.
+//
+// CopyArea from a window or a pixmap into such a pixmap stays in its client's input
+// until the picture is complete. So the fence or the question that a client sends behind
+// it tells the truth.
+import std.math
+import std.mem
+import std.os
+import backends.native.direct
+import core.metrics
+import core.model
+import core.windows
+import display.composite
+import display.composite_device
+import display.fronts
+import display.scanout
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.image
+import graphics.paint
+import graphics.pixman
+import graphics.read
+import graphics.regions
+import graphics.renderer
+import graphics.show
+import graphics.shm
+import graphics.stream
+import protocol.wire
+
+const AIM_UNKNOWN: u8 = 0
+const AIM_PROVING: u8 = 1
+// Straight, turned, or not at all.
+const AIM_PLAIN: u8 = 2
+const AIM_TURNED: u8 = 3
+const AIM_BAD: u8 = 4
+
+// What is known of a layout, for one renderer.
+struct AimProof { modifier: u64, born: u64, state: u8, turned: bool, buffer: *Image }
+// As many as there are layouts for DRI3, and the one that has no name.
+const AIM_PROOFS = 65
+struct AimProofs { list: [AIM_PROOFS]AimProof, count: i64 }
+
+// How the renderer draws into a buffer. The canvas is only for one that is turned.
+struct Aim { twin: *Image, canvas: *Image, born: u64 }
+
+const AIM_SIDE = 128
+
+// A buffer for the trial. Tests have no graphics card and put their own here.
+var aim_make: fn(*DriState, u64) -> *DriBuffer = null
+
+fn aim_trial(state: *DriState, modifier: u64) -> *DriBuffer {
+    var one = modifier
+    var count: i64 = 1
+    if modifier == DRM_MOD_INVALID { count = 0 }
+    return dri3_buffer(state, AIM_SIDE, AIM_SIDE, &one, count, GBM_RENDERING)
+}
+
+fn aim_free(@consume aim: *Aim) {
+    if aim == null { return }
+    image_drop(aim.twin)
+    image_drop(aim.canvas)
+    heap_free(aim as *u8)
+}
+
+// Before the device of the buffers goes.
+fn aim_end(state: *DriState) {
+    let all = state.aims as *AimProofs
+    if all == null { return }
+    for i in 0..all.count { image_drop(all.list[i].buffer) }
+    state.aims = null
+    heap_free(all as *u8)
+}
+
+fn aim_proof(state: *DriState, modifier: u64, born: u64) -> *AimProof {
+    if state.aims == null { state.aims = heap_alloc_zeroed(sizeof(AimProofs)) as *void }
+    let all = state.aims as *AimProofs
+    if all == null { return null }
+    for i in 0..all.count {
+        let p = &all.list[i]
+        if p.modifier != modifier { continue }
+        // Another renderer starts from the beginning.
+        if p.born != born { image_drop(p.buffer); p[0] = AimProof { modifier: modifier, born: born } }
+        return p
+    }
+    if all.count == AIM_PROOFS { return null }
+    all.count += 1
+    all.list[all.count - 1] = AimProof { modifier: modifier, born: born }
+    return &all.list[all.count - 1]
+}
+
+// How to draw into buffers of this layout. AIM_PROVING asks to come again when there is
+// news of the renderer.
+fn aim_known(s: *Server, buf: *DriBuffer) -> u8 {
+    let r = &s.images.renderer
+    let proof = aim_proof(buf.state, buf.layout.modifier, r.born)
+    if proof == null { return AIM_BAD }
+    let show = &r.shows[SHOW_PROOF]
+    if proof.state == AIM_PROVING {
+        if show.state == SHOW_SENT { return AIM_PROVING }
+        let good = show.state == SHOW_DONE && show.ok
+        show_end(r, SHOW_PROOF)
+        image_drop(proof.buffer)
+        proof.buffer = null
+        proof.state = AIM_UNKNOWN
+        if good { proof.state = AIM_PLAIN; if proof.turned { proof.state = AIM_TURNED } }
+        else if proof.turned { proof.state = AIM_BAD }
+        else { proof.turned = true }
+    }
+    if proof.state != AIM_UNKNOWN { return proof.state }
+    // One at a time.
+    if show.state != SHOW_FREE || show.held { return AIM_PROVING }
+    var make = aim_make
+    if make == null { make = aim_trial }
+    let trial = make(buf.state, buf.layout.modifier)
+    if trial == null { proof.state = AIM_BAD; return AIM_BAD }
+    trial.screen = true
+    trial.turned = proof.turned
+    proof.buffer = image_of_buffer(&s.images, -1, trial, false)
+    if proof.buffer == null { dri3_drop(trial); proof.state = AIM_BAD; return AIM_BAD }
+    proof.buffer.derived = true
+    proof.buffer.screen = true
+    if !show_send(r, SHOW_PROOF, proof.buffer, true, false) { image_drop(proof.buffer); proof.buffer = null; proof.state = AIM_BAD; return AIM_BAD }
+    proof.state = AIM_PROVING
+    return AIM_PROVING
+}
+
+// The image to paint in, which has the places of the buffer. Null when there is none.
+fn aim_onto(s: *Server, buf: *DriBuffer, known: u8) -> *Image {
+    let r = &s.images.renderer
+    if buf.aim != null && buf.aim.born != r.born { aim_free(buf.aim); buf.aim = null }
+    if buf.aim == null {
+        let fd = @syscall(72, buf.fd, 1030, 0) // F_DUPFD_CLOEXEC
+        if fd < 0 { return null }
+        if !dri3_spare(fd) { os_close(fd); return null }
+        let twin = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+        if twin == null { os_close(fd); return null }
+        twin[0] = DriBuffer { state: buf.state, fd: fd, bytes: buf.bytes, layout: buf.layout, screen: true, turned: known == AIM_TURNED }
+        let image = image_of_buffer(&s.images, -1, twin, true)
+        if image == null { dri3_drop(twin); return null }
+        image.derived = true
+        image.screen = true
+        let made = heap_alloc_zeroed(sizeof(Aim)) as *Aim
+        if made == null { image_drop(image); return null }
+        made[0] = Aim { twin: image, born: r.born }
+        buf.aim = made
+    }
+    let aim = buf.aim
+    if !aim.twin.buffer.turned { return aim.twin }
+    if aim.canvas != null && !aim.canvas.lost { return aim.canvas }
+    image_drop(aim.canvas)
+    aim.canvas = read_blank(s, buf.layout.width as i64, buf.layout.height as i64, buf.layout.depth)
+    return aim.canvas
+}
+
+// What was painted in this region goes to the buffer, if it is not there yet.
+fn aim_done(s: *Server, buf: *DriBuffer, region: *const PxRegion) -> bool {
+    let aim = buf.aim
+    return aim.canvas == null || stream_table(&s.images.renderer, aim.twin, aim.canvas, region, null)
+}
+
+// Turned buffers get a spare byte that is not that of the pixels.
+fn aim_fits(buf: *DriBuffer, known: u8) -> bool { return known == AIM_PLAIN || (known == AIM_TURNED && buf.layout.depth == 24) }
+
+// ---- CopyArea ----
+
+struct AimPlan {
+    window: *Window, from: *Image, to: *Pixmap, gc: *GraphicsContext,
+    // All that was asked for, and what the source has of it.
+    area: DrawBox, valid: DrawBox, dx: i64, dy: i64,
+}
+
+// Nobody else shows or reads this pixmap: it is no background, no tile and no picture.
+fn aim_private(pm: *Pixmap) -> bool { return pm.dma != null && pm.backing == null && pm.refs == 1 && !image_known(pm.image) }
+
+// Whether this is a plain copy into a pixmap in graphics memory. A window counts with
+// those inside when the client asks for them, as a recorder does.
+fn aim_plan(s: *Server, c: *Client, op: u8, q: []const u8, plan: *AimPlan) -> bool {
+    if op != 62 || q.len != 28 || s.dri3 == null { return false }
+    plan.to = pixmap_lookup(s, read32(q, 8, c.big))
+    if plan.to == null || !aim_private(plan.to) { return false }
+    let gc = draw_gc(s, read32(q, 12, c.big))
+    let depth = plan.to.surface.depth
+    if gc == null || gc.depth != depth || gc.clip_mask != null || gc.values[0] != 3 || (gc.values[1] & depth_mask(depth)) != depth_mask(depth) { return false }
+    plan.gc = gc
+    let id = read32(q, 4, c.big)
+    var width: i64
+    var height: i64
+    let w = find_window(s, id)
+    if w != null {
+        if w.input_only || w.depth != depth || !window_viewable(w) || window_shaped(w) || w.meta.saver != null { return false }
+        if gc.values[15] == 0 && has_inferiors(w) { return false }
+        plan.window = w
+        width = w.width as i64
+        height = w.height as i64
+    } else {
+        let pm = pixmap_lookup(s, id)
+        if pm == null || pm.image == null || pm.surface.depth != depth || image_same_storage(pm.image, plan.to.image) { return false }
+        plan.from = pm.image
+        width = pm.surface.width
+        height = pm.surface.height
+    }
+    let x = read16(q, 20, c.big) as i16 as i64
+    let y = read16(q, 22, c.big) as i16 as i64
+    plan.dx = read16(q, 16, c.big) as i16 as i64 - x
+    plan.dy = read16(q, 18, c.big) as i16 as i64 - y
+    let d = &plan.to.surface
+    plan.area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(d.width, x + read16(q, 24, c.big) as i64), bottom: min_i64(d.height, y + read16(q, 26, c.big) as i64) }
+    plan.valid = DrawBox { left: max_i64(plan.area.left, -plan.dx), top: max_i64(plan.area.top, -plan.dy),
+        right: min_i64(plan.area.right, width - plan.dx), bottom: min_i64(plan.area.bottom, height - plan.dy) }
+    return !box_empty(plan.valid)
+}
+
+// What it writes, in the pixmap. A recorder clips to the damage.
+fn aim_region(plan: *const AimPlan, out: *PxRegion) -> bool {
+    let v = &plan.valid
+    pixman_region32_init_rect(out, v.left as i32, v.top as i32, (v.right - v.left) as u32, (v.bottom - v.top) as u32)
+    if plan.gc.clip == null { return true }
+    let clip = clip_region(plan.gc.clip)
+    if clip == null { return false }
+    let x = draw_signed(plan.gc.values[17]) as i32
+    let y = draw_signed(plan.gc.values[18]) as i32
+    pixman_region32_translate(out, -x, -y)
+    let ok = pixman_region32_intersect(out, out, clip) != 0
+    pixman_region32_translate(out, x, y)
+    return ok
+}
+
+// The part of the window that lies under the region of the pixmap.
+fn aim_view(s: *Server, plan: *const AimPlan, region: *const PxRegion, clip: *PxRegion) -> ScanOutput {
+    let box = &region.extents
+    let _ = pixman_region32_copy(clip, region)
+    pixman_region32_translate(clip, plan.dx as i32, plan.dy as i32)
+    return ScanOutput { x: box.x1 + plan.dx as i32, y: box.y1 + plan.dy as i32, width: (box.x2 - box.x1) as u32, height: (box.y2 - box.y1) as u32,
+        left: box.x1 as i64, top: box.y1 as i64, clip: clip, fronts: s }
+}
+
+// Whether the request at the head of this client's input may run, see read_gate.
+fn aim_gate(s: *Server, c: *Client, op: u8, q: []const u8) -> i64 {
+    var reader = reader_of(s, c.slot)
+    let r = &s.images.renderer
+    if reader != null {
+        if reader.stage == READ_DONE { return READ_GO }
+        if reader.stage == READ_FAILED { return READ_OTHER }
+        if reader.stage == READ_AIMED {
+            if !r.lost && r.stream.epoch == reader.epoch && r.stream.first != null && r.stream.first.command.id <= reader.last { return READ_WAIT }
+            reader.stage = READ_FAILED
+            if !r.lost && r.stream.epoch == reader.epoch { reader.stage = READ_DONE; return READ_GO }
+            return READ_OTHER
+        }
+    }
+    if s.dri3 == null || !composite_renders(s) { return READ_OTHER }
+    var plan: AimPlan
+    if !aim_plan(s, c, op, q, &plan) { return READ_OTHER }
+    reader = reader_make(s, c.slot)
+    if reader == null { return READ_OTHER }
+    if r.pending != 0 {
+        if reader.after == 0 { reader.after = r.clock }
+        if read_early(r, reader.after) { return READ_WAIT }
+    }
+    let buf = plan.to.dma as *DriBuffer
+    let known = aim_known(s, buf)
+    if known == AIM_PROVING || stream_full(r) { return READ_WAIT }
+    reader.stage = READ_FAILED
+    if !aim_fits(buf, known) || !aim_paint(s, &plan, known) { return READ_OTHER }
+    output_take(c)
+    reader.stage = READ_AIMED
+    reader.last = r.clock
+    reader.epoch = r.stream.epoch
+    return READ_WAIT
+}
+
+fn aim_paint(s: *Server, plan: *const AimPlan, known: u8) -> bool {
+    let r = &s.images.renderer
+    stream_begin(r)
+    let buf = plan.to.dma as *DriBuffer
+    let onto = aim_onto(s, buf, known)
+    if onto == null { return false }
+    var region: PxRegion
+    defer pixman_region32_fini(&region)
+    if !aim_region(plan, &region) { return false }
+    if region.extents.x1 == region.extents.x2 { return true }
+    s.images.peek = true
+    defer s.images.peek = false
+    if plan.window != null {
+        var clip: PxRegion
+        pixman_region32_init(&clip)
+        defer pixman_region32_fini(&clip)
+        var output = aim_view(s, plan, &region, &clip)
+        output.onto = onto
+        if !scanout_tree(plan.window, &output) || output.failed { return false }
+    } else if !stream_reads(plan.from) || !stream_copy(r, onto, plan.from, &region, -plan.dx, -plan.dy) { return false }
+    if !aim_done(s, buf, &region) { return false }
+    metrics_read(&s.metrics, 0, stream_bytes(&region))
+    return true
+}
+
+// The request runs. True when all of it is done, by the renderer before or by the
+// processor now, which paints the windows straight into the buffer.
+fn aim_copy(s: *Server, c: *Client, q: []const u8) -> bool {
+    var plan: AimPlan
+    if !aim_plan(s, c, q[0], q, &plan) { return false }
+    let image = plan.to.image
+    if read_taken(s, c) { image_changed(image); image.memory = image.serial }
+    else {
+        if plan.window == null || !image_open(image, true) || !dri3_map(plan.to, false) { return false }
+        var region: PxRegion
+        var clip: PxRegion
+        pixman_region32_init(&clip)
+        defer pixman_region32_fini(&region)
+        defer pixman_region32_fini(&clip)
+        if !aim_region(&plan, &region) { return false }
+        if region.extents.x1 != region.extents.x2 {
+            var output = aim_view(s, &plan, &region, &clip)
+            output.pitch = surface_pitch(&plan.to.surface)
+            output.pixels = plan.to.surface.pixels + output.top * output.pitch + output.left
+            if !scanout_tree(plan.window, &output) || output.failed { return false }
+            metrics_read(&s.metrics, stream_bytes(&region), 0)
+        }
+    }
+    if plan.gc.values[16] != 0 { draw_copy_expose(c, q, plan.area, plan.valid) }
+    return true
+}
+
+// What a copy from the screen takes of a game that a monitor shows: nothing that it
+// would have to leave for, or the outputs whose image nobody can read.
+fn aim_spares(s: *Server, c: *Client, q: []const u8) -> u32 {
+    if read_taken(s, c) { return 0 }
+    var plan: AimPlan
+    if aim_plan(s, c, q[0], q, &plan) && plan.window != null { return fronts_closed(s) }
+    return DIRECT_ALL
+}

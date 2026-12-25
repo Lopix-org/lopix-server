@@ -1,0 +1,441 @@
+// Pictures that clients read, seen from outside. No server code here.
+//
+//   check RENDERER                   what MIT-SHM GetImage reads is what GetImage reads
+//   measure SERVER RENDERER W H      what 60 pictures a second cost a server: this one,
+//                                    an older one, or Xvfb
+//   paint, hang                      the other programs of these two
+import std.env
+import std.fmt
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.testing
+import metrics_report
+import present_live as xp
+import process_stats
+
+struct Image {
+    width: i32, height: i32, xoffset: i32, format: i32, data: *u8,
+    order: i32, unit: i32, bit_order: i32, pad: i32, depth: i32, stride: i32, bpp: i32,
+}
+struct Segment { xid: u64, id: i32, address: *u8, readonly: i32 }
+struct Rect { x: i16, y: i16, width: u16, height: u16 }
+struct Made { kind: u8, count: u8, seq: u16, length: u32 }
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
+extern "libxcb.so.1" fn xcb_generate_id(c: *void) -> u32
+extern "libxcb-shm.so.0" fn xcb_shm_create_segment(c: *void, id: u32, bytes: u32, readonly: u8) -> u32
+extern "libxcb-shm.so.0" fn xcb_shm_create_segment_reply(c: *void, cookie: u32, error: *void) -> *Made
+extern "libxcb-shm.so.0" fn xcb_shm_create_segment_reply_fds(c: *void, reply: *Made) -> *i32
+extern "libX11.so.6" fn XQueryExtension(d: *void, name: *const u8, op: *i32, event: *i32, error: *i32) -> i32
+extern "libX11.so.6" fn XDefaultVisual(d: *void, screen: i32) -> *void
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, from: u64, to: u64, sx: i32, sy: i32, sw: u32, sh: u32, x: i32, y: i32) -> i32
+extern "libXext.so.6" fn XShmAttach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmDetach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmCreateImage(d: *void, visual: *void, depth: u32, format: i32, data: *u8, info: *Segment, width: u32, height: u32) -> *Image
+extern "libXext.so.6" fn XShmGetImage(d: *void, id: u64, img: *Image, x: i32, y: i32, planes: u64) -> i32
+extern "libXfixes.so.3" fn XFixesCreateRegion(d: *void, list: *void, count: i32) -> u64
+extern "libXfixes.so.3" fn XFixesFetchRegionAndBounds(d: *void, region: u64, count: *i32, bounds: *Rect) -> *void
+extern "libXdamage.so.1" fn XDamageQueryExtension(d: *void, event: *i32, error: *i32) -> i32
+extern "libXdamage.so.1" fn XDamageCreate(d: *void, id: u64, level: i32) -> u64
+extern "libXdamage.so.1" fn XDamageSubtract(d: *void, damage: u64, repair: u64, parts: u64)
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+extern "libc.so.6" fn shmget(key: i32, bytes: u64, flags: i32) -> i32
+extern "libc.so.6" fn shmat(id: i32, at: *void, flags: i32) -> *u8
+extern "libc.so.6" fn shmdt(at: *u8) -> i32
+extern "libc.so.6" fn shmctl(id: i32, what: i32, buf: *void) -> i32
+
+const AUTH = "build/picture-live-auth"
+const SECOND = 1000000000
+
+var program: *const u8
+var display: [32]u8
+var server: *Process
+var width: i64
+var height: i64
+// The server to start, and whether it is Xvfb.
+var binary: *const u8
+var foreign: bool
+
+fn number(out: []u8, value: i64) -> *const u8 {
+    var b: StrBuf
+    strbuf_init(&b, 24)
+    defer strbuf_free(&b)
+    strbuf_push_i64(&b, value)
+    mem_copy_bytes(out.ptr, strbuf_cstr(&b), min_i64(str_len(strbuf_cstr(&b)) + 1, out.len))
+    return out.ptr
+}
+
+fn start(renderer: *const u8, w: i64, h: i64) -> bool {
+    width = w
+    height = h
+    display[0] = 58
+    let _ = number(display[1..], 15000 + @syscall(39) % 30000)
+    var wide: [24]u8
+    var high: [24]u8
+    var option: StrBuf
+    strbuf_init(&option, 32)
+    defer strbuf_free(&option)
+    strbuf_push_cstr(&option, "--renderer=")
+    strbuf_push_cstr(&option, renderer)
+    if foreign { return start_xvfb(number(wide[..], w), number(high[..], h)) }
+    if binary == null { binary = "build/lopix-server" }
+    let args = [binary, &display[0], "--headless", "--software", "--width", number(wide[..], w), "--height", number(high[..], h),
+        "--auth-out", AUTH, "--metrics-v1", strbuf_cstr(&option)]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    server = proc_spawn(args[..], &opts)
+    if server == null { return false }
+    var byte: u8
+    for i in 0..256 { if proc_read_stdout(server, &byte, 1) != 1 || byte == 10 { break } }
+    let _ = env_set("XAUTHORITY", AUTH)
+    return byte == 10
+}
+
+// Xvfb without access control, which is alone in its sandbox. It is ready when somebody
+// can connect.
+fn start_xvfb(wide: *const u8, high: *const u8) -> bool {
+    var screen: StrBuf
+    strbuf_init(&screen, 32)
+    defer strbuf_free(&screen)
+    strbuf_push_cstr(&screen, wide)
+    strbuf_push_cstr(&screen, "x")
+    strbuf_push_cstr(&screen, high)
+    strbuf_push_cstr(&screen, "x24")
+    let args = [binary, &display[0], "-screen", "0", strbuf_cstr(&screen), "-ac", "-nolisten", "tcp"]
+    let opts = ProcOpts { stderr_mode: PROC_STDIO_NULL }
+    server = proc_spawn(args[..], &opts)
+    if server == null { return false }
+    for i in 0..500 {
+        let d = xp.XOpenDisplay(&display[0])
+        if d != null { xp.XCloseDisplay(d); return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn stop(line: *MetricsLine, text: []u8) -> bool {
+    @syscall(62, proc_pid(server), 15)
+    var len: i64
+    while len < text.len - 1 {
+        let got = proc_read_stdout(server, text.ptr + len, text.len - 1 - len)
+        if got <= 0 { break }
+        len += got
+    }
+    var status: ProcStatus
+    if proc_wait(server, &status) != 0 || !status.exited || status.exit_code != 0 || len < 2 { return false }
+    return metrics_parse(line, text.ptr, len - 1)
+}
+
+fn other(what: *const u8, a: *const u8, b: *const u8) -> *Process {
+    let args = [program, what, &display[0], a, b]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    return proc_spawn(args[..], &opts)
+}
+
+fn end(p: *Process) {
+    if p == null { return }
+    var status: ProcStatus
+    @syscall(62, proc_pid(p), 9)
+    let _ = proc_wait(p, &status)
+}
+
+// ---- What is seen ----
+
+// Memory that the server writes into.
+struct Shot { d: *void, seg: Segment, image: *Image }
+
+fn shot_open(d: *void, shot: *Shot, w: i64, h: i64) -> bool {
+    shot.d = d
+    shot.seg = Segment { id: shmget(0, (w * h * 4) as u64, 0x380) }
+    if shot.seg.id < 0 { return false }
+    shot.seg.address = shmat(shot.seg.id, null, 0)
+    shot.image = XShmCreateImage(d, XDefaultVisual(d, 0), 24, 2, null, &shot.seg, w as u32, h as u32)
+    if shot.image == null { return false }
+    shot.image.data = shot.seg.address
+    let _ = XShmAttach(d, &shot.seg)
+    xp.XSync(d, 0)
+    let _ = shmctl(shot.seg.id, 0, null)
+    return true
+}
+
+fn shot_close(shot: *Shot) {
+    let _ = XShmDetach(shot.d, &shot.seg)
+    xp.XSync(shot.d, 0)
+    let _ = shmdt(shot.seg.address)
+}
+
+// Whether these words are what GetImage reads there.
+fn same(d: *void, drawable: u64, x: i64, y: i64, w: i64, h: i64, words: *const u32) -> bool {
+    let shot = xp.XGetImage(d, drawable, x as i32, y as i32, w as u32, h as u32, 0xffffffff, 2)
+    if shot == null { return false }
+    defer xp.XDestroyImage(shot)
+    let image = shot as *Image
+    for row in 0..h {
+        let from = (image.data + row * image.stride as i64) as *const u32
+        for i in 0..w { if from[i] != words[row * w + i] || from[i] >> 24 != 0 { return false } }
+    }
+    return true
+}
+
+fn taken(shot: *Shot, drawable: u64, x: i64, y: i64) -> bool {
+    return XShmGetImage(shot.d, drawable, shot.image, x as i32, y as i32, 0xffffffff) != 0 &&
+        same(shot.d, drawable, x, y, shot.image.width as i64, shot.image.height as i64, shot.seg.address as *const u32)
+}
+
+fn check(renderer: *const u8) {
+    if !start(renderer, 320, 200) { test_expect(false, "a private server"); return }
+    let d = xp.XOpenDisplay(&display[0])
+    let reader = xp.XOpenDisplay(&display[0])
+    if d == null || reader == null { test_expect(false, "two connections"); return }
+    let root = xp.XDefaultRootWindow(d)
+    let gc = xp.XDefaultGC(d, 0)
+    let w = xp.XCreateSimpleWindow(d, root, 20, 30, 100, 60, 2, 0xff0000, 0x203040)
+    let over = xp.XCreateSimpleWindow(d, root, 60, 50, 100, 60, 0, 0, 0x00aa55)
+    xp.XMapWindow(d, w)
+    xp.XMapWindow(d, over)
+    xp.XSync(d, 0)
+    var screen: Shot
+    var part: Shot
+    var window: Shot
+    if !shot_open(reader, &screen, 320, 200) || !shot_open(reader, &part, 200, 150) || !shot_open(reader, &window, 100, 60) { test_expect(false, "segments"); return }
+    test_expect(taken(&screen, root, 0, 0) && taken(&part, root, 10, 10) && taken(&window, w, 0, 0), "the screen, a part of it and a window")
+    for i in 0..60 {
+        xp.XSetForeground(d, gc, 0x112233 + i as u64 * 0x050709)
+        xp.XFillRectangle(d, w, gc, (i * 3) as i32, (i % 7) as i32, 20, 20)
+        if i % 9 == 0 { let _ = XMoveResizeWindow(d, over, (60 + i) as i32, 50, (100 + i) as u32, 60) }
+        xp.XSync(d, 0)
+        // What the reader does with its memory is its own business.
+        for k in 0..500 { (screen.seg.address as *u32)[k * 97] = 0x99999999 }
+        test_expect(taken(&screen, root, 0, 0) && taken(&part, root, 10, 10) && taken(&window, w, 0, 0), "each change is there")
+    }
+
+    // Memory that the server makes.
+    let conn = XGetXCBConnection(reader)
+    let id = xcb_generate_id(conn)
+    let made = xcb_shm_create_segment_reply(conn, xcb_shm_create_segment(conn, id, 256000, 0), null)
+    test_expect(made != null && made.count == 1, "a segment of the server")
+    if made != null {
+        let fd = xcb_shm_create_segment_reply_fds(conn, made)[0] as i64
+        let words = @syscall(9, 0, 320 * 200 * 4, 3, 1, fd, 0) as *u32
+        os_close(fd)
+        var own = screen
+        own.seg = Segment { xid: id as u64, address: words as *u8 }
+        let image = XShmCreateImage(reader, XDefaultVisual(d, 0), 24, 2, null, &own.seg, 320, 200)
+        image.data = words as *u8
+        own.image = image
+        for i in 0..5 {
+            xp.XSetForeground(d, gc, 0x010203 * i as u64)
+            xp.XFillRectangle(d, w, gc, 0, 0, 90, 50)
+            xp.XSync(d, 0)
+            test_expect(taken(&own, root, 0, 0), "it takes pictures too")
+        }
+    }
+
+    // A program that reads all the time is killed.
+    let pid = proc_pid(server)
+    var before: i64
+    var now: i64
+    xp.XSync(d, 0)
+    let _ = count_process_fds(pid, &before)
+    for i in 0..5 {
+        let p = other("hang", "", "")
+        var byte: u8
+        test_expect(p != null && proc_read_stdout(p, &byte, 1) == 1 && byte == 43, "another reader")
+        end(p)
+    }
+    let last = os_clock_ns() + 3 * SECOND
+    now = before + 1
+    while now > before && os_clock_ns() < last { let _ = count_process_fds(pid, &now); os_sleep_ms(1) }
+    test_expect(now <= before && taken(&screen, root, 0, 0), "and leaves nothing")
+
+    shot_close(&screen)
+    shot_close(&part)
+    shot_close(&window)
+    xp.XCloseDisplay(reader)
+    xp.XCloseDisplay(d)
+    var line: MetricsLine
+    var text: [4096]u8
+    test_expect(stop(&line, text[..]) && metrics_value(&line, "read_frames") > 300, "a clean end with a report")
+}
+
+// Reads until somebody kills it.
+fn hang() {
+    let d = xp.XOpenDisplay(&display[0])
+    var shot: Shot
+    if d == null || !shot_open(d, &shot, 320, 200) { return }
+    var n: i64
+    loop {
+        if XShmGetImage(d, xp.XDefaultRootWindow(d), shot.image, 0, 0, 0xffffffff) == 0 { return }
+        if n == 3 { io_print("+") }
+        n += 1
+    }
+}
+
+// ---- What it costs ----
+
+// A window of this size that shows another picture at each refresh.
+fn paint(w: i64, h: i64) {
+    let d = xp.XOpenDisplay(&display[0])
+    if d == null { return }
+    let win = xp.XCreateSimpleWindow(d, xp.XDefaultRootWindow(d), 0, 0, w as u32, h as u32, 0, 0, 0)
+    let gc = xp.XDefaultGC(d, 0)
+    var pictures: [3]u64
+    for i in 0..3 {
+        pictures[i] = xp.XCreatePixmap(d, win, w as u32, h as u32, 24)
+        for k in 0..16 {
+            xp.XSetForeground(d, gc, (i * 5 + k) as u64 * 0x0c0705)
+            xp.XFillRectangle(d, pictures[i], gc, (k * w / 16) as i32, 0, (w / 16 + 1) as u32, h as u32)
+        }
+    }
+    xp.XMapWindow(d, win)
+    xp.XPresentSelectInput(d, win, 2)
+    var raw: [24]u64
+    var n: i64
+    loop {
+        xp.XPresentPixmap(d, win, pictures[n % 3], n as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, 0)
+        if n == 3 { io_print("+") }
+        n += 1
+        // Until it is on the screen.
+        loop {
+            xp.XNextEvent(d, &raw[0])
+            if (&raw[0] as *xp.Cookie).kind == 35 { break }
+        }
+    }
+}
+
+fn cpu_ns(pid: i64) -> i64 {
+    var t: [2]i64
+    if @syscall(228, ((~pid) << 3) | 2, &t[0]) != 0 { return 0 }
+    return t[0] * SECOND + t[1]
+}
+
+const BY_NOBODY = 0
+const BY_SHM = 1
+const BY_PARTS = 2
+const BY_IMAGE = 3
+
+// The next picture is due then.
+fn nap(began: i64, frames: i64) {
+    let due = began + frames * SECOND / 60 - os_clock_ns()
+    if due > 0 { let ts = [due / SECOND, due % SECOND]; @syscall(35, &ts[0], 0) }
+}
+
+fn cost(renderer: *const u8, w: i64, h: i64, scene_w: i64, scene_h: i64, way: i64) {
+    let names = ["nobody reads", "MIT-SHM GetImage", "the same of what DAMAGE tells", "GetImage"]
+    if !start(renderer, w, h) { test_expect(false, "a private server"); return }
+    var one: [24]u8
+    var two: [24]u8
+    let painter = other("paint", number(one[..], scene_w), number(two[..], scene_h))
+    var byte: u8
+    test_expect(painter != null && proc_read_stdout(painter, &byte, 1) == 1, "something moves")
+    let d = xp.XOpenDisplay(&display[0])
+    if d == null { test_expect(false, "a reader"); return }
+    let root = xp.XDefaultRootWindow(d)
+    var shot: Shot
+    var parts: u64
+    var damage: u64
+    var kind: i32
+    if way == BY_SHM || way == BY_PARTS { test_expect(shot_open(d, &shot, w, h), "a segment") }
+    if way == BY_PARTS {
+        var error: i32
+        test_expect(XDamageQueryExtension(d, &kind, &error) != 0, "DAMAGE")
+        damage = XDamageCreate(d, root, 3)
+        parts = XFixesCreateRegion(d, null, 0)
+    }
+    os_sleep_ms(300)
+    let pid = proc_pid(server)
+    let began = os_clock_ns()
+    let cpu = cpu_ns(pid)
+    let mine = cpu_ns(@syscall(39))
+    let seconds = 3
+    var frames: i64
+    var bytes: i64
+    while os_clock_ns() < began + seconds * SECOND {
+        match way {
+            BY_NOBODY => { os_sleep_ms(10); continue }
+            BY_SHM => { let _ = XShmGetImage(d, root, shot.image, 0, 0, 0xffffffff); bytes += w * h * 4 }
+            BY_PARTS => {
+                // It comes once, until the damage is taken away.
+                var raw: [24]u64
+                xp.XNextEvent(d, &raw[0])
+                if (raw[0] & 127) as i32 != kind { continue }
+                XDamageSubtract(d, damage, 0, parts)
+                var count: i32
+                var box: Rect
+                let list = XFixesFetchRegionAndBounds(d, parts, &count, &box)
+                if list != null { let _ = XFree(list) }
+                if box.width == 0 { continue }
+                // Whole rows, at their place in the picture.
+                let rows = XShmCreateImage(d, XDefaultVisual(d, 0), 24, 2, shot.seg.address + box.y as i64 * w * 4, &shot.seg, w as u32, box.height as u32)
+                let _ = XShmGetImage(d, root, rows, 0, box.y as i32, 0xffffffff)
+                rows.data = null
+                let _ = XFree(rows as *void)
+                bytes += w * box.height as i64 * 4
+            }
+            _ => { let got = xp.XGetImage(d, root, 0, 0, w as u32, h as u32, 0xffffffff, 2); if got != null { xp.XDestroyImage(got) } bytes += w * h * 4 }
+        }
+        frames += 1
+        nap(began, frames)
+    }
+    let took = os_clock_ns() - began
+    let used = cpu_ns(pid) - cpu
+    let own = cpu_ns(@syscall(39)) - mine
+    xp.XCloseDisplay(d)
+    end(painter)
+    if foreign { end(server) }
+    else {
+        var line: MetricsLine
+        var text: [4096]u8
+        test_expect(stop(&line, text[..]), "a report")
+    }
+    io_print(names[way])
+    let titles = [": pictures a second x10 ", ", server processor permille ", ", reader permille ", ", KB for each picture "]
+    let values = [frames * 10 * SECOND / took, used * 1000 / took, own * 1000 / took, bytes / max_i64(1, frames) / 1024]
+    for i in 0..4 { io_print(titles[i]); io_print_i64(values[i]) }
+    io_println("")
+}
+
+fn measure(renderer: *const u8, w: i64, h: i64) {
+    for scene in 0..2 {
+        var sw = w
+        var sh = h
+        if scene == 1 { sw = w / 4; sh = h / 4 }
+        io_print("-- ")
+        io_print(binary)
+        io_print(" ")
+        io_print(renderer)
+        io_print(" ")
+        io_print_i64(w)
+        io_print("x")
+        io_print_i64(h)
+        io_print(", 60 times a second a new picture of ")
+        io_print_i64(sw)
+        io_print("x")
+        io_print_i64(sh)
+        io_println("")
+        for way in 0..4 { cost(renderer, w, h, sw, sh, way) }
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 3 { return 2 }
+    program = argv[0]
+    let what = argv[1]
+    if str_equal(what, "check") { check(argv[2]); return test_finish() }
+    var w: i64
+    var h: i64
+    if str_equal(what, "measure") {
+        if argc != 6 || !fmt_parse_i64(argv[4], &w) || !fmt_parse_i64(argv[5], &h) { return 2 }
+        binary = argv[2]
+        foreign = str_equal(argv[3], "xvfb")
+        measure(argv[3], w, h)
+        return test_finish()
+    }
+    mem_copy_bytes(&display[0], argv[2], min_i64(str_len(argv[2]) + 1, 31))
+    if str_equal(what, "hang") { hang() }
+    if str_equal(what, "paint") && argc == 5 && fmt_parse_i64(argv[3], &w) && fmt_parse_i64(argv[4], &h) { paint(w, h) }
+    return 0
+}

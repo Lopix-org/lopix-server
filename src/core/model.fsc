@@ -21,6 +21,7 @@ import input.touch
 import input.gestures
 import graphics.colors
 import graphics.render
+import graphics.read
 import graphics.shm
 import input.xi
 import graphics.regions
@@ -30,8 +31,8 @@ import display.virtual_heads
 import core.syncproto
 import core.metrics
 import core.record
-import display.capture
 import display.composite
+import display.lend
 import display.scene_part
 import gpu.dri3
 import display.present
@@ -85,6 +86,12 @@ struct Client {
     fd: i64, wake_ns: i64, in_len: i64, start: i64, out_len: i64, written: i64, received_count: i64, slot: i64,
     watched: u32, serial: u32, active: bool, failed: bool, closing: bool, sync_wait: bool, impervious: bool,
     large: bool, big: bool, trace: bool, request_error: bool, retained: bool, close_mode: u8,
+    // Bytes that left the output for good, and where in all bytes to this client it has
+    // to stop for now, plus one. 0 is nowhere. See display/lend.fsc.
+    passed: u64, stop_at: u64,
+    // Where the answer goes, plus one, of a request whose picture is taken while the
+    // renderer still works on it. 0 is none. See output_take.
+    taken_at: u64,
     seq: u16, minor: u16, deadline: i64,
     // Set while a recorder wants something of this client, see core/record.fsc.
     records: *void,
@@ -138,7 +145,7 @@ struct Server {
     glyphs: [32768]u8, glyphs_ready: bool,
     images: Images,
     composite: *void, sync_state: *void,
-    dri3: *void, present: *void, glx: *void, capture: *void, record: *void,
+    dri3: *void, present: *void, glx: *void, reads: *void, record: *void,
     render: *void, shm: *void, xi: *void, regions: *void,
     devices: InputDevices,
     input: *void, installed_map: u32, cookie: [16]u8,
@@ -206,7 +213,7 @@ fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
     return find_window(s, id) == null &&
         find_item(s, id, 0) == null && !draw_has_id(s, id) &&
         !render_has_id(s, id) && !shm_has_id(s, id) && !regions_has_id(s, id) &&
-        !sync_has_id(s, id) && !composite_has_id(s, id) && !present_has_id(s, id) && !glx_has_id(s, id) && !dri3_has_id(s, id) && !capture_has_id(s, id) && !record_has_id(s, id)
+        !sync_has_id(s, id) && !composite_has_id(s, id) && !present_has_id(s, id) && !glx_has_id(s, id) && !dri3_has_id(s, id) && !record_has_id(s, id)
 }
 
 // The first reason is the one that counts. The connection ends when the
@@ -228,19 +235,21 @@ fn report_drop(c: *Client) {
 }
 
 // Keep copies of pending output independent of the caller and request arena.
-fn send_bytes(c: *Client, data: []const u8) {
-    if c.failed || data.len == 0 { return }
-    if c.out_len < 0 || c.out_len > MAX_OUTPUT || data.len > MAX_OUTPUT - c.out_len { client_fail(c, "it does not read its replies and events"); return }
-    let end = c.out_len + data.len
+// Room for so many bytes at the end of what the client is to get. The caller writes
+// all of them and calls send_room_end. Null when the client has ended for it.
+fn send_room(c: *Client, bytes: i64) -> *u8 {
+    if c.failed || bytes <= 0 { return null }
+    if c.out_len < 0 || c.out_len > MAX_OUTPUT || bytes > MAX_OUTPUT - c.out_len { client_fail(c, "it does not read its replies and events"); return null }
+    let end = c.out_len + bytes
     if end > c.out_cap {
         var cap: i64 = 1024
         while cap < end {
-            if cap > MAX_OUTPUT / 2 { client_fail(c, "it does not read its replies and events"); return }
+            if cap > MAX_OUTPUT / 2 { client_fail(c, "it does not read its replies and events"); return null }
             cap *= 2
         }
-        if cap < 1024 || cap > MAX_OUTPUT { client_fail(c, "it does not read its replies and events"); return }
+        if cap < 1024 || cap > MAX_OUTPUT { client_fail(c, "it does not read its replies and events"); return null }
         let p = heap_alloc(cap)
-        if p == null { client_fail(c, "no memory for its replies and events"); return }
+        if p == null { client_fail(c, "no memory for its replies and events"); return null }
         if c.output != null {
             mem_copy_bytes(p, c.output, c.out_len)
             heap_free(c.output)
@@ -248,9 +257,58 @@ fn send_bytes(c: *Client, data: []const u8) {
         c.output = p
         c.out_cap = cap
     }
-    mem_copy_bytes(c.output + c.out_len, data.ptr, data.len)
-    c.out_len = end
-    if c.records != null { record_sent(c, data) }
+    return c.output + c.out_len
+}
+
+// How far the output may go.
+fn output_end(c: *Client) -> i64 {
+    var stop = c.stop_at
+    // Far too much waits only for a client that hardly reads. It gets it in any order.
+    if c.taken_at != 0 && c.out_len <= MAX_OUTPUT / 2 && (stop == 0 || c.taken_at < stop) { stop = c.taken_at }
+    if stop == 0 || stop > c.passed + c.out_len as u64 { return c.out_len }
+    if stop <= c.passed + c.written as u64 { return c.written }
+    return (stop - 1 - c.passed) as i64
+}
+
+// The picture that the request at the head of the input asks for is taken now, and the
+// answer comes later. For the client the request has run: events from here on have its
+// number and stand behind its answer. Otherwise the client would take what they tell of
+// for a part of the picture.
+fn output_take(c: *Client) {
+    if c.taken_at != 0 { return }
+    c.seq += 1
+    c.taken_at = c.passed + c.out_len as u64 + 1
+}
+
+// The request has written its answer from here on. Events that came before it move behind.
+fn output_taken(c: *Client, from: u64) {
+    let mark = c.taken_at - 1
+    c.taken_at = 0
+    if mark < c.passed + c.written as u64 || from <= mark { return }
+    let at = (mark - c.passed) as i64
+    let events = (from - mark) as i64
+    let answer = c.out_len - at - events
+    if answer <= 0 || events <= 0 || events > MAX_OUTPUT { return }
+    let kept = heap_alloc(events)
+    if kept == null { return }
+    defer heap_free(kept)
+    mem_copy_bytes(kept, c.output + at, events)
+    mem_move_bytes(c.output + at, c.output + at + events, answer)
+    mem_copy_bytes(c.output + at + answer, kept, events)
+    for i in 0..c.outgoing_count { if c.offsets[i] >= at && c.offsets[i] < at + events { c.offsets[i] += answer } }
+}
+
+fn send_room_end(c: *Client, bytes: i64) {
+    let from = c.out_len
+    c.out_len += bytes
+    if c.records != null { record_sent(c, c.output[from..c.out_len]) }
+}
+
+fn send_bytes(c: *Client, data: []const u8) {
+    let room = send_room(c, data.len)
+    if room == null { return }
+    mem_copy_bytes(room, data.ptr, data.len)
+    send_room_end(c, data.len)
 }
 
 fn send_error(c: *Client, opcode: u8, code: u8, value: u32) {
@@ -352,8 +410,9 @@ fn server_disconnect(s: *Server, slot: i64) {
         xi_disconnect(s, slot)
         regions_disconnect(s, slot)
         present_forget(s, slot, 0)
-        capture_disconnect(s, slot)
+        read_disconnect(s, slot)
         sync_disconnect(s, slot)
+        lend_disconnect(s, slot)
         composite_disconnect(s, slot)
         for i in 0..s.window_top {
             let _ = slot_put(&s.windows[i].randr_masks, slot, 0)
@@ -453,6 +512,7 @@ fn end_session(s: *Server) {
     regions_destroy(s)
     input_destroy(s)
     render_destroy(s)
+    read_destroy(s)
     shm_destroy(s)
     draw_destroy(s)
     properties_destroy(s)

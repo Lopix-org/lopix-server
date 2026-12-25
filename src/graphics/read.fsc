@@ -1,0 +1,409 @@
+// GetImage and MIT-SHM GetImage of whole pixels: screenshots, recorders, screen sharing.
+//
+// The picture is put together where it is wanted, in the segment of the client or in its
+// reply, with one pass over the pixels. There are three ways:
+//
+//   ready    Main memory has all that is to be seen. The processor paints.
+//   fetch    Main memory lacks a little. That comes back first, then the same.
+//   device   Main memory lacks much, or a monitor shows the image of a game that only
+//            the renderer can read. The renderer paints into an image, the canvas, and
+//            puts that into the client's memory by itself.
+//
+// While the renderer works, the request stays in the input of its client, and all others
+// go on. A client hears of a picture only when all of it is there. What the client writes
+// into its segment meanwhile changes nothing but this picture: the server never reads
+// from there, and does not take it for what it has written before. A picture of the
+// renderer has what was on the screen when it was taken. Events of later changes come
+// behind it, see output_take.
+//
+// Nothing of this exists before the first such request that has to wait for the renderer,
+// and a second after the last one it is gone.
+import std.math
+import std.mem
+import std.os
+import core.metrics
+import core.model
+import core.windows
+import display.composite
+import display.composite_device
+import display.fronts
+import display.present
+import display.scanout
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.render_gate
+import graphics.renderer
+import graphics.shm
+import graphics.shm_memory
+import graphics.stream
+import gpu.dri3
+import protocol.wire
+
+const READ_NONE: u8 = 0
+// Contents of windows are on their way to main memory.
+const READ_FETCH: u8 = 1
+const READ_READY: u8 = 2
+// The renderer writes into the client's memory, and has done so.
+const READ_SENT: u8 = 3
+const READ_DONE: u8 = 4
+// This request goes the way of all others.
+const READ_FAILED: u8 = 5
+
+// The renderer paints for a CopyArea, see display/aim.fsc.
+const READ_AIMED: u8 = 6
+
+// What read_gate says of a request.
+const READ_GO = 0
+const READ_WAIT = 1
+const READ_OTHER = 2
+
+const READ_IDLE_NS: i64 = 1000000000
+
+// The request at the head of a client's input, and what is kept for its next one.
+struct Reader {
+    stage: u8, began_ns: i64,
+    // Frames that were sent before the request are in its picture. Zero is not looked yet.
+    after: u64,
+    used_ns: i64, canvas: *Image,
+    // The pixels of a reply.
+    reply: *ShmMemory,
+    // The last step of a CopyArea.
+    last: u64, epoch: u64,
+}
+struct Readers { list: [CLIENT_SLOTS]*Reader, count: i64 }
+
+struct ReadPlan {
+    window: *Window, pixmap: *Pixmap, x: i64, y: i64, width: i64, height: i64, depth: u8,
+    segment: *ShmSegment, offset: i64,
+}
+
+// Whether this is a request for whole pixels of a rectangle that is all there. `data` is
+// the second byte, which a long request has elsewhere. Faults are for the dispatch.
+fn read_plan(s: *Server, c: *Client, op: u8, data: u8, q: []const u8, plan: *ReadPlan) -> bool {
+    var format = data
+    if op == 73 { if q.len != 20 { return false } }
+    else { if op != SHM_OPCODE || data != 4 || q.len != 32 { return false } format = q[20] }
+    let id = read32(q, 4, c.big)
+    plan.x = read16(q, 8, c.big) as i16 as i64
+    plan.y = read16(q, 10, c.big) as i16 as i64
+    plan.width = read16(q, 12, c.big) as i64
+    plan.height = read16(q, 14, c.big) as i64
+    plan.window = find_window(s, id)
+    var d: Surface
+    if plan.window != null {
+        let w = plan.window
+        if w.input_only || !window_viewable(w) { return false }
+        d = Surface { width: w.width as i64, height: w.height as i64, depth: w.depth, window: w, server: s }
+        if !draw_bulk_ready(&d, format, plan.x, plan.y, plan.width, plan.height) || !shm_visible(&d, plan.x, plan.y, plan.width, plan.height) { return false }
+    } else {
+        plan.pixmap = pixmap_lookup(s, id)
+        if plan.pixmap == null { return false }
+        d = plan.pixmap.surface
+        if format != 2 || (d.depth != 24 && d.depth != 32) || plan.width <= 0 || plan.height <= 0 || plan.x < 0 || plan.y < 0 ||
+            plan.x + plan.width > d.width || plan.y + plan.height > d.height { return false }
+    }
+    plan.depth = d.depth
+    let mask = depth_mask(d.depth)
+    if (read32(q, 16, c.big) & mask) != mask { return false }
+    let bytes = plan.width * plan.height * 4
+    if op == 73 { return bytes <= MAX_OUTPUT - 32 && c.out_len <= MAX_OUTPUT - 32 - bytes }
+    let segment = read32(q, 24, c.big)
+    plan.offset = read32(q, 28, c.big) as i64
+    if segment == 0 { return false }
+    plan.segment = shm_lookup(s, segment)
+    return plan.segment != null && plan.segment.address != null && !plan.segment.readonly && (plan.offset & 3) == 0 &&
+        plan.offset <= plan.segment.bytes && bytes <= plan.segment.bytes - plan.offset
+}
+
+// Whether such a request takes what a monitor shows of a game from the game's image, so
+// that the game may stay there. For backends/native/direct_apart.fsc.
+fn read_spares(s: *Server, c: *Client, q: []const u8) -> bool {
+    var plan: ReadPlan
+    return read_plan(s, c, q[0], q[1], q, &plan) && plan.window != null
+}
+
+// Bytes that main memory lacks of this image, or none when it got them since then.
+fn read_lacks(image: *Image, since: i64) -> i64 {
+    if !image_far(image) || (since != 0 && image.saved_ns >= since) { return 0 }
+    if image.parts != null { return max_i64(4, stream_bytes(&image.parts.behind)) }
+    return image.width * image.height * 4
+}
+
+// The images that a window shows: its contents, or else its background, and its border.
+fn read_image(w: *Window, part: i64) -> *Image {
+    if part == 0 { return w.image }
+    var pm = w.meta.background_pixmap
+    if part == 2 { pm = w.meta.border_pixmap }
+    if pm == null { return null }
+    return pm.image
+}
+
+struct ReadNeed { bytes: i64, device: bool }
+
+// What the picture needs that main memory does not have. With `ask` it is asked for.
+fn read_need(s: *Server, plan: *const ReadPlan, since: i64, ask: bool) -> ReadNeed {
+    let r = &s.images.renderer
+    var need: ReadNeed
+    if plan.window == null {
+        let image = plan.pixmap.image
+        if image == null { return need }
+        // The processor reads a graphics buffer slowly.
+        if image.buffer != null { need.device = r.ops.accepts(r.ctx, image.buffer) }
+        need.bytes = read_lacks(image, since)
+        if ask && need.bytes != 0 { let _ = renderer_save(r, image, false) }
+        return need
+    }
+    var g = Gate { s: s, r: r }
+    g.reads = PxBox { x1: plan.x as i32, y1: plan.y as i32, x2: (plan.x + plan.width) as i32, y2: (plan.y + plan.height) as i32 }
+    if s.present != null {
+        let state = s.present as *PresentState
+        for i in 0..s.output_count {
+            let job = state.direct[i].front.job
+            if job == null { continue }
+            let w = find_window(s, job.target.window)
+            if w != null && front_of(s, w) == job && window_viewable(w) && gate_seen(&g, plan.window, w) && front_far(s, job) { need.device = true }
+        }
+    }
+    if s.images.copies == null { return need }
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.id == 0 || w.input_only || !window_viewable(w) { continue }
+        for part in 0..3 {
+            let image = read_image(w, part)
+            if image == null { continue }
+            let lacks = read_lacks(image, since)
+            if lacks == 0 || (part == 0 && front_of(s, w) != null) { continue }
+            // A border lies beside the window. It comes back wherever it is.
+            if part != 2 && !gate_seen(&g, plan.window, w) { continue }
+            need.bytes += lacks
+            if ask { let _ = renderer_save(r, image, false) }
+        }
+    }
+    return need
+}
+
+fn reader_of(s: *Server, slot: i64) -> *Reader {
+    if s.reads == null { return null }
+    return (s.reads as *Readers).list[slot]
+}
+
+fn reader_make(s: *Server, slot: i64) -> *Reader {
+    if s.reads == null { s.reads = heap_alloc_zeroed(sizeof(Readers)) as *void }
+    let all = s.reads as *Readers
+    if all == null { return null }
+    if all.list[slot] == null {
+        all.list[slot] = heap_alloc_zeroed(sizeof(Reader)) as *Reader
+        if all.list[slot] != null { all.count += 1 }
+    }
+    return all.list[slot]
+}
+
+fn reader_free(s: *Server, slot: i64) {
+    let all = s.reads as *Readers
+    if all == null || all.list[slot] == null { return }
+    let reader = all.list[slot]
+    // What the renderer still does for it goes into memory that the job holds.
+    let r = &s.images.renderer
+    if r.jobs != null { for i in RENDER_JOBS..RENDER_PLACES { if r.jobs[i].reader == reader { r.jobs[i].reader = null } } }
+    image_drop(reader.canvas)
+    memory_drop(reader.reply)
+    heap_free(reader as *u8)
+    all.list[slot] = null
+    all.count -= 1
+    if all.count == 0 { heap_free(all as *u8); s.reads = null }
+}
+
+fn read_disconnect(s: *Server, slot: i64) { if s.reads != null { reader_free(s, slot) } }
+
+fn read_destroy(s: *Server) { for i in 0..CLIENT_SLOTS { read_disconnect(s, i) } }
+
+// The canvas is as large as a picture, so it does not stay for long.
+fn read_tick(s: *Server) {
+    if s.reads == null { return }
+    let now = os_clock_ns()
+    for i in 0..CLIENT_SLOTS {
+        let reader = reader_of(s, i)
+        if reader != null && reader.stage == READ_NONE && now - reader.used_ns >= READ_IDLE_NS { reader_free(s, i) }
+    }
+}
+
+fn read_deadline(s: *Server) -> i64 {
+    var due: i64 = -1
+    if s.reads == null { return due }
+    for i in 0..CLIENT_SLOTS {
+        let reader = reader_of(s, i)
+        if reader != null && reader.stage == READ_NONE && (due < 0 || reader.used_ns + READ_IDLE_NS < due) { due = reader.used_ns + READ_IDLE_NS }
+    }
+    return due
+}
+
+// Whether the request at the head of this client's input may run.
+fn read_gate(s: *Server, c: *Client, op: u8, data: u8, q: []const u8) -> i64 {
+    var reader = reader_of(s, c.slot)
+    if reader != null {
+        if reader.stage == READ_SENT { return READ_WAIT }
+        if reader.stage == READ_DONE { return READ_GO }
+        if reader.stage == READ_FAILED { return READ_OTHER }
+    }
+    var plan: ReadPlan
+    if !composite_renders(s) || !read_plan(s, c, op, data, q, &plan) { return READ_OTHER }
+    if s.images.renderer.pending != 0 {
+        reader = reader_make(s, c.slot)
+        if reader == null { return READ_OTHER }
+        if reader.after == 0 { reader.after = s.images.renderer.clock }
+        if read_early(&s.images.renderer, reader.after) { return READ_WAIT }
+    }
+    var since: i64
+    if reader != null { since = reader.began_ns }
+    let need = read_need(s, &plan, since, false)
+    let area = plan.width * plan.height * 4
+    if need.bytes == 0 && !need.device && reader == null && s.images.copies == null { return READ_OTHER }
+    reader = reader_make(s, c.slot)
+    if reader == null { return READ_OTHER }
+    if need.bytes == 0 && !need.device { reader.stage = READ_READY; return READ_GO }
+    // OpenGL ES in software paints with the processor too, and slower than the server does.
+    var little = need.bytes * 4 < area
+    if s.images.renderer.eager { little = need.bytes < area * 2 }
+    if !need.device && (reader.stage == READ_FETCH || little) {
+        if reader.began_ns == 0 { reader.began_ns = os_clock_ns() }
+        reader.stage = READ_FETCH
+        let _ = read_need(s, &plan, reader.began_ns, true)
+        if renderer_saving(&s.images.renderer) { return READ_WAIT }
+        reader.stage = READ_FAILED
+        return READ_OTHER
+    }
+    let r = &s.images.renderer
+    let job = read_place(r)
+    if job == null || stream_full(r) { return READ_WAIT }
+    if read_device(s, reader, &plan, job) { output_take(c); reader.stage = READ_SENT; return READ_WAIT }
+    reader.stage = READ_FAILED
+    return READ_OTHER
+}
+
+// Whether a frame from before is not on its window yet.
+fn read_early(r: *Renderer, after: u64) -> bool {
+    for i in 0..RENDER_JOBS { if r.jobs[i].state != JOB_FREE && r.jobs[i].command.id <= after { return true } }
+    return false
+}
+
+fn read_place(r: *Renderer) -> *RenderJob {
+    for i in RENDER_JOBS..RENDER_LAST { if r.jobs[i].state == JOB_FREE && !r.jobs[i].held { return &r.jobs[i] } }
+    return null
+}
+
+fn read_canvas(s: *Server, reader: *Reader, plan: *const ReadPlan) -> *Image {
+    let old = reader.canvas
+    if old != null && !old.lost && old.width == plan.width && old.height == plan.height && old.depth == plan.depth { return old }
+    reader.canvas = null
+    image_drop(old)
+    reader.canvas = read_blank(s, plan.width, plan.height, plan.depth)
+    return reader.canvas
+}
+
+// An image of the renderer for pictures that are made new after a failure.
+fn read_blank(s: *Server, width: i64, height: i64, depth: u8) -> *Image {
+    let made = image_new(&s.images, -1, width, height, depth, 0)
+    if made == null { return null }
+    made.derived = true
+    made.screen = true
+    // Its first contents come from the device as well.
+    var all: PxRegion
+    pixman_region32_init_rect(&all, 0, 0, width as u32, height as u32)
+    let ok = stream_fill(&s.images.renderer, made, &all, 0)
+    pixman_region32_fini(&all)
+    if !ok { image_drop(made); return null }
+    return made
+}
+
+// The renderer makes the picture and brings it to the client's memory.
+fn read_device(s: *Server, reader: *Reader, plan: *const ReadPlan, job: *RenderJob) -> bool {
+    let r = &s.images.renderer
+    stream_begin(r)
+    let canvas = read_canvas(s, reader, plan)
+    if canvas == null { return false }
+    var all: PxRegion
+    pixman_region32_init_rect(&all, 0, 0, plan.width as u32, plan.height as u32)
+    defer pixman_region32_fini(&all)
+    s.images.peek = true
+    defer s.images.peek = false
+    if plan.window != null {
+        var output = ScanOutput { onto: canvas, x: plan.x as i32, y: plan.y as i32, width: plan.width as u32, height: plan.height as u32, fronts: s }
+        if !scanout_tree(plan.window, &output) || output.failed { return false }
+    } else if !stream_reads(plan.pixmap.image) || !stream_copy(r, canvas, plan.pixmap.image, &all, -plan.x, -plan.y) { return false }
+    // The spare byte of these pixels is zero for a client.
+    if plan.depth == 24 && !stream_spare(r, canvas, &all) { return false }
+    let bytes = plan.width * plan.height * 4
+    var memory: *ShmMemory
+    var offset: i64
+    if plan.segment != null { memory = memory_hold(plan.segment.memory); offset = plan.offset }
+    else {
+        reader.reply = memory_heap(bytes)
+        if reader.reply == null { return false }
+        memory = memory_hold(reader.reply)
+    }
+    job[0] = RenderJob { source: image_hold(canvas), serial: canvas.serial, save_bytes: bytes, memory: memory, reader: reader,
+        command: RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: canvas.copy, pitch: canvas.width }, save: (memory.address + offset) as *u32 } }
+    pixman_region32_init(&job.region)
+    renderer_send(r, job)
+    metrics_read(&s.metrics, 0, bytes)
+    return true
+}
+
+// The renderer is through with it, or gave up. Then it has not all of the picture.
+fn read_result(@consume reader: *Reader, ok: bool) {
+    if reader == null { return }
+    reader.stage = READ_FAILED
+    if ok { reader.stage = READ_DONE }
+}
+
+// Whether the request that runs now has been looked at, so that nothing waits for pixels.
+fn read_ready(s: *Server, c: *Client) -> bool {
+    let reader = reader_of(s, c.slot)
+    return reader != null && (reader.stage == READ_READY || reader.stage == READ_DONE)
+}
+
+// Whether the renderer has put the picture where it belongs.
+fn read_taken(s: *Server, c: *Client) -> bool {
+    let reader = reader_of(s, c.slot)
+    return reader != null && reader.stage == READ_DONE
+}
+
+fn read_reply(s: *Server, c: *Client) -> *u8 {
+    let reader = reader_of(s, c.slot)
+    if reader == null || reader.stage != READ_DONE || reader.reply == null { return null }
+    return reader.reply.address
+}
+
+// The request has run.
+fn read_end(s: *Server, c: *Client) {
+    let reader = reader_of(s, c.slot)
+    if reader == null { return }
+    memory_drop(reader.reply)
+    reader.reply = null
+    if reader.stage == READ_FAILED { image_drop(reader.canvas); reader.canvas = null }
+    reader.stage = READ_NONE
+    reader.began_ns = 0
+    reader.after = 0
+    reader.used_ns = os_clock_ns()
+}
+
+// The processor paints whole pixels in rows without a gap. False when this is another
+// kind of request, or something could not be read. Then all of it is written again.
+fn read_words(s: *Server, d: *Surface, format: u8, x: i64, y: i64, width: i64, height: i64, mask: u32, to: *u32) -> bool {
+    if to == null || mask == 0 || width <= 0 || height <= 0 { return false }
+    if front_of(s, d.window) == null && draw_read_words(d, format, x, y, width, height) {
+        let pitch = surface_pitch(d)
+        if pitch == width { draw_word_row(to, (d.pixels + y * pitch) as *const u8, width * height, mask) }
+        else { for row in 0..height { draw_word_row(to + row * width, (d.pixels + (y + row) * pitch + x) as *const u8, width, mask) } }
+        metrics_read(&s.metrics, width * height * 4, 0)
+        return true
+    }
+    if !draw_bulk_ready(d, format, x, y, width, height) { return false }
+    var output = ScanOutput { pixels: to, pitch: width, x: x as i32, y: y as i32, width: width as u32, height: height as u32, fronts: s }
+    if mask != 0xffffffff { output.mask = mask }
+    let ok = scanout_tree(d.window, &output) && !output.failed
+    if s.present != null { dri3_finish(s) }
+    if ok { metrics_read(&s.metrics, width * height * 4, 0) }
+    return ok
+}

@@ -1,0 +1,581 @@
+// GetImage and MIT-SHM GetImage with the renderer and a monitor: the scene and the game
+// of tests/plate_cases.fsc on the libdrm stand-in, OpenGL ES in software, and files in
+// main memory for the graphics buffers. make test-picture.
+import std.io
+import std.mem
+import std.os
+import std.testing
+import backends.native.direct as scanned
+import backends.native.direct_apart
+import card_stage
+import core.model
+import core.windows
+import display.aim
+import display.composite
+import display.lend
+import display.present
+import display.scanout
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.image
+import graphics.read
+import graphics.render_gate
+import graphics.renderer
+import graphics.shm
+import picture_script
+import plate_cases as plates
+import protocol.transport
+import protocol.wire
+
+const ROOM = 1 << 20
+
+var segment: i64
+var shared: *u32
+
+fn reader() -> *Client {
+    let s = server
+    let c = person(s, 5)
+    c.uid = @syscall(107) as u32
+    ask(s, c, SHM_OPCODE, 1, [c.base as i64 + 1, segment, 0][..])
+    test_expect(!c.request_error, "a segment")
+    return c
+}
+
+fn waits(c: *Client, op: u8, data: u8, words: []const i64) -> bool {
+    var q: [40]u8
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i] as u32, false) }
+    return renderer_blocks(server, c, op, data, q[..4 + words.len * 4])
+}
+
+struct Ask { op: u8, data: u8, words: [7]i64, count: i64 }
+
+fn asks(c: *Client, id: u32, x: i64, y: i64, width: i64, height: i64, shm: bool) -> Ask {
+    var a = Ask { op: 73, data: 2, count: 4 }
+    if shm { a = Ask { op: SHM_OPCODE, data: 4, count: 7 } }
+    a.words = [id as i64, plates.wide(x, y), plates.wide(width, height), 0xffffffff, 2, c.base as i64 + 1, 0]
+    return a
+}
+
+// One read, as the event loop does it. The renderer's result comes by itself.
+fn take(c: *Client, a: *const Ask) -> bool {
+    let until = os_clock_ns() + 3000000000
+    while waits(c, a.op, a.data, a.words[..a.count]) {
+        if os_clock_ns() > until { return false }
+        os_sleep_ms(1)
+        let _ = renderer_poll(server)
+    }
+    ask(server, c, a.op, a.data, a.words[..a.count])
+    return !c.request_error
+}
+
+fn pixels(c: *Client, a: *const Ask) -> *const u32 {
+    if a.op == 73 { return (c.output + 32) as *const u32 }
+    return shared
+}
+
+// What the processor makes of the same windows, when it has all of them.
+fn right(c: *Client, a: *const Ask, id: u32, x: i64, y: i64, width: i64, height: i64) -> bool {
+    let s = server
+    let want = heap_alloc(width * height * 4) as *u32
+    if want == null { return false }
+    defer heap_free(want as *u8)
+    var image = s.images.copies
+    while image != null { let _ = image_open(image, false); image = image.next }
+    let w = find_window(s, id)
+    var d = Surface { width: w.width as i64, height: w.height as i64, depth: w.depth, window: w, server: s }
+    if !draw_bulk_render(&d, x, y, width, height, want, width) { return false }
+    let got = pixels(c, a)
+    for i in 0..width * height { if got[i] != (want[i] & depth_mask(w.depth)) { return false } }
+    return true
+}
+
+// Whatever is drawn, both requests have the picture, in all three ways.
+fn scenes(seed: i64) {
+    let s = server
+    let c = reader()
+    var d = plates.Dice { state: seed as u64 }
+    s.images.renderer.eager = seed % 2 == 0
+    let gpu = s.metrics.read_gpu_bytes
+    let cpu = s.metrics.read_cpu_bytes
+    for step in 0..120 {
+        plates.act(&d)
+        if plates.roll(&d, 3) == 0 { plates.game_turn() }
+        let x = plates.roll(&d, 60)
+        let y = plates.roll(&d, 40)
+        let width = 1 + plates.roll(&d, plates.WIDE - x)
+        let height = 1 + plates.roll(&d, plates.HIGH - y)
+        let a = asks(c, ROOT, x, y, width, height, step % 2 == 0)
+        for i in 0..width * height { shared[i] = 0x5a5a5a5a }
+        shared[width * height] = 0x77
+        if !take(c, &a) || !right(c, &a, ROOT, x, y, width, height) || shared[width * height] != 0x77 {
+            io_eprint("seed and step "); io_print_i64(seed); io_print(" "); io_print_i64(step); io_println("")
+            test_expect(false, "the picture of the screen")
+            break
+        }
+    }
+    test_expect((s.metrics.read_gpu_bytes > gpu || seed % 2 == 0) && s.metrics.read_cpu_bytes > cpu, "by the renderer and by the processor")
+    server_disconnect(s, 5)
+    test_expect(s.reads == null, "nothing is left of the reader")
+}
+
+// Something that only the renderer has, as large as the screen.
+fn far_window() -> u32 {
+    let s = server
+    let a = &s.clients[0]
+    let id = a.base + 10
+    fill(s, a, id, 0x123456, 0, plates.wide(70, 50))
+    // Without the window inside, the renderer draws into it.
+    ask(s, a, 4, 0, [id as i64 + 10][..])
+    ask(s, a, 12, 0, [id as i64, 1 | 2 | 64, 20, 10, 0][..])
+    return id
+}
+
+// All of it is new, and the renderer drew it.
+fn paint(id: u32, pixel: i64) {
+    let s = server
+    // Nothing is left to the processor because it read there before.
+    var image = s.images.copies
+    while image != null { image.pin = Pin {}; image.account.pin = Pin {}; image = image.next }
+    s.images.renderer.eager = true
+    fill(s, &s.clients[0], id, pixel, 0, plates.wide(70, 50))
+    // From here on it is a graphics card.
+    s.images.renderer.eager = false
+}
+
+fn sent(c: *Client) -> bool { let r = reader_of(server, c.slot); return r != null && r.stage == READ_SENT }
+
+// Drawing from before is through, and the picture is taken.
+fn begun(c: *Client, a: *const Ask) -> bool {
+    for i in 0..3000 {
+        if !waits(c, a.op, a.data, a.words[..a.count]) { return false }
+        if sent(c) { return true }
+        os_sleep_ms(1)
+        let _ = renderer_poll(server)
+    }
+    return false
+}
+
+// Somebody writes on the screen, and the reader hears of it.
+fn news() { ask(server, &server.clients[0], 18, 0, [ROOT as i64, 39, 31, 8, 4, 0x41414141][..]) }
+
+// What is drawn while the renderer brings a picture is not in it. So what tells of that
+// has the number of the request, and stands behind the answer.
+fn in_order(id: u32, shm: bool) {
+    let s = server
+    let c = reader()
+    ask(s, c, 2, 0, [ROOT as i64, 1 << 11, 1 << 22][..])
+    paint(id, 0x262626)
+    let a = asks(c, id, 0, 0, 70, 50, shm)
+    var room: [64]u8
+    room[0] = a.op
+    room[1] = a.data
+    write16(room[..], 2, (1 + a.count) as u16, false)
+    for i in 0..a.count { write32(room[..], 4 + i * 4, a.words[i] as u32, false) }
+    let old = c.input
+    c.input = &room[0]
+    c.start = 0
+    c.in_len = 4 + a.count * 4
+    defer { c.input = old; c.in_len = 0; c.start = 0; server_disconnect(s, 5) }
+    let number = c.seq
+    c.out_len = 0
+    news()
+    test_expect(c.out_len == 32 && c.output[0] == 28, "news before the picture")
+    var until: i64
+    var later: bool
+    while c.start == 0 && until < 3000 {
+        var budget = BatchBudget { started: true, deadline_ns: os_clock_ns() + 10000000000 }
+        let _ = run_batch(s, c, &budget)
+        if c.start != 0 { break }
+        if sent(c) && !later {
+            later = true
+            news()
+            news()
+            test_expect(c.out_len == 96 && output_end(c) == 32, "news of later wait")
+        }
+        until += 1
+        os_sleep_ms(1)
+        let _ = renderer_poll(s)
+    }
+    var bytes: i64 = 32
+    if !shm { bytes += 70 * 50 * 4 }
+    test_expect(later && c.out_len == 96 + bytes && output_end(c) == c.out_len, "all is there")
+    if c.out_len != 96 + bytes { return }
+    let out = c.output[0..c.out_len]
+    test_expect(out[0] == 28 && read16(out, 2, false) == number, "what was before")
+    test_expect(out[32] == 1 && read16(out, 34, false) == number + 1, "then the answer")
+    test_expect(shm || (read32(out, 64, false) == 0x262626 && read32(out, 28 + bytes, false) == 0x262626), "with its picture")
+    for i in 0..2 { test_expect(out[32 + bytes + i * 32] == 28 && read16(out, 34 + bytes + i * 32, false) == number + 1, "then what came later") }
+}
+
+fn drain() { for i in 0..3000 { let _ = renderer_poll(server); if server.images.renderer.open == 0 && server.images.renderer.stream.first == null { return } os_sleep_ms(1) } }
+
+fn renderer_reads() {
+    if !plates.start(1, true) { test_expect(false, "a server"); return }
+    plates.furnish()
+    for seed in 1..5 { scenes(seed) }
+    let s = server
+    let r = &s.images.renderer
+
+    // A window that is under others, and a pixmap.
+    let id = far_window()
+    var c = reader()
+    for i in 0..4 {
+        paint(id, 0x345678 + i)
+        let a = asks(c, id, 3, 4, 40, 30, i % 2 == 0)
+        test_expect(take(c, &a) && pixels(c, &a)[0] == (0x345678 + i) as u32 && pixels(c, &a)[39] == (0x345678 + i) as u32, "a covered window")
+    }
+
+    server_disconnect(s, 5)
+    in_order(id, true)
+    in_order(id, false)
+    c = reader()
+
+    // The client goes, or gives its segment up, while the renderer writes there.
+    paint(id, 0x222222)
+    var a = asks(c, id, 0, 0, 70, 50, true)
+    test_expect(begun(c, &a), "on its way")
+    server_disconnect(s, 5)
+    test_expect(s.reads == null, "the client is gone")
+    drain()
+    c = reader()
+    paint(id, 0x232323)
+    a = asks(c, id, 0, 0, 70, 50, true)
+    test_expect(begun(c, &a), "on its way again")
+    ask(s, c, SHM_OPCODE, 2, [c.base as i64 + 1][..])
+    drain()
+    test_expect(!waits(c, a.op, a.data, a.words[..a.count]), "it is there")
+    ask(s, c, a.op, a.data, a.words[..a.count])
+    test_expect(failed_with(c, SHM_BAD_SEGMENT), "but the segment is not")
+    server_disconnect(s, 5)
+
+    s.images.recovery.rest_ns = 1000000
+    // The renderer stops in between. The request is answered nevertheless.
+    c = reader()
+    paint(id, 0x242424)
+    a = asks(c, id, 0, 0, 70, 50, true)
+    test_expect(begun(c, &a), "one more")
+    renderer_lose(&s.images, "a test wants it so")
+    test_expect(take(c, &a), "an answer without the renderer")
+    paint(id, 0x252525)
+    test_expect(take(c, &a) && shared[0] == 0x252525, "and then with the newest")
+
+    // After a second without a request the canvas goes.
+    let _ = plates.recovered(0)
+    if s.reads != null {
+        test_expect(read_deadline(s) > 0, "the loop comes back for it")
+        (reader_of(s, 5)).used_ns -= READ_IDLE_NS
+        read_tick(s)
+    }
+    test_expect(s.reads == null && read_deadline(s) == -1, "nothing stays")
+    test_expect(r.open == 0, "no job is left")
+}
+
+fn state() -> *scanned.DirectState { return &(server.present as *PresentState).direct[0] }
+
+// Frames of a game that the monitor shows by itself.
+fn game_reads() {
+    pointer_planes = true
+    if !plates.start(1, true) || !plates.game_start() { test_expect(false, "a full-screen program"); return }
+    let s = server
+    for i in 0..6 { let _ = plates.game_frame(i % 3) }
+    test_expect(plates.held(), "the monitor shows its images")
+    let c = reader()
+    let copies = s.metrics.present_copy
+    let w = s.clients[1].base + 1
+    for i in 0..12 {
+        test_expect(plates.game_frame(i % 3), "a frame")
+        var a = asks(c, ROOT, 0, 0, plates.WIDE, plates.HIGH, i % 2 == 0)
+        if i % 4 > 1 { a.words[0] = w as i64 }
+        test_expect(take(c, &a) && pixels(c, &a)[80 * plates.WIDE + 100] == plates.game_color(i % 3), "is what a reader gets")
+    }
+    test_expect(plates.held() && s.metrics.present_copy == copies, "and the monitor still shows the images of the game")
+
+    // The renderer reads one. The game gets it back when that is done, not before.
+    let front = state().front.job
+    let buf = front.pixmap.dma as *DriBuffer
+    let mapping = buf.mapping
+    buf.mapping = null
+    let a = asks(c, ROOT, 0, 0, plates.WIDE, plates.HIGH, true)
+    test_expect(begun(c, &a) && front.read != 0, "the renderer reads the image of the game")
+    let next = plates.game_color(2)
+    buf.mapping = mapping
+    test_expect(take(c, &a) && shared[80 * plates.WIDE + 100] == next, "it has the right picture")
+    test_expect(plates.game_frame(0) && plates.held() && (s.present as *PresentState).behind == null, "and the game goes on")
+
+    // An image that nobody can read: this one is copied, and the picture is right.
+    let shown = state().front.job.pixmap.dma as *DriBuffer
+    let words = shown.pixels
+    let had = shown.mapping
+    shown.mapping = null
+    shown.pixels = null
+    shown.failed = true
+    test_expect(fronts_closed_now() == 1, "nobody can read it")
+    shown.failed = false
+    shown.mapping = had
+    shown.pixels = words
+    server_disconnect(s, 5)
+}
+
+fn fronts_closed_now() -> u32 {
+    let c = &server.clients[5]
+    var q: [20]u8
+    q[0] = 73
+    q[1] = 2
+    write32(q[..], 4, ROOT, false)
+    write32(q[..], 12, plates.wide(8, 8) as u32, false)
+    write32(q[..], 16, 0xffffffff, false)
+    return request_touches(server, c, q[..])
+}
+
+// ---- buffers in graphics memory ----
+
+fn file_buffer(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuffer {
+    let stride = (width as i64 * 4 + 255) & ~255
+    let fd = @syscall(319, "buffer", 1)
+    if fd < 0 || @syscall(77, fd, stride * height as i64) != 0 { return null }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    let p = @syscall(9, 0, stride * height as i64, 3, 1, fd, 0)
+    if p <= 0 { heap_free(buf as *u8); return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bytes: stride * height as i64, mapping: p as *u8,
+        layout: DriLayout { width: width, height: height, depth: depth, modifier: DRM_MOD_LINEAR, count: 1 } }
+    buf.layout.strides[0] = stride as u32
+    return buf
+}
+
+fn file_trial(state: *DriState, modifier: u64) -> *DriBuffer { return file_buffer(state, AIM_SIDE as u32, AIM_SIDE as u32, 24) }
+
+const CONTEXT = 90
+
+// A pixmap as a recorder makes it, from a buffer of its own.
+fn far_pixmap(c: *Client, id: u32) -> *DriBuffer {
+    let s = server
+    let pm = draw_allocate_pixmap(s, c, id, plates.WIDE, plates.HIGH, 24, null)
+    let buf = file_buffer(s.dri3 as *DriState, plates.WIDE as u32, plates.HIGH as u32, 24)
+    if buf == null { return null }
+    if pm == null || !image_open(pm.image, true) || !image_promote(pm.image, buf) { dri3_drop(buf); return null }
+    pm.surface.pixels = null
+    pm.surface.pitch = buf.layout.strides[0] as i64 / 4
+    buf.pm = pm
+    pm.dma = buf as *void
+    return buf
+}
+
+fn swapped(v: u32) -> u32 { return (v & 0xff00ff00) | (v >> 16 & 255) | (v & 255) << 16 }
+
+fn aimed(c: *Client) -> bool { let r = reader_of(server, c.slot); return r != null && r.stage == READ_AIMED }
+
+// CopyArea of the screen to such a pixmap, all of it or what a region leaves.
+fn copies(seed: i64, turned: bool) {
+    let s = server
+    let c = reader()
+    let b = c.base as i64
+    let buf = far_pixmap(c, c.base + 5)
+    if buf == null { test_expect(false, "a pixmap in graphics memory"); return }
+    ask(s, c, 55, 0, [b + CONTEXT, b + 5, 1 << 15 | 1 << 16, 1, 0][..])
+    let words = buf.mapping as *u32
+    let pitch = buf.layout.strides[0] as i64 / 4
+    let want = heap_alloc(plates.WIDE * plates.HIGH * 4) as *u32
+    defer heap_free(want as *u8)
+    var d = plates.Dice { state: seed as u64 }
+    let gpu = s.metrics.read_gpu_bytes
+    let cpu = s.metrics.read_cpu_bytes
+    for step in 0..60 {
+        if step == 40 { renderer_lose(&s.images, "a test wants it so") }
+        plates.act(&d)
+        let x = plates.roll(&d, 60)
+        let y = plates.roll(&d, 40)
+        let width = 1 + plates.roll(&d, plates.WIDE - x)
+        let height = 1 + plates.roll(&d, plates.HIGH - y)
+        // One rectangle and another one beside it.
+        let part = plates.roll(&d, 2) == 1
+        let cut = 1 + plates.roll(&d, 30)
+        ask(s, c, 59, 0, [b + CONTEXT, 0, 0, plates.wide(plates.WIDE, plates.HIGH)][..])
+        if part { ask(s, c, 59, 0, [b + CONTEXT, plates.wide(x, y), 0, plates.wide(cut, cut), plates.wide(cut + 9, 3), plates.wide(20, 11)][..]) }
+        for i in 0..pitch * plates.HIGH { words[i] = 0x5a5a5a }
+        let a = Ask { op: 62, count: 6, words: [ROOT as i64, b + 5, b + CONTEXT, plates.wide(x, y), plates.wide(x, y), plates.wide(width, height), 0] }
+        var good = take(c, &a)
+        dri3_end(buf)
+        let by_device = s.metrics.read_gpu_bytes > gpu
+        // What the processor makes of the same.
+        var image = s.images.copies
+        while image != null { let _ = image_open(image, false); image = image.next }
+        var root = Surface { width: plates.WIDE, height: plates.HIGH, depth: 24, window: find_window(s, ROOT), server: s }
+        good = good && draw_bulk_render(&root, 0, 0, plates.WIDE, plates.HIGH, want, plates.WIDE)
+        for k in 0..plates.HIGH { for i in 0..plates.WIDE {
+            let u = i - x
+            let v = k - y
+            var inside = u >= 0 && v >= 0 && u < width && v < height
+            if part { inside = inside && ((u < cut && v < cut) || (u >= cut + 9 && u < cut + 29 && v >= 3 && v < 14)) }
+            let got = words[k * pitch + i] & 0xffffff
+            var right = want[k * plates.WIDE + i] & 0xffffff
+            if !inside { right = 0x5a5a5a }
+            if got != right && !(turned && by_device && inside && got == swapped(right)) { good = false }
+        } }
+        if !good {
+            io_eprint("seed and step "); io_print_i64(seed); io_print(" "); io_print_i64(step); io_println("")
+            test_expect(false, "the picture in the pixmap")
+            break
+        }
+        if step == 39 { test_expect(by_device && s.metrics.read_cpu_bytes == cpu, "by the renderer alone") }
+        if step == 41 { test_expect(s.metrics.read_cpu_bytes > cpu, "by the processor without it") }
+        if step == 50 { let _ = plates.recovered(0) }
+    }
+    drain()
+    server_disconnect(s, 5)
+    test_expect(s.reads == null, "nothing is left of the reader")
+}
+
+fn proofs() -> *AimProofs { return (server.dri3 as *DriState).aims as *AimProofs }
+
+fn aims() {
+    if !plates.start(1, true) { test_expect(false, "a server"); return }
+    plates.furnish()
+    let s = server
+    s.images.recovery.rest_ns = 1000000
+    s.dri3 = &plates.memory as *void
+    for seed in 1..3 { copies(seed, false) }
+    test_expect(proofs().count == 1 && proofs().list[0].state == AIM_PLAIN, "one layout is known")
+
+    // A driver that turns the colors. This one does not, so they come out turned.
+    proofs().list[0] = AimProof { modifier: DRM_MOD_LINEAR, born: s.images.renderer.born, state: AIM_TURNED, turned: true }
+    copies(3, true)
+
+    // One that can do nothing leaves it to the processor.
+    proofs().list[0] = AimProof { modifier: DRM_MOD_LINEAR, born: s.images.renderer.born, state: AIM_BAD }
+    let gpu = s.metrics.read_gpu_bytes
+    let c = reader()
+    let buf = far_pixmap(c, c.base + 5)
+    ask(s, c, 55, 0, [c.base as i64 + CONTEXT, c.base as i64 + 5, 1 << 15 | 1 << 16, 1, 0][..])
+    let a = Ask { op: 62, count: 6, words: [ROOT as i64, c.base as i64 + 5, c.base as i64 + CONTEXT, 0, 0, plates.wide(40, 40), 0] }
+    test_expect(take(c, &a) && s.metrics.read_gpu_bytes == gpu, "without the renderer")
+    // A client that leaves in between.
+    proofs().list[0] = AimProof { modifier: DRM_MOD_LINEAR, born: s.images.renderer.born, state: AIM_PLAIN }
+    dri3_end(buf)
+    test_expect(waits(c, a.op, a.data, a.words[..6]) && aimed(c) && c.taken_at != 0, "on its way")
+    server_disconnect(s, 5)
+    drain()
+    test_expect(s.reads == null && s.images.renderer.open == 0, "nothing stays")
+}
+
+// ---- a window on a texture ----
+
+fn lent() -> *Lent { return (server.composite as *CompositeState).lent }
+
+// As the event loop does it, until the buffer has all.
+fn settle() -> bool {
+    let until = os_clock_ns() + 3000000000
+    lend_tick(server)
+    while !lend_clean(lent()) {
+        if os_clock_ns() > until { return false }
+        os_sleep_ms(1)
+        let _ = renderer_poll(server)
+        lend_tick(server)
+    }
+    return true
+}
+
+// The window has the border 0, and one color all over but for a box.
+fn shows(words: *const u32, pitch: i64, pixel: i64, x: i64, y: i64, other: i64) -> bool {
+    for k in 0..50 { for i in 0..70 {
+        var want = pixel
+        if i >= x && k >= y && i < x + 9 && k < y + 7 { want = other }
+        if (words[k * pitch + i] & 0xffffff) != want as u32 { return false }
+    } }
+    return true
+}
+
+// The renderer works again, and the desktop is painted by it.
+fn back_again() {
+    let _ = plates.recovered(0)
+    for i in 0..100 { if server.images.copies != null { return } server.repaint = true; plates.go(); os_sleep_ms(1) }
+}
+
+fn lends() {
+    if !plates.start(1, true) { test_expect(false, "a server"); return }
+    plates.furnish()
+    let s = server
+    s.images.recovery.rest_ns = 1000000
+    s.dri3 = &plates.memory as *void
+    let id = far_window()
+    let c = reader()
+    let b = c.base as i64
+    ask(s, c, COMPOSITE_OPCODE, 1, [id as i64, 0][..])
+    paint(id, 0x112233)
+    ask(s, c, COMPOSITE_OPCODE, 6, [id as i64, b + 7][..])
+    test_expect(!c.request_error && lent() == null, "a name, which costs nothing by itself")
+    ask(s, c, DRI3_OPCODE, 3, [b + 7][..])
+    test_expect(!c.request_error && c.outgoing_count == 1 && lent() != null, "a buffer of the window")
+    if c.outgoing_count != 1 { return }
+    lend_tick(s)
+    test_expect(output_end(c) == 0 && !lend_clean(lent()), "which goes out when it has the picture")
+    test_expect(settle() && output_end(c) == c.out_len, "soon")
+    let pitch = read16(c.output[..32], 16, false) as i64 / 4
+    let p = @syscall(9, 0, pitch * 4 * 50, 1, 1, c.outgoing[0], 0)
+    test_expect(p > 0, "it can be read")
+    if p <= 0 { return }
+    let words = p as *const u32
+    test_expect(shows(words, pitch, 0x112233, 0, 0, 0x112233), "the picture")
+
+    // Drawing by the renderer and by the processor, and by a renderer that stops.
+    let r = &s.images.renderer
+    for i in 0..24 {
+        paint(id, 0x203040 + i)
+        if i % 5 == 3 { let _ = image_open(find_window(s, id).image, true) }
+        r.eager = i % 3 == 2
+        if i % 8 == 6 { lend_tick(s); renderer_lose(&s.images, "a test wants it so") }
+        fill(s, &s.clients[0], id, 0x908070 + i, plates.wide(i, i), plates.wide(9, 7))
+        composite_after_requests(s)
+        // The one that was stopped may still write what it was asked for.
+        if i % 8 == 6 { test_expect(settle(), "without the renderer"); continue }
+        if i % 8 == 7 { back_again() }
+        test_expect(settle() && shows(words, pitch, 0x203040 + i, i, i, 0x908070 + i), "the newest picture")
+    }
+
+    // A window that never rests. What was said before a copy goes out after it.
+    r.eager = false
+    paint(id, 0x010101)
+    composite_after_requests(s)
+    test_expect(settle(), "it rests")
+    c.out_len = 0
+    lend_tick(s)
+    var event: [32]u8
+    for i in 0..6 {
+        paint(id, 0x010102 + i)
+        send_bytes(c, event[..])
+        lend_tick(s)
+        test_expect(lent().busy && output_end(c) == i * 32, "all but the newest may go")
+        drain()
+    }
+    test_expect(settle() && output_end(c) == c.out_len, "and then that")
+
+    // Without its clients it goes, also when somebody else has a name of the picture.
+    let _ = @syscall(11, p, pitch * 4 * 50)
+    ask(s, &s.clients[0], COMPOSITE_OPCODE, 6, [id as i64, s.clients[0].base as i64 + 60][..])
+    test_expect(!s.clients[0].request_error, "another name")
+    server_disconnect(s, 5)
+    drain()
+    test_expect(lent() == null, "nothing stays")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 || !stage_open() { return 1 }
+    segment = @syscall(29, 0, ROOM, 0x380)
+    if segment < 0 { return 1 }
+    shared = @syscall(30, segment, 0, 0) as *u32
+    let _ = @syscall(31, segment, 0, 0)
+    plates.memory.ready.ep = -1
+    card_wide = plates.WIDE as u16
+    card_high = plates.HIGH as u16
+    dma_files = true
+    aim_make = file_trial
+    lend_make = file_buffer
+    if argv[1][0] == 49 { renderer_reads() }
+    else if argv[1][0] == 51 { aims() }
+    else if argv[1][0] == 52 { lends() }
+    else { game_reads(); if server != null && server.clients[1].base != 0 { test_expect(plates.game_rest(), "it rests"); plates.game_end() } }
+    if server != null && server.dri3 != null { aim_end(server.dri3 as *DriState); server.dri3 = null }
+    release()
+    return test_finish()
+}

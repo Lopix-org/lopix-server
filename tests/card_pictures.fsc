@@ -1,0 +1,217 @@
+// Pictures of the screen and of windows in graphics memory, as a recorder with a
+// graphics card takes them with the requests that X11 has:
+//   CopyArea from the root window into a pixmap that is a buffer of its own (DRI3)
+//   NameWindowPixmap and BuffersFromPixmap, and DAMAGE to know when to look
+// What the card then has in the buffer is compared with GetImage. Only for the private
+// server of tests/gpu_check.fsc and tests/picture_card_live.fsc.
+import std.io
+import std.math
+import std.mem
+import std.os
+import dri3_live as x
+import gpu.gbm as g
+import picture_live as live
+import present_live as p
+
+extern "libX11.so.6" fn XCreateGC(d: *void, id: u64, mask: u64, values: *void) -> *void
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: *void) -> i32
+extern "libX11.so.6" fn XSetSubwindowMode(d: *void, gc: *void, mode: i32) -> i32
+extern "libX11.so.6" fn XSetClipRectangles(d: *void, gc: *void, x: i32, y: i32, list: *const live.Rect, count: i32, order: i32) -> i32
+extern "libX11.so.6" fn XCopyArea(d: *void, from: u64, to: u64, gc: *void, x: i32, y: i32, width: u32, height: u32, to_x: i32, to_y: i32) -> i32
+extern "libXcomposite.so.1" fn XCompositeRedirectWindow(d: *void, window: u64, mode: i32)
+extern "libXcomposite.so.1" fn XCompositeUnredirectWindow(d: *void, window: u64, mode: i32)
+extern "libXcomposite.so.1" fn XCompositeNameWindowPixmap(d: *void, window: u64) -> u64
+
+const SPAN = 333
+const TALL = 217
+
+// The display, and what the client itself makes of buffers.
+struct Card { d: *void, conn: *void, root: u64, device: *void }
+
+// Called before everything that could hang the card, for a record on the disk.
+var notes: fn(*const u8, i64) = null
+fn note(what: *const u8, value: i64) { if notes != null { notes(what, value) } }
+
+fn says(why: *const u8) -> bool { io_print("Card pictures: "); io_println(why); return false }
+
+// A pixmap of the server with the memory of this buffer, or 0.
+fn bo_pixmap(k: *const Card, bo: *void, width: i64, height: i64) -> u32 {
+    let planes = g.gbm_bo_get_plane_count(bo) as i64
+    if planes < 1 || planes > 4 { return 0 }
+    var fds: [4]i32
+    var strides: [4]u32
+    var offsets: [4]u32
+    for i in 0..planes {
+        fds[i] = g.gbm_bo_get_fd_for_plane(bo, i as i32)
+        if fds[i] < 0 { return 0 }
+        strides[i] = g.gbm_bo_get_stride_for_plane(bo, i as i32)
+        offsets[i] = g.gbm_bo_get_offset(bo, i as i32)
+    }
+    let id = x.xcb_generate_id(k.conn)
+    // XCB closes the descriptors.
+    let cookie = x.xcb_dri3_pixmap_from_buffers_checked(k.conn, id, k.root as u32, planes as u8, width as u16, height as u16,
+        strides[0], offsets[0], strides[1], offsets[1], strides[2], offsets[2], strides[3], offsets[3], 24, 32,
+        g.gbm_bo_get_modifier(bo), &fds[0])
+    if !x.live_dri_checked(k.conn, cookie) { return 0 }
+    return id
+}
+
+// Whether the buffer has what GetImage reads there.
+fn holds(k: *const Card, bo: *void, width: i64, height: i64, id: u64, px: i64, y: i64) -> bool {
+    var stride: u32
+    var map: *void
+    let at = g.gbm_bo_map(bo, 0, 0, width as u32, height as u32, 1, &stride, &map)
+    if at == null { return says("a buffer cannot be read") }
+    defer g.gbm_bo_unmap(bo, map)
+    let shot = p.XGetImage(k.d, id, px as i32, y as i32, width as u32, height as u32, 0xffffffff, 2)
+    if shot == null { return says("the server does not answer") }
+    defer p.XDestroyImage(shot)
+    let image = shot as *live.Image
+    for row in 0..height {
+        let one = (at + row * stride as i64) as *const u32
+        let two = (image.data + row * image.stride as i64) as *const u32
+        for i in 0..width { if ((one[i] ^ two[i]) & 0xffffff) != 0 {
+            io_print("Card pictures: at "); io_print_i64(i); io_print(" "); io_print_i64(row)
+            io_print(" is "); io_print_i64((one[i] & 0xffffff) as i64); io_print(" and not "); io_print_i64((two[i] & 0xffffff) as i64); io_println("")
+            return false
+        } }
+    }
+    return true
+}
+
+// The same for a buffer of the client. It reads what comes in by a new import, as another
+// program would. A driver may think that it knows what is in a buffer of its own.
+fn arrived(k: *const Card, own: *void, id: u64, px: i64, y: i64) -> bool {
+    let planes = g.gbm_bo_get_plane_count(own) as i64
+    var desc = g.GbmImportModifier { width: SPAN, height: TALL, format: g.DRM_XRGB8888, count: planes as u32, modifier: g.gbm_bo_get_modifier(own) }
+    let fd = g.gbm_bo_get_fd(own)
+    if fd < 0 || planes < 1 || planes > 4 { return false }
+    for i in 0..planes {
+        desc.fds[i] = fd
+        desc.strides[i] = g.gbm_bo_get_stride_for_plane(own, i as i32) as i32
+        desc.offsets[i] = g.gbm_bo_get_offset(own, i as i32) as i32
+    }
+    let bo = g.gbm_bo_import(k.device, g.GBM_IMPORT_MODIFIER, &desc as *void, g.GBM_RENDERING)
+    os_close(fd as i64)
+    if bo == null { return says("the card does not take its own buffer") }
+    defer g.gbm_bo_destroy(bo)
+    return holds(k, bo, SPAN, TALL, id, px, y)
+}
+
+struct Scene { under: u64, over: u64, gc: *void }
+
+fn scene(k: *const Card) -> Scene {
+    let one = Scene { under: p.XCreateSimpleWindow(k.d, k.root, 30, 20, 200, 150, 3, 0xff8800, 0x203040),
+        over: p.XCreateSimpleWindow(k.d, k.root, 120, 90, 180, 130, 0, 0, 0x00aa55), gc: p.XDefaultGC(k.d, 0) }
+    p.XMapWindow(k.d, one.under)
+    p.XMapWindow(k.d, one.over)
+    p.XSync(k.d, 0)
+    return one
+}
+
+fn scene_end(k: *const Card, one: *const Scene) {
+    live.XDestroyWindow(k.d, one.under)
+    live.XDestroyWindow(k.d, one.over)
+    p.XSync(k.d, 0)
+}
+
+fn turn(k: *const Card, one: *const Scene, i: i64) {
+    p.XSetForeground(k.d, one.gc, 0x112233 + i as u64 * 0x050709)
+    p.XFillRectangle(k.d, one.under, one.gc, (i % 16 * 9) as i32, (i % 7 * 20) as i32, 60, 50)
+}
+
+// The screen in each of these layouts, whole and then only what a region leaves.
+fn copies(k: *const Card, list: []const u64) -> bool {
+    var one = scene(k)
+    defer scene_end(k, &one)
+    let gc = XCreateGC(k.d, k.root, 0, null)
+    XSetSubwindowMode(k.d, gc, 1)
+    defer XFreeGC(k.d, gc)
+    for i in 0..list.len {
+        note("copy into a buffer of layout", list[i] as i64)
+        let bo = g.gbm_bo_create_with_modifiers2(k.device, SPAN, TALL, g.DRM_XRGB8888, &list[i], 1, g.GBM_RENDERING)
+        if bo == null { return says("the card makes no buffer of a layout that the server offers") }
+        defer g.gbm_bo_destroy(bo)
+        let pm = bo_pixmap(k, bo, SPAN, TALL)
+        if pm == 0 { return says("the server refuses a buffer") }
+        defer p.XFreePixmap(k.d, pm as u64)
+        let all = live.Rect { width: SPAN, height: TALL }
+        XSetClipRectangles(k.d, gc, 0, 0, &all, 1, 0)
+        XCopyArea(k.d, k.root, pm as u64, gc, 5, 7, SPAN, TALL, 0, 0)
+        // The answer comes when the copy is complete.
+        p.XSync(k.d, 0)
+        if !arrived(k, bo, k.root, 5, 7) { return says("wrong pixels in a copy of the screen") }
+        for step in 0..12 {
+            turn(k, &one, step)
+            // Where the window has changed, in the pixmap.
+            let part = live.Rect { x: (28 + step * 9) as i16, y: (16 + step % 7 * 20) as i16, width: 60, height: 50 }
+            XSetClipRectangles(k.d, gc, 0, 0, &part, 1, 0)
+            XCopyArea(k.d, k.root, pm as u64, gc, 5, 7, SPAN, TALL, 0, 0)
+            p.XSync(k.d, 0)
+            if !arrived(k, bo, k.root, 5, 7) { return says("wrong pixels after a copy of what has changed") }
+        }
+    }
+    return true
+}
+
+// A window under another one, on a texture. When DAMAGE speaks the buffer has it.
+fn window(k: *const Card) -> bool {
+    note("a window as a buffer", 0)
+    var event: i32
+    var error: i32
+    if live.XDamageQueryExtension(k.d, &event, &error) == 0 { return says("no DAMAGE") }
+    var one = scene(k)
+    defer scene_end(k, &one)
+    XCompositeRedirectWindow(k.d, one.under, 0)
+    let damage = live.XDamageCreate(k.d, one.under, 3)
+    let name = XCompositeNameWindowPixmap(k.d, one.under)
+    p.XSync(k.d, 0)
+    let r = x.xcb_dri3_buffers_from_pixmap_reply(k.conn, x.xcb_dri3_buffers_from_pixmap(k.conn, name as u32), null)
+    if r == null || r.count == 0 || r.count > 4 { return says("the server gives no buffer of a window") }
+    defer x.xcb_release_reply(r as *void)
+    let width = r.width as i64
+    let height = r.height as i64
+    // With the border.
+    if width != 206 || height != 156 { return says("a buffer of another size") }
+    let fds = x.xcb_dri3_buffers_from_pixmap_reply_fds(k.conn, r)
+    var desc = g.GbmImportModifier { width: width as u32, height: height as u32, format: g.DRM_XRGB8888, count: r.count as u32, modifier: r.modifier }
+    for i in 0..r.count as i64 {
+        desc.fds[i] = fds[i]
+        desc.strides[i] = x.xcb_dri3_buffers_from_pixmap_strides(r)[i] as i32
+        desc.offsets[i] = x.xcb_dri3_buffers_from_pixmap_offsets(r)[i] as i32
+    }
+    let bo = g.gbm_bo_import(k.device, g.GBM_IMPORT_MODIFIER, &desc as *void, g.GBM_RENDERING)
+    for i in 0..r.count as i64 { os_close(fds[i] as i64) }
+    if bo == null { return says("the card does not take the buffer of a window") }
+    defer g.gbm_bo_destroy(bo)
+    if !holds(k, bo, width, height, name, 0, 0) { return says("wrong pixels of a window") }
+    for step in 0..30 {
+        turn(k, &one, step)
+        let until = os_clock_ns() + 5000000000
+        var told: bool
+        while !told {
+            var raw: [24]u64
+            while p.XPending(k.d) > 0 { p.XNextEvent(k.d, &raw[0]); told = told || (raw[0] as i32 & 0x7f) == event }
+            if os_clock_ns() > until { return says("no news of a window") }
+            if !told { os_sleep_ms(1) }
+        }
+        if !holds(k, bo, width, height, name, 0, 0) { return says("the buffer of a window is behind its damage") }
+        live.XDamageSubtract(k.d, damage, 0, 0)
+        p.XSync(k.d, 0)
+    }
+    p.XFreePixmap(k.d, name)
+    XCompositeUnredirectWindow(k.d, one.under, 0)
+    p.XSync(k.d, 0)
+    return true
+}
+
+// The layouts that the server takes. The reply stays, a test ends soon.
+fn offered(k: *const Card) -> []const u64 {
+    let none: []const u64 = (null as *const u64)[0..0]
+    let r = x.xcb_dri3_get_supported_modifiers_reply(k.conn, x.xcb_dri3_get_supported_modifiers(k.conn, k.root as u32, 24, 32), null)
+    if r == null { return none }
+    let count = r[3] as i64
+    let list = x.xcb_dri3_get_supported_modifiers_screen_modifiers(r)
+    if count < 1 || count > 64 || list == null { return none }
+    return list[0..count]
+}
