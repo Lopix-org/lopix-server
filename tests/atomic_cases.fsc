@@ -1,0 +1,419 @@
+// Taking a card, changing its outputs and giving it back, with atomic control
+// and with the old calls. The libdrm stand-in keeps the state of the card as a
+// kernel does, so a test can compare all of it. Run it only with that
+// stand-in: make test-atomic.
+import std.dynlib
+import std.fmt
+import std.io
+import std.mem
+import std.os
+import std.testing
+import backends.native.atomic
+import backends.native.card
+import backends.native.flip
+import backends.native.kms
+import backends.native.native_display
+import backends.native.seat
+import core.model
+import display.dpms
+import display.monitors
+import drm_stand_state as fake
+
+const CONSOLE: u32 = 7          // the framebuffer of the console
+const OLD_CURSOR: u32 = 8       // and of a cursor that was left on
+const SECOND: i64 = 1000000000
+
+var drm: *fake.StandIn
+var before: [192]u64
+var before_data: [192]u64       // what the blobs had in them
+var server: *Server
+var native: NativeDisplay
+var queue: i64
+var pipe_end: i64 = -1
+
+fn blob(first: u8, length: u32, owned: bool) -> u64 {
+    drm.last_blob += 1
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        if b.id != 0 { continue }
+        b[0] = fake.StandBlob { id: 1000 + drm.last_blob, length: length, owned: owned }
+        for j in 0..(length as i64) { b.data[j] = first }
+        return b.id as u64
+    }
+    return 0
+}
+fn data(at: i64) -> u64 {
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        if b.id == 0 || b.id as u64 != drm.values[at] { continue }
+        var sum: u64 = 17
+        for j in 0..(b.length as i64) { sum = sum * 31 + b.data[j] as u64 }
+        return sum
+    }
+    return 0
+}
+// EDID, HDR metadata, mode and color tables.
+fn is_blob(at: i64) -> bool {
+    let slot = at % 16
+    if at < fake.S_CRTC { return slot == 3 || slot == 5 }
+    return at < fake.S_PLANE && (slot == 1 || (slot >= 3 && slot <= 5))
+}
+
+fn edid(hdr: bool) -> u64 {
+    let id = blob(0, 256, true)
+    var d: *u8
+    for i in 0..fake.STAND_BLOBS { if drm.blobs[i].id as u64 == id { d = &drm.blobs[i].data[0] } }
+    if !hdr || d == null { return id }
+    for i in 1..7 { d[i] = 255 }
+    d[18] = 1; d[19] = 4; d[20] = 0xb0; d[126] = 1
+    d[128] = 2; d[129] = 3; d[130] = 12
+    d[132] = 0xe3; d[133] = 5; d[134] = 128
+    d[136] = 0xe3; d[137] = 6; d[138] = 4; d[139] = 1
+    for part in 0..2 {
+        var sum: i64
+        for i in 0..127 { sum += d[part * 128 + i] as i64 }
+        d[part * 128 + 127] = (256 - (sum & 255)) as u8
+    }
+    return id
+}
+
+fn open_pipe(handle: *void, path: *const u8, fd: *i32) -> i32 {
+    var ends: [2]i32
+    if @syscall(293, &ends[0], 0x80800) != 0 { return -1 }
+    if pipe_end >= 0 { os_close(pipe_end) }
+    pipe_end = ends[1] as i64
+    fd[0] = ends[0]
+    return 1
+}
+fn shut(handle: *void, id: i32) -> i32 { return 0 }
+
+fn a_mode(w: u16, h: u16) -> fake.StandMode {
+    var m = Mode { clock: 25175, width: w, h_start: w + 1, h_end: w + 2, h_total: 800,
+        height: h, v_start: h + 1, v_end: h + 2, v_total: 525 }
+    if w == 8 { m.kind = 8 }
+    return (&m as *fake.StandMode)[0]
+}
+
+// Two monitors that show a console. `dirty` is what a program that changed
+// color, rotation and the cursor may leave.
+fn prepare(atomic: bool, dirty: bool, hdr: bool) {
+    let memory = drm.map_fd
+    drm[0] = fake.StandIn { map_fd: memory }
+    fake.stand_card(drm, atomic)
+    drm.mode = a_mode(8, 4)
+    drm.mode2 = a_mode(4, 2)
+    drm.fbs_known[0] = CONSOLE
+    drm.fbs_known[1] = OLD_CURSOR
+    let v = &drm.values[0]
+    for i in 0..2 {
+        drm.links[i] = fake.StandConnector { id: i as u32 + 1, kind: 15, number: i as u32 + 1, connection: 1, count: 2 }
+        v[i * 16] = i as u64 + 1
+        v[i * 16 + 2] = 8
+        v[i * 16 + 5] = edid(hdr && i == 0)
+        let mode = blob(0, 68, false)
+        for j in 0..fake.STAND_BLOBS { if drm.blobs[j].id as u64 == mode { mem_copy_bytes(&drm.blobs[j].data[0], &drm.mode.data[0], 68) } }
+        v[fake.S_CRTC + i * 16] = 1
+        v[fake.S_CRTC + i * 16 + 1] = mode
+        let at = fake.S_PLANE + i * 16
+        v[at] = i as u64 + 1
+        v[at + 1] = CONSOLE as u64
+        v[at + 4] = (8 * 65536) as u64
+        v[at + 5] = (4 * 65536) as u64
+        v[at + 8] = 8
+        v[at + 9] = 4
+    }
+    if dirty {
+        v[1] = 9
+        v[3] = blob(3, 32, false)
+        v[fake.S_CRTC + 2] = 1
+        for slot in 3..6 { v[fake.S_CRTC + slot] = blob(slot as u8, 64, false) }
+        v[fake.S_PLANE + 10] = 4
+        v[fake.S_PLANE + 11] = 0x7fff
+        let cursor = fake.S_PLANE + 32
+        v[cursor] = 1
+        v[cursor + 1] = OLD_CURSOR as u64
+        v[cursor + 4] = (2 * 65536) as u64
+        v[cursor + 5] = (2 * 65536) as u64
+        v[cursor + 6] = 3
+        v[cursor + 8] = 2
+        v[cursor + 9] = 2
+    }
+    before = drm.values
+    for at in 0..192 { before_data[at] = data(at) }
+}
+
+fn acquire(old: bool, color: *const u8) -> bool {
+    server = server_new(8, 4)
+    if server == null { return false }
+    let s = server
+    s.native_path = "/dev/dri/card0"
+    s.old_kms = old
+    s.native_color = color
+    native = NativeDisplay {}
+    let n = &native
+    queue = @syscall(291, 0x80000)
+    n.session = Seat { fd: -1, enabled: true, handle: s as *void, get_device: open_pipe, put_device: shut }
+    n.output = Kms { fd: -1, card: &n.card, peer: &n.second, clock: &s.frame_clock, cursor: &n.cursor }
+    n.second = Kms { fd: -1, card: &n.card, peer: &n.output, secondary: true, clock: &s.frame_clock2, cursor: &n.cursor }
+    n.devices.fd = -1
+    return acquire_output(s, n, queue)
+}
+
+fn release() {
+    release_output(server, &native)
+    server_free(server)
+    os_close(queue)
+}
+
+fn shows(head: i64) -> u32 {
+    if drm.values[fake.S_CRTC + head * 16] == 0 { return 0 }
+    return drm.values[fake.S_PLANE + head * 16 + 1] as u32
+}
+fn ours(k: *Kms, head: i64) -> bool { return shows(head) != 0 && shows(head) == k.screens[k.front].id }
+
+// The card is as the last program left it. Only the numbers of blobs differ.
+fn as_before() -> bool {
+    var same = true
+    for at in 0..192 {
+        let equal = (is_blob(at) && data(at) == before_data[at]) || (!is_blob(at) && drm.values[at] == before[at])
+        if !equal { same = false; io_print("  differs at "); io_print_i64(at); io_println("") }
+    }
+    return same
+}
+fn no_blobs_left() -> bool {
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        // The two EDIDs belong to the kernel.
+        if b.id != 0 && b.owned && b.id as u64 != drm.values[5] && b.id as u64 != drm.values[21] { return false }
+    }
+    return drm.bad_blob == 0
+}
+fn clean(what: *const u8) {
+    test_expect(as_before() && no_blobs_left() && drm.shown_removed == 0, what)
+}
+
+fn begin_and_end() {
+    for dirty in 0..2 {
+        prepare(true, dirty == 1, false)
+        test_expect(acquire(false, null) && native.card.atomic && server.atomic_kms, "atomic control")
+        let v = &drm.values[0]
+        test_expect(ours(&native.output, 0) && ours(&native.second, 1) && drm.sets == 1 && drm.old_calls == 0, "both outputs in one commit")
+        test_expect(drm.tests >= 1, "after a test")
+        for i in 1..6 { if i != 2 && i != 4 && i != 5 { test_expect(v[i] == 0, "standard connector color") } }
+        for i in 2..6 { test_expect(v[fake.S_CRTC + i] == 0, "no color tables and no variable refresh") }
+        test_expect(v[fake.S_PLANE + 10] == 1 && v[fake.S_PLANE + 11] == 0xffff && v[fake.S_PLANE + 33] == 0,
+            "upright, opaque and without the old cursor")
+        release()
+        test_expect(drm.sets == 2, "both given back in one commit")
+        clean("given back as it was")
+    }
+    prepare(true, true, false)
+    test_expect(acquire(false, null), "acquired")
+    drm.fbs_known[0] = 0
+    release()
+    test_expect(shows(0) == 0 && shows(1) == 0 && drm.values[fake.S_CRTC + 1] == 0, "the old picture is gone: no picture")
+    test_expect(drm.values[1] == 9 && data(3) == before_data[3] && data(fake.S_CRTC + 3) == before_data[fake.S_CRTC + 3] && drm.shown_removed == 0 && no_blobs_left(),
+        "but the other values are back")
+}
+
+fn old_way_works(what: *const u8) {
+    let s = server
+    test_expect(!native.card.atomic && !s.atomic_kms && s.dual && ours(&native.output, 0) && ours(&native.second, 1) && drm.old_calls > 0, what)
+    test_expect(kms_select(s, 1, 0, 0) && ours(&native.output, 0), "mode change")
+    test_expect(kms_power(s, false) && shows(0) == 0 && shows(1) == 0 && kms_power(s, true) && ours(&native.output, 0) && ours(&native.second, 1), "power")
+    release()
+    test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE && drm.shown_removed == 0 && no_blobs_left(), "the console is back")
+}
+
+fn fallback() {
+    prepare(false, false, false)
+    test_expect(acquire(false, null) && drm.commits == 0, "a driver without atomic control")
+    old_way_works("old calls")
+    prepare(true, false, false)
+    test_expect(acquire(true, null) && drm.commits == 0, "asked for on the command line")
+    old_way_works("old calls on request")
+    for id in [301, 201, 100, 304] {
+        prepare(true, false, false)
+        drm.missing = id as u32
+        test_expect(acquire(false, null) && drm.commits == 0, "a property is missing")
+        old_way_works("old calls without that property")
+    }
+    prepare(true, false, false)
+    drm.never = true
+    test_expect(acquire(false, null) && drm.commits > 0 && drm.old_calls > 0 && native.old_way, "the driver refuses")
+    let asked = drm.commits
+    old_way_works("old calls after a refusal")
+    test_expect(drm.commits == asked, "it is not asked again")
+    // An output that cannot be used at all still ends the start.
+    prepare(true, false, false)
+    for i in 0..2 { drm.links[i].connection = 2 }
+    test_expect(!acquire(false, null), "no monitor")
+    server_free(server)
+    os_close(queue)
+    test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE, "nothing was changed")
+}
+
+// Take the server to its next turn, some time from now.
+fn turn(later: i64) { output_tick(server, &native, os_clock_ns() + later) }
+
+fn refused_later() {
+    prepare(true, false, false)
+    test_expect(acquire(false, null), "acquired")
+    drm.never = true
+    server.repaint = true
+    turn(0)
+    turn(2 * SECOND)
+    test_expect(native.output.fd < 0 && native.old_way, "the card is closed to change the way")
+    test_expect(acquire_output(server, &native, queue), "and opened again")
+    test_expect(!native.card.atomic && ours(&native.output, 0) && ours(&native.second, 1), "with the old calls")
+    let commits = drm.commits
+    server.repaint = true
+    turn(0)
+    test_expect(drm.commits == commits && drm.flips == 0 && drm.old_calls > 2, "which stay")
+    release()
+}
+
+fn one_of_two() {
+    prepare(true, false, false)
+    drm.one_only = true
+    test_expect(acquire(false, null) && native.card.atomic, "atomic control stays")
+    let s = server
+    test_expect(s.dual && ours(&native.output, 0) && shows(1) == 0 && s.windows[0].width == 8 && s.monitor2.list.current == -1 &&
+        s.monitor2.panel.connection == CONNECTED, "one picture, and the other output is connected but off")
+    let now = drm.values
+    test_expect(!kms_select2(s, 0, 0, 0) && native.second.disabled, "the second is refused")
+    var same = true
+    for i in 0..192 { same = same && (now[i] == drm.values[i] || is_blob(i)) }
+    test_expect(same, "and nothing changes on the screen")
+    test_expect(kms_select(s, -1, 0, 0) && kms_select2(s, 0, 0, 0) && shows(0) == 0 && ours(&native.second, 1), "one at a time works")
+    release()
+    test_expect(drm.old_calls == 0, "only atomic control")
+}
+
+fn hdr() {
+    for old in 0..2 {
+        prepare(true, false, true)
+        test_expect(acquire(old == 1, "hdr10") && native.card.atomic == (old == 0), "HDR on the first output")
+        let v = &drm.values[0]
+        test_expect(v[1] == 9 && v[2] == 10 && v[3] != 0 && v[17] == 0 && v[18] == 8 && v[19] == 0, "and only there")
+        test_expect(ours(&native.output, 0) && ours(&native.second, 1) && native.output.screens[0].id != 0, "both pictures")
+        test_expect(kms_select(server, 1, 0, 0) && v[3] != 0 && ours(&native.output, 0), "HDR stays after a mode change")
+        test_expect(kms_power(server, false) && v[1] == 0 && v[2] == 8 && v[3] == 0 && shows(0) == 0, "off without HDR")
+        test_expect(kms_power(server, true) && v[1] == 9 && v[3] != 0 && ours(&native.output, 0), "on with HDR")
+        release()
+        test_expect(v[1] == 0 && v[2] == 8 && v[3] == 0 && shows(0) == CONSOLE && shows(1) == CONSOLE && no_blobs_left() && drm.shown_removed == 0,
+            "the next program gets a normal output")
+    }
+}
+
+fn other_monitor() {
+    prepare(true, false, false)
+    test_expect(acquire(false, null), "acquired")
+    drm.values[5] = blob(0, 256, true)
+    test_expect(kms_connected(&native.output), "the same monitor, read again")
+    drm.values[5] = blob(5, 256, true)
+    test_expect(!kms_connected(&native.output) && kms_connected(&native.output), "another monitor with the same modes is noticed once")
+    release()
+}
+
+// One step after another, while one commit fails. Each step ends as it began
+// or as asked. Returns false when no commit was left to fail.
+fn journey(at: i64, error: i32, late: bool) -> bool {
+    let failed = g_test_fail
+    defer if g_test_fail != failed { io_print("  with error "); io_print_i64(error as i64); io_print(" at commit "); io_print_i64(at); io_println("") }
+    prepare(true, true, false)
+    drm.fail_at = at
+    drm.fail = error
+    drm.late = late
+    let taken = acquire(false, null)
+    let s = server
+    let n = &native
+    if taken && n.card.atomic {
+        test_expect((shows(0) == CONSOLE) == (shows(1) == CONSOLE), "taken together or not at all")
+        for step in 0..5 {
+            let left = shows(0)
+            let right = shows(1)
+            var done: bool
+            if step == 0 { done = kms_select(s, 1, 0, 0) }
+            if step == 1 { done = kms_power(s, false) }
+            if step == 2 { kms_power(s, true); done = !n.output.relight && !n.second.relight }
+            if step == 3 { done = kms_select2(s, -1, 0, 0) }
+            if step == 4 { done = kms_select2(s, 0, 0, 0) }
+            if n.output.flip.gone || n.second.flip.gone { break }
+            if step == 0 {
+                test_expect(ours(&n.output, 0) && shows(1) == right && (done || shows(0) == left), "mode")
+                test_expect(n.output.mode.width == 4 || !done, "mode as asked")
+            }
+            if step == 1 { test_expect((shows(0) == 0) == (shows(1) == 0) && (shows(0) == 0) == done, "both dark or both lit") }
+            if step == 2 && done { test_expect(ours(&n.output, 0) && (ours(&n.second, 1) || n.second.disabled), "both lit") }
+            if step >= 3 && !n.output.relight { test_expect(ours(&n.output, 0) && (shows(1) == 0) == n.second.disabled, "the other one") }
+        }
+        test_expect(drm.old_calls == 0, "never both ways")
+        if drm.broke { test_expect(n.output.flip.gone || n.second.flip.gone, "an unclear answer ends the use of the device") }
+    } else if taken { test_expect(ours(&n.output, 0) && ours(&n.second, 1), "taken with the old calls") }
+    test_expect(drm.shown_removed == 0, "nothing is freed that is on the screen")
+    let used = drm.commits
+    if taken { release() } else { release_output(s, n); server_free(s); os_close(queue) }
+    let restored = shows(0) == CONSOLE && shows(1) == CONSOLE
+    test_expect((restored || (shows(0) == 0 && shows(1) == 0)) && drm.shown_removed == 0 && no_blobs_left(), "the old picture or none")
+    if used >= at && !drm.late && drm.old_calls == 0 { test_expect(as_before(), "a failure in between leaves nothing behind") }
+    return drm.commits >= at
+}
+
+fn failures() {
+    let errors = [-22, -12, -16, -19]
+    for error in errors {
+        var at: i64 = 1
+        while at < 60 && journey(at, error as i32, false) { at += 1 }
+        test_expect(at > 12 && at < 60, "every commit failed once")
+    }
+    var at: i64 = 1
+    while at < 60 && journey(at, -5, true) { at += 1 }
+    test_expect(at > 12 && at < 60, "every commit had an unclear answer once")
+}
+
+// A flip with an unclear answer: the picture may be on the screen, so the
+// server treats it as sent, and closes the device before it frees anything.
+fn unclear_flip() {
+    prepare(true, false, false)
+    test_expect(acquire(false, null), "acquired")
+    let k = &native.output
+    test_expect(kms_next_tag(k), "tag")
+    drm.fail_at = drm.commits + 1
+    drm.fail = -5
+    drm.late = true
+    let next = k.screens[1 - k.front].id
+    test_expect(kms_flip(k, next) == 0 && k.flip.gone && shows(0) == next, "counts as sent")
+    drm.fail_at = drm.commits + 1
+    drm.late = false
+    let second = &native.second
+    test_expect(kms_next_tag(second) && kms_flip(second, second.screens[1].id) == -5 && !second.flip.gone, "a clear refusal is one")
+    lose_device(server, &native)
+    clean("and given back")
+    test_expect(native.output.fd < 0 && !native.old_way, "the card will be opened again")
+    release()
+}
+
+fn main() -> i64 {
+    let lib = dynlib_open("build/drm-stand-in.so", 2)
+    if lib == null { io_eprintln("no libdrm stand-in"); return 1 }
+    defer dynlib_close(lib)
+    let find = dynlib_sym(lib, "stand_in_state") as extern fn() -> *fake.StandIn
+    drm = find()
+    // Prove the preload before the KMS code can reach the real library.
+    drm.no_master = true
+    let absent = drmIsMaster(-1)
+    drm.no_master = false
+    if absent != 0 || drmIsMaster(-1) != 1 { io_eprintln("libdrm stand-in is not preloaded"); return 1 }
+    drm.map_fd = @syscall(319, "buffers", 0)
+    if drm.map_fd < 0 || @syscall(77, drm.map_fd, 4096) != 0 { return 1 }
+    begin_and_end()
+    fallback()
+    refused_later()
+    one_of_two()
+    hdr()
+    other_monitor()
+    unclear_flip()
+    failures()
+    return test_finish()
+}

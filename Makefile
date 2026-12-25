@@ -82,6 +82,13 @@ build/test-flip_cases: tests/flip_script.fsc tests/drm_stand_state.fsc
 test-flip-script: build/test-flip_cases build/drm-stand-in.so
 	@echo "build/test-flip_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-flip_cases
 
+# Taking a card, changing outputs and giving it back, by atomic commits and by
+# the old calls, with a refusal at every step.
+.PHONY: test-atomic
+build/test-atomic_cases: tests/drm_stand_state.fsc
+test-atomic: build/test-atomic_cases build/drm-stand-in.so
+	@echo "build/test-atomic_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-atomic_cases
+
 .PHONY: test integration
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
@@ -134,7 +141,7 @@ accessx: $(BINARY) build/test-accessx_cases build/test-accessx_live
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script
+test-software: test-power-kms test-flip-script test-atomic
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
@@ -325,6 +332,12 @@ build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
+# VKMS_LEGACY=1 runs a display guest with the old KMS calls. Its log then has to
+# say so, and otherwise that the server used atomic control.
+VKMS_LEGACY ?= 0
+VM_WAY = $(if $(filter 1,$(VKMS_LEGACY)),legacy,atomic)
+VM_SUFFIX = $(if $(filter 1,$(VKMS_LEGACY)),-legacy)
+
 define VM_BASE
 	@test -e $(VKMS_MODULES)/vmlinuz && test -x $(VKMS_QEMU)
 	rm -rf $(VKMS_ROOT)
@@ -333,6 +346,7 @@ define VM_BASE
 	ln -s usr/lib $(VKMS_ROOT)/lib
 	cp $(VM_DIR)/init $(VKMS_ROOT)/init
 	touch $(VKMS_ROOT)/lopix-vkms-initramfs
+	$(if $(filter 1,$(VKMS_LEGACY)),touch $(VKMS_ROOT)/legacy-kms)
 	cp "$(VM_SERVER)" $(VKMS_ROOT)/bin/lopix-server
 	cp "$(VM_CHECK)" $(VKMS_ROOT)/bin/lopix-display-check
 	mkdir -p $(VKMS_ROOT)/etc/fonts $(VKMS_ROOT)/usr/share/fonts
@@ -378,6 +392,7 @@ endif
 	  > build/vm/console.log 2>&1 || { tail -n 40 build/vm/console.log; exit 1; }
 	tail -n 20 build/vm/console.log
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
+	grep -q ' control $(VM_WAY)' build/vm/console.log
 	grep -q '^Input passed for motion' build/vm/console.log
 	grep -q '^Rechecked the original viewport and scanout after input' build/vm/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/vm/console.log
@@ -924,6 +939,7 @@ endif
 	$(VM_RUN) -- timeout -k 2 55 $(VM_QEMU) -m 640M -display none > $(VM_DIR)/console.log 2>&1 || { tail -n 40 $(VM_DIR)/console.log; exit 1; }
 	tail -n 35 $(VM_DIR)/console.log
 	grep -q '^LOPIX_DUAL_PASS' $(VM_DIR)/console.log
+	grep -q ' control $(VM_WAY)' $(VM_DIR)/console.log
 
 build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile
 	mkdir -p $(@D)
@@ -940,6 +956,7 @@ native-color: $(VM_SERVER) build/native-color/init
 	tail -n 35 $(VM_DIR)/console.log
 	grep -q 'HDR10 requires compatible SDR state' $(VM_DIR)/console.log
 	grep -q '^LOPIX_NATIVE_COLOR_PASS' $(VM_DIR)/console.log
+	grep -q ' control $(VM_WAY)' $(VM_DIR)/console.log
 
 build/native-color/init: tests/vkms/native_color.fsc $(wildcard tests/vkms/*.fsc) tests/present_live.fsc tests/dri3_live.fsc Makefile
 	mkdir -p $(@D)
