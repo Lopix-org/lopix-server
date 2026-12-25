@@ -5,6 +5,7 @@
 // for. Everybody else goes on. A request that is not known here waits until no
 // job is left. All of this only saves waiting: image_open keeps the rules for
 // what is not foreseen, such as the tile of a graphics context.
+import std.math
 import std.os
 import backends.native.direct
 import core.model
@@ -12,18 +13,28 @@ import core.windows
 import display.composite
 import display.scanout
 import graphics.draw
+import graphics.draw_device
 import graphics.image
+import graphics.pixman
 import graphics.regions
 import graphics.render
+import graphics.render_device
 import graphics.renderer
 import graphics.shm
+import graphics.stream
 import protocol.wire
 
 // So long the screen keeps the old picture while newer contents are on their
 // way. Then it shows the last complete ones that main memory has.
 const PAINT_PATIENCE_NS: i64 = 16000000
 
-struct Gate { s: *Server, r: *Renderer, held: bool }
+struct Gate {
+    s: *Server, r: *Renderer, held: bool,
+    // The renderer does this one, in the order of the requests.
+    device: bool,
+    // Drawing that needs main memory. What comes back for it is counted.
+    draws: bool,
+}
 
 fn gate_all(g: *Gate) { if g.r.pending != 0 { g.held = true } }
 
@@ -41,7 +52,8 @@ fn gate_image(g: *Gate, image: *Image, write: bool) {
         }
     }
     if !busy {
-        if image.memory == image.serial || r.lost { return }
+        if image.memory == image.serial || r.lost || g.device { return }
+        if g.draws && image.asked_ns == 0 { stream_bounced(image) }
         // The time is up. Then the request waits for the pixels itself.
         if image.asked_ns != 0 && !renderer_yields(image.asked_ns) { return }
         let _ = renderer_save(r, image, false)
@@ -81,7 +93,7 @@ fn gate_drawable(g: *Gate, id: u32, write: bool) {
     let w = find_window(g.s, id)
     if w == null { gate_pixmap(g, pixmap_lookup(g.s, id), write); return }
     // Reading a window can take in the windows inside.
-    if !write && w.meta.top != null { gate_scene(g); return }
+    if !write && w.meta.top != null && !g.device { g.draws = false; gate_scene(g); return }
     gate_window(g, w, write)
 }
 
@@ -152,11 +164,99 @@ fn gate_render(g: *Gate, c: *Client, minor: u8, q: []const u8) {
     }
 }
 
+// Whether the renderer draws this one, as far as it can be told.
+fn gate_draws(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
+    if op < 128 {
+        var plan: CorePlan
+        return core_plan(s, c, op, q, &plan)
+    }
+    if op != RENDER_OPCODE || q.len < 20 { return false }
+    var mask: *Picture
+    match minor {
+        8 => { mask = render_picture(s, gate_word(c, q, 12)) }
+        10, 11, 12, 13, 23, 24, 25, 26 => {}
+        _ => { return false }
+    }
+    var source: *Picture
+    if minor != 26 { source = render_picture(s, gate_word(c, q, 8)); if source == null { return false } }
+    return device_renders(q[4], source, mask, render_request_target_picture(s, c, q))
+}
+
+// Notes where the request that comes now writes, so that a copy on the device
+// falls behind only there.
+fn renderer_area(s: *Server, c: *Client, q: []const u8) {
+    let all = &s.images
+    all.area_of = null
+    if !all.renderer.draws || all.copies == null || q.len < 16 { return }
+    var pos: i64
+    var size: i64
+    var rects: i64
+    var image: *Image
+    match q[0] {
+        61 => { pos = 8; size = 12 }
+        62 => { pos = 20; size = 24 }
+        63 => { pos = 20; size = 24 }
+        70 => { rects = 12 }
+        72 => { pos = 16; size = 12 }
+        SHM_OPCODE => { if q[1] != 3 { return } pos = 24; size = 20 }
+        RENDER_OPCODE => {
+            if q[1] == 8 { pos = 28; size = 32 } else if q[1] == 26 { rects = 20 } else { return }
+            image = device_image(render_request_target_picture(s, c, q))
+        }
+        _ => { return }
+    }
+    if max_i64(pos, size) + 4 > q.len { return }
+    if q[0] != RENDER_OPCODE {
+        let id = core_request_target(c, q)
+        let w = find_window(s, id)
+        let pm = pixmap_lookup(s, id)
+        if w != null { image = w.image } else if pm != null { image = pm.image }
+    }
+    if image == null || image.copy == null { return }
+    if rects != 0 {
+        var left: i64 = 65536
+        var top = left
+        var right = -left
+        var bottom = -left
+        for off in rects..q.len - 7 by 8 {
+            let x = render_i16(c, q, off) as i64
+            let y = render_i16(c, q, off + 2) as i64
+            left = min_i64(left, x)
+            top = min_i64(top, y)
+            right = max_i64(right, x + read16(q, off + 4, c.big) as i64)
+            bottom = max_i64(bottom, y + read16(q, off + 6, c.big) as i64)
+        }
+        if left > right { return }
+        all.area = PxBox { x1: left as i32, y1: top as i32, x2: right as i32, y2: bottom as i32 }
+    } else {
+        let x = render_i16(c, q, pos)
+        let y = render_i16(c, q, pos + 2)
+        var width = read16(q, size, c.big) as i32
+        var height = read16(q, size + 2, c.big) as i32
+        if q[0] == 61 && width == 0 { width = 65536 }
+        if q[0] == 61 && height == 0 { height = 65536 }
+        all.area = PxBox { x1: x, y1: y, x2: x + width, y2: y + height }
+    }
+    all.area_of = image
+}
+
 // Whether this request has to stay where it is for now.
 fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
     let r = &s.images.renderer
-    if !r.on || (r.pending == 0 && s.images.copies == null) || direct_ignores(op) { return false }
-    var g = Gate { s: s, r: r }
+    if !r.on { return false }
+    if r.draws {
+        let st = &r.stream
+        // Behind a request that reads a buffer of the client, which it may
+        // write again as soon as the next one is answered.
+        if st.reads[c.slot] != 0 && st.first != null && st.first.command.id <= st.reads[c.slot] { return true }
+        st.reads[c.slot] = 0
+        st.asking = c.slot
+    }
+    if (r.pending == 0 && s.images.copies == null) || direct_ignores(op) { return false }
+    var g = Gate { s: s, r: r, device: r.draws && gate_draws(s, c, op, minor, q) }
+    g.draws = r.draws && !g.device && (op < 128 && op != 73 && op != 12)
+    if r.draws && (op == RENDER_OPCODE || (op == SHM_OPCODE && minor == 3)) { g.draws = !g.device }
+    if g.device && stream_full(r) { return true }
     if op < 128 { gate_core(&g, c, op, q) }
     else if op == RENDER_OPCODE { gate_render(&g, c, minor, q) }
     else if op == SHM_OPCODE && (minor == 3 || minor == 4) { gate_drawable(&g, gate_word(c, q, 4), minor == 3) }

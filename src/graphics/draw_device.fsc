@@ -1,0 +1,151 @@
+// Core drawing for the renderer: CopyArea, PolyFillRectangle, ClearArea and
+// PutImage, when all of the request is plain. That is one operation, copy, on
+// every plane, inside one rectangle at most, on a drawable without windows
+// inside and without a shape. All else, and every request with a fault in it,
+// goes the way through main memory.
+//
+// Like render_device.fsc this only draws where the pixels are already on the
+// device, or come from there.
+import std.math
+import core.model
+import core.windows
+import display.composite
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.stream
+import protocol.wire
+
+const CORE_RECTS = 4096
+
+struct CorePlan {
+    image: *Image, from: *Image, gc: *GraphicsContext, surface: Surface, source: Surface,
+}
+
+// The picture of this drawable as core drawing sees it, when it is a plain one.
+fn core_plain(s: *Server, id: u32, out: *Surface) -> *Image {
+    let w = find_window(s, id)
+    var image: *Image
+    if w != null {
+        if w.input_only || w.image == null { return null }
+        image = w.image
+    } else {
+        let pm = pixmap_lookup(s, id)
+        if pm == null || pm.image == null { return null }
+        image = pm.image
+    }
+    out[0] = Surface { width: image.width, height: image.height, depth: image.depth, pixels: image.pixels, window: w, server: s }
+    if w != null && (w.width as i64 != image.width || !draw_linear(out)) { return null }
+    return image
+}
+
+fn core_far(image: *const Image) -> bool { return image.memory != image.serial }
+
+// Whether the renderer does this. Changes nothing.
+fn core_plan(s: *Server, c: *Client, op: u8, q: []const u8, plan: *CorePlan) -> bool {
+    let r = &s.images.renderer
+    if !r.draws || s.images.copies == null || q.len < 12 { return false }
+    if op != 61 && op != 62 && op != 70 && op != 72 { return false }
+    if (op == 62 && q.len != 28) || (op == 61 && q.len != 16) || (op == 72 && q.len < 24) { return false }
+    var target = read32(q, 4, c.big)
+    var asked: bool
+    if op == 62 {
+        plan.from = core_plain(s, target, &plan.source)
+        if plan.from == null || !stream_reads(plan.from) { return false }
+        asked = core_far(plan.from) || plan.from.derived
+        target = read32(q, 8, c.big)
+    }
+    plan.image = core_plain(s, target, &plan.surface)
+    if plan.image == null || !stream_takes(plan.image, asked || target == OVERLAY_ID) { return false }
+    // Pixels from a client start in main memory. They stay there when they can.
+    if op == 72 && !core_far(plan.image) { return false }
+    if op == 61 {
+        let w = plan.surface.window
+        return w != null && q[1] <= 1 && window_has_background(w) && !w.meta.parent_relative && w.meta.background_pixmap == null
+    }
+    var at: i64 = 8
+    if op == 62 { at = 12 }
+    let gc = draw_gc(s, read32(q, at, c.big))
+    if gc == null || gc.depth != plan.surface.depth || (op == 70 && gc.values[8] != 0) { return false }
+    plan.gc = gc
+    var all = DrawBox { right: plan.image.width, bottom: plan.image.height }
+    if !draw_replace(&plan.surface, gc, &all) { return false }
+    if op == 62 { return plan.source.depth == plan.surface.depth && (plan.source.window == null || draw_linear(&plan.source)) }
+    if op == 72 { return q[1] == 2 && q[20] == 0 && q[21] == plan.surface.depth && plan.surface.depth >= 24 }
+    return true
+}
+
+fn core_region(region: *PxRegion, box: DrawBox) {
+    if box.right <= box.left || box.bottom <= box.top { pixman_region32_init(region); return }
+    pixman_region32_init_rect(region, box.left as i32, box.top as i32, (box.right - box.left) as u32, (box.bottom - box.top) as u32)
+}
+
+// True when the request is done.
+fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
+    var plan: CorePlan
+    if !core_plan(s, c, q[0], q, &plan) { return false }
+    let r = &s.images.renderer
+    let image = plan.image
+    stream_begin(r)
+    var region: PxRegion
+    if q[0] == 70 {
+        let count = (q.len - 12) / 8
+        if count > CORE_RECTS { return false }
+        pixman_region32_init(&region)
+        defer pixman_region32_fini(&region)
+        for off in 12..q.len by 8 {
+            let x = read16(q, off, c.big) as i16 as i64
+            let y = read16(q, off + 2, c.big) as i16 as i64
+            var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(image.width, x + read16(q, off + 4, c.big) as i64),
+                bottom: min_i64(image.height, y + read16(q, off + 6, c.big) as i64) }
+            let _ = draw_replace(&plan.surface, plan.gc, &area)
+            var part: PxRegion
+            core_region(&part, area)
+            let ok = pixman_region32_union(&region, &region, &part) != 0
+            pixman_region32_fini(&part)
+            if !ok { return false }
+        }
+        return stream_fill(r, image, &region, plan.gc.values[2] & depth_mask(image.depth))
+    }
+    var at: i64 = 20
+    if q[0] == 61 { at = 8 }
+    if q[0] == 72 { at = 16 }
+    var size: i64 = 24
+    if q[0] != 62 { size = 12 }
+    let x = read16(q, at, c.big) as i16 as i64
+    let y = read16(q, at + 2, c.big) as i16 as i64
+    let width = read16(q, size, c.big) as i64
+    let height = read16(q, size + 2, c.big) as i64
+    var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(image.width, x + width), bottom: min_i64(image.height, y + height) }
+    if q[0] == 61 {
+        if width == 0 { area.right = image.width }
+        if height == 0 { area.bottom = image.height }
+        let w = plan.surface.window
+        let redirect = w.composite as *Redirect
+        core_region(&region, area)
+        let ok = (redirect != null && redirect.children_manual != 0) || stream_fill(r, image, &region, w.background)
+        pixman_region32_fini(&region)
+        if ok { draw_clear_events(s, c, q, w, area) }
+        return ok
+    }
+    if q[0] == 72 {
+        if q.len != 24 + width * height * 4 { return false }
+        let _ = draw_replace(&plan.surface, plan.gc, &area)
+        core_region(&region, area)
+        let ok = stream_load(r, image, &region, (q.ptr + 24) as *const u32, width, x, y, 0xffffffff)
+        pixman_region32_fini(&region)
+        return ok
+    }
+    let dx = x - read16(q, 16, c.big) as i16 as i64
+    let dy = y - read16(q, 18, c.big) as i16 as i64
+    let valid = DrawBox { left: max_i64(area.left, dx), top: max_i64(area.top, dy),
+        right: min_i64(area.right, plan.from.width + dx), bottom: min_i64(area.bottom, plan.from.height + dy) }
+    var part = valid
+    let _ = draw_replace(&plan.surface, plan.gc, &part)
+    core_region(&region, part)
+    let ok = stream_copy(r, image, plan.from, &region, dx, dy)
+    pixman_region32_fini(&region)
+    if ok && plan.gc.values[16] != 0 { draw_copy_expose(c, q, area, valid) }
+    return ok
+}
