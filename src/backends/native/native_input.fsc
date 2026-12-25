@@ -11,6 +11,7 @@ import backends.native.seat
 import input.input
 import input.devices
 import input.touch
+import input.gestures
 import input.accessx
 import input.xkb
 import graphics.regions
@@ -41,20 +42,24 @@ struct NativeAPI {
     absolute_x: extern fn(*void, u32) -> f64, absolute_y: extern fn(*void, u32) -> f64,
     has_axis: extern fn(*void, i32) -> i32, scroll: extern fn(*void, i32) -> f64,
     wheel: extern fn(*void, i32) -> f64,
-    // Touchscreens. A test that stands in for libinput may leave these out.
+    // Touchscreens and touchpads. A test that stands in for libinput may leave these out.
     devices: bool,
     name: extern fn(*void) -> *const u8,
     vendor: extern fn(*void) -> u32, product: extern fn(*void) -> u32,
     capable: extern fn(*void, i32) -> i32, touch_count: extern fn(*void) -> i32,
     touch: extern fn(*void) -> *void, touch_slot: extern fn(*void) -> i32,
     touch_x: extern fn(*void, u32) -> f64, touch_y: extern fn(*void, u32) -> f64,
+    gesture: extern fn(*void) -> *void, fingers: extern fn(*void) -> i32, cancelled: extern fn(*void) -> i32,
+    gesture_dx: extern fn(*void) -> f64, gesture_dy: extern fn(*void) -> f64,
+    gesture_raw_dx: extern fn(*void) -> f64, gesture_raw_dy: extern fn(*void) -> f64,
+    scale: extern fn(*void) -> f64, angle: extern fn(*void) -> f64,
 }
 
 struct NativeSource {
     identity: u64, keys: [256]bool, buttons: [INPUT_BUTTONS]bool,
     carry_x: f64, carry_y: f64, wheel: [2]f64,
-    // The slave device of a touchscreen, or 0.
-    touch: u16,
+    // The slave devices of a touchscreen and of a touchpad with gestures.
+    touch: u16, pad: u16,
 }
 
 struct NativeInput {
@@ -128,6 +133,22 @@ fn native_bind(api: *NativeAPI) -> bool {
     api.touch_slot = dynlib_sym(lib, names[31]) as extern fn(*void) -> i32
     api.touch_x = dynlib_sym(lib, names[32]) as extern fn(*void, u32) -> f64
     api.touch_y = dynlib_sym(lib, "libinput_event_touch_get_y_transformed") as extern fn(*void, u32) -> f64
+    let more: [9]*const u8 = [
+        "libinput_event_get_gesture_event", "libinput_event_gesture_get_finger_count",
+        "libinput_event_gesture_get_cancelled", "libinput_event_gesture_get_dx", "libinput_event_gesture_get_dy",
+        "libinput_event_gesture_get_dx_unaccelerated", "libinput_event_gesture_get_dy_unaccelerated",
+        "libinput_event_gesture_get_scale", "libinput_event_gesture_get_angle_delta",
+    ]
+    for name in more { if dynlib_sym(lib, name) == null { return false } }
+    api.gesture = dynlib_sym(lib, more[0]) as extern fn(*void) -> *void
+    api.fingers = dynlib_sym(lib, more[1]) as extern fn(*void) -> i32
+    api.cancelled = dynlib_sym(lib, more[2]) as extern fn(*void) -> i32
+    api.gesture_dx = dynlib_sym(lib, more[3]) as extern fn(*void) -> f64
+    api.gesture_dy = dynlib_sym(lib, more[4]) as extern fn(*void) -> f64
+    api.gesture_raw_dx = dynlib_sym(lib, more[5]) as extern fn(*void) -> f64
+    api.gesture_raw_dy = dynlib_sym(lib, more[6]) as extern fn(*void) -> f64
+    api.scale = dynlib_sym(lib, more[7]) as extern fn(*void) -> f64
+    api.angle = dynlib_sym(lib, more[8]) as extern fn(*void) -> f64
     api.devices = true
     return true
 }
@@ -245,6 +266,7 @@ fn native_remove(n: *NativeInput, source: *NativeSource) {
         if source.buttons[index] { native_button(n, source, (index + 1) as u8, false) }
     }
     if source.touch != 0 { device_remove(n.server, source.touch) }
+    if source.pad != 0 { device_remove(n.server, source.pad) }
     source[0] = NativeSource {}
 }
 
@@ -303,17 +325,43 @@ fn native_scroll(n: *NativeInput, source: *NativeSource, axis: i64, steps: f64) 
     }
 }
 
-// Touchscreens become devices of their own.
+// Touchscreens become devices of their own. Touchpads do for their gestures,
+// while their motion stays with the ordinary pointers.
 fn native_added(n: *NativeInput, source: *NativeSource, device: *void) {
     let api = &n.api
     if !api.devices || source.touch != 0 { return }
     let raw = api.name(device)
-    var name = "Touchscreen"[..]
+    var name = "Unnamed input device"[..]
     if raw != null && raw[0] != 0 { name = raw[0..str_len(raw)] }
     if api.capable(device, 2) != 0 {
         source.touch = device_add(n.server, DEVICE_TOUCH, name, api.touch_count(device) as i64,
             api.vendor(device), api.product(device))
     }
+    if api.capable(device, 5) != 0 && source.pad == 0 {
+        source.pad = device_add(n.server, DEVICE_PAD, name, 0, api.vendor(device), api.product(device))
+    }
+}
+
+// Swipes are the kinds 800 to 802, pinches 803 to 805. A hold has no event in
+// the protocol.
+fn native_gesture(n: *NativeInput, source: *NativeSource, kind: i32, event: *void) {
+    let api = &n.api
+    if source.pad == 0 { return }
+    let gesture = api.gesture(event)
+    var what = GESTURE_SWIPE
+    if kind >= 803 { what = GESTURE_PINCH }
+    let stage = (kind - 800) % 3
+    if stage == 0 { gesture_begin(n.server, source.pad, what, api.fingers(gesture) as i64); return }
+    if stage == 2 { gesture_end(n.server, source.pad, api.cancelled(gesture) != 0); return }
+    var step = GestureStep {
+        dx: api.gesture_dx(gesture), dy: api.gesture_dy(gesture),
+        raw_dx: api.gesture_raw_dx(gesture), raw_dy: api.gesture_raw_dy(gesture), scale: 1.0,
+    }
+    if what == GESTURE_PINCH { step.scale = api.scale(gesture); step.angle = api.angle(gesture) }
+    for value in [step.dx, step.dy, step.raw_dx, step.raw_dy, step.scale, step.angle] {
+        if !(value >= -30000.0 && value <= 30000.0) { return }
+    }
+    gesture_update(n.server, source.pad, &step)
 }
 
 fn native_unit(value: f64) -> f64 { return value / 65536.0 }
@@ -352,6 +400,7 @@ fn native_event(n: *NativeInput, event: *void) {
         native_key(n, source, api.key(keyboard), api.key_state(keyboard) == 1)
         return
     }
+    if kind >= 800 && kind <= 805 { native_gesture(n, source, kind, event); return }
     // The legacy AXIS event duplicates the modern scroll events.
     if kind < 400 || kind > 406 || kind == 403 { return }
     let pointer = api.pointer(event)

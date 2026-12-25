@@ -8,6 +8,8 @@ import core.windows
 import input.input
 import input.devices
 import input.touch
+import input.gestures
+import input.barrier_events
 import core.properties
 import protocol.wire
 import graphics.colors
@@ -15,7 +17,7 @@ import graphics.colors
 const XI_OPCODE = 134u8
 const XI_BAD_DEVICE = 140u8
 const XI_FIRST_EVENT = 70u8
-const XI_MINOR = 2u16
+const XI_MINOR = 4u16
 const XI_MASTER_POINTER = 2u16
 const XI_MASTER_KEYBOARD = 3u16
 const XI_POINTER = 4u16
@@ -219,14 +221,16 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
         if n > q.len - off { send_error(c, XI_OPCODE, 16, 0); return }
         var value: u32
         if n != 0 { value = read32(q, off, false) }
-        for j in 4..n {
+        var high: u32
+        if n > 4 { high = q[off + 4] as u32 }
+        for j in 5..n {
             if q[off + j] != 0 { send_error(c, XI_OPCODE, 2, (j * 8) as u32); return }
         }
         // Some clients install their touch selections unconditionally.
         // The subscription is kept and read back whatever is plugged in.
         // Raw touch, like raw pointer events, is selected on the root and
         // does not reserve exclusive ownership of a touch sequence.
-        if (value & 0xfe000001) != 0 || (id != 0 && (value & 0x800) != 0) ||
+        if (value & 1) != 0 || !gesture_mask_ok(value, high) || (id != 0 && (value & 0x800) != 0) ||
             ((value & (XI_TOUCH_EVENTS | XI_TOUCH_OWNER)) != 0 && (value & XI_TOUCH_EVENTS) != XI_TOUCH_EVENTS) ||
             (w.id != ROOT && (value & (0x3e000 | XI_RAW_TOUCH)) != 0) {
             send_error(c, XI_OPCODE, 2, value)
@@ -240,11 +244,13 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
         for device in 2..XI_SLOTS {
             var mask = next[0] | next[device]
             if device < 4 { mask |= next[1] }
-            if (mask & XI_TOUCH_EVENTS) == 0 { continue }
+            // One client for touches and for each gesture.
+            mask &= XI_TOUCH_EVENTS | GESTURE_BITS
+            if mask == 0 { continue }
             for i in 0..w.meta.xi.count {
                 let e = &w.meta.xi.items[i]
                 if e.slot == c.slot || !s.clients[e.slot].active { continue }
-                if (xi_entry_mask(e, device as u16) & XI_TOUCH_EVENTS) != 0 {
+                if (xi_entry_mask(e, device as u16) & mask) != 0 {
                     send_error(c, XI_OPCODE, 10, 0)
                     return
                 }
@@ -273,8 +279,9 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
 fn xi_get_selected(s: *Server, c: *Client, q: []const u8) {
     let w = xi_valid_window(s, c, read32(q, 4, c.big))
     if w == null { return }
-    var b: [32 + 8 * XI_SLOTS]u8
+    var b: [32 + 12 * XI_SLOTS]u8
     var off = 32
+    var count: u16
     var own: *XiSelection
     if w.meta.xi != null { own = xi_find(w.meta.xi, c.slot) }
     if own != null {
@@ -284,11 +291,17 @@ fn xi_get_selected(s: *Server, c: *Client, q: []const u8) {
             write16(b[..], off, i as u16, c.big)
             write16(b[..], off + 2, 1, c.big)
             write32(b[..], off + 4, mask, false)
+            count += 1
             off += 8
+            if (mask & GESTURE_SWIPE_BITS) != 0 {
+                write16(b[..], off - 6, 2, c.big)
+                b[off] = 1
+                off += 4
+            }
         }
     }
     reply_header(c, b[..], 0, off - 32)
-    write16(b[..], 8, ((off - 32) / 8) as u16, c.big)
+    write16(b[..], 8, count, c.big)
     send_bytes(c, b[..off])
 }
 
@@ -522,6 +535,11 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
         write32(b, off + 12, 2, big) // preferred for legacy button emulation
         xi_axis(b, off + 16, 1.0, big)
         off += 24
+    }
+    let pad = device_pad(s)
+    if minor >= 4 && pad != 0 && device == XI_MASTER_POINTER {
+        off += device_gesture_class(b[off..], pad, big)
+        count[0] += 1
     }
     return off
 }
@@ -1005,6 +1023,7 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
         58 => { xi_delete_property(s, c, q) }
         59 => { xi_get_property(s, c, q) }
         60 => { xi_get_selected(s, c, q) }
+        61 => { barrier_release(s, c, q) }
         _ => { send_error(c, XI_OPCODE, 1, 0) }
     }
     return true
@@ -1442,8 +1461,10 @@ fn xi_grab_options(s: *Server, c: *Client, g: *DeviceGrab, key: bool, q: []const
     if masks.len != 0 {
         g.xi_mask = read32(masks, 0, false)
         let touches = g.xi_mask & (XI_TOUCH_EVENTS | XI_TOUCH_OWNER)
-        if (g.xi_mask & 0xffc00001) != 0 || (touches != 0 && !touch_mask_ok(touches)) { send_error(c, XI_OPCODE, 2, g.xi_mask); return false }
-        for i in 4..masks.len { if masks[i] != 0 { send_error(c, XI_OPCODE, 2, (i * 8) as u32); return false } }
+        var high: u32
+        if masks.len > 4 { high = masks[4] as u32 }
+        if (g.xi_mask & (1 | XI_RAW_TOUCH)) != 0 || !gesture_mask_ok(g.xi_mask, high) || (touches != 0 && !touch_mask_ok(touches)) { send_error(c, XI_OPCODE, 2, g.xi_mask); return false }
+        for i in 5..masks.len { if masks[i] != 0 { send_error(c, XI_OPCODE, 2, (i * 8) as u32); return false } }
     }
     g.xi = true
     g.cursor = cursor
@@ -1495,6 +1516,7 @@ fn xi_grab(s: *Server, c: *Client, q: []const u8) {
         core[1] = pointer_modes[q[10]]
         if key { core[1] = keyboard_modes[q[10]] }
         mem_copy_bytes(&core[4], q.ptr + 4, 4)
+        if !key { gesture_allow(s, c.slot, core[1]) }
         input_allow(s, c, core[..])
         return
     }
@@ -1533,18 +1555,26 @@ fn xi_passive(s: *Server, c: *Client, q: []const u8) {
     let w = xi_valid_window(s, c, read32(q, win_off, c.big))
     if w == null { return }
     let kind = q[type_off]
-    let touch = kind == TOUCH_GRAB && (s.xi as *XiState).minor[c.slot] >= 2
-    if kind > 1 && !touch { send_error(c, XI_OPCODE, 2, kind as u32); return }
+    let minor = (s.xi as *XiState).minor[c.slot]
+    let touch = kind == TOUCH_GRAB && minor >= 2
+    let gesture = (kind == 5 || kind == 6) && minor >= 4
+    if kind > 1 && !touch && !gesture { send_error(c, XI_OPCODE, 2, kind as u32); return }
     var key = kind == 1
     let id = read16(q, id_off, c.big)
-    // Touches come only from devices below the one master pointer.
-    if (!touch || id > 1) && !xi_master(c, id, key) { return }
+    // These come only from devices below the one master pointer.
+    if ((!touch && !gesture) || id > 1) && !xi_master(c, id, key) { return }
     var detail = read32(q, id_off - 4, c.big)
-    if detail > 255 || (key && detail != 0 && detail < 8) || (touch && detail != 0) {
+    if detail > 255 || (key && detail != 0 && detail < 8) || (kind > 1 && detail != 0) {
         send_error(c, XI_OPCODE, 2, detail)
         return
     }
     var g = DeviceGrab { window: w, xi: true }
+    if gesture {
+        let bits = gesture_bits((GESTURE_PINCH + 3 * (kind - 5)) as u8)
+        if !remove && (bytes == 0 || (read32(q, header, false) & bits) != bits) { send_error(c, XI_OPCODE, 2, 0); return }
+        key = true
+        detail = kind as u32
+    }
     if touch {
         // Such a grab freezes nothing. Its mode says so.
         if !remove {
@@ -1554,7 +1584,7 @@ fn xi_passive(s: *Server, c: *Client, q: []const u8) {
         key = true
         detail = kind as u32
     }
-    if !remove && !xi_grab_options(s, c, &g, key, q, 27, read32(q, 12, c.big), q[header..header + bytes]) { return }
+    if !remove && !xi_grab_options(s, c, &g, kind == 1, q, 27, read32(q, 12, c.big), q[header..header + bytes]) { return }
     for i in 0..count {
         let mods = read32(q, header + bytes + i * 4, c.big)
         if mods > 255 && mods != 0x80000000 { send_error(c, XI_OPCODE, 2, mods); return }

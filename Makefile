@@ -33,6 +33,8 @@ UNIT_NAMES += dpms_cases
 UNIT_NAMES += accessx_cases
 UNIT_NAMES += metrics_cases
 UNIT_NAMES += touch_cases
+UNIT_NAMES += gesture_cases
+UNIT_NAMES += barrier_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -50,7 +52,7 @@ build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-replay_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-native_input_cases: tests/frozen_motion.fsc
-build/test-touch_cases: tests/touch_kit.fsc
+build/test-touch_cases build/test-gesture_cases build/test-barrier_cases: tests/touch_kit.fsc
 build/test-devices_live: tests/input_rig.fsc
 build/test-input_server: tests/scripted_input.fsc
 build/test-accessx_live: tests/app_display.fsc tests/clipboard_live.fsc
