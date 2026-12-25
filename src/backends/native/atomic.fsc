@@ -10,13 +10,15 @@
 // Page flips carry one framebuffer, do not block and are not tested first.
 // Their events come the same way as those of the old calls.
 //
-// Cursor and overlay planes and variable refresh get their properties in
-// card.fsc and one more line in atomic_show.
+// The cursor plane goes along with both, see pointer.fsc. Overlay planes and
+// variable refresh get their properties in card.fsc and one more line in
+// atomic_show.
 import std.mem
 import core.model
 import backends.native.card
 import backends.native.hdr as hc
 import backends.native.kms
+import backends.native.pointer
 
 const ATOMIC_TEST: u32 = 0x100
 const ATOMIC_NONBLOCK: u32 = 0x200
@@ -35,7 +37,8 @@ fn atomic_refusal(error: i64) -> bool {
 }
 
 // The objects that one output uses.
-struct AtomicHead { connector: *CardObject, crtc: *CardObject, plane: *CardObject }
+// `cursor` is null when the pointer has to be drawn.
+struct AtomicHead { connector: *CardObject, crtc: *CardObject, plane: *CardObject, cursor: *CardObject }
 
 struct AtomicItem { object: *CardObject, slot: i64, value: u64 }
 struct AtomicChange {
@@ -74,16 +77,16 @@ fn atomic_original(c: *AtomicChange, o: *CardObject, slot: i64) {
     if o.prop[slot].wrote { atomic_put(c, o, slot, card_old(&o.prop[slot])) }
 }
 
-fn atomic_clear_planes(c: *AtomicChange, crtc: u32, keep: *CardObject) {
+fn atomic_clear_planes(c: *AtomicChange, crtc: u32, keep: *CardObject, pointer: *CardObject) {
     for i in 0..c.card.count {
         let o = &c.card.objects[i]
-        if o.kind != hc.PLANE || o == keep || o.lit != crtc { continue }
+        if o.kind != hc.PLANE || o == keep || o == pointer || o.lit != crtc { continue }
         atomic_put(c, o, PLANE_CRTC, 0)
         atomic_put(c, o, PLANE_FB, 0)
     }
 }
 
-fn atomic_show(c: *AtomicChange, k: *Kms, mode: u32, fb: u32, m: *Mode) {
+fn atomic_show(c: *AtomicChange, k: *Kms, mode: u32, fb: u32, m: *Mode, test_only: bool) {
     let link = &k.way
     atomic_put(c, link.connector, CON_CRTC, link.crtc.id as u64)
     // A failed link training is tried again only when this is good.
@@ -99,7 +102,11 @@ fn atomic_show(c: *AtomicChange, k: *Kms, mode: u32, fb: u32, m: *Mode) {
     atomic_put(c, link.crtc, CRTC_ACTIVE, 1)
     atomic_put(c, link.crtc, CRTC_MODE, mode as u64)
     for slot in CRTC_VRR..(CRTC_MATRIX + 1) { atomic_neutral(c, link.crtc, slot, 0) }
-    atomic_clear_planes(c, link.crtc.id, link.plane)
+    // A test is about the picture alone.
+    var pointer: *CardObject
+    if k.pointer.next.fb != 0 && !test_only { pointer = link.cursor }
+    atomic_clear_planes(c, link.crtc.id, link.plane, pointer)
+    if pointer != null { pointer_put(c, k, true) }
     atomic_put(c, link.plane, PLANE_CRTC, link.crtc.id as u64)
     atomic_put(c, link.plane, PLANE_FB, fb as u64)
     let w = m.width as u64
@@ -117,7 +124,7 @@ fn atomic_hide(c: *AtomicChange, connector: *CardObject, crtc: *CardObject) {
     if crtc == null { return }
     atomic_put(c, crtc, CRTC_ACTIVE, 0)
     atomic_put(c, crtc, CRTC_MODE, 0)
-    atomic_clear_planes(c, crtc.id, null)
+    atomic_clear_planes(c, crtc.id, null, null)
 }
 
 fn atomic_send(c: *AtomicChange, flags: u32, tag: u64) -> i64 {
@@ -191,24 +198,49 @@ fn atomic_set(list: []const AtomicSet, test_only: bool) -> i64 {
             c.broken = true
             continue
         }
-        atomic_show(&c, want.k, modes[i], want.fb, want.mode)
+        atomic_show(&c, want.k, modes[i], want.fb, want.mode, test_only)
     }
     let error = atomic_apply(&c, test_only)
     // The kernel keeps a mode for as long as an output uses it.
     for i in 0..list.len { if modes[i] != 0 { hc.drmModeDestroyPropertyBlob(c.card.fd, modes[i]) } }
+    if test_only { return error }
+    if error == 0 {
+        for want in list { pointer_accepted(want.k, want.fb) }
+        return 0
+    }
+    // Once more without the planes of the pointer. It is painted right after.
+    var again: bool
+    for want in list { if want.fb != 0 && pointer_refused(want.k, error) { again = true } }
+    if again { return atomic_set(list, false) }
     return error
 }
 
 // The display waits for the fence, if there is one, before it reads the buffer.
 fn atomic_flip(k: *Kms, fb: u32, fence: i64) -> i64 {
-    var items: [2]AtomicItem
-    var c = AtomicChange { card: k.card, limit: 2, items: &items[0] }
+    var items: [16]AtomicItem
+    var c = AtomicChange { card: k.card, limit: 16, items: &items[0] }
     atomic_put(&c, k.way.plane, PLANE_FB, fb as u64)
     if fence > 0 { atomic_put(&c, k.way.plane, PLANE_FENCE, fence as u64) }
+    pointer_put(&c, k, false)
+    let error = atomic_go(&c, k.tag)
+    if error == 0 { pointer_accepted(k, fb) }
+    return error
+}
+
+// The pointer alone. The picture stays.
+fn atomic_pointer(k: *Kms) -> i64 {
+    var items: [16]AtomicItem
+    var c = AtomicChange { card: k.card, limit: 16, items: &items[0] }
+    pointer_put(&c, k, false)
+    return atomic_go(&c, k.tag)
+}
+
+// Without waiting, and with an event when it is on the screen.
+fn atomic_go(c: *AtomicChange, tag: u64) -> i64 {
     if c.broken { return ATOMIC_INVALID }
-    let error = atomic_send(&c, ATOMIC_NONBLOCK | ATOMIC_EVENT, k.tag)
-    if error == 0 { atomic_accepted(&c); return 0 }
-    if !atomic_unchanged(&c) { return ATOMIC_UNSURE }
+    let error = atomic_send(c, ATOMIC_NONBLOCK | ATOMIC_EVENT, tag)
+    if error == 0 { atomic_accepted(c); return 0 }
+    if !atomic_unchanged(c) { return ATOMIC_UNSURE }
     return error
 }
 
@@ -228,7 +260,9 @@ fn atomic_claim(k: *Kms) -> bool {
         plane = card_primary(k.card, crtc, k.color.hdr, taken[..])
     }
     if plane == null { return false }
-    k.way = AtomicHead { connector: connector, crtc: crtc, plane: plane }
+    var pointers: [MAX_OUTPUTS]*CardObject
+    for i in 0..kms_count(k) { if kms_at(k, i) != k { pointers[i] = kms_at(k, i).way.cursor } }
+    k.way = AtomicHead { connector: connector, crtc: crtc, plane: plane, cursor: card_cursor(k.card, crtc, pointers[..]) }
     return true
 }
 

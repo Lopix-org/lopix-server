@@ -1,0 +1,357 @@
+// The pointer on the cursor plane of an output. The display puts it over the
+// picture, so a move is a commit of two numbers: nothing is painted, and the
+// picture on the screen stays.
+//
+// Each output chooses for itself, and every time again. The plane is used only
+// when it gives the same pixels as the drawn pointer: with atomic control, in a
+// view that is not scaled, without color tables, and for an image that fits.
+// Everything else is painted into the picture as before.
+//
+//   bare     new pictures leave the pointer out, because the plane shows it
+//   drawn    the picture on the screen has the pointer in it
+//
+// The commit that shows the first bare picture switches the plane on, and the
+// one with the first drawn picture switches it off. So no output ever has two
+// pointers, or none.
+//
+// The kernel takes one commit for each refresh. A pointer alone therefore keeps
+// the next picture waiting. While pictures come, it is sent just before the
+// refresh, unless a picture takes it along earlier.
+import std.math
+import std.mem
+import std.os
+import core.metrics
+import core.model
+import graphics.regions
+import display.frameclock
+import display.modes as rr
+import display.scanout
+import backends.native.atomic
+import backends.native.card
+import backends.native.flip
+import backends.native.hdr as hc
+import backends.native.kms
+import backends.native.plates
+
+extern "libdrm.so.2" fn drmGetCap(fd: i32, cap: u64, value: *u64) -> i32
+
+const POINTER_LARGEST = 1024
+// After a refusal the pointer is drawn for two seconds, and twice as long each
+// time. After so many it stays drawn until the next mode of this output.
+const POINTER_REST_NS: i64 = 2000000000
+const POINTER_REFUSALS = 5
+const POINTER_FORGET_NS: i64 = 600000000000
+// How long before the refresh a pointer alone is sent.
+const POINTER_AHEAD_NS: i64 = 3000000
+
+const POINTER_NEW: u8 = 0
+const POINTER_READY: u8 = 1
+const POINTER_OFF: u8 = 2
+
+struct PointerBuffer {
+    handle: u32, fb: u32, pitch: u32, size: u64, pixels: *u32,
+    // The image in it. A frame of an animated cursor has an address of its own.
+    serial: u32, frame: *Item, width: i64, height: i64,
+}
+
+// Framebuffer 0 is no pointer.
+struct PointerPlace { fb: u32, x: i64, y: i64 }
+
+struct Pointer {
+    state: u8, width: i64, height: i64, list: [2]PointerBuffer,
+    bare: bool, drawn: bool,
+    // The commit under way carries nothing else.
+    alone: bool,
+    // What the card has, and what the next commit gives it.
+    shown: PointerPlace, next: PointerPlace,
+    // An image that the plane cannot show like the drawn pointer.
+    unfit: u32,
+    refusals: i64, refused_ns: i64, until_ns: i64,
+    // When the last picture was sent, and when a pointer that waits is due.
+    picture_ns: i64, due_ns: i64,
+}
+
+// Where the image is on this output, in its own pixels.
+struct PointerSpot { here: bool, x: i64, y: i64, width: i64, height: i64, frame: *Item, serial: u32 }
+
+fn pointer_spot(k: *Kms, s: *Server) -> PointerSpot {
+    if !scanout_cursor_shown(s) { return PointerSpot {} }
+    let list = &s.outputs[k.index].monitor.list
+    let box = scanout_cursor_box(s, now_ms())
+    let x = box.x - list.x as i64
+    let y = box.y - list.y as i64
+    return PointerSpot { x: x, y: y, width: box.width, height: box.height, frame: box.frame, serial: active_serial(s),
+        here: x < k.mode.width as i64 && y < k.mode.height as i64 && x + box.width > 0 && y + box.height > 0 }
+}
+
+fn pointer_buffer(k: *Kms, b: *PointerBuffer) -> bool {
+    let fd = k.fd as i32
+    let w = k.pointer.width as u32
+    let h = k.pointer.height as u32
+    if drmModeCreateDumbBuffer(fd, w, h, 32, 0, &b.handle, &b.pitch, &b.size) != 0 { return false }
+    if b.pitch < w * 4 || (b.pitch & 3) != 0 || b.size < b.pitch as u64 * h as u64 { return false }
+    var offset: u64
+    if drmModeMapDumbBuffer(fd, b.handle, &offset) != 0 { return false }
+    let p = @syscall(9, 0, b.size, 3, 1, k.fd, offset)
+    if p <= 0 { return false }
+    b.pixels = p as *u32
+    mem_set_bytes(p as *u8, 0, b.size as i64)
+    var handles: [4]u32
+    var pitches: [4]u32
+    var offsets: [4]u32
+    handles[0] = b.handle
+    pitches[0] = b.pitch
+    return hc.drmModeAddFB2(fd, w, h, AR24, &handles[0], &pitches[0], &offsets[0], &b.fb, 0) == 0
+}
+
+// The display has to be off this output's plane, or the card given back.
+fn pointer_free(k: *Kms) {
+    for i in 0..2 {
+        let b = &k.pointer.list[i]
+        if b.fb != 0 { drmModeRmFB(k.fd as i32, b.fb) }
+        if b.pixels != null { @syscall(11, b.pixels, b.size) }
+        if b.handle != 0 { drmModeDestroyDumbBuffer(k.fd as i32, b.handle) }
+    }
+    k.pointer = Pointer {}
+}
+
+// All images are in buffers of the one size that every driver takes.
+fn pointer_open(k: *Kms) -> bool {
+    let p = &k.pointer
+    if p.state != POINTER_NEW { return p.state == POINTER_READY }
+    var w: u64
+    var h: u64
+    if drmGetCap(k.fd as i32, 8, &w) != 0 || w == 0 { w = 64 }
+    if drmGetCap(k.fd as i32, 9, &h) != 0 || h == 0 { h = 64 }
+    if w <= POINTER_LARGEST as u64 && h <= POINTER_LARGEST as u64 {
+        p.width = w as i64
+        p.height = h as i64
+        if pointer_buffer(k, &p.list[0]) && pointer_buffer(k, &p.list[1]) { p.state = POINTER_READY; return true }
+    }
+    pointer_free(k)
+    p.state = POINTER_OFF
+    return false
+}
+
+// Would the plane show the same as the drawn pointer?
+fn pointer_fits(k: *Kms, s: *Server, now: i64) -> bool {
+    let p = &k.pointer
+    if k.way.cursor == null || !kms_atomic(k) || s.drawn_pointer || p.state == POINTER_OFF || now < p.until_ns ||
+       k.transformed || k.flip.lost >= FLIP_LOSSES || s.outputs[k.index].monitor.correction.active { return false }
+    let view = rr.mode_active(&k.options)
+    if (view != null && view.scale != 0) || !pointer_open(k) { return false }
+    if !scanout_cursor_shown(s) { return true }
+    let box = scanout_cursor_box(s, now_ms())
+    let serial = active_serial(s)
+    if box.width > p.width || box.height > p.height { p.unfit = serial }
+    return serial != p.unfit
+}
+
+// The framebuffer with this image, or 0. Only for an output without a commit
+// under way, so one of the two buffers is certainly not read.
+fn pointer_load(k: *Kms, spot: *PointerSpot) -> u32 {
+    let p = &k.pointer
+    if p.state != POINTER_READY || spot.width > p.width || spot.height > p.height { return 0 }
+    for i in 0..2 {
+        let b = &p.list[i]
+        if b.serial == spot.serial && b.frame == spot.frame { return b.fb }
+    }
+    var b = &p.list[0]
+    if b.fb == p.shown.fb { b = &p.list[1] }
+    b.serial = 0
+    let stride = b.pitch as i64 / 4
+    for y in 0..max_i64(spot.height, b.height) {
+        for x in 0..max_i64(spot.width, b.width) {
+            var pixel: u32
+            if x < spot.width && y < spot.height { pixel = regions_cursor_pixel(spot.frame, x, y) }
+            let alpha = pixel >> 24
+            // The drawn pointer leaves these alone, whatever color they have.
+            if alpha == 0 { pixel = 0 }
+            // Brighter than its alpha allows. Displays differ in what they do then.
+            if (pixel >> 16 & 255) > alpha || (pixel >> 8 & 255) > alpha || (pixel & 255) > alpha {
+                b.width = p.width
+                b.height = p.height
+                p.unfit = spot.serial
+                return 0
+            }
+            b.pixels[y * stride + x] = pixel
+        }
+    }
+    b.serial = spot.serial
+    b.frame = spot.frame
+    b.width = spot.width
+    b.height = spot.height
+    return b.fb
+}
+
+// Does this framebuffer have the pointer in it?
+fn pointer_drawn_in(k: *Kms, fb: u32) -> bool {
+    for i in 0..2 {
+        if k.plates.list[i].fb == fb { return k.plates.list[i].to.pointer.width > 0 }
+        if k.screens[i].id == fb && k.screens[i].valid { return k.screens[i].painted.width > 0 }
+    }
+    return !k.pointer.bare
+}
+
+// The part of the pointer that belongs into a picture of this output.
+fn pointer_rect(k: *Kms, s: *Server, time_ms: u32, x: i64, y: i64, w: i64, h: i64) -> ScanRect {
+    if k.pointer.bare { return ScanRect {} }
+    return scanout_cursor_rect(s, time_ms, x, y, w, h)
+}
+
+// The next picture is painted for a mode change, which has no pointer plane.
+fn pointer_draw(k: *Kms) {
+    k.pointer.bare = false
+    k.pointer.next = PointerPlace {}
+}
+
+// Choose between the two ways. True when the pointer in the picture of this
+// output is not right any more. `moved` tells of any change of the pointer.
+fn pointer_latch(k: *Kms, s: *Server, moved: bool) -> bool {
+    let p = &k.pointer
+    if k.way.cursor == null { return moved }
+    p.bare = pointer_fits(k, s, os_clock_ns())
+    if !kms_lit(k) { return moved && !p.bare }
+    if p.bare && !k.pending {
+        var spot = pointer_spot(k, s)
+        if spot.here && pointer_load(k, &spot) == 0 { p.bare = false }
+    }
+    // A picture that is still being painted decides when it is there.
+    if p.bare { return p.drawn && k.plates.next == 0 }
+    return moved || (!p.drawn && k.plates.next == 0 && pointer_spot(k, s).here)
+}
+
+// Say what the next commit does with the plane. False when the image cannot be
+// on it.
+fn pointer_aim(k: *Kms, s: *Server, plane: bool) -> bool {
+    let p = &k.pointer
+    p.next = PointerPlace {}
+    if !plane { return true }
+    var spot = pointer_spot(k, s)
+    if !spot.here { return true }
+    let fb = pointer_load(k, &spot)
+    if fb == 0 { return false }
+    p.next = PointerPlace { fb: fb, x: spot.x, y: spot.y }
+    return true
+}
+
+// The same for a commit that shows this picture. False when the picture lacks a
+// pointer that the plane cannot show. Then it has to be painted again.
+fn pointer_ready(k: *Kms, s: *Server, fb: u32) -> bool {
+    let p = &k.pointer
+    if k.way.cursor == null { return true }
+    let drawn = pointer_drawn_in(k, fb)
+    if pointer_aim(k, s, p.bare && !drawn) && (p.bare || drawn || !pointer_spot(k, s).here) { return true }
+    p.bare = false
+    p.next = p.shown
+    k.cursor_dirty = true
+    return false
+}
+
+fn pointer_same(a: *PointerPlace, b: *PointerPlace) -> bool {
+    return a.fb == b.fb && (a.fb == 0 || (a.x == b.x && a.y == b.y))
+}
+
+// Put the plane into a commit. `whole` is for one that sets the output anew.
+fn pointer_put(c: *AtomicChange, k: *Kms, whole: bool) {
+    let o = k.way.cursor
+    let to = &k.pointer.next
+    let on = &k.pointer.shown
+    if o == null || (!whole && pointer_same(to, on)) { return }
+    if to.fb == 0 {
+        // atomic_show has cleared all other planes.
+        if !whole { atomic_put(c, o, PLANE_CRTC, 0); atomic_put(c, o, PLANE_FB, 0) }
+        return
+    }
+    if whole || on.fb != to.fb { atomic_put(c, o, PLANE_FB, to.fb as u64) }
+    if whole || on.fb == 0 {
+        let w = k.pointer.width as u64
+        let h = k.pointer.height as u64
+        atomic_put(c, o, PLANE_CRTC, k.way.crtc.id as u64)
+        let place: [8]u64 = [0, 0, w << 16, h << 16, to.x as u64, to.y as u64, w, h]
+        for i in 0..8 { atomic_put(c, o, PLANE_SRC + i, place[i]) }
+        atomic_neutral(c, o, PLANE_TURN, 1)
+        atomic_neutral(c, o, PLANE_ALPHA, 0xffff)
+        // Colors that are multiplied with their alpha already.
+        atomic_neutral(c, o, PLANE_BLEND, 0)
+        return
+    }
+    if on.x != to.x { atomic_put(c, o, PLANE_DST, to.x as u64) }
+    if on.y != to.y { atomic_put(c, o, PLANE_DST + 1, to.y as u64) }
+}
+
+// The kernel has taken a commit that shows this picture, or nothing with 0.
+fn pointer_accepted(k: *Kms, fb: u32) {
+    let p = &k.pointer
+    if fb == 0 || k.way.cursor == null { p.next = PointerPlace {} }
+    p.shown = p.next
+    p.drawn = fb != 0 && pointer_drawn_in(k, fb)
+    p.picture_ns = os_clock_ns()
+}
+
+// True when the pointer may be why the kernel said no. It is drawn from now on,
+// for a while or for good.
+fn pointer_refused(k: *Kms, error: i64) -> bool {
+    let p = &k.pointer
+    if p.next.fb == 0 || !atomic_refusal(error) { return false }
+    pointer_rest(k, os_clock_ns())
+    return true
+}
+
+fn pointer_rest(k: *Kms, now: i64) {
+    let p = &k.pointer
+    if now - p.refused_ns > POINTER_FORGET_NS { p.refusals = 0 }
+    p.refused_ns = now
+    p.until_ns = now + (POINTER_REST_NS << p.refusals)
+    p.refusals += 1
+    if p.refusals == POINTER_REFUSALS { p.until_ns = 0x7fffffffffffffff }
+    pointer_draw(k)
+    k.cursor_dirty = true
+}
+
+// Until when a pointer alone leaves the way free for a picture. At rest there is
+// none to wait for.
+fn pointer_time(k: *Kms, now: i64) -> i64 {
+    if k.clock == null || !k.clock.active || !k.clock.observed { return now }
+    let rate = frame_rate(k.clock)
+    let refresh = (rate.denominator * 1000000000 / rate.numerator) as i64
+    let coming = k.scene_dirty || k.plates.next != 0
+    if !coming && now - k.pointer.picture_ns > 3 * refresh { return now }
+    let next = frame_at_or_after(k.clock, now as u64 / 1000 + 1) as i64 * 1000
+    return max_i64(now, next - min_i64(POINTER_AHEAD_NS, refresh / 2))
+}
+
+// Move the pointer on the plane without a picture. False when it has to be
+// painted after all.
+fn pointer_present(k: *Kms, s: *Server, now: i64) -> bool {
+    let p = &k.pointer
+    p.due_ns = 0
+    if k.way.cursor == null || k.pending || k.flip.gone || now < k.flip.retry_ns || !kms_lit(k) { return true }
+    // The next picture brings the pointer, or takes it away.
+    if k.cursor_dirty || p.drawn || (!p.bare && pointer_spot(k, s).here) { return true }
+    if !pointer_aim(k, s, p.bare) { p.bare = false; p.next = p.shown; k.cursor_dirty = true; return false }
+    if pointer_same(&p.next, &p.shown) { return true }
+    let due = pointer_time(k, now)
+    if due > now || !kms_next_tag(k) { p.next = p.shown; p.due_ns = due; return true }
+    let error = atomic_pointer(k)
+    if error == 0 {
+        p.shown = p.next
+        p.alone = true
+        k.pending = true
+        k.sent_ns = now
+        k.flip.refused = 0
+        metrics_pointer(&s.metrics)
+        return true
+    }
+    if error == ATOMIC_UNSURE || flip_no_device(error) { k.flip.gone = true; return true }
+    k.flip.refused += 1
+    if !atomic_refusal(error) && k.flip.refused <= FLIP_RETRIES {
+        k.flip.retry_ns = now + (FLIP_RETRY_NS << (k.flip.refused - 1))
+        p.due_ns = k.flip.retry_ns
+        p.next = p.shown
+        return true
+    }
+    k.flip.refused = 0
+    pointer_rest(k, now)
+    return false
+}
