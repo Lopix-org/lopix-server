@@ -1,12 +1,16 @@
 // Linux input backend. Device discovery and hotplug belong to libinput's
 // udev context. It cannot open an input device except through the active
-// session. Physical devices share Lopix's single virtual pair of masters.
+// session. Keyboards and ordinary pointers share the two fixed slaves of the
+// single pair of masters. Touchscreens are slaves of their own.
 import std.dynlib
 import std.os
 import std.math
+import std.mem
 import core.model
 import backends.native.seat
 import input.input
+import input.devices
+import input.touch
 import input.accessx
 import input.xkb
 import graphics.regions
@@ -37,11 +41,20 @@ struct NativeAPI {
     absolute_x: extern fn(*void, u32) -> f64, absolute_y: extern fn(*void, u32) -> f64,
     has_axis: extern fn(*void, i32) -> i32, scroll: extern fn(*void, i32) -> f64,
     wheel: extern fn(*void, i32) -> f64,
+    // Touchscreens. A test that stands in for libinput may leave these out.
+    devices: bool,
+    name: extern fn(*void) -> *const u8,
+    vendor: extern fn(*void) -> u32, product: extern fn(*void) -> u32,
+    capable: extern fn(*void, i32) -> i32, touch_count: extern fn(*void) -> i32,
+    touch: extern fn(*void) -> *void, touch_slot: extern fn(*void) -> i32,
+    touch_x: extern fn(*void, u32) -> f64, touch_y: extern fn(*void, u32) -> f64,
 }
 
 struct NativeSource {
     identity: u64, keys: [256]bool, buttons: [INPUT_BUTTONS]bool,
     carry_x: f64, carry_y: f64, wheel: [2]f64,
+    // The slave device of a touchscreen, or 0.
+    touch: u16,
 }
 
 struct NativeInput {
@@ -62,7 +75,7 @@ fn native_bind(api: *NativeAPI) -> bool {
     let lib = dynlib_open_pinned("libinput.so.10", DYNLIB_NOW | DYNLIB_LOCAL)
     if lib == null { return false }
     api.input_lib = lib
-    let names: [25]*const u8 = [
+    let names: [33]*const u8 = [
         "libinput_udev_create_context", "libinput_udev_assign_seat", "libinput_unref",
         "libinput_get_fd", "libinput_dispatch", "libinput_get_event", "libinput_event_destroy",
         "libinput_event_get_type", "libinput_event_get_device", "libinput_event_get_keyboard_event",
@@ -74,8 +87,13 @@ fn native_bind(api: *NativeAPI) -> bool {
         "libinput_event_pointer_get_scroll_value", "libinput_event_pointer_get_scroll_value_v120",
         "libinput_suspend", "libinput_event_pointer_get_dx_unaccelerated",
         "libinput_event_pointer_get_dy_unaccelerated",
+        "libinput_device_get_name", "libinput_device_get_id_vendor", "libinput_device_get_id_product",
+        "libinput_device_has_capability", "libinput_device_touch_get_touch_count",
+        "libinput_event_get_touch_event", "libinput_event_touch_get_slot",
+        "libinput_event_touch_get_x_transformed",
     ]
     for name in names { if dynlib_sym(lib, name) == null { return false } }
+    if dynlib_sym(lib, "libinput_event_touch_get_y_transformed") == null { return false }
     api.create = dynlib_sym(lib, names[0]) as extern fn(*NativeInterface, *void, *void) -> *void
     api.assign = dynlib_sym(lib, names[1]) as extern fn(*void, *const u8) -> i32
     api.unref = dynlib_sym(lib, names[2]) as extern fn(*void) -> *void
@@ -101,6 +119,16 @@ fn native_bind(api: *NativeAPI) -> bool {
     api.suspend = dynlib_sym(lib, names[22]) as extern fn(*void)
     api.raw_dx = dynlib_sym(lib, names[23]) as extern fn(*void) -> f64
     api.raw_dy = dynlib_sym(lib, names[24]) as extern fn(*void) -> f64
+    api.name = dynlib_sym(lib, names[25]) as extern fn(*void) -> *const u8
+    api.vendor = dynlib_sym(lib, names[26]) as extern fn(*void) -> u32
+    api.product = dynlib_sym(lib, names[27]) as extern fn(*void) -> u32
+    api.capable = dynlib_sym(lib, names[28]) as extern fn(*void, i32) -> i32
+    api.touch_count = dynlib_sym(lib, names[29]) as extern fn(*void) -> i32
+    api.touch = dynlib_sym(lib, names[30]) as extern fn(*void) -> *void
+    api.touch_slot = dynlib_sym(lib, names[31]) as extern fn(*void) -> i32
+    api.touch_x = dynlib_sym(lib, names[32]) as extern fn(*void, u32) -> f64
+    api.touch_y = dynlib_sym(lib, "libinput_event_touch_get_y_transformed") as extern fn(*void, u32) -> f64
+    api.devices = true
     return true
 }
 
@@ -216,6 +244,7 @@ fn native_remove(n: *NativeInput, source: *NativeSource) {
     for index in 0..INPUT_BUTTONS {
         if source.buttons[index] { native_button(n, source, (index + 1) as u8, false) }
     }
+    if source.touch != 0 { device_remove(n.server, source.touch) }
     source[0] = NativeSource {}
 }
 
@@ -274,6 +303,39 @@ fn native_scroll(n: *NativeInput, source: *NativeSource, axis: i64, steps: f64) 
     }
 }
 
+// Touchscreens become devices of their own.
+fn native_added(n: *NativeInput, source: *NativeSource, device: *void) {
+    let api = &n.api
+    if !api.devices || source.touch != 0 { return }
+    let raw = api.name(device)
+    var name = "Touchscreen"[..]
+    if raw != null && raw[0] != 0 { name = raw[0..str_len(raw)] }
+    if api.capable(device, 2) != 0 {
+        source.touch = device_add(n.server, DEVICE_TOUCH, name, api.touch_count(device) as i64,
+            api.vendor(device), api.product(device))
+    }
+}
+
+fn native_unit(value: f64) -> f64 { return value / 65536.0 }
+
+fn native_touch(n: *NativeInput, source: *NativeSource, kind: i32, event: *void) {
+    let api = &n.api
+    let d = device_find(n.server, source.touch)
+    if d == null { return }
+    let touch = api.touch(event)
+    let finger = api.touch_slot(touch)
+    if kind == 501 { touch_up(n.server, source.touch, finger); return }
+    if kind == 503 { touch_cancelled(n.server, source.touch, finger); return }
+    let u = native_unit(api.touch_x(touch, 65536))
+    let v = native_unit(api.touch_y(touch, 65536))
+    if !native_axis_ok(u) || !native_axis_ok(v) { return }
+    var x: f64
+    var y: f64
+    device_map(n.server, d, u, v, &x, &y)
+    if kind == 500 { touch_down(n.server, source.touch, finger, x, y) }
+    else { touch_moved(n.server, source.touch, finger, x, y) }
+}
+
 fn native_event(n: *NativeInput, event: *void) {
     let api = &n.api
     let kind = api.kind(event)
@@ -282,7 +344,9 @@ fn native_event(n: *NativeInput, event: *void) {
     let id = api.device(event) as u64
     let source = native_source(n, id, kind == 1)
     if source == null { return }
+    if kind == 1 { native_added(n, source, api.device(event)); return }
     if kind == 2 { native_remove(n, source); return }
+    if kind >= 500 && kind <= 503 { native_touch(n, source, kind, event); return }
     if kind == 300 {
         let keyboard = api.keyboard(event)
         native_key(n, source, api.key(keyboard), api.key_state(keyboard) == 1)

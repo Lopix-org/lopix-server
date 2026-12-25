@@ -6,6 +6,8 @@ import std.mem
 import core.model
 import core.windows
 import input.input
+import input.devices
+import input.touch
 import core.properties
 import protocol.wire
 import graphics.colors
@@ -13,12 +15,12 @@ import graphics.colors
 const XI_OPCODE = 134u8
 const XI_BAD_DEVICE = 140u8
 const XI_FIRST_EVENT = 70u8
-const XI_MINOR = 1u16
+const XI_MINOR = 2u16
 const XI_MASTER_POINTER = 2u16
 const XI_MASTER_KEYBOARD = 3u16
 const XI_POINTER = 4u16
 const XI_KEYBOARD = 5u16
-const XI_SLOTS = 6
+const XI_SLOTS = 22
 const XI_TOUCH_EVENTS = 0x001c0000u32
 const XI_TOUCH_OWNER = 0x00200000u32
 const XI_RAW_TOUCH = 0x01c00000u32
@@ -82,6 +84,7 @@ fn xi_init(s: *Server) -> bool {
         if state.labels[i] == 0 { heap_free(state as *u8); return false }
     }
     s.xi = state as *void
+    devices_reset(s)
     return true
 }
 
@@ -179,8 +182,8 @@ fn xi_store(sel: *XiSelections, slot: i64, masks: *const u32) -> bool {
     return true
 }
 
-fn xi_device(c: *Client, id: u16, allow_all: bool) -> bool {
-    if id >= XI_SLOTS as u16 || (!allow_all && id < 2) {
+fn xi_device(s: *Server, c: *Client, id: u16, allow_all: bool) -> bool {
+    if id >= XI_SLOTS as u16 || (!allow_all && id < 2) || !device_present(s, id) {
         send_error(c, XI_OPCODE, XI_BAD_DEVICE, id as u32)
         return false
     }
@@ -212,7 +215,7 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
         let id = read16(q, off, c.big)
         let n = 4 * read16(q, off + 2, c.big) as i64
         off += 4
-        if !xi_device(c, id, true) { return }
+        if !xi_device(s, c, id, true) { return }
         if n > q.len - off { send_error(c, XI_OPCODE, 16, 0); return }
         var value: u32
         if n != 0 { value = read32(q, off, false) }
@@ -220,8 +223,7 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
             if q[off + j] != 0 { send_error(c, XI_OPCODE, 2, (j * 8) as u32); return }
         }
         // Some clients install their touch selections unconditionally.
-        // Our virtual seat has no touch devices, but the subscription can
-        // still be validated, retained and read back by the client.
+        // The subscription is kept and read back whatever is plugged in.
         // Raw touch, like raw pointer events, is selected on the root and
         // does not reserve exclusive ownership of a touch sequence.
         if (value & 0xfe000001) != 0 || (id != 0 && (value & 0x800) != 0) ||
@@ -443,33 +445,45 @@ fn xi_version(s: *Server, c: *Client, q: []const u8) {
     send_bytes(c, b[..])
 }
 
-fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> i64 {
-    let state = s.xi as *XiState
+fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, minor: u16) -> i64 {
+    if device >= DEVICE_FIRST { return device_info(s, b, device, big, minor) }
     let name = xi_name(device)
     let len = str_len(name)
     let key = (device & 1) != 0
     var role = XI_MASTER_POINTER
-    var source = XI_POINTER
-    var classes = 3u16
-    var axes = 2
-    if smooth { classes = 7; axes = 4 }
     if device == 2 || device == 5 { role = XI_MASTER_KEYBOARD }
-    if key { source = XI_KEYBOARD; classes = 1 }
     write16(b, 0, device, big)
     write16(b, 2, device - 1, big)
     write16(b, 4, role, big)
-    write16(b, 6, classes, big)
     write16(b, 8, len as u16, big)
     b[10] = 1
     mem_copy_bytes(b.ptr + 12, name, len)
-    var off = 12 + pad4(len)
+    let off = 12 + pad4(len)
     if key {
+        write16(b, 6, 1, big)
         write16(b, off + 2, 250, big)
-        write16(b, off + 4, source, big)
+        write16(b, off + 4, XI_KEYBOARD, big)
         write16(b, off + 6, 248, big)
         for i in 0..248 { write32(b, off + 8 + 4 * i, (8 + i) as u32, big) }
         return off + 1000
     }
+    var count: u16
+    let used = xi_pointer_classes(s, b[off..], device, big, minor, &count)
+    write16(b, 6, count, big)
+    return off + used
+}
+
+// The master pointer has the classes of the slave that moved it last.
+fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, count: *u16) -> i64 {
+    let state = s.xi as *XiState
+    if device == XI_MASTER_POINTER && s.devices.source != 0 {
+        return device_classes(s, b, s.devices.source, big, minor, count)
+    }
+    let source = XI_POINTER
+    var axes = 2
+    count[0] = 3
+    if minor >= 1 { count[0] = 7; axes = 4 }
+    var off: i64
     write16(b, off, 1, big)
     write16(b, off + 2, (3 + INPUT_BUTTONS) as u16, big)
     write16(b, off + 4, source, big)
@@ -514,14 +528,14 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, smooth: bool) -> 
 
 fn xi_query_devices(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
-    if !xi_device(c, id, true) { return }
-    var reply: [4096]u8
+    if !xi_device(s, c, id, true) { return }
+    var reply: [16384]u8
     var used = 32
     var count: u16
-    let smooth = (s.xi as *XiState).minor[c.slot] >= 1
-    for i in 2..6 {
-        if (id == 1 && i >= 4) || (id > 1 && i != id as i64) { continue }
-        used += xi_device_info(s, reply[used..], i as u16, c.big, smooth)
+    let minor = (s.xi as *XiState).minor[c.slot]
+    for i in 2..XI_SLOTS {
+        if !device_present(s, i as u16) || (id == 1 && i >= 4) || (id > 1 && i != id as i64) { continue }
+        used += xi_device_info(s, reply[used..], i as u16, c.big, minor)
         count += 1
     }
     reply_header(c, reply[..], 0, used - 32)
@@ -714,6 +728,40 @@ fn xi_property_release(state: *XiState, device: i64, link: **XiProperty) {
     heap_free(p as *u8)
 }
 
+// A property of the server's own. False when there is no memory for it.
+fn xi_property_put(s: *Server, device: u16, atom: u32, kind: u32, format: u8, data: []const u8) -> bool {
+    let state = s.xi as *XiState
+    if data.len < 0 || data.len > 4096 { return false }
+    let p = heap_alloc(sizeof(XiProperty) + data.len) as *XiProperty
+    if p == null { return false }
+    p[0] = XiProperty { next: state.prop_heads[device], bytes: data.len, name: atom, kind: kind, format: format }
+    mem_copy_bytes((p as *u8) + sizeof(XiProperty), data.ptr, data.len)
+    state.prop_heads[device] = p
+    state.prop_counts[device] += 1
+    state.prop_bytes[device] += data.len
+    return true
+}
+
+// The device is gone: drop its properties and what clients selected for it.
+fn xi_forget_device(s: *Server, device: u16) {
+    let state = s.xi as *XiState
+    while state.prop_heads[device] != null { xi_property_release(state, device as i64, &state.prop_heads[device]) }
+    for i in 0..MAX_CLIENTS { state.prop_watch[i * XI_SLOTS + device as i64] = 0 }
+    for i in 0..s.window_top {
+        let sel = s.windows[i].meta.xi
+        if sel == null { continue }
+        for k in 0..sel.count rev {
+            let e = &sel.items[k]
+            // A selection for all devices counts for the next one here too.
+            if (e.masks[0] & XI_PROP_BIT) != 0 { state.prop_watch[e.slot * XI_SLOTS + device as i64] += 1 }
+            if e.masks[device] == 0 { continue }
+            var masks = e.masks
+            masks[device] = 0
+            let _ = xi_store(sel, e.slot, &masks[0])
+        }
+    }
+}
+
 fn xi_property_notify(s: *Server, device: u16, atom: u32, what: u8) {
     if s.xi == null { return }
     let state = s.xi as *XiState
@@ -733,7 +781,7 @@ fn xi_property_notify(s: *Server, device: u16, atom: u32, what: u8) {
 
 fn xi_list_properties(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
-    if !xi_device(c, id, false) { return }
+    if !xi_device(s, c, id, false) { return }
     let state = s.xi as *XiState
     let d = id as i64
     let count = state.prop_counts[d] + 1
@@ -755,7 +803,7 @@ fn xi_list_properties(s: *Server, c: *Client, q: []const u8) {
 fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
     if q.len < 20 { send_error(c, XI_OPCODE, 16, 0); return }
     let id = read16(q, 4, c.big)
-    if !xi_device(c, id, false) { return }
+    if !xi_device(s, c, id, false) { return }
     let mode = q[6]
     let format = q[7]
     if mode > 2 { send_error(c, XI_OPCODE, 2, mode as u32); return }
@@ -772,6 +820,10 @@ fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
     if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
     if items > XI_MAX_PROP_BYTES { send_error(c, XI_OPCODE, 11, 0); return }
     let d = id as i64
+    if atom == device_matrix_atom(s) {
+        let refused = device_matrix_change(s, id, kind, format, mode, q[20..20 + items], c.big)
+        if refused != 0 { send_error(c, XI_OPCODE, refused, atom); return }
+    }
     let link = xi_property_lookup(state, d, atom)
     let old = *link
     var old_bytes: i64
@@ -820,7 +872,7 @@ fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
 
 fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
-    if !xi_device(c, id, false) { return }
+    if !xi_device(s, c, id, false) { return }
     let atom = read32(q, 8, c.big)
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
     let state = s.xi as *XiState
@@ -828,6 +880,7 @@ fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
     let d = id as i64
     let link = xi_property_lookup(state, d, atom)
     if *link == null { return }
+    if id >= DEVICE_FIRST && atom == device_matrix_atom(s) { send_error(c, XI_OPCODE, 10, atom); return }
     xi_property_release(state, d, link)
     xi_property_notify(s, id, atom, XI_PROP_DELETED)
 }
@@ -867,7 +920,7 @@ fn xi_get_enabled(c: *Client, q: []const u8, atom: u32, kind: u32, delete_prop: 
 
 fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
-    if !xi_device(c, id, false) { return }
+    if !xi_device(s, c, id, false) { return }
     if q[6] > 1 { send_error(c, XI_OPCODE, 2, q[6] as u32); return }
     let atom = read32(q, 8, c.big)
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
@@ -913,7 +966,7 @@ fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
     reply[20] = p.format
     send_bytes(c, reply[..])
     if take > 0 { send_property_data(c, (p as *u8) + sizeof(XiProperty) + start, take, p.format) }
-    if delete_prop && after == 0 {
+    if delete_prop && after == 0 && !(id >= DEVICE_FIRST && atom == device_matrix_atom(s)) {
         xi_property_release(state, d, link)
         xi_property_notify(s, id, atom, XI_PROP_DELETED)
     }
@@ -926,11 +979,13 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
     match minor {
         2 => { size = 4 }
         3, 4, 45, 47, 48, 50, 56, 60 => { size = 8 }
-        40, 44, 52, 53, 58 => { size = 12 }
+        40, 44, 52, 58 => { size = 12 }
         42, 49 => { size = 16 }
         59 => { size = 24 }
         41 => { size = 36 }
     }
+    // XI 2.2 made AllowEvents longer.
+    if minor == 53 && q.len != 12 && q.len != 20 { size = 12 }
     if size != 0 && q.len != size { send_error(c, XI_OPCODE, 16, 0); return true }
     match minor {
         1, 47 => { xi_version(s, c, q) }
@@ -1048,7 +1103,8 @@ fn xi_legacy_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
 
 fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bool) {
     let root = &s.windows[0]
-    if root.meta.xi == null { return }
+    // A touch has raw events of its own.
+    if root.meta.xi == null || event.touch != 0 { return }
     let state = s.xi as *XiState
     let kind = event.kind
     var master = XI_MASTER_POINTER
@@ -1116,7 +1172,7 @@ fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, 
                    physical: bool) {
     // XI2 identifies repeat presses via XIKeyRepeat, without a fake release.
     if kind == 3 && (s.input as *InputState).repeating { return }
-    var b: [144]u8
+    var b: [192]u8
     var mask: [32]u8
     let mask_len = xi_event_mask(s, held && physical, physical, mask[..])
     var x: i64
@@ -1139,6 +1195,18 @@ fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, 
     write32(b[..], 36, root_y as u32 << 16, c.big)
     write32(b[..], 40, x as u32 << 16, c.big)
     write32(b[..], 44, y as u32 << 16, c.big)
+    let own = event != null && event.origin != 0
+    var fine_x = root_x as f64
+    var fine_y = root_y as f64
+    if own {
+        // The pointer can have been held back or moved on since then.
+        if event.fine_x as i64 == root_x { fine_x = event.fine_x }
+        if event.fine_y as i64 == root_y { fine_y = event.fine_y }
+        device_fp16(b[..], 32, fine_x, c.big)
+        device_fp16(b[..], 36, fine_y, c.big)
+        device_fp16(b[..], 40, x as f64 + fine_x - root_x as f64, c.big)
+        device_fp16(b[..], 44, y as f64 + fine_y - root_y as f64, c.big)
+    }
     var len: i64
     if kind >= 7 {
         len = 72 + mask_len
@@ -1165,7 +1233,10 @@ fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, 
         xi_modifiers(s, b[..], 60, c.big, held && kind <= 3)
         for i in 0..mask_len { b[80 + i] = mask[i] }
         len = 80 + mask_len
-        if kind == 6 {
+        if own {
+            write16(b[..], 50, 1, c.big)
+            len += device_axes(s, event, fine_x, fine_y, b[..], len, c.big)
+        } else if kind == 6 {
             write16(b[..], 50, 1, c.big)
             let voff = 80 + mask_len
             if event != null && event.kind == 7 {
@@ -1206,7 +1277,8 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
     let g = input_grab(state, key)
     if w.meta.xi == null && (owner < 0 || !g.xi || g.window != w) { return }
     var master = XI_MASTER_POINTER
-    if key { master = XI_MASTER_KEYBOARD }
+    var source = device_source(s)
+    if key { master = XI_MASTER_KEYBOARD; source = XI_KEYBOARD }
     // A pointer grab leaves only its owner, with or without a selection here.
     let grabbed = !key && owner >= 0
     var count: i64 = 1
@@ -1225,13 +1297,13 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
             if g.window == w { mask |= g.xi_mask }
         }
         if (mask & (1u32 << kind)) != 0 {
-            xi_packet(s, c, w, child, master, master + 2, kind, detail, mode, time, null)
+            xi_packet(s, c, w, child, master, source, kind, detail, mode, time, null)
             // A window can appear under a stationary pointer. Give XI 2.1
             // listeners a baseline before the first delta, even in that
             // case. No raw input, button or core motion is generated.
-            if kind == 7 && mode == 0 && (mask & 64) != 0 && (s.xi as *XiState).minor[i] >= 1 {
+            if kind == 7 && mode == 0 && source == XI_POINTER && (mask & 64) != 0 && (s.xi as *XiState).minor[i] >= 1 {
                 var enter = DeviceEvent { kind: kind }
-                xi_packet(s, c, w, child, master, master + 2, 6, 0, mode, time, &enter)
+                xi_packet(s, c, w, child, master, source, 6, 0, mode, time, &enter)
             }
         }
     }
@@ -1250,7 +1322,8 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     let bit = 1u32 << kind
     var master = XI_MASTER_POINTER
     if key { master = XI_MASTER_KEYBOARD }
-    let source = master + 2
+    var source = master + 2
+    if event != null && event.origin != 0 { source = event.origin }
     var source_detail = detail
     if !key && (kind == 4 || kind == 5) && event != null { source_detail = event.detail }
     let physical = !key
@@ -1292,7 +1365,8 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     let bit = 1u32 << kind
     var master = XI_MASTER_POINTER
     if key { master = XI_MASTER_KEYBOARD }
-    let source = master + 2
+    var source = master + 2
+    if event != null && event.origin != 0 { source = event.origin }
     // Core and master pointer selections compete at each window. Smooth
     // scroll valuators have no corresponding core motion event.
     var core_mask: u32
@@ -1359,14 +1433,16 @@ fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: 
 }
 
 fn xi_grab_options(s: *Server, c: *Client, g: *DeviceGrab, key: bool, q: []const u8, mode: i64, cursor: u32, masks: []const u8) -> bool {
-    if q[mode] > 1 || q[mode + 1] > 1 || q[mode + 2] > 1 {
+    // A touch grab is alone in having the mode Touch.
+    if (q[mode] > 1 && !(q[mode] == 2 && q[1] == 54 && q[26] == TOUCH_GRAB)) || q[mode + 1] > 1 || q[mode + 2] > 1 {
         send_error(c, XI_OPCODE, 2, 2)
         return false
     }
     if cursor != 0 && !valid_cursor(s, cursor) { send_error(c, XI_OPCODE, 6, cursor); return false }
     if masks.len != 0 {
         g.xi_mask = read32(masks, 0, false)
-        if (g.xi_mask & 0xfffc0001) != 0 { send_error(c, XI_OPCODE, 2, g.xi_mask); return false }
+        let touches = g.xi_mask & (XI_TOUCH_EVENTS | XI_TOUCH_OWNER)
+        if (g.xi_mask & 0xffc00001) != 0 || (touches != 0 && !touch_mask_ok(touches)) { send_error(c, XI_OPCODE, 2, g.xi_mask); return false }
         for i in 4..masks.len { if masks[i] != 0 { send_error(c, XI_OPCODE, 2, (i * 8) as u32); return false } }
     }
     g.xi = true
@@ -1403,6 +1479,14 @@ fn xi_grab(s: *Server, c: *Client, q: []const u8) {
         return
     }
     if q[1] == 53 {
+        if q[10] == 6 || q[10] == 7 {
+            // These name a touch, which only the longer form can do.
+            if q.len != 20 { send_error(c, XI_OPCODE, 2, q[10] as u32); return }
+            if key { send_error(c, XI_OPCODE, XI_BAD_DEVICE, id as u32); return }
+            if read32(q, 4, c.big) != 0 { send_error(c, XI_OPCODE, 2, read32(q, 4, c.big)); return }
+            touch_allow(s, c, q[10] == 6, read32(q, 12, c.big), read32(q, 16, c.big))
+            return
+        }
         if q[10] > 5 { send_error(c, XI_OPCODE, 2, q[10] as u32); return }
         let pointer_modes: [6]u8 = [0, 1, 2, 3, 6, 7]
         let keyboard_modes: [6]u8 = [3, 4, 5, 0, 6, 7]
@@ -1448,12 +1532,28 @@ fn xi_passive(s: *Server, c: *Client, q: []const u8) {
     if count > 256 { send_error(c, XI_OPCODE, 11, 0); return }
     let w = xi_valid_window(s, c, read32(q, win_off, c.big))
     if w == null { return }
-    let key = q[type_off] == 1
-    if q[type_off] > 1 { send_error(c, XI_OPCODE, 2, q[type_off] as u32); return }
-    if !xi_master(c, read16(q, id_off, c.big), key) { return }
-    let detail = read32(q, id_off - 4, c.big)
-    if detail > 255 || (key && detail != 0 && detail < 8) { send_error(c, XI_OPCODE, 2, detail); return }
+    let kind = q[type_off]
+    let touch = kind == TOUCH_GRAB && (s.xi as *XiState).minor[c.slot] >= 2
+    if kind > 1 && !touch { send_error(c, XI_OPCODE, 2, kind as u32); return }
+    var key = kind == 1
+    let id = read16(q, id_off, c.big)
+    // Touches come only from devices below the one master pointer.
+    if (!touch || id > 1) && !xi_master(c, id, key) { return }
+    var detail = read32(q, id_off - 4, c.big)
+    if detail > 255 || (key && detail != 0 && detail < 8) || (touch && detail != 0) {
+        send_error(c, XI_OPCODE, 2, detail)
+        return
+    }
     var g = DeviceGrab { window: w, xi: true }
+    if touch {
+        // Such a grab freezes nothing. Its mode says so.
+        if !remove {
+            if q[27] != 2 { send_error(c, XI_OPCODE, 2, q[27] as u32); return }
+            if bytes == 0 || !touch_mask_ok(read32(q, header, false)) { send_error(c, XI_OPCODE, 2, 0); return }
+        }
+        key = true
+        detail = kind as u32
+    }
     if !remove && !xi_grab_options(s, c, &g, key, q, 27, read32(q, 12, c.big), q[header..header + bytes]) { return }
     for i in 0..count {
         let mods = read32(q, header + bytes + i * 4, c.big)
