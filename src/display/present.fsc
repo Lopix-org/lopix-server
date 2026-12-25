@@ -14,7 +14,9 @@ import core.metrics
 import graphics.draw
 import graphics.image
 import display.composite
+import display.scene_part
 import gpu.dri3
+import backends.native.refresh_state
 import gpu.gbm
 import backends.native.direct
 import backends.native.direct_apart
@@ -56,7 +58,8 @@ struct PresentJob {
     refused: bool,
 }
 struct PresentState {
-    direct: DirectState,
+    // By output, and the last look at the time.
+    direct: [MAX_OUTPUTS]DirectState, now: i64,
     listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
     // No listener at or past this is in use.
     top: i64,
@@ -193,8 +196,7 @@ fn present_fence_gone(s: *Server, id: u32) {
         if job.wait == id { job.wait = 0 }
         if job.idle == id { job.idle = 0 }
     }
-    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
-    for i in 0..2 { if held[i] != null && held[i].idle == id { held[i].idle = 0 } }
+    for i in 0..DIRECT_JOBS { let held = direct_job(state, i); if held != null && held.idle == id { held.idle = 0 } }
 }
 
 // True when the job was cancelled, because its client or its window is gone.
@@ -228,13 +230,12 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
         // The display may still read this very image for an earlier frame.
         // Then the job keeps it until present_poll_ns finds it free.
         // The renderer too may still read it.
-        if present_unlink(job, slot, window) && job.flight == FLIGHT_NONE && !direct_shares(&state.direct, job) { present_discard(s, job); continue }
+        if present_unlink(job, slot, window) && job.flight == FLIGHT_NONE && !direct_shares(state, job) { present_discard(s, job); continue }
         state.queue[n] = job
         n += 1
     }
     state.count = n
-    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
-    for i in 0..2 { if held[i] != null { present_unlink(held[i], slot, window) } }
+    for i in 0..DIRECT_JOBS { let held = direct_job(state, i); if held != null { present_unlink(held, slot, window) } }
 }
 
 fn present_destroy(s: *Server) {
@@ -243,8 +244,7 @@ fn present_destroy(s: *Server) {
     for i in 0..state.count { present_discard(s, state.queue[i]) }
     // Sessions end after the display let go of these, see reset_session and
     // release_output. Never signal them here.
-    if state.direct.front.job != null { present_free(s, state.direct.front.job) }
-    if state.direct.next.job != null { present_free(s, state.direct.next.job) }
+    for i in 0..DIRECT_JOBS { let held = direct_job(state, i); if held != null { present_free(s, held) } }
     table_free(state as *u8, sizeof(PresentState))
     s.present = null
 }
@@ -433,7 +433,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
         job.whole = (options & 6) == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
     }
     // The display still shows this image. Start to free it, the job waits.
-    if pixmap && direct_shares(&state.direct, job) { direct_leave(s) }
+    if pixmap { direct_leave_on(s, direct_sharers(state, job)) }
     state.queue[state.count] = job
     state.count += 1
     metrics_queued(&s.metrics, pixmap, state.count)
@@ -491,7 +491,7 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
         s.frames += 1
         if job.pixmap.dma != null { s.dma_frames += 1 }
         damage_region(s, w.id, &update)
-        if composite_window_needs_repaint(w) { s.repaint = true }
+        if composite_window_needs_repaint(w) && !scene_region(s, w, &update) { s.repaint = true }
     }
     return true
 }
@@ -545,7 +545,7 @@ fn present_wait_deadline_ns(deadline: u64, now_us: u64, now_ns: i64) -> i64 {
 fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let state = s.present as *PresentState
     if state == null { return -1 }
-    state.direct.now = now_ns
+    state.now = now_ns
     direct_advance(s, now_ns)
     if state.count == 0 { return -1 }
     var timeout: i64 = -1
@@ -564,8 +564,9 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             continue
         }
         if job.steps.cancelled {
-            if !direct_shares(&state.direct, job) { present_discard(s, job); progressed = true; continue }
-            direct_leave(s)
+            let sharers = direct_sharers(state, job)
+            if sharers == 0 { present_discard(s, job); progressed = true; continue }
+            direct_leave_on(s, sharers)
             state.queue[n] = job
             n += 1
             continue
@@ -615,12 +616,12 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             // The event of the flip under way, or its time limit, wakes the loop.
             if direct == DIRECT_WAIT { job.waiting.holds = true }
             else if ahead { job.refused = true; wait = time }
-            else if job.pixmap != null && direct_must_leave(s, job) {
+            else if job.pixmap != null && direct_ahead(state, job) != 0 {
                 // The order of the images would get lost in their timeline.
-                direct_leave(s)
+                direct_leave_on(s, direct_ahead(state, job))
                 job.waiting.holds = true
             } else {
-                if job.pixmap != null && direct_touches(s, job.target.window) { direct_leave(s) }
+                if job.pixmap != null { direct_leave_on(s, direct_touches(s, job.target.window)); refresh_copied(s, job, now_ns) }
                 let sent = present_send(s, job)
                 if sent != RENDER_NO {
                     job.waiting.holds = true

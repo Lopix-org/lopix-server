@@ -13,6 +13,14 @@ import graphics.transfer
 import graphics.stroke
 import graphics.image
 import graphics.draw_device
+import graphics.visible
+import graphics.curves
+import graphics.fonts
+import graphics.lines
+import graphics.paint
+import graphics.pixman
+import graphics.render
+import graphics.rows
 import core.metrics
 import display.scanout
 
@@ -63,7 +71,7 @@ struct Pixmap {
 }
 
 struct ClipRect { x: i16, y: i16, width: u16, height: u16 }
-struct ClipList { refs: i64, count: i64, rects: *ClipRect }
+struct ClipList { refs: i64, count: i64, rects: *ClipRect, region: *PxRegion }
 struct DashList { refs: i64, count: i64, period: i64, lengths: *u8 }
 
 struct GraphicsContext {
@@ -88,6 +96,7 @@ struct DrawState {
     // All entries before these are in use.
     pixmap_free: i64, gc_free: i64,
     pixmap_hints: IdHints, gc_hints: IdHints,
+    curves: [CURVE_SLOTS]Curve, letters: Letters,
 }
 
 fn draw_init(s: *Server) -> bool {
@@ -291,7 +300,7 @@ fn gc_release(s: *Server, g: *GraphicsContext) {
     if g.clip_mask != null { pixmap_drop(s, g.clip_mask) }
     if g.clip != null {
         g.clip.refs -= 1
-        if g.clip.refs == 0 { heap_free(g.clip as *u8) }
+        if g.clip.refs == 0 { picture_free_clip(g.clip.region); heap_free(g.clip as *u8) }
     }
     if g.dashes != null {
         g.dashes.refs -= 1
@@ -333,9 +342,11 @@ fn draw_destroy(s: *Server) {
         let w = &s.windows[i]
         if w.id == 0 { continue }
         draw_free_window(s, w)
+        visible_lost(w)
         pixmap_drop(s, w.meta.background_pixmap)
         pixmap_drop(s, w.meta.border_pixmap)
     }
+    curves_free((s.draw as *DrawState).curves[..])
     table_free(s.draw as *u8, sizeof(DrawState))
     s.draw = null
 }
@@ -399,31 +410,6 @@ fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
 fn draw_read(d: *Surface, x: i64, y: i64) -> u32 {
     if d.window != null { return draw_window_pixel(d.window, x, y) }
     return d.pixels[y * surface_pitch(d) + x]
-}
-
-fn draw_pixel(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, pixel: u32) {
-    if x < 0 || x >= d.width || y < 0 || y >= d.height { return }
-    if !in_clip(gc, x, y) { return }
-    if d.window != null && d.window.shape != null && !shape_clip(d.window, x, y) { return }
-    var target = d.pixels + y * surface_pitch(d) + x
-    if d.window != null && has_inferiors(d.window) {
-        var u = x
-        var v = y
-        var child = draw_child(d.window, u, v)
-        while child != null {
-            if gc.values[15] == 0 || child.depth != d.depth { return }
-            u -= child.x as i64 + child.border as i64
-            v -= child.y as i64 + child.border as i64
-            if !shape_clip(child, u, v) { return }
-            if !draw_fill_window(d.server, child) || !window_open(child, true) { return }
-            target = child.pixels + v * child.width as i64 + u
-            child = draw_child(child, u, v)
-        }
-    }
-    let mask = gc.values[1] & depth_mask(d.depth)
-    let old = target[0]
-    let result = raster_op(gc.values[0], pixel, old)
-    target[0] = (old & ~mask) | (result & mask)
 }
 
 fn handle_draw(s: *Server, c: *Client, q: []const u8) -> bool {
@@ -633,44 +619,6 @@ fn draw_gc_lists(s: *Server, c: *Client, q: []const u8) {
     gc_replace(s, gc, &staged)
 }
 
-fn in_clip(gc: *GraphicsContext, x: i64, y: i64) -> bool {
-    if gc.clip_mask == null && gc.clip == null { return true }
-    let a = x - draw_signed(gc.values[17])
-    let b = y - draw_signed(gc.values[18])
-    if gc.clip_mask != null {
-        let d = &gc.clip_mask.surface
-        if !pixmap_open(gc.clip_mask, false) { return false }
-        return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * surface_pitch(d) + a] != 0
-    }
-    for i in 0..gc.clip.count {
-        let rect = &gc.clip.rects[i]
-        let dx = a - (rect.x as i64)
-        let dy = b - (rect.y as i64)
-        if dx >= 0 && dx < (rect.width as i64) && dy >= 0 && dy < (rect.height as i64) { return true }
-    }
-    return false
-}
-
-fn draw_pattern(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, odd: bool) {
-    let style = gc.values[8]
-    var pixel = gc.values[2]
-    if odd { pixel = gc.values[3] }
-    if style != 0 {
-        var pm = gc.stipple
-        if style == 1 { pm = gc.tile; pixel = 0 }
-        if pm != null {
-            let sample = draw_tile_sample(pm, x - draw_signed(gc.values[12]), y - draw_signed(gc.values[13]))
-            if style == 1 { pixel = sample }
-            if style == 2 && sample == 0 { return }
-            if style == 3 {
-                pixel = gc.values[2]
-                if sample == 0 { pixel = gc.values[3] }
-            }
-        }
-    }
-    draw_pixel(d, gc, x, y, pixel)
-}
-
 // ZPixmap rows use the advertised machine image format. XY planes begin
 // with the most significant selected plane. Every scanline is word-padded.
 fn image_stride(width: i64, depth: u8) -> i64 {
@@ -799,40 +747,65 @@ fn draw_put_image(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) 
     let end_y = min_i64(height, d.height - y)
     let end_x = min_i64(width, d.width - x)
     let start_x = max_i64(0, -x)
-    if start_x >= end_x { return }
-    var area = DrawBox { left: x + start_x, top: max_i64(0, y), right: x + end_x, bottom: y + end_y }
-    if (packed_depth == 24 || packed_depth == 32) && draw_replace(d, gc, &area) {
-        if area.right <= area.left || area.bottom <= area.top { return }
-        let pitch = surface_pitch(d)
-        let mask = depth_mask(d.depth)
-        for j in area.top..area.bottom {
-            draw_word_row(d.pixels + j * pitch + area.left,
-                q.ptr + 24 + (j - y) * stride + (area.left - x) * 4, area.right - area.left, mask)
-        }
+    if start_x >= end_x || end_y <= max_i64(0, -y) { return }
+    var p: Paint
+    defer paint_close(&p)
+    if !paint_open(&p, d, gc, DrawBox { left: x + start_x, top: max_i64(0, y), right: x + end_x, bottom: y + end_y }) { send_error(c, 72, 11, 0); return }
+    if box_empty(p.bounds) { return }
+    let area = p.bounds
+    var from = PaintSource { pixels: (q.ptr + 24) as *const u32, pitch: stride / 4, dx: -x, dy: -y, mask: depth_mask(d.depth) }
+    if packed_depth >= 24 {
+        paint_picture(&p, &from, area.left, area.top, area.right, area.bottom)
         return
     }
-    for j in max_i64(0, -y)..end_y {
-        let row = 24 + j * stride
-        for i in start_x..end_x {
-            var pixel: u32
-            if packed_depth == 1 {
-                let off = row + (pad + i) / 8
-                for p in 0..layers {
-                    let bit = (q[off + p * layer_size] >> ((pad + i) & 7)) & 1
-                    pixel = (pixel << 1) | (bit as u32)
-                }
-                if format == 0 {
-                    if pixel != 0 { pixel = gc.values[2] } else { pixel = gc.values[3] }
-                }
-            } else if packed_depth == 4 || packed_depth == 8 {
-                pixel = q[row + i] as u32
-            } else if packed_depth == 16 {
-                pixel = read16(q, row + i * 2, false) as u32
-            } else {
-                pixel = read32(q, row + i * 4, false)
+    if width <= 0 || width > DRAW_DIMENSION_LIMIT { return }
+    let row = heap_alloc(width * 4) as *u32
+    if row == null { send_error(c, 72, 11, 0); return }
+    defer heap_free(row as *u8)
+    from.pixels = row
+    from.pitch = 0
+    for j in area.top..area.bottom {
+        image_unpack(q, 24 + (j - y) * stride, pad, format, packed_depth, layers, layer_size, gc, row, area.left - x, area.right - x)
+        paint_picture(&p, &from, area.left, j, area.right, j + 1)
+    }
+}
+
+// One row of a client's image as pixels, from column `first` up to `end`.
+fn image_unpack(b: []const u8, row: i64, pad: i64, format: u8, depth: u8, layers: i64, layer_size: i64,
+    gc: *GraphicsContext, out: *u32, first: i64, end: i64) {
+    for i in first..end {
+        var pixel: u32
+        if depth == 1 {
+            let off = row + (pad + i) / 8
+            for p in 0..layers {
+                let bit = (b[off + p * layer_size] >> ((pad + i) & 7)) & 1
+                pixel = (pixel << 1) | (bit as u32)
             }
-            draw_pixel(d, gc, i + x, j + y, pixel)
-        }
+            if format == 0 {
+                if pixel != 0 { pixel = gc.values[2] } else { pixel = gc.values[3] }
+            }
+        } else if depth == 4 || depth == 8 { pixel = b[row + i] as u32 }
+        else if depth == 16 { pixel = read16(b, row + i * 2, false) as u32 }
+        else { pixel = read32(b, row + i * 4, false) }
+        out[i] = pixel
+    }
+}
+
+// So many rows of a picture are read at once.
+fn image_block(width: i64, height: i64) -> i64 {
+    return max_i64(1, min_i64(height, 65536 / max_i64(1, width)))
+}
+
+// One row of pixels as an image has them. `out` is all zero.
+fn image_pack(out: []u8, words: *const u32, count: i64, mask: u32, bits: bool, depth: u8) {
+    if bits {
+        for i in 0..count { if (words[i] & mask) != 0 { out[i / 8] |= 1u8 << (i & 7) } }
+    } else if depth == 4 || depth == 8 {
+        for i in 0..count { out[i] = (words[i] & mask) as u8 }
+    } else if depth == 16 {
+        for i in 0..count { write16(out, i * 2, (words[i] & mask) as u16, false) }
+    } else {
+        draw_word_row(out.ptr as *u32, words as *const u8, count, mask)
     }
 }
 
@@ -894,56 +867,30 @@ fn draw_get_image(c: *Client, q: []const u8, d: *Surface) {
                 draw_word_row(pixels + j * width, (pixels + j * width) as *const u8, width, mask)
             }
         }
-    } else if format == 1 || d.depth == 1 {
-        var plane: i64 = 32
-        for bit in 0..32 rev {
-            let flag = 1u32 << bit
-            if (mask & flag) == 0 { continue }
-            for j in 0..height {
-                let row = plane + j * stride
-                for i in 0..width {
-                    if (draw_read(d, i + x, j + y) & flag) != 0 {
-                        b[row + i / 8] |= 1u8 << (i & 7)
-                    }
+    } else if size > 0 {
+        let room = image_block(width, height)
+        let count = room * width
+        if count <= 0 || count > DRAW_PIXEL_LIMIT { send_error(c, 73, 11, 0); return }
+        let words = heap_alloc(count * 4) as *u32
+        if words == null { send_error(c, 73, 11, 0); return }
+        defer heap_free(words as *u8)
+        for top in 0..height by room {
+            let rows = min_i64(room, height - top)
+            if !surface_read(d, x, y + top, width, rows, words) { send_error(c, 73, 11, 0); return }
+            var start: i64 = 32
+            for bit in 0..32 rev {
+                var flag = 1u32 << bit
+                if format == 2 { flag = mask } else if (mask & flag) == 0 { continue }
+                for j in 0..rows {
+                    let at = start + (top + j) * stride
+                    image_pack(b[at..at + stride], words + j * width, width, flag, format == 1 || d.depth == 1, d.depth)
                 }
-            }
-            plane += layer_size
-        }
-    } else {
-        for j in 0..height {
-            let row = 32 + j * stride
-            for i in 0..width {
-                let pixel = draw_read(d, i + x, j + y) & mask
-                if d.depth == 4 || d.depth == 8 { b[row + i] = pixel as u8 }
-                else if d.depth == 16 { write16(b, row + i * 2, pixel as u16, false) }
-                else { write32(b, row + i * 4, pixel, false) }
+                if format == 2 { break }
+                start += layer_size
             }
         }
     }
     send_bytes(c, b)
-}
-
-fn draw_fill_rect(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: i64) {
-    let left = max_i64(0, x)
-    let top = max_i64(0, y)
-    let right = min_i64(x + w, d.width)
-    let bottom = min_i64(y + h, d.height)
-    if right <= left || bottom <= top { return }
-    // Most toolkit fills are unmasked GXcopy. Use the bounded scanout span
-    // copy so verified builds still move full rows in a single bulk operation.
-    let mask = depth_mask(d.depth)
-    var area = DrawBox { left: left, top: top, right: right, bottom: bottom }
-    if gc.values[8] == 0 && draw_replace(d, gc, &area) {
-        if area.right <= area.left || area.bottom <= area.top { return }
-        let pixel = gc.values[2] & mask
-        let pitch = surface_pitch(d)
-        scanout_solid(d.pixels + area.top * pitch + area.left,
-            area.right - area.left, area.bottom - area.top, pitch, pixel)
-        return
-    }
-    for row in top..bottom {
-        for i in left..right { draw_pattern(d, gc, i, row, false) }
-    }
 }
 
 fn draw_clear(s: *Server, c: *Client, q: []const u8, d: *Surface) {
@@ -964,13 +911,10 @@ fn draw_clear(s: *Server, c: *Client, q: []const u8, d: *Surface) {
     if right <= left || bottom <= top { return }
     let redirect = w.composite as *Redirect
     if window_has_background(w) && (redirect == null || redirect.children_manual == 0) {
-        for row in top..bottom {
-            for i in left..right {
-                if shape_clip(w, i, row) && draw_child(w, i, row) == null {
-                    d.pixels[row * d.width + i] = window_background(w, i, row)
-                }
-            }
-        }
+        var p: Paint
+        defer paint_close(&p)
+        if !paint_open(&p, d, null, DrawBox { left: left, top: top, right: right, bottom: bottom }) { send_error(c, 61, 11, 0); return }
+        paint_background(&p, w)
     }
     draw_clear_events(s, c, q, w, DrawBox { left: left, top: top, right: right, bottom: bottom })
 }
@@ -1030,29 +974,6 @@ fn draw_copy_expose(c: *Client, q: []const u8, target: DrawBox, copied: DrawBox)
     }
 }
 
-// The caller has already intersected both source and destination bounds.
-// A full-plane GXcopy needs no destination read, which matters especially
-// for mapped graphics memory. XRGB padding is outside the drawable depth.
-fn draw_copy_rows(engine: *Transfer, src: *Surface, dest: *Surface, valid: DrawBox, dx: i64, dy: i64) {
-    let width = valid.right - valid.left
-    let height = valid.bottom - valid.top
-    if width <= 0 || height <= 0 { return }
-    let source_pitch = surface_pitch(src)
-    let dest_pitch = surface_pitch(dest)
-    let input = src.pixels + (valid.top + dy) * source_pitch + (valid.left + dx)
-    let output = dest.pixels + valid.top * dest_pitch + valid.left
-    if src.pixels != dest.pixels {
-        transfer_rows(engine, output as *u8, dest_pitch * 4, input as *u8, source_pitch * 4, width * 4, height)
-        return
-    }
-    if dx == 0 && dy == 0 { return }
-    for i in 0..height {
-        var y = i
-        if dy < 0 { y = height - 1 - i }
-        mem_move_bytes((output + y * dest_pitch) as *u8, (input + y * source_pitch) as *u8, width * 4)
-    }
-}
-
 fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *GraphicsContext) {
     let id = read32(q, 4, c.big)
     var src: Surface
@@ -1077,100 +998,70 @@ fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *Graphic
         right: min_i64(dest.width, x + width), bottom: min_i64(dest.height, y + height) }
     let valid = DrawBox { left: max_i64(target.left, -dx), top: max_i64(target.top, -dy),
         right: min_i64(target.right, src.width - dx), bottom: min_i64(target.bottom, src.height - dy) }
-    var area = valid
-    if plane == 0 && draw_replace(dest, gc, &area) && draw_linear(&src) {
-        var engine: *Transfer
-        if src.window == null && s.dri3 != null {
-            let pm = pixmap_lookup(s, id)
-            if pm != null && pm.dma != null { engine = &(s.dri3 as *DriState).transfer }
-        }
-        draw_copy_rows(engine, &src, dest, area, dx, dy)
-        metrics_copied(&s.metrics, (area.right - area.left) * 4, area.bottom - area.top)
-        if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
-        return
-    }
-    // Read the source before it is overwritten, including in overlapping self copies.
-    let same = src.pixels == dest.pixels
-    for j in valid.top..valid.bottom {
-        var row = j
-        if same && dy < 0 { row = valid.bottom - 1 - (j - valid.top) }
-        for i in valid.left..valid.right {
-            var col = i
-            if same && dx < 0 { col = valid.right - 1 - (i - valid.left) }
-            if src.window != null && gc.values[15] == 0 && draw_child(src.window, col + dx, row + dy) != null {
-                continue
-            }
-            var pixel = draw_read(&src, col + dx, row + dy)
-            if plane != 0 {
-                if (pixel & plane) == 0 { pixel = gc.values[3] } else { pixel = gc.values[2] }
-            }
-            draw_pixel(dest, gc, col, row, pixel)
-        }
-    }
+    if !box_empty(valid) && !copy_area(s, id, &src, dest, gc, valid, dx, dy, plane) { send_error(c, q[0], 11, 0); return }
     if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
 }
 
-fn dash_odd(gc: *GraphicsContext, distance: i64) -> bool {
-    var index = distance + gc.values[20] as i64
-    if gc.dashes == null { return ((index / gc.values[21] as i64) & 1) != 0 }
-    let list = gc.dashes
-    index %= list.period
-    var odd = false
-    var i: i64
-    loop {
-        let span = list.lengths[i] as i64
-        if index < span { return odd }
-        index -= span
-        odd = !odd
-        i += 1
-        if i == list.count { i = 0 }
+// False without memory.
+fn copy_area(s: *Server, id: u32, src: *Surface, dest: *Surface, gc: *GraphicsContext, valid: DrawBox, dx: i64, dy: i64, plane: u32) -> bool {
+    var p: Paint
+    defer paint_close(&p)
+    if !paint_open(&p, dest, gc, valid) { return false }
+    let area = p.bounds
+    if box_empty(area) { return true }
+    var beside: *PxRegion
+    defer picture_free_clip(beside)
+    if src.window != null && gc.values[15] == 0 && has_inferiors(src.window) {
+        // The windows inside the source are not a part of it.
+        var visible = visible_region(src.window)
+        if src.window.shape != null || src.window.meta.saver != null {
+            beside = region_beside(src.window, true)
+            visible = beside
+        }
+        if visible == null || !part_limit(&p.one, visible, -dx, -dy) { return false }
     }
-}
-
-// Integer line stepping with a single write at each connected endpoint.
-fn draw_line(d: *Surface, gc: *GraphicsContext, x1: i64, y1: i64, x2: i64, y2: i64,
-    last: bool, offset: i64) -> i64 {
-    let dx = abs_i64(x2 - x1)
-    let dy = abs_i64(y2 - y1)
-    let span = max_i64(dx, dy)
-    let next = offset + span
-    let pen = max_i64(1, gc.values[4] as i64)
-    if max_i64(x1, x2) + pen < 0 || min_i64(x1, x2) - pen >= d.width ||
-        max_i64(y1, y2) + pen < 0 || min_i64(y1, y2) - pen >= d.height { return next }
-    var sx: i64 = 1
-    var sy: i64 = 1
-    if x2 < x1 { sx = -1 }
-    if y2 < y1 { sy = -1 }
-    var x = x1
-    var y = y1
-    var error = dx - dy
-    var n = span
-    if last && gc.values[6] != 0 { n += 1 }
-    for i in 0..n {
-        let odd = gc.values[5] != 0 && dash_odd(gc, offset + i)
-        if !odd || gc.values[5] == 2 {
-            if pen == 1 { draw_pattern(d, gc, x, y, odd) }
-            else if dx >= dy {
-                let top = y - pen / 2
-                for row in max_i64(0, top)..min_i64(d.height, top + pen) {
-                    draw_pattern(d, gc, x, row, odd)
-                }
-            } else {
-                let left = x - pen / 2
-                for col in max_i64(0, left)..min_i64(d.width, left + pen) {
-                    draw_pattern(d, gc, col, y, odd)
-                }
+    var from = PaintSource { pixels: src.pixels, pitch: surface_pitch(src), dx: dx, dy: dy, plane: plane, mask: 0xffffffff }
+    let width = area.right - area.left
+    let height = area.bottom - area.top
+    let simple = p.plain && plane == 0 && gc.clip_mask == null
+    let same = src.pixels == dest.pixels
+    if same && simple && dx == 0 && dy == 0 && p.first == &p.one { return true }
+    // A picture of its own: for a source of several windows or with a border,
+    // and where a pixel could be written before it is read.
+    let made = src.window != null && (src.window.shape != null || (gc.values[15] != 0 && has_inferiors(src.window)))
+    var copy: *u32
+    defer heap_free(copy as *u8)
+    if made || (p.first != &p.one && src.window != null) || (same && !simple) {
+        let count = width * height
+        if count <= 0 || count > DRAW_PIXEL_LIMIT { return false }
+        copy = heap_alloc(count * 4) as *u32
+        if copy == null { return false }
+        if made {
+            if !window_read(src, area.left + dx, area.top + dy, width, height, copy, width) { return false }
+        } else {
+            for y in 0..height {
+                row_copy(copy + y * width, src.pixels + (area.top + dy + y) * from.pitch + area.left + dx, width)
             }
         }
-        let twice = 2 * error
-        if twice >= -dy { x += sx; error -= dy }
-        if twice <= dx { y += sy; error += dx }
+        from.pixels = copy
+        from.pitch = width
+        from.dx = -area.left
+        from.dy = -area.top
+    } else if src.window == null && !same && s.dri3 != null {
+        let pm = pixmap_lookup(s, id)
+        if pm != null && pm.dma != null { from.engine = &(s.dri3 as *DriState).transfer }
     }
-    return next
+    paint_picture(&p, &from, area.left, area.top, area.right, area.bottom)
+    if simple { metrics_copied(&s.metrics, width * 4, height) }
+    return true
 }
 
-fn draw_points(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+fn draw_points(c: *Client, q: []const u8, p: *Paint) {
     if q[1] > 1 { send_error(c, q[0], 2, q[1] as u32); return }
+    if q[0] == 64 {
+        paint_colors(p)
+        if q[1] == 0 && !c.big { paint_points(p, (&q[8] + 4) as *const [2]i16, (q.len - 12) / 4); return }
+    }
     var x: i64
     var y: i64
     var distance: i64
@@ -1178,35 +1069,35 @@ fn draw_points(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         var a = read16(q, off, c.big) as i16 as i64
         var b = read16(q, off + 2, c.big) as i16 as i64
         if q[1] == 1 { a += x; b += y }
-        if q[0] == 64 { draw_pixel(d, gc, a, b, gc.values[2]) }
+        if q[0] == 64 { paint_point(p, a, b, false) }
         else if off > 12 {
             var last = off + 4 == q.len
             if q.len > 20 && a == read16(q, 12, c.big) as i16 as i64 &&
                 b == read16(q, 14, c.big) as i16 as i64 { last = false }
-            distance = draw_line(d, gc, x, y, a, b, last, distance)
+            distance = draw_line(p, x, y, a, b, last, distance)
         }
         x = a
         y = b
     }
 }
 
-fn draw_rects(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+fn draw_rects(c: *Client, q: []const u8, p: *Paint) {
     for off in 12..q.len by 8 {
         let x = read16(q, off, c.big) as i16 as i64
         let y = read16(q, off + 2, c.big) as i16 as i64
         let width = read16(q, off + 4, c.big) as i64
         let height = read16(q, off + 6, c.big) as i64
         if q[0] == 70 {
-            draw_fill_rect(d, gc, x, y, width, height)
+            paint_box(p, x, y, x + width, y + height, false)
         } else if q[0] == 66 {
-            draw_line(d, gc, x, y, width as i16 as i64, height as i16 as i64, true, 0)
+            draw_line(p, x, y, width as i16 as i64, height as i16 as i64, true, 0)
         } else if width == 0 || height == 0 {
-            draw_line(d, gc, x, y, x + width, y + height, true, 0)
+            draw_line(p, x, y, x + width, y + height, true, 0)
         } else {
-            var distance = draw_line(d, gc, x, y, x + width, y, false, 0)
-            distance = draw_line(d, gc, x + width, y, x + width, y + height, false, distance)
-            distance = draw_line(d, gc, x + width, y + height, x, y + height, false, distance)
-            draw_line(d, gc, x, y + height, x, y, false, distance)
+            var distance = draw_line(p, x, y, x + width, y, false, 0)
+            distance = draw_line(p, x + width, y, x + width, y + height, false, distance)
+            distance = draw_line(p, x + width, y + height, x, y + height, false, distance)
+            draw_line(p, x, y + height, x, y, false, distance)
         }
     }
 }
@@ -1270,14 +1161,17 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
     let gc = draw_gc(s, gc_id)
     if gc == null { send_error(c, op, 13, gc_id); return }
     if gc.depth != dest.depth { send_error(c, op, 8, target); return }
-    if op >= 65 && op <= 67 && gc.values[4] != 0 { draw_wide(c, q, &dest, gc); return }
+    if op == 62 || op == 63 { draw_copy(s, c, q, &dest, gc); return }
+    if op == 72 { draw_put_image(c, q, &dest, gc); return }
+    var p: Paint
+    defer paint_close(&p)
+    if !paint_open(&p, &dest, gc, DrawBox { right: dest.width, bottom: dest.height }) { send_error(c, op, 11, 0); return }
+    if op >= 65 && op <= 67 && gc.values[4] != 0 { draw_wide(c, q, &p); return }
     match op {
-        62, 63 => { draw_copy(s, c, q, &dest, gc) }
-        64, 65 => { draw_points(c, q, &dest, gc) }
-        66, 67, 70 => { draw_rects(c, q, &dest, gc) }
-        68, 71 => { draw_arcs(c, q, &dest, gc) }
-        69 => { draw_polygon(c, q, &dest, gc) }
-        72 => { draw_put_image(c, q, &dest, gc) }
+        64, 65 => { draw_points(c, q, &p) }
+        66, 67, 70 => { draw_rects(c, q, &p) }
+        68, 71 => { draw_arcs(c, q, &p, (s.draw as *DrawState).curves[..]) }
+        69 => { draw_polygon(c, q, &p) }
         _ => { send_error(c, op, 1, 0) }
     }
 }
@@ -1286,23 +1180,63 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
 // combine before the fill rule is applied, including self-intersections.
 struct FillEdge {
     next: *FillEdge, x: i64, y: i64, dx: i64, dy: i64, stop: i64, sign: i64,
+    // The crossing with this row, as a whole number and what is left over dy,
+    // and what a row adds to them.
+    at: i64, rest: i64, turn: i64, extra: i64,
 }
+// So many edges in a row are kept in order. With more, all columns are counted.
+const FILL_SORTED = 32
 
-fn edge_crossing(e: *FillEdge, row: i64) -> i64 {
-    // Ceil the exact rational intersection (integer division truncates toward zero).
+fn edge_enter(e: *FillEdge, row: i64) {
     let dist = (row - e.y) * e.dx
-    var x = e.x + dist / e.dy
-    if dist % e.dy > 0 { x += 1 }
-    return x
+    e.at = e.x + dist / e.dy
+    e.rest = dist % e.dy
+    if e.rest < 0 { e.at -= 1; e.rest += e.dy }
+    e.turn = e.dx / e.dy
+    e.extra = e.dx % e.dy
+    if e.extra < 0 { e.turn -= 1; e.extra += e.dy }
 }
 
-fn draw_polygon(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+fn edge_column(e: *const FillEdge, width: i64) -> i64 {
+    var x = e.at
+    if e.rest > 0 { x += 1 }
+    return max_i64(0, min_i64(width, x))
+}
+
+// The edges from left to right, and the inside between them. Answers false
+// when there are too many.
+fn fill_row(p: *Paint, active: *FillEdge, row: i64, width: i64) -> bool {
+    var at: [FILL_SORTED]i64
+    var signs: [FILL_SORTED]i64
+    var count: i64
+    var e = active
+    while e != null {
+        if count == FILL_SORTED { return false }
+        let x = edge_column(e, width)
+        var i = count
+        while i > 0 && at[i - 1] > x { at[i] = at[i - 1]; signs[i] = signs[i - 1]; i -= 1 }
+        at[i] = x
+        signs[i] = e.sign
+        count += 1
+        e = e.next
+    }
+    var winding: i64
+    let any = p.gc.values[9] == 1
+    for i in 0..count {
+        let odd = (winding & 1) != 0 || (any && winding != 0)
+        if odd { paint_row(p, at[i - 1], at[i], row, false) }
+        winding += signs[i]
+    }
+    return true
+}
+
+fn draw_polygon(c: *Client, q: []const u8, p: *Paint) {
     if q[12] > 2 { send_error(c, 69, 2, q[12] as u32); return }
     if q[13] > 1 { send_error(c, 69, 2, q[13] as u32); return }
     let n = (q.len - 16) / 4
     if n < 3 { return }
-    let width = d.width
-    let height = d.height
+    let width = p.surface.width
+    let height = p.surface.height
     if width <= 0 || width > DRAW_DIMENSION_LIMIT || height <= 0 || height > DRAW_DIMENSION_LIMIT {
         send_error(c, 69, 11, 0)
         return
@@ -1355,45 +1289,60 @@ fn draw_polygon(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         var entering = buckets[row]
         while entering != null {
             let next = entering.next
+            edge_enter(entering, row)
             entering.next = active
             active = entering
             entering = next
         }
-        var left = width
-        var right: i64
         var link = &active
         while link[0] != null {
             let e = link[0]
-            if e.stop <= row { link[0] = e.next; continue }
-            let col = max_i64(0, min_i64(width, edge_crossing(e, row)))
-            steps[col] += e.sign
-            left = min_i64(left, col)
-            right = max_i64(right, col)
-            link = &e.next
+            if e.stop <= row { link[0] = e.next } else { link = &e.next }
         }
-        var winding: i64
-        for col in left..right {
-            winding += steps[col]
-            steps[col] = 0
-            if (winding & 1) != 0 || (gc.values[9] == 1 && winding != 0) {
-                draw_pattern(d, gc, col, row, false)
-            }
+        if !fill_row(p, active, row, width) { fill_columns(p, active, row, width, steps) }
+        var e = active
+        while e != null {
+            e.at += e.turn
+            e.rest += e.extra
+            if e.rest >= e.dy { e.rest -= e.dy; e.at += 1 }
+            e = e.next
         }
-        steps[right] = 0
     }
 }
 
-fn ellipse_outline_point(d: *Surface, gc: *GraphicsContext, x: i64, y: i64,
-    w: i64, h: i64, X: i64, Y: i64) {
+// `steps` is all zero, before and after.
+fn fill_columns(p: *Paint, active: *FillEdge, row: i64, width: i64, steps: *i64) {
+    var left = width
+    var right: i64
+    var e = active
+    while e != null {
+        let col = edge_column(e, width)
+        steps[col] += e.sign
+        left = min_i64(left, col)
+        right = max_i64(right, col)
+        e = e.next
+    }
+    var winding: i64
+    var begin: i64 = -1
+    for col in left..right + 1 {
+        winding += steps[col]
+        steps[col] = 0
+        let inside = (winding & 1) != 0 || (p.gc.values[9] == 1 && winding != 0)
+        if inside && begin < 0 { begin = col }
+        if !inside && begin >= 0 { paint_row(p, begin, col, row, false); begin = -1 }
+    }
+}
+
+fn ellipse_outline_point(pen: *CurvePen, w: i64, h: i64, X: i64, Y: i64) {
     let px = (X + w) / 2
     let py = (h - Y) / 2
     let rx = w - px
     let ry = h - py
-    draw_pattern(d, gc, x + px, y + py, false)
-    if rx != px { draw_pattern(d, gc, x + rx, y + py, false) }
+    curve_add(pen, px, py)
+    if rx != px { curve_add(pen, rx, py) }
     if ry != py {
-        draw_pattern(d, gc, x + px, y + ry, false)
-        if rx != px { draw_pattern(d, gc, x + rx, y + ry, false) }
+        curve_add(pen, px, ry)
+        if rx != px { curve_add(pen, rx, ry) }
     }
 }
 
@@ -1535,22 +1484,22 @@ fn ellipse_offset_width(a: f64, b: f64, yrel: f64, outer: bool) -> f64 {
     return 0.0
 }
 
-fn ellipse_band_span(d: *Surface, gc: *GraphicsContext, x: i64, py: i64, w: i64,
+fn ellipse_band_span(p: *Paint, x: i64, py: i64, w: i64,
     half: i64, odd: bool, vis_lo: i64, vis_hi: i64, lo: i64, hi: i64) {
     for i in lo..hi + 1 {
         let left = half - i
         var right = half + i
         if odd { right += 1 }
-        if left >= vis_lo && left <= vis_hi { draw_pattern(d, gc, x + left, py, false) }
+        if left >= vis_lo && left <= vis_hi { paint_point(p, x + left, py, false) }
         if right != left && right >= vis_lo && right <= vis_hi {
-            draw_pattern(d, gc, x + right, py, false)
+            paint_point(p, x + right, py, false)
         }
     }
 }
 
-fn ellipse_band_row(d: *Surface, gc: *GraphicsContext, x: i64, py: i64, w: i64,
+fn ellipse_band_row(p: *Paint, x: i64, py: i64, w: i64,
     outer: f64, inner: f64) {
-    if py < 0 || py >= d.height { return }
+    if py < 0 || py >= p.surface.height { return }
     let half = w / 2
     let odd = (w & 1) != 0
     let eps = ELLIPSE_GEOMETRIC_EPSILON
@@ -1565,7 +1514,7 @@ fn ellipse_band_row(d: *Surface, gc: *GraphicsContext, x: i64, py: i64, w: i64,
     var hi = floor_f64(hi_off) as i64
     if hi > half { hi = half }
     let vis_lo = max_i64(0, -x)
-    let vis_hi = min_i64(w, d.width - 1 - x)
+    let vis_hi = min_i64(w, p.surface.width - 1 - x)
     if hi < lo || vis_hi < vis_lo { return }
     var odd_base: i64 = 0
     if odd { odd_base = 1 }
@@ -1594,40 +1543,40 @@ fn ellipse_band_row(d: *Surface, gc: *GraphicsContext, x: i64, py: i64, w: i64,
     if first_lo > first_hi { return }
     if second_lo <= second_hi && second_lo <= first_hi + 1 {
         let end = max_i64(first_hi, second_hi)
-        ellipse_band_span(d, gc, x, py, w, half, odd, vis_lo, vis_hi, first_lo, end)
+        ellipse_band_span(p, x, py, w, half, odd, vis_lo, vis_hi, first_lo, end)
         return
     }
-    ellipse_band_span(d, gc, x, py, w, half, odd, vis_lo, vis_hi, first_lo, first_hi)
+    ellipse_band_span(p, x, py, w, half, odd, vis_lo, vis_hi, first_lo, first_hi)
     if second_lo <= second_hi {
-        ellipse_band_span(d, gc, x, py, w, half, odd, vis_lo, vis_hi, second_lo, second_hi)
+        ellipse_band_span(p, x, py, w, half, odd, vis_lo, vis_hi, second_lo, second_hi)
     }
 }
 
-fn ellipse_geometric_rows(d: *Surface, gc: *GraphicsContext, x: i64, y: i64,
+fn ellipse_geometric_rows(p: *Paint, x: i64, y: i64,
     w: i64, h: i64, a: f64, b: f64, rlo: i64, rhi: i64) {
     for r in rlo..rhi + 1 {
         let yrel = b - r as f64
         let outer = ellipse_offset_width(a, b, yrel, true)
         let inner = ellipse_offset_width(a, b, yrel, false)
         let py = y + r
-        if py >= 0 && py < d.height { ellipse_band_row(d, gc, x, py, w, outer, inner) }
+        if py >= 0 && py < p.surface.height { ellipse_band_row(p, x, py, w, outer, inner) }
         let mirror = h - r
         if mirror != r {
             let my = y + mirror
-            if my >= 0 && my < d.height { ellipse_band_row(d, gc, x, my, w, outer, inner) }
+            if my >= 0 && my < p.surface.height { ellipse_band_row(p, x, my, w, outer, inner) }
         }
     }
 }
 
-fn draw_ellipse_outline_geometric(d: *Surface, gc: *GraphicsContext, x: i64, y: i64,
+fn draw_ellipse_outline_geometric(p: *Paint, x: i64, y: i64,
     w: i64, h: i64) {
-    if x + w < 0 || y + h < 0 || x >= d.width || y >= d.height { return }
+    if x + w < 0 || y + h < 0 || x >= p.surface.width || y >= p.surface.height { return }
     let a = w as f64 * 0.5
     let b = h as f64 * 0.5
     let half = h / 2
     let tlo = max_i64(0, -y)
-    let thi = min_i64(half, d.height - 1 - y)
-    let mlo = max_i64(0, y + h - d.height + 1)
+    let thi = min_i64(half, p.surface.height - 1 - y)
+    let mlo = max_i64(0, y + h - p.surface.height + 1)
     let mhi = min_i64(half, y + h)
     var first_lo = tlo
     var first_hi = thi
@@ -1650,38 +1599,26 @@ fn draw_ellipse_outline_geometric(d: *Surface, gc: *GraphicsContext, x: i64, y: 
     if first_lo > first_hi { return }
     if second_lo <= second_hi && second_lo <= first_hi + 1 {
         let end = max_i64(first_hi, second_hi)
-        ellipse_geometric_rows(d, gc, x, y, w, h, a, b, first_lo, end)
+        ellipse_geometric_rows(p, x, y, w, h, a, b, first_lo, end)
         return
     }
-    ellipse_geometric_rows(d, gc, x, y, w, h, a, b, first_lo, first_hi)
+    ellipse_geometric_rows(p, x, y, w, h, a, b, first_lo, first_hi)
     if second_lo <= second_hi {
-        ellipse_geometric_rows(d, gc, x, y, w, h, a, b, second_lo, second_hi)
+        ellipse_geometric_rows(p, x, y, w, h, a, b, second_lo, second_hi)
     }
 }
 
-fn draw_ellipse_outline(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i64, h: i64) {
-    if w == 0 && h == 0 { return }
-    if w == 0 {
-        for row in 0..h + 1 { draw_pattern(d, gc, x, y + row, false) }
-        return
-    }
-    if h == 0 {
-        for col in 0..w + 1 { draw_pattern(d, gc, x + col, y, false) }
-        return
-    }
-    if w != h && max_i64(w, h) > ELLIPSE_GEOMETRIC_LIMIT {
-        draw_ellipse_outline_geometric(d, gc, x, y, w, h)
-        return
-    }
+// Both sides are more than zero.
+fn draw_ellipse_outline(pen: *CurvePen, w: i64, h: i64) {
     let a2 = (w as u64) * (w as u64)
     let b2 = (h as u64) * (h as u64)
     let ymin = h & 1
     var X = w & 1
     var Y = h
-    ellipse_outline_point(d, gc, x, y, w, h, X, Y)
+    ellipse_outline_point(pen, w, h, X, Y)
     if X == 0 && w >= 2 {
         X = 2
-        ellipse_outline_point(d, gc, x, y, w, h, X, Y)
+        ellipse_outline_point(pen, w, h, X, Y)
     }
     loop {
         if X == w && Y == ymin { break }
@@ -1713,32 +1650,11 @@ fn draw_ellipse_outline(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, w: i6
         if !step_x && !step_y { break }
         if step_x { X += 2 }
         if step_y { Y -= 2 }
-        ellipse_outline_point(d, gc, x, y, w, h, X, Y)
+        ellipse_outline_point(pen, w, h, X, Y)
     }
 }
 
-fn draw_arc_path(d: *Surface, gc: *GraphicsContext, cx: f64, cy: f64, rx: f64, ry: f64,
-    start: f64, sweep: f64, closed: bool) {
-    // Sample the parametric path at subpixel intervals and connect distinct
-    // rounded vertices. X11's positive angles travel toward decreasing y.
-    let bound = max_i64(rx as i64, ry as i64) + 1
-    let n = 1 + (abs_f64(sweep) * (2 * bound) as f64) as i64
-    var x = floor_f64(cx + rx * cos_f64(start) + 0.5) as i64
-    var y = floor_f64(cy - ry * sin_f64(start) + 0.5) as i64
-    var distance: i64
-    for i in 1..n + 1 {
-        let angle = start + sweep * (i as f64) / (n as f64)
-        let a = floor_f64(cx + rx * cos_f64(angle) + 0.5) as i64
-        let b = floor_f64(cy - ry * sin_f64(angle) + 0.5) as i64
-        if a == x && b == y { continue }
-        distance = draw_line(d, gc, x, y, a, b, false, distance)
-        x = a
-        y = b
-    }
-    if !closed { draw_line(d, gc, x, y, x, y, true, distance) }
-}
-
-fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
+fn draw_arcs(c: *Client, q: []const u8, p: *Paint, curves: []Curve) {
     for off in 12..q.len by 12 {
         let x = read16(q, off, c.big) as i16 as i64
         let y = read16(q, off + 2, c.big) as i16 as i64
@@ -1747,20 +1663,19 @@ fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         let a1 = read16(q, off + 8, c.big) as i16 as i64
         let a2 = read16(q, off + 10, c.big) as i16 as i64
         if a2 == 0 { continue }
-        let pad = gc.values[4] as i64
-        if x - pad >= d.width || y - pad >= d.height || x + w + pad < 0 || y + h + pad < 0 { continue }
+        let pad = p.gc.values[4] as i64
+        if x - pad >= p.surface.width || y - pad >= p.surface.height || x + w + pad < 0 || y + h + pad < 0 { continue }
         let turn = abs_i64(a2)
         let closed = turn >= 23040
         if q[0] == 68 {
-            if closed && gc.values[4] == 0 && gc.values[5] == 0 {
-                draw_ellipse_outline(d, gc, x, y, w, h)
+            if closed && p.gc.values[4] == 0 && p.gc.values[5] == 0 {
+                if w == 0 && h == 0 { continue }
+                if w == 0 || h == 0 { paint_box(p, x, y, x + w + 1, y + h + 1, false) }
+                else if w != h && max_i64(w, h) > ELLIPSE_GEOMETRIC_LIMIT { draw_ellipse_outline_geometric(p, x, y, w, h) }
+                else { draw_curve(p, curves, x, y, w, h, 0, 0, true) }
                 continue
             }
-            let rx = w as f64 * 0.5
-            let ry = h as f64 * 0.5
-            let start = a1 as f64 * MATH_TAU / 23040.0
-            let sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
-            draw_arc_path(d, gc, x as f64 + rx, y as f64 + ry, rx, ry, start, sweep, closed)
+            draw_curve(p, curves, x, y, w, h, a1, a2, false)
             continue
         }
         if w == 0 || h == 0 { continue }
@@ -1768,7 +1683,7 @@ fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         var begin = a1
         if a2 < 0 { begin += a2 }
         begin = (begin % 23040 + 23040) % 23040
-        let pie = gc.values[22] == 1
+        let pie = p.gc.values[22] == 1
         let reflex = !closed && pie && turn > 11520
         // For an odd height, the scanline immediately above the center
         // belongs to neither radial edge of a strictly upper-half wedge.
@@ -1801,39 +1716,48 @@ fn draw_arcs(c: *Client, q: []const u8, d: *Surface, gc: *GraphicsContext) {
         }
         let hh = (h * h) as u64
         let ww = (w * w) as u64
-        for row in max_i64(0, y)..min_i64(d.height, y + h) {
+        let scale = w as f64 / h as f64
+        let top = max_i64(p.bounds.top, y)
+        arc_start(&first, 2 * x + w, h - 2 * (top - y))
+        arc_start(&last, 2 * x + w, h - 2 * (top - y))
+        for row in top..min_i64(p.bounds.bottom, y + h) {
             let dy = h - 2 * (row - y)
-            if dy == 1 && above { continue }
             // Doubled coordinates retain half-pixel centers. Evaluate
             // dx^2 h^2 <= (h^2 - dy^2) w^2 exactly, even at 65535².
             let extent = (hh - (dy * dy) as u64) * ww
-            let span = @sqrt((extent / hh) as f64) as i64
+            var span = (scale * @sqrt((h * h - dy * dy) as f64)) as i64
+            while (span * span) as u64 * hh > extent { span -= 1 }
+            while ((span + 1) * (span + 1)) as u64 * hh <= extent { span += 1 }
             let left = x + (w - span + 1) / 2
             var right = x + (w + span) / 2 + 1
             // Include a tangent at the top, but omit exact right edges.
             if span != 0 && ((w + span) & 1) == 0 && (span * span) as u64 * hh == extent { right -= 1 }
-            if right <= left { continue }
             var run = ArcSpan { left: left, right: right }
             if !closed {
-                arc_clip(&run, &first, 2 * x + w, dy)
-                if pie { arc_clip(&run, &last, 2 * x + w, dy) }
+                arc_clip(&run, &first)
+                if pie { arc_clip(&run, &last) }
             }
+            if right <= left || (dy == 1 && above) { continue }
             if !reflex {
-                if run.left < run.right { draw_fill_rect(d, gc, run.left, row, run.right - run.left, 1) }
+                if run.left < run.right { paint_row(p, run.left, run.right, row, false) }
             } else if run.left >= run.right {
-                draw_fill_rect(d, gc, left, row, right - left, 1)
+                paint_row(p, left, right, row, false)
             } else {
                 // Disjoint spans ensure XOR and other non-idempotent
                 // operations are applied exactly once at shared edges.
-                if left < run.left { draw_fill_rect(d, gc, left, row, run.left - left, 1) }
-                if run.right < right { draw_fill_rect(d, gc, run.right, row, right - run.right, 1) }
+                if left < run.left { paint_row(p, left, run.left, row, false) }
+                if run.right < right { paint_row(p, run.right, right, row, false) }
             }
         }
     }
 }
 
 struct ArcSpan { left: i64, right: i64 }
-struct ArcEdge { gx: i64, gy: i64, limit: i64 }
+struct ArcEdge { gx: i64, gy: i64, limit: i64,
+    // The crossing with this row: a whole number, what is left over 2*|gx|, and
+    // what a row adds to them. For a level edge, how far the row is outside.
+    at: i64, rest: i64, turn: i64, extra: i64,
+}
 
 // The interior half-plane has gx*dx + gy*dy >= limit in doubled coordinates
 // with positive y upward. Quantize the direction once at 15 fractional bits.
@@ -1870,14 +1794,25 @@ fn arc_chord(ax: f64, ay: f64, bx: f64, by: f64, exact: bool) -> ArcEdge {
     return edge
 }
 
-fn arc_floor(n: i64, d: i64) -> i64 {
-    if n < 0 { return -((-n + d - 1) / d) }
-    return n / d
+// Where the edge crosses the first row, dy above the center.
+fn arc_start(edge: *ArcEdge, center: i64, dy: i64) {
+    let n = -(edge.limit + edge.gx * center - edge.gy * dy)
+    let d = 2 * abs_i64(edge.gx)
+    if d == 0 { edge.at = -n; edge.turn = 2 * edge.gy; return }
+    edge.at = n / d
+    edge.rest = n % d
+    if edge.rest < 0 { edge.at -= 1; edge.rest += d }
+    edge.turn = -2 * edge.gy / d
+    edge.extra = -2 * edge.gy % d
+    if edge.extra < 0 { edge.turn -= 1; edge.extra += d }
 }
 
-fn arc_clip(run: *ArcSpan, edge: *ArcEdge, center: i64, dy: i64) {
-    let n = edge.limit + edge.gx * center - edge.gy * dy
-    if edge.gx > 0 { run.left = max_i64(run.left, -arc_floor(-n, 2 * edge.gx)) }
-    else if edge.gx < 0 { run.right = min_i64(run.right, arc_floor(-n, -2 * edge.gx) + 1) }
-    else if n > 0 { run.right = run.left }
+// Cuts the row at the edge, and goes on to the next one.
+fn arc_clip(run: *ArcSpan, edge: *ArcEdge) {
+    if edge.gx > 0 { run.left = max_i64(run.left, -edge.at) }
+    else if edge.gx < 0 { run.right = min_i64(run.right, edge.at + 1) }
+    else if edge.at > 0 { run.right = run.left }
+    edge.at += edge.turn
+    edge.rest += edge.extra
+    if edge.gx != 0 && edge.rest >= 2 * abs_i64(edge.gx) { edge.rest -= 2 * abs_i64(edge.gx); edge.at += 1 }
 }

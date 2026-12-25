@@ -13,6 +13,7 @@ import graphics.render_device
 import graphics.renderer
 import graphics.colors
 import graphics.regions
+import graphics.visible
 import display.composite
 import core.slots
 
@@ -54,6 +55,8 @@ struct RenderState {
     pictures: [PICTURE_LIMIT]Picture,
     names: [GLYPH_SET_LIMIT]GlyphName,
     glyph_bytes: i64,
+    // Copies that pixman keeps of glyphs drawn lately, made at the first text.
+    glyph_cache: *void,
     // No entry at or past these is in use.
     picture_top: i64, name_top: i64, picture_hints: IdHints,
 }
@@ -123,6 +126,7 @@ fn picture_drop(s: *Server, p: *Picture) {
 }
 
 fn glyph_drop(state: *RenderState, glyph: *RenderGlyph) {
+    if state.glyph_cache != null && glyph.image != null { pixman_glyph_cache_remove(state.glyph_cache, glyph, glyph) }
     if glyph.image != null { pixman_image_unref(glyph.image) }
     state.glyph_bytes -= glyph.bytes
     heap_free(glyph as *u8)
@@ -174,6 +178,8 @@ fn render_disconnect(s: *Server, slot: i64) {
 fn render_destroy(s: *Server) {
     if s.render == null { return }
     render_disconnect(s, -1)
+    let cache = (s.render as *RenderState).glyph_cache
+    if cache != null { pixman_glyph_cache_destroy(cache) }
     table_free(s.render as *u8, sizeof(RenderState))
     s.render = null
 }
@@ -316,16 +322,17 @@ fn picture_clip_region(p: *Picture, region: *PxRegion, dst: bool) -> bool {
         if pixman_region32_intersect(region, region, &part) == 0 { return false }
     }
     if !dst || p.window == null { return true }
-    if p.window.shape != null && !shape_intersect(p.window, region) { return false }
-    if !has_inferiors(p.window) || p.attr[8] != 0 { return true }
-    let overlay = composite_overlay(p.window)
-    if overlay != null && !shape_subtract_child(overlay, region) { return false }
-    var w = p.window.meta.top
-    while w != null {
-        if w.mapped && !w.input_only && !composite_manual(w) && !shape_subtract_child(w, region) { return false }
-        w = w.meta.below
+    if !has_inferiors(p.window) || p.attr[8] != 0 { return p.window.shape == null || shape_intersect(p.window, region) }
+    var visible = visible_region(p.window)
+    // Pictures have always been drawn below a screen saver too.
+    var beside: *PxRegion
+    defer picture_free_clip(beside)
+    if p.window.meta.saver != null {
+        if p.window.shape != null && !shape_intersect(p.window, region) { return false }
+        beside = region_beside(p.window, false)
+        visible = beside
     }
-    return true
+    return visible != null && pixman_region32_intersect(region, region, visible) != 0
 }
 
 fn picture_clip_to_image(p: *Picture, image: *void, width: i64, height: i64, dst: bool) -> bool {
@@ -738,6 +745,10 @@ struct GlyphRun {
     // whether two lie over each other or have different kinds of masks.
     spread: *PxRegion, glyphs: i64, mixed: bool, words: bool,
     brush: *Brush, from: *Picture,
+    // The first pass writes down where each glyph goes, for pixman.
+    list: *PxGlyph, count: i64, room: i64,
+    // The format of the mask, and whether some glyph has another one.
+    format: u32, foreign: bool,
 }
 
 // The first pass validates all entries and computes the ink extents. The
@@ -788,6 +799,11 @@ fn glyph_walk(s: *Server, c: *Client, q: []const u8, run: *GlyphRun, draw_pass: 
                 run.top = min_i64(run.top, top)
                 run.right = max_i64(run.right, right)
                 run.bottom = max_i64(run.bottom, bottom)
+                if name.set.format != run.format { run.foreign = true }
+                if run.count < run.room {
+                    run.list[run.count] = PxGlyph { x: left as i32, y: top as i32, glyph: g }
+                    run.count += 1
+                }
             } else if run.spread != null {
                 let words = render_depth(name.set.format) >= 16
                 if run.glyphs != 0 && words != run.words { run.mixed = true }
@@ -882,6 +898,42 @@ fn glyph_device(s: *Server, c: *Client, q: []const u8, source: *Picture, target:
     return device_text(s, q[4], source, target, &run, where, mask.pixels, mask.stride, kind == RF_A8, kind)
 }
 
+const GLYPHS_FEW = 128
+
+// Draws the list. False if pixman cannot take it, then nothing is drawn. In a mask
+// with colours it treats glyphs without them in another way than one by one.
+fn glyph_list(state: *RenderState, run: *GlyphRun, op: u32, format: u32) -> bool {
+    if run.room <= 0 || run.count > 1 << 30 || (format != 0 && run.foreign) { return false }
+    if state.glyph_cache == null { state.glyph_cache = pixman_glyph_cache_create() }
+    let cache = state.glyph_cache
+    if cache == null { return false }
+    pixman_glyph_cache_freeze(cache)
+    defer pixman_glyph_cache_thaw(cache)
+    var count: i64
+    for i in 0..run.count {
+        let at = &run.list[i]
+        let g = at.glyph as *const RenderGlyph
+        if at.x as i64 >= run.right || at.y as i64 >= run.bottom || at.x as i64 + g.width as i64 <= run.left ||
+            at.y as i64 + g.height as i64 <= run.top { continue }
+        var kept = pixman_glyph_cache_lookup(cache, g, g)
+        if kept == null { kept = pixman_glyph_cache_insert(cache, g, g, 0, 0, g.image) }
+        if kept == null { return false }
+        run.list[count] = PxGlyph { x: at.x, y: at.y, glyph: kept }
+        count += 1
+    }
+    let x = run.source_x - run.x0
+    let y = run.source_y - run.y0
+    if format == 0 {
+        pixman_composite_glyphs_no_mask(op, run.source, run.target, x as i32, y as i32, 0, 0, cache, count as i32, run.list)
+    } else {
+        let left = run.left as i32
+        let top = run.top as i32
+        pixman_composite_glyphs(op, run.source, run.target, px_format(format), x as i32 + left, y as i32 + top, left, top, left, top,
+            (run.right - run.left) as i32, (run.bottom - run.top) as i32, cache, count as i32, run.list)
+    }
+    return true
+}
+
 fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     let src_id = read32(q, 8, c.big)
     let dst_id = read32(q, 12, c.big)
@@ -893,7 +945,14 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     if target.source != null { render_error(c, 8, dst_id); return }
     if format != 0 && render_depth(format) == 0 { render_error(c, BAD_PICT_FORMAT, format); return }
     var run = GlyphRun { left: 65536, top: 65536, source_x: render_i16(c, q, 24) as i64,
-        source_y: render_i16(c, q, 26) as i64 }
+        source_y: render_i16(c, q, 26) as i64, format: format }
+    var few: [GLYPHS_FEW]PxGlyph
+    run.list = &few[0]
+    let room = (q.len - 28) >> (q[1] - 23)
+    if room > GLYPHS_FEW && room <= MAX_REQUEST { run.list = heap_alloc(room * sizeof(PxGlyph)) as *PxGlyph }
+    run.room = room
+    if run.list == null || room > MAX_REQUEST { run.room = 0 }
+    defer { if run.list != &few[0] { heap_free(run.list as *u8) } }
     if !glyph_walk(s, c, q, &run, false) { return }
     if s.images.renderer.draws && glyph_device(s, c, q, source, target, format, &run) { return }
     var src: PictureView
@@ -910,6 +969,7 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     if width <= 0 || height <= 0 { return }
     run.source = src.color.image
     run.target = dst.color.image
+    if glyph_list(s.render as *RenderState, &run, q[4] as u32, format) { return }
     if format == 0 { glyph_walk(s, c, q, &run, true); return }
     if image_stride(width, render_depth(format)) * height > GLYPH_BYTES_LIMIT { render_error(c, 11, 0); return }
     run.mask = pixman_image_create_bits(px_format(format), width as i32, height as i32, null, 0)

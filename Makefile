@@ -28,6 +28,8 @@ clean:
 
 UNIT_NAMES := draw arc_cases prop_cases color_cases window_cases input_cases shm_cases render_cases xi_cases regions_cases fixes_cases cursor_cases monitor_cases composite_cases sync_cases present_cases frameclock_cases timeline_cases dri3_cases glx_cases native_input_cases scanout_cases saver_cases platform_cases xkb_cases transfer_cases vidmode_cases session_cases layout_cases xres_cases transport_cases first_frame_cases
 UNIT_NAMES += paint_cases
+UNIT_NAMES += visible_cases
+UNIT_NAMES += line_cases
 UNIT_NAMES += host_switch_cases
 UNIT_NAMES += host_pointer_cases
 UNIT_NAMES += direct_cases
@@ -52,8 +54,9 @@ build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
+build/test-draw build/test-arc_cases build/test-regions_cases build/test-dri3_cases: tests/paint_kit.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
+build/test-visible_cases build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
 build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
@@ -93,7 +96,7 @@ test-power-kms: build/test-power_kms build/drm-stand-in.so
 
 # Late, lost, refused and doubled page flips through the same stand-in.
 .PHONY: test-flip-script
-build/test-flip_cases: tests/flip_script.fsc tests/drm_stand_state.fsc
+build/test-flip_cases: tests/beside_cases.fsc tests/state_cases.fsc tests/flip_script.fsc tests/drm_stand_state.fsc
 test-flip-script: build/test-flip_cases build/drm-stand-in.so
 	@echo "build/test-flip_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-flip_cases
 

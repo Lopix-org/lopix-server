@@ -1,0 +1,353 @@
+// A game on one monitor and the desktop on the other, which has another size and
+// another rate. Each goes on as if it were alone. Part of tests/flip_cases.fsc.
+import core.model
+import core.slots
+import core.windows
+import std.math
+import std.testing
+import backends.native.away
+import backends.native.direct
+import backends.native.flip
+import backends.native.kms
+import backends.native.native_display
+import backends.native.pointer
+import display.monitors
+import display.present
+import display.saver
+import graphics.regions
+import protocol.dispatch
+import protocol.wire
+import drm_stand_state as fake
+import flip_cases
+import flip_script
+import state_cases
+
+fn game_head() -> *Kms { return &stage.n.heads.list[stage.side] }
+fn desk_head() -> *Kms { return &stage.n.heads.list[desk()] }
+fn desk_x() -> i64 { return stage.s.outputs[desk()].monitor.list.x as i64 }
+
+fn alone() -> bool {
+    let d = &(stage.s.present as *PresentState).direct
+    return direct_held(&d[stage.side]) && !d[stage.side].leaving && !direct_held(&d[desk()])
+}
+
+fn begin_beside() -> bool {
+    if !begin(true) { return false }
+    if by_vrr == 2 { give_property(1) }
+    steady(1, 0)
+    // The first picture of the desktop.
+    run(DESK_REFRESH * 2)
+    test_expect(alone(), "direct with a second monitor on")
+    return true
+}
+
+// A request of the other client: words after the first.
+fn ask(op: u8, minor: u8, words: []const u32) {
+    var q: [48]u8
+    q[0] = op
+    q[1] = minor
+    write16(q[..], 2, words.len as u16 + 1, true)
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i], true) }
+    dispatch_request(stage.s, stage.other, q[..4 + words.len * 4])
+    test_expect(!stage.other.request_error, "a request that is right")
+    catch_up()
+}
+
+// A pair of 16-bit numbers in a request.
+fn two(a: i64, b: i64) -> u32 { return (a as u16 as u32) << 16 | b as u16 as u32 }
+
+fn note_id() -> u32 { return stage.other.base + 50 }
+
+// A window like a notification, which no window manager handles.
+fn notification(x: i64) {
+    ask(1, 24, [note_id(), ROOT, two(x, 0), two(3, 2), two(0, 1), 0, 0x202, 0x123456, 1][..])
+    ask(8, 0, [note_id()][..])
+}
+fn clear() { ask(61, 0, [note_id(), 0, 0][..]) }
+fn picture(x: i64, wide: i64) { ask(73, 2, [ROOT, two(x, 0), two(wide, 2), 0xffffffff][..]) }
+
+// The desktop paints all the time while the game plays.
+fn rates() {
+    if !begin_beside() { return }
+    notification(desk_x())
+    run(DESK_REFRESH * 2)
+    let before = stage.shows
+    let from = stage.now
+    for i in 2..42 {
+        submit(i, i % IMAGES)
+        for part in 0..4 { clear(); run(REFRESH / 4) }
+    }
+    let shown = stage.shows[stage.side] - before[stage.side]
+    let painted = stage.shows[desk()] - before[desk()]
+    let took = (stage.now - from) / MS
+    test_expect(shown >= 39 && painted >= took / DESK_REFRESH - 1 && painted <= took / DESK_REFRESH + 1, "each at its own rate")
+    let m = &stage.s.metrics
+    test_expect(alone() && m.present_copy == 0 && m.present_cpu_bytes == 0, "no frame copied")
+
+    // Without the desktop's painting its monitor has nothing to do.
+    run(DESK_REFRESH * 2)
+    let rest = stage.shows[desk()]
+    for i in 42..62 { submit(i, i % IMAGES); run(REFRESH) }
+    test_expect(stage.shows[desk()] == rest && alone(), "the game's frames do not paint the desktop")
+    close_stage()
+}
+
+fn changes() {
+    if !begin_beside() { return }
+    let own = stage.shows[desk()]
+    notification(desk_x())
+    run(DESK_REFRESH + 1)
+    test_expect(alone() && stage.shows[desk()] > own, "a notification on the desktop")
+    ask(12, 0, [note_id(), 0x10000, (desk_x() + 1) as u32][..])
+    picture(desk_x(), 6)
+    ask(18, 0, [note_id(), 39, 31, 0x8000000, 0][..])
+    ask(10, 0, [note_id()][..])
+    ask(8, 0, [note_id()][..])
+    ask(2, 0, [ROOT, 0x800, 0x8000][..])
+    run(REFRESH)
+    frame(2, 1)
+    test_expect(alone(), "it moves and goes, and somebody takes a picture of that monitor")
+    server_disconnect(stage.s, 1)
+    test_expect(alone(), "its program ends")
+    stage.other.active = true
+    run(REFRESH)
+    close_stage()
+
+    if !begin_beside() { return }
+    picture(0, stage.s.windows[0].width as i64)
+    test_expect(!alone() && window_shows(0), "a picture of the whole screen has the game")
+    run(REFRESH * 2)
+    frame(2, 1)
+    test_expect(alone(), "and it goes on")
+    close_stage()
+
+    if !begin_beside() { return }
+    notification(desk_x())
+    ask(12, 0, [note_id(), 0x10000, (stage.window.x + 1) as u32][..])
+    run(REFRESH * 2)
+    test_expect(!holding() && stage.showing[stage.side] < FB_IMAGE, "a notification that moves over the game")
+    frame(2, 1)
+    test_expect(!holding() && stage.results[2] == 1, "copied below it")
+    ask(4, 0, [note_id()][..])
+    // Two short stays in a row would make the next wait.
+    (stage.s.present as *PresentState).direct[stage.side].barred = 0
+    frame(3, 2)
+    test_expect(alone(), "and direct again without it")
+    close_stage()
+}
+
+// A pointer is larger than these monitors. This one is seen on one of them only.
+fn point(head: i64) {
+    stage.s.pointer_x = -12
+    if head == 1 { stage.s.pointer_x = stage.s.outputs[1].monitor.list.x as i16 + 2 }
+}
+
+// The pointer goes from the desktop into the game and back.
+fn crossing() {
+    if !begin(true) { return }
+    let s = stage.s
+    let _ = slot_put(&(s.regions as *RegionState).hidden, 0, 0)
+    point(desk())
+    steady(1, 0)
+    run(DESK_REFRESH * 2)
+    test_expect(alone(), "the pointer is on the desktop")
+    if by_pointer { test_expect(desk_head().pointer.shown.fb != 0 && game_head().pointer.shown.fb == 0, "on the plane there") }
+    let before = stage.shows[stage.side]
+    s.pointer_x += 1
+    run(DESK_REFRESH * 2)
+    test_expect(alone() && stage.shows[stage.side] == before, "and moves there")
+    point(stage.side)
+    run(DESK_REFRESH * 2)
+    if by_pointer {
+        test_expect(alone() && desk_head().pointer.shown.fb == 0 && game_head().pointer.shown.fb != 0, "over the game, and only there")
+        test_expect(game_head().pointer.shown.x == s.pointer_x as i64 - stage.window.x as i64, "in its place")
+    } else { test_expect(!holding(), "painted over the game") }
+    point(desk())
+    run(DESK_REFRESH * 2)
+    frame(2, 1)
+    test_expect(alone(), "and back")
+    if by_pointer { test_expect(desk_head().pointer.shown.fb != 0 && game_head().pointer.shown.fb == 0, "never on both") }
+    close_stage()
+}
+
+// Outputs that change.
+fn outputs() {
+    if !begin_beside() { return }
+    // The cable of the desktop's monitor.
+    stage.io.links[desk()].connection = 2
+    desk_head().look = true
+    desk_head().poll_ns = stage.now
+    run(REFRESH)
+    test_expect(!desk_head().active && alone(), "the other monitor is pulled")
+    frame(2, 1)
+    test_expect(alone(), "and the game goes on")
+    close_stage()
+
+    if !begin_beside() { return }
+    // Now it shows a part of the game too.
+    stage.s.outputs[desk()].monitor.list.x = stage.window.x as u16
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(!holding() && !game_head().vrr.on && stage.results[2] == 1, "mirrored monitors get copies")
+    stage.s.outputs[1].monitor.list.x = stage.n.heads.list[0].mode.width
+    stage.s.outputs[0].monitor.list.x = 0
+    run(REFRESH * 2)
+    frame(3, 2)
+    test_expect(alone(), "until they are apart")
+    test_expect(kms_power(stage.s, false) && !holding(), "dark")
+    test_expect(kms_power(stage.s, true), "light")
+    run(REFRESH * 2)
+    frame(4, 0)
+    test_expect(alone(), "and direct after it")
+    close_stage()
+
+    // A flip of the desktop that never ends, and one of the game.
+    if !begin_beside() { return }
+    desk_head().pending = true
+    desk_head().sent_ns = stage.now
+    for i in 2..8 { submit(i, i % IMAGES); run(REFRESH) }
+    test_expect(alone() && stage.s.metrics.present_flip >= 6, "the desktop's monitor is stuck, the game is not")
+    run(200)
+    close_stage()
+}
+
+// What ends it on every monitor, and that it comes back.
+fn exits() {
+    if !begin_beside() { return }
+    let s = stage.s
+    saver_activate(s, true)
+    run(DESK_REFRESH * 2)
+    test_expect(!holding() && window_shows(0), "the lock covers all monitors")
+    frame(2, 1)
+    test_expect(!holding() && stage.results[2] == 1, "a frame below the lock")
+    saver_deactivate(s, true)
+    run(DESK_REFRESH * 2)
+    frame(3, 2)
+    test_expect(alone(), "direct after the lock")
+    run(1100)
+    // Sleep. The driver may have lost everything.
+    steady(4, 0)
+    away_woke(s, &stage.n, stage.now)
+    let before = stage.shows
+    run(DESK_REFRESH * 2)
+    test_expect(!holding() && window_shows(0) && stage.shows[0] > before[0] && stage.shows[1] > before[1], "both are painted after sleep")
+    steady(5, 1)
+    test_expect(alone(), "direct after sleep")
+    // As after a loss of the renderer: everything is painted anew.
+    let rest = stage.shows
+    s.repaint = true
+    run(DESK_REFRESH * 2)
+    test_expect(alone() && stage.shows[desk()] > rest[desk()] && stage.shows[stage.side] == rest[stage.side], "a new picture of the desktop only")
+    // Another VT.
+    release_output(s, &stage.n)
+    test_expect(!holding() && window_shows(1) && question(), "the other VT has the screens")
+    frame(6, 2)
+    test_expect(window_shows(2), "frames go on without them")
+    close_stage()
+
+    if !begin_beside() { return }
+    stage.refuse_sets = 9
+    cue(FLIP_GONE, 0)
+    stage.cue = stage.cue_count - 1
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(stage.shut == 1 && !holding() && question() && window_shows(1), "the card goes away")
+    close_stage()
+}
+
+// A game on each monitor.
+fn twins() {
+    by_twins = true
+    if !begin(true) { return }
+    let s = stage.s
+    let first = stage.window
+    let w = &s.windows[2]
+    s.window_top = 3
+    w[0] = first[0]
+    w.id += 7
+    w.meta.above = null
+    w.meta.below = null
+    w.x = desk_x() as i16
+    win_insert(&s.windows[0], w, null)
+    let state = s.present as *PresentState
+    state.listeners[1] = PresentListener { id: stage.app.base + 9, window: w.id, mask: 6 }
+    state.used = 2
+    state.top = 2
+    submit(1, 0)
+    stage.window = w
+    submit(2, 1)
+    run(DESK_REFRESH * 2)
+    let d = &state.direct
+    test_expect(direct_held(&d[0]) && direct_held(&d[1]) && stage.results[1] == 1 && stage.results[2] == 1, "both direct")
+    // An image that the other one still shows is not taken.
+    stage.window = first
+    submit(3, 1)
+    run(5)
+    test_expect(d[desk()].leaving && !d[stage.side].leaving, "only the one that has the image gives it back")
+    run(DESK_REFRESH * 3)
+    test_expect(stage.results[3] == 1, "then it is shown")
+    close_stage()
+    by_twins = false
+}
+
+fn variable_beside() {
+    by_vrr = 2
+    if !begin_beside() { return }
+    let desk_vrr = fake.S_CRTC + desk() * 16 + 2
+    test_expect(game_head().vrr.on && !desk_head().vrr.on && stage.io.values[desk_vrr] == 0, "variable for the game alone")
+    test_expect(game_head().clock.variable && !desk_head().clock.variable, "and its clock")
+    notification(desk_x())
+    run(DESK_REFRESH * 2)
+    var at = stage.now
+    clear()
+    submit(2, 1)
+    run(1)
+    test_expect(stage.seen >= at && stage.showing[stage.side] == FB_IMAGE + 1, "a change of the desktop does not hold a frame up")
+    close_stage()
+
+    // The same when the server copies the frames.
+    if !begin(true) { return }
+    stage.s.direct_enabled = false
+    give_property(1)
+    steady(1, 0)
+    notification(desk_x())
+    run(DESK_REFRESH * 2)
+    test_expect(game_head().vrr.on && stage.results[1] == 1, "variable without direct scanout")
+    let before = stage.shows[stage.side]
+    for i in 0..10 { clear(); run(10) }
+    ask(12, 0, [note_id(), 0x10000, (desk_x() + 1) as u32][..])
+    run(REFRESH)
+    test_expect(stage.shows[stage.side] == before && game_head().vrr.on, "the desktop's pictures are none of the game's")
+    at = stage.now
+    clear()
+    submit(2, 1)
+    run(1)
+    test_expect(stage.seen >= at && stage.results[2] == 1, "copied and shown at once")
+    run(DESK_REFRESH * 2)
+    let rest = stage.shows[desk()]
+    submit(3, 2)
+    run(DESK_REFRESH * 2)
+    test_expect(stage.shows[desk()] == rest, "and the other way round")
+    close_stage()
+    by_vrr = 0
+}
+
+fn beside() {
+    for side in 1..3 {
+        by_side = side
+        rates()
+        changes()
+        crossing()
+        outputs()
+        exits()
+        twins()
+        if by_atomic {
+            by_pointer = true
+            crossing()
+            by_pointer = false
+            variable_beside()
+            states()
+        }
+    }
+    by_side = 0
+}
