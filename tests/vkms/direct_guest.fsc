@@ -19,6 +19,8 @@ import backends.native.flip
 import backends.native.card
 import backends.native.kms
 import backends.native.direct
+import backends.native.plates
+import backends.native.hdr as hc
 
 extern "libdrm.so.2" fn drmPrimeHandleToFD(fd: i32, handle: u32, flags: u32, dma: *i32) -> i32
 struct FB { id: u32, width: u32, height: u32, pitch: u32, bpp: u32, depth: u32, handle: u32 }
@@ -176,6 +178,7 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     s.native_ctx = k as *void
     // The mode change has shown the empty screen already.
     k.scene_dirty = false
+    k.pointer.drawn = false
     let draw = s.draw as *DrawState
     let first = &draw.pixmaps[0]
     let second = &draw.pixmaps[1]
@@ -267,14 +270,70 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     }
     if checksum(crc_fd) != crc_b { return fail("CRC changed on fallback") }
     if !retired(observer, two) { return false }
-    return lose_event(s, k, observer, w, first)
+    return pointer_over(s, k, observer, crc_fd, w, first) && lose_event(s, k, observer, w, first)
 }
 
 // Take the event away before the server sees it. The kernel accepts the next
 // flip, whose event is the proof that the image is off the screen.
+// Where a cursor plane is on, or -1.
+fn plane_at(fd: i32, k: *Kms, out: *i64) -> bool {
+    out[0] = -1
+    if k.way.cursor == null { return false }
+    hc.drmSetClientCap(fd, 3, 1)
+    let list = hc.drmModeObjectGetProperties(fd, k.way.cursor.id, hc.PLANE)
+    if list == null { return false }
+    defer hc.drmModeFreeObjectProperties(list)
+    var x: i64
+    var lit: bool
+    for i in 0..(list.count as i64) {
+        if list.ids[i] == k.way.cursor.prop[PLANE_FB].id { lit = list.values[i] != 0 }
+        if list.ids[i] == k.way.cursor.prop[PLANE_DST].id { x = list.values[i] as i64 }
+    }
+    if lit { out[0] = x }
+    return lit
+}
+
+// With a cursor plane a visible pointer leaves the image on the screen, and
+// moves without a flip of it. The old calls copy such a frame.
+fn pointer_over(s: *Server, k: *Kms, observer: i32, crc_fd: i64, w: *Window, pm: *Pixmap) -> bool {
+    let c = &s.clients[0]
+    let d = &(s.present as *PresentState).direct
+    let regions = s.regions as *RegionState
+    let _ = slot_put(&regions.hidden, 0, 0)
+    defer { let _ = slot_put(&regions.hidden, 0, 1) }
+    s.pointer_x = 300
+    s.pointer_y = 200
+    let before = c.out_len
+    var x: i64
+    if !kms_atomic(k) {
+        let copied = s.direct_frames
+        if !request(s, w, pm, 5, 0) { return false }
+        for i in 0..40 { if !turn(s, k) { return false } }
+        c.out_len = before
+        return (s.direct_frames == copied && !plane_at(observer, k, &x)) || fail("the old calls draw the pointer")
+    }
+    if !submit(s, k, w, pm, 5, 0) || !plane_at(observer, k, &x) || x != 300 { return fail("a pointer over the image") }
+    let image = d.front.id
+    let flips = k.flips
+    let first = checksum(crc_fd)
+    s.pointer_x = 400
+    let until = os_clock_ns() + 100000000
+    while os_clock_ns() < until { if !turn(s, k) { return false } if plane_at(observer, k, &x) && x == 400 { break } }
+    if x != 400 || k.flips != flips || d.front.id != image || d.leaving || s.repaint { return fail("a move leaves the image alone") }
+    if checksum(crc_fd) == first { return fail("the pointer did not move") }
+    if !returned(s, k) || !plane_at(observer, k, &x) || x != 400 { return fail("the pointer stays over the server's picture") }
+    let _ = slot_put(&regions.hidden, 0, 1)
+    for i in 0..40 { if !turn(s, k) { return false } }
+    if plane_at(observer, k, &x) { return fail("a hidden pointer leaves the plane") }
+    c.out_len = before
+    io_println("The pointer moved over the image without a flip")
+    return true
+}
+
 fn lose_event(s: *Server, k: *Kms, observer: i32, w: *Window, pm: *Pixmap) -> bool {
     let c = &s.clients[0]
     let sent = c.out_len
+    let direct = s.direct_frames
     if !request(s, w, pm, 3, 0) { return false }
     let deadline = os_clock_ns() + 500000000
     let d = &(s.present as *PresentState).direct
@@ -288,7 +347,7 @@ fn lose_event(s: *Server, k: *Kms, observer: i32, w: *Window, pm: *Pixmap) -> bo
     io_print_i64(took)
     io_println("")
     if took > 300 || pm.refs != 1 || c.out_len != sent + 72 || c.output[sent + 32 + 11] != 0 ||
-       !idle_event(c, sent, 3, pm.id, 0) || k.flip.lost != 1 || s.direct_frames != 2 ||
+       !idle_event(c, sent, 3, pm.id, 0) || k.flip.lost != 1 || s.direct_frames != direct ||
        !observe(observer, k, k.screens[k.front].id, FIRST) { return fail("a lost event must end as a copy") }
     return true
 }
