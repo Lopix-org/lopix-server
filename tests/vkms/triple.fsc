@@ -1,0 +1,351 @@
+// Diskless PID 1. Three virtual outputs, and a fourth monitor that can only
+// have the CRTC of another one. A RandR client asks, and the kernel says
+// through a separate descriptor what each monitor shows.
+import std.os
+import std.fs
+import std.io
+import std.env
+import std.fmt
+import std.mem
+import std.process
+import modeswitch as rr
+import link as x
+import boot as machine
+import timing as t
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libXext.so.6" fn DPMSEnable(d: *void) -> i32
+extern "libXext.so.6" fn DPMSForceLevel(d: *void, level: u16) -> i32
+struct Connector {
+    id: u32, encoder: u32, kind: u32, number: u32, status: i32,
+    mmw: u32, mmh: u32, subpixel: i32, modes: i32,
+}
+struct Encoder { id: u32, kind: u32, crtc: u32, possible: u32 }
+struct FB { id: u32, w: u32, h: u32, pitch: u32, bpp: u32, depth: u32, handle: u32 }
+extern "libdrm.so.2" fn drmModeGetConnectorCurrent(fd: i32, id: u32) -> *Connector
+extern "libdrm.so.2" fn drmModeFreeConnector(c: *Connector)
+extern "libdrm.so.2" fn drmModeGetEncoder(fd: i32, id: u32) -> *Encoder
+extern "libdrm.so.2" fn drmModeFreeEncoder(e: *Encoder)
+extern "libdrm.so.2" fn drmModeGetFB(fd: i32, id: u32) -> *FB
+extern "libdrm.so.2" fn drmModeFreeFB(f: *FB)
+extern "libdrm.so.2" fn drmModeMapDumbBuffer(fd: i32, handle: u32, offset: *u64) -> i32
+extern "libdrm.so.2" fn drmCloseBufferHandle(fd: i32, handle: u32) -> i32
+
+const WIDTH = 1024
+const NONE: i64 = -1
+// The color that the screen has in each third.
+var colors: [3]i64 = [0xcc4422, 0x2266cc, 0x15aa33]
+
+var display: *void
+var card: i32
+
+fn guest() -> bool {
+    return @syscall(39) == 1 && fs_exists("/lopix-vkms-initramfs") && fs_exists("/vkms.ko")
+}
+
+fn put(path: *const u8, value: *const u8) -> bool {
+    if !guest() { return false }
+    let fd = os_open(path, 1, 0)
+    if fd < 0 { io_eprintln(path); return false }
+    defer os_close(fd)
+    if os_write(fd, value, str_len(value)) != str_len(value) { io_eprintln(path); return false }
+    return true
+}
+
+fn command(args: []const *const u8) -> i64 {
+    var s: ProcStatus
+    if proc_run(args, null, &s) != 0 || !s.exited { return -1 }
+    return s.exit_code as i64
+}
+
+fn enter(dirs: []const *const u8) -> bool {
+    for dir in dirs { if @syscall(83, dir, 493) != 0 { io_eprintln(dir); return false } }
+    return true
+}
+
+fn join(from: *const u8, to: *const u8) -> bool {
+    var path: StrBuf
+    strbuf_init(&path, 96)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "/sys/kernel/config/vkms/triple/")
+    strbuf_push_cstr(&path, to)
+    if @syscall(88, strbuf_cstr(&path), from) == 0 { return true }
+    io_eprintln(from)
+    return false
+}
+
+// Three complete pipelines. The encoder of the fourth connector reaches all
+// three CRTCs.
+fn setup() -> bool {
+    if !guest() || @syscall(165, "none", "/sys/kernel/config", "configfs", 0, null) != 0 { return false }
+    let module = ["/bin/busybox", "insmod", "/vkms.ko", "create_default_dev=0"]
+    if command(module[..]) != 0 || fs_exists("/dev/dri/card0") { return false }
+    let root = "/sys/kernel/config/vkms/triple"
+    if @syscall(83, root, 493) != 0 || @syscall(80, root) != 0 { return false }
+    let dirs = ["planes/a", "planes/b", "planes/c", "crtcs/a", "crtcs/b", "crtcs/c",
+        "encoders/a", "encoders/b", "encoders/c", "encoders/d",
+        "connectors/a", "connectors/b", "connectors/c", "connectors/d"]
+    if !enter(dirs[..]) { return false }
+    let ok = join("planes/a/possible_crtcs/a", "crtcs/a") && join("planes/b/possible_crtcs/b", "crtcs/b") &&
+        join("planes/c/possible_crtcs/c", "crtcs/c") && join("encoders/a/possible_crtcs/a", "crtcs/a") &&
+        join("encoders/b/possible_crtcs/b", "crtcs/b") && join("encoders/c/possible_crtcs/c", "crtcs/c") &&
+        join("encoders/d/possible_crtcs/a", "crtcs/a") && join("encoders/d/possible_crtcs/b", "crtcs/b") &&
+        join("encoders/d/possible_crtcs/c", "crtcs/c") && join("connectors/a/possible_encoders/a", "encoders/a") &&
+        join("connectors/b/possible_encoders/b", "encoders/b") && join("connectors/c/possible_encoders/c", "encoders/c") &&
+        join("connectors/d/possible_encoders/d", "encoders/d")
+    return ok && put("planes/a/type", "1") && put("planes/b/type", "1") && put("planes/c/type", "1") &&
+        put("connectors/a/status", "1") && put("connectors/b/status", "1") && put("connectors/c/status", "1") &&
+        put("connectors/d/status", "2") && put("enabled", "1") && @syscall(80, "/") == 0 && fs_exists("/dev/dri/card0")
+}
+
+// The color near the top left corner of what a CRTC shows.
+fn pixel(fd: i32, k: *t.GuestCrtc) -> i64 {
+    let f = drmModeGetFB(fd,k.fb)
+    if f == null { return -1 }
+    defer drmModeFreeFB(f)
+    if f.handle == 0 { return -2 }
+    defer drmCloseBufferHandle(fd,f.handle)
+    var offset: u64
+    if drmModeMapDumbBuffer(fd,f.handle,&offset) != 0 { return -3 }
+    let len = f.pitch as i64 * f.h as i64
+    let addr = @syscall(9,0,len,1,1,fd,offset)
+    if addr < 0 { return -4 }
+    defer @syscall(11,addr,len)
+    let col = k.x as i64 + 64
+    let row = k.y as i64 + 64
+    if col >= f.w as i64 || row >= f.h as i64 || f.bpp != 32 || col*4+4 > f.pitch as i64 { return -5 }
+    return ((addr + row * f.pitch as i64 + col*4) as *u32)[0] as i64 & 0xffffff
+}
+
+// What the monitor on port Virtual-N shows, or NONE when it is dark.
+fn shown(number: u32) -> i64 {
+    let dr = t.drmModeGetResources(card)
+    if dr == null { return -9 }
+    defer t.drmModeFreeResources(dr)
+    for i in 0..(dr.connector_count as i64) {
+        let c = drmModeGetConnectorCurrent(card, dr.connectors[i])
+        if c == null { return -9 }
+        defer drmModeFreeConnector(c)
+        if c.number != number { continue }
+        if c.encoder == 0 { return NONE }
+        let e = drmModeGetEncoder(card, c.encoder)
+        if e == null { return -9 }
+        defer drmModeFreeEncoder(e)
+        if e.crtc == 0 { return NONE }
+        let k = t.drmModeGetCrtc(card, e.crtc)
+        if k == null { return -9 }
+        defer t.drmModeFreeCrtc(k)
+        if k.active == 0 || k.fb == 0 { return NONE }
+        return pixel(card, k)
+    }
+    return -9
+}
+
+// The third of the screen that each of the four monitors shows, -1 for none.
+fn see(a: i64, b: i64, c: i64, d: i64, what: *const u8) -> bool {
+    let places = [a, b, c, d]
+    var good: bool
+    for i in 0..40 {
+        good = true
+        for j in 0..4 {
+            var want = NONE
+            if places[j] >= 0 { want = colors[places[j]] }
+            good = good && shown(j as u32 + 1) == want
+        }
+        // Dark and changed outputs are lit within a moment.
+        if good { break }
+        os_sleep_ms(50)
+    }
+    io_print("Guest monitors ")
+    for j in 0..4 { io_print_hex(shown(j as u32 + 1) as u64 & 0xffffffff); io_print(" ") }
+    io_println(what)
+    if !good { io_eprintln("wrong picture") }
+    return good
+}
+
+fn count(outputs: i32) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(display, XDefaultRootWindow(display))
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    if r.noutput != outputs || r.ncrtc != outputs { io_eprintln("wrong number of outputs"); return false }
+    return true
+}
+
+// Ask for the first mode of an output, or for none with x at -1. xrandr itself
+// would move the others.
+fn ask(name: *const u8, left: i32) -> bool {
+    let r = t.XRRGetScreenResourcesCurrent(display, XDefaultRootWindow(display))
+    if r == null { return false }
+    defer t.XRRFreeScreenResources(r)
+    for i in 0..(r.noutput as i64) {
+        let o = rr.XRRGetOutputInfo(display, r, r.outputs[i])
+        if o == null { return false }
+        defer rr.XRRFreeOutputInfo(o)
+        if o.length as i64 != str_len(name) || mem_cmp_bytes(o.name, name, o.length as i64) != 0 { continue }
+        if left < 0 { return rr.XRRSetCrtcConfig(display, r, o.crtcs[0], 0, 0, 0, 0, 1, null, 0) == 0 }
+        return o.nmode > 0 && rr.XRRSetCrtcConfig(display, r, o.crtcs[0], 0, left, 0, o.modes[0], 1, &r.outputs[i], 1) == 0
+    }
+    return false
+}
+fn off(name: *const u8) -> bool { return ask(name, -1) }
+fn on(name: *const u8, place: i64) -> bool { return ask(name, place as i32 * WIDTH) }
+
+fn plug(number: i64, state: *const u8) -> bool {
+    var path: StrBuf
+    strbuf_init(&path, 64)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "/sys/class/drm/card0-Virtual-")
+    strbuf_push_i64(&path, number)
+    strbuf_push_cstr(&path, "/status")
+    let ok = put(strbuf_cstr(&path), state)
+    // The server looks once a second.
+    os_sleep_ms(2400)
+    return ok
+}
+
+fn switch_to(fd: i64, vt: u16) -> bool {
+    if @syscall(16, fd, 0x5606, vt) != 0 { return false }
+    var state: [3]u16
+    for i in 0..120 {
+        os_sleep_ms(15)
+        if @syscall(16, fd, 0x5603, &state[0]) != 0 { return false }
+        if state[0] == vt { return true }
+    }
+    return false
+}
+
+fn sleep_ms_since_boot() -> i64 {
+    var boot: [2]i64
+    var running: [2]i64
+    // Linux CLOCK_BOOTTIME counts time suspended. CLOCK_MONOTONIC omits it.
+    if @syscall(228, 7, &boot[0]) != 0 || @syscall(228, 1, &running[0]) != 0 { return -1 }
+    return (boot[0] - running[0]) * 1000 + (boot[1] - running[1]) / 1000000
+}
+
+fn guest_sleep() -> bool {
+    if !put("/sys/power/mem_sleep", "deep") { return false }
+    let before = sleep_ms_since_boot()
+    if before < 0 || !put("/sys/class/rtc/rtc0/wakealarm", "+3") { return false }
+    io_println("Guest entering virtual suspend-to-RAM")
+    if !put("/sys/power/state", "mem") { return false }
+    let suspended = sleep_ms_since_boot() - before
+    io_print("Guest suspend ms ")
+    io_print_i64(suspended)
+    io_println("")
+    return suspended >= 1000
+}
+
+fn test() -> bool {
+    let root = XDefaultRootWindow(display)
+    for i in 0..3 {
+        rr.XMapWindow(display, rr.XCreateSimpleWindow(display, root, i as i32 * WIDTH, 0, WIDTH, 768, 0, 0, colors[i] as u64))
+    }
+    x.XSync(display, 0)
+    if !count(3) || !see(0, 1, 2, -1, "at the start") { return false }
+
+    // Each one off and on, while the others go on.
+    let names = ["Lopix-0", "Lopix-1", "Lopix-2"]
+    for i in 0..3 {
+        var want: [3]i64 = [0, 1, 2]
+        want[i] = -1
+        if !off(names[i]) || !see(want[0], want[1], want[2], -1, "one off") || !on(names[i], i) { return false }
+    }
+    if !see(0, 1, 2, -1, "all on") { return false }
+
+    // The fourth has no way to be lit until another one is off.
+    if !plug(4, "on") || !count(4) || !see(0, 1, 2, -1, "a fourth plugged in") { return false }
+    if on("Lopix-3", 0) || !see(0, 1, 2, -1, "the fourth is refused") { return false }
+    if !off("Lopix-1") || !on("Lopix-3", 1) || !see(0, -1, 2, 1, "it has the CRTC of the second") { return false }
+    if on("Lopix-1", 0) || !see(0, -1, 2, 1, "the second is refused") { return false }
+    // The second can only use its own CRTC, so the fourth has to move.
+    if !off("Lopix-0") || !see(-1, -1, 2, 1, "the first off") { return false }
+    let moved = on("Lopix-1", 0)
+    if moved == fs_exists("/legacy-kms") { io_eprintln("only atomic control can move a picture"); return false }
+    if moved && !see(-1, 0, 2, 1, "the fourth has moved") { return false }
+    if !plug(4, "off") || !count(4) { return false }
+    if !on("Lopix-0", 0) || !on("Lopix-1", 1) || !see(0, 1, 2, -1, "the fourth pulled") { return false }
+
+    // Pull each one of the three.
+    for i in 0..3 {
+        var want: [3]i64 = [0, 1, 2]
+        want[i] = -1
+        if !plug(i + 1, "off") || !see(want[0], want[1], want[2], -1, "one pulled") || !plug(i + 1, "on") ||
+           !see(want[0], want[1], want[2], -1, "plugged in, still off") || !on(names[i], i) { return false }
+    }
+    if !see(0, 1, 2, -1, "all back") { return false }
+
+    let tty = os_open("/dev/tty0", 0x80102, 0)
+    if tty < 0 { return false }
+    defer os_close(tty)
+    if !switch_to(tty, 2) { return false }
+    os_sleep_ms(250)
+    if !switch_to(tty, 1) || !see(0, 1, 2, -1, "back from another console") || !guest_sleep() || !see(0, 1, 2, -1, "after suspend") { return false }
+    // One goes while the seat is away.
+    if !switch_to(tty, 2) || !plug(2, "off") || !switch_to(tty, 1) || !see(0, -1, 2, -1, "one pulled on another console") ||
+       !plug(2, "on") || !on("Lopix-1", 1) || !see(0, 1, 2, -1, "three again") { return false }
+
+    DPMSEnable(display)
+    DPMSForceLevel(display, 3)
+    x.XSync(display, 0)
+    if !see(-1, -1, -1, -1, "power off") { return false }
+    DPMSForceLevel(display, 0)
+    x.XSync(display, 0)
+    return see(0, 1, 2, -1, "power on")
+}
+
+fn wait_path(path: *const u8) -> bool {
+    for i in 0..100 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    io_eprintln(path)
+    return false
+}
+
+fn client() -> bool {
+    os_sleep_ms(400)
+    display = XOpenDisplay(":72")
+    if display == null { return false }
+    defer XCloseDisplay(display)
+    let fd = os_open("/dev/dri/card0", 0xa0000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    card = fd as i32
+    return test()
+}
+
+fn run() -> bool {
+    let _ = env_set("PATH","/bin")
+    let _ = env_set("HOME","/tmp")
+    let _ = env_set("SEATD_VTBOUND","1")
+    let _ = env_set("LIBSEAT_BACKEND","seatd")
+    let _ = env_set("XAUTHORITY","/run/auth")
+    let _ = env_set("DISPLAY",":72")
+    if !setup() { io_eprintln("guest setup failed"); return false }
+    let udev = ["/bin/systemd-udevd","--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !wait_path("/run/udev/control") { return false }
+    let seat = ["/bin/seatd"]
+    let broker = proc_spawn(seat[..], null)
+    if broker == null { return false }
+    defer proc_close(broker)
+    if !wait_path("/run/seatd.sock") { return false }
+    var args: [13]*const u8 = ["/bin/lopix-server",":72","--native","/dev/dri/card0","--width","1024","--height","768","--stats","--auth-out","/run/auth","--no-reset",null]
+    let server = proc_spawn(machine.way(args[..13]), null)
+    if server == null { return false }
+    let ok = wait_path("/tmp/.X11-unix/X72") && client()
+    if !ok {
+        let query = ["/bin/xrandr","--query"]
+        command(query[..])
+    }
+    @syscall(62, proc_pid(server), 15)
+    var s: ProcStatus
+    let ended = proc_wait(server, &s) == 0 && s.exited && s.exit_code == 0
+    return ended && ok
+}
+
+fn main() -> i64 { return machine.boot(run, "TRIPLE") }
