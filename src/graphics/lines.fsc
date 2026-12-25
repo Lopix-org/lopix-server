@@ -1,0 +1,205 @@
+// Lines one pixel wide, and lists of points. Step i of a line lies i pixels along
+// its longer side and (2*i*minor + major) / (2*major) along the other one, so
+// the steps inside a box are known without walking there.
+import std.math
+import core.model
+import graphics.draw
+import graphics.paint
+import graphics.pixman
+import graphics.rows
+
+// The slope has this many bits behind the point. With the rounding upwards in
+// line_make the steps are exact for sides below 2^19 pixels.
+const LINE_BITS = 40
+
+struct Line {
+    x: i64, y: i64, major: i64, minor: i64, slope: i64,
+    // Which way it goes, and whether the longer side is the vertical one.
+    sx: i64, sy: i64, steep: bool,
+    // The distance of its first step in the dashes.
+    offset: i64,
+}
+struct LineSteps { from: i64, to: i64 }
+
+fn line_make(x1: i64, y1: i64, x2: i64, y2: i64, offset: i64) -> Line {
+    let dx = abs_i64(x2 - x1)
+    let dy = abs_i64(y2 - y1)
+    var l = Line { x: x1, y: y1, major: max_i64(dx, dy), minor: min_i64(dx, dy), sx: 1, sy: 1, steep: dy > dx, offset: offset }
+    if x2 < x1 { l.sx = -1 }
+    if y2 < y1 { l.sy = -1 }
+    if l.minor != 0 { l.slope = (l.minor << LINE_BITS) / l.major + 1 }
+    return l
+}
+
+fn line_beside(l: *const Line, i: i64) -> i64 { return (i * l.slope + (1 << (LINE_BITS - 1))) >> LINE_BITS }
+
+fn line_x(l: *const Line, i: i64) -> i64 {
+    if l.steep { return l.x + l.sx * line_beside(l, i) }
+    return l.x + l.sx * i
+}
+
+fn line_y(l: *const Line, i: i64) -> i64 {
+    if l.steep { return l.y + l.sy * i }
+    return l.y + l.sy * line_beside(l, i)
+}
+
+// The first step that is this far beside the start.
+fn line_reach(l: *const Line, far: i64) -> i64 {
+    if far <= 0 { return 0 }
+    if far > l.minor { return l.major + 1 }
+    return (2 * l.major * far - l.major + 2 * l.minor - 1) / (2 * l.minor)
+}
+
+// The steps among these whose distance from the start is in low..high.
+fn line_within(l: *const Line, steps: LineSteps, start: i64, sign: i64, low: i64, high: i64, along: bool) -> LineSteps {
+    var from = low - start
+    var to = high - start
+    if sign < 0 { from = start - high + 1; to = start - low + 1 }
+    if !along { from = line_reach(l, from); to = line_reach(l, to) }
+    return LineSteps { from: max_i64(steps.from, from), to: min_i64(steps.to, to) }
+}
+
+fn line_rows(l: *const Line, steps: LineSteps, top: i64, bottom: i64) -> LineSteps {
+    return line_within(l, steps, l.y, l.sy, top, bottom, l.steep)
+}
+
+fn line_columns(l: *const Line, steps: LineSteps, left: i64, right: i64) -> LineSteps {
+    return line_within(l, steps, l.x, l.sx, left, right, !l.steep)
+}
+
+fn line_paint(p: *Paint, l: *const Line, count: i64) {
+    var steps = line_rows(l, LineSteps { to: count }, p.bounds.top, p.bounds.bottom)
+    if steps.from >= steps.to { return }
+    steps = line_columns(l, steps, p.bounds.left, p.bounds.right)
+    if steps.from >= steps.to { return }
+    let top = min_i64(line_y(l, steps.from), line_y(l, steps.to - 1))
+    let bottom = max_i64(line_y(l, steps.from), line_y(l, steps.to - 1)) + 1
+    var part = p.first
+    while part != null {
+        if part.from == null { if part.count != 0 { line_dashes(p, part, l, steps) } }
+        else { line_boxes(p, part, l, steps, top, bottom) }
+        part = part.next
+    }
+}
+
+fn line_boxes(p: *Paint, part: *PaintPart, l: *const Line, all: LineSteps, top: i64, bottom: i64) {
+    // The boxes of a band have the same rows.
+    var band: i32 = -2147483648
+    var steps: LineSteps
+    var left: i64
+    var right: i64
+    for i in part_find(part, top)..part.count {
+        let box = part_box(part, i)
+        if box.top >= bottom { return }
+        if part.boxes[i].y1 != band {
+            band = part.boxes[i].y1
+            steps = line_rows(l, all, box.top, box.bottom)
+            if steps.from < steps.to {
+                let a = line_x(l, steps.from)
+                let b = line_x(l, steps.to - 1)
+                left = min_i64(a, b)
+                right = max_i64(a, b)
+            }
+        }
+        if steps.from >= steps.to || box.right <= left || box.left > right { continue }
+        let run = line_columns(l, steps, box.left, box.right)
+        if run.from < run.to { line_dashes(p, part, l, run) }
+    }
+}
+
+// Steps that all may be drawn, dash by dash.
+fn line_dashes(p: *Paint, part: *PaintPart, l: *const Line, steps: LineSteps) {
+    if !part_open(p, part) { return }
+    let style = p.gc.values[5]
+    if style == 0 { line_draw(p, part, l, steps.from, steps.to, false); return }
+    var at = steps.from
+    var dash = dash_at(p.gc, l.offset + at)
+    while at < steps.to {
+        let end = min_i64(steps.to, at + dash.left)
+        if !dash.odd || style == 2 { line_draw(p, part, l, at, end, dash.odd) }
+        at = end
+        dash_next(p.gc, &dash)
+    }
+}
+
+fn line_draw(p: *Paint, part: *PaintPart, l: *const Line, from: i64, to: i64, odd: bool) {
+    let x = line_x(l, from)
+    let y = line_y(l, from)
+    if l.minor == 0 {
+        let a = line_x(l, to - 1)
+        let b = line_y(l, to - 1)
+        paint_area(p, part, DrawBox { left: min_i64(x, a), top: min_i64(y, b), right: max_i64(x, a) + 1, bottom: max_i64(y, b) + 1 }, odd)
+        return
+    }
+    if !p.solid {
+        for i in from..to {
+            let a = line_x(l, i)
+            let b = line_y(l, i)
+            paint_area(p, part, DrawBox { left: a, top: b, right: a + 1, bottom: b + 1 }, odd)
+        }
+        return
+    }
+    var ink = p.ink[0]
+    if odd { ink = p.ink[1] }
+    var step = l.sx
+    var turn = l.sy * part.pitch
+    if l.steep { step = turn; turn = l.sx }
+    // Each address comes from the step alone. A branch where the line turns
+    // would be guessed wrong most of the time.
+    var out = part_at(part, x, y)
+    let slope = l.slope
+    var far = from * slope + (1 << (LINE_BITS - 1))
+    far -= (far >> LINE_BITS) << LINE_BITS
+    var n = to - from
+    if ink.keep == 0 {
+        while n > 0 {
+            out[(far >> LINE_BITS) * turn] = ink.flip
+            out = out + step
+            far += slope
+            n -= 1
+        }
+        return
+    }
+    while n > 0 {
+        let at = out + (far >> LINE_BITS) * turn
+        at[0] = (at[0] & ink.keep) ^ ink.flip
+        out = out + step
+        far += slope
+        n -= 1
+    }
+}
+
+// Where a distance lies in the dashes: in which one, and how much of it is left.
+struct Dash { index: i64, left: i64, odd: bool }
+
+fn dash_at(gc: *GraphicsContext, distance: i64) -> Dash {
+    let all = distance + gc.values[20] as i64
+    if gc.dashes == null {
+        let length = gc.values[21] as i64
+        return Dash { left: length - all % length, odd: ((all / length) & 1) != 0 }
+    }
+    let list = gc.dashes
+    var rest = all % list.period
+    var dash = Dash { left: list.lengths[0] as i64 }
+    while rest >= dash.left { rest -= dash.left; dash_next(gc, &dash) }
+    dash.left -= rest
+    return dash
+}
+
+fn dash_next(gc: *GraphicsContext, dash: *Dash) {
+    dash.odd = !dash.odd
+    dash.left = gc.values[21] as i64
+    if gc.dashes == null { return }
+    dash.index += 1
+    if dash.index == gc.dashes.count { dash.index = 0 }
+    dash.left = gc.dashes.lengths[dash.index] as i64
+}
+
+// Each connected end is drawn once. Answers the distance for the next line.
+fn draw_line(p: *Paint, x1: i64, y1: i64, x2: i64, y2: i64, last: bool, offset: i64) -> i64 {
+    let l = line_make(x1, y1, x2, y2, offset)
+    var count = l.major
+    if last && p.gc.values[6] != 0 { count += 1 }
+    line_paint(p, &l, count)
+    return offset + l.major
+}

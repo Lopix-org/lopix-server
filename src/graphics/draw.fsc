@@ -14,6 +14,9 @@ import graphics.stroke
 import graphics.image
 import graphics.draw_device
 import graphics.visible
+import graphics.curves
+import graphics.fonts
+import graphics.lines
 import graphics.paint
 import graphics.pixman
 import graphics.render
@@ -91,6 +94,7 @@ struct DrawState {
     // No entry at or past these is in use.
     pixmap_top: i64, gc_top: i64,
     pixmap_hints: IdHints, gc_hints: IdHints,
+    curves: [CURVE_SLOTS]Curve, letters: Letters,
 }
 
 fn draw_init(s: *Server) -> bool {
@@ -337,6 +341,7 @@ fn draw_destroy(s: *Server) {
         pixmap_drop(s, w.meta.background_pixmap)
         pixmap_drop(s, w.meta.border_pixmap)
     }
+    curves_free((s.draw as *DrawState).curves[..])
     table_free(s.draw as *u8, sizeof(DrawState))
     s.draw = null
 }
@@ -1026,64 +1031,12 @@ fn copy_area(s: *Server, id: u32, src: *Surface, dest: *Surface, gc: *GraphicsCo
     return true
 }
 
-fn dash_odd(p: *Paint, distance: i64) -> bool {
-    var index = distance + p.gc.values[20] as i64
-    if p.gc.dashes == null { return ((index / p.gc.values[21] as i64) & 1) != 0 }
-    let list = p.gc.dashes
-    index %= list.period
-    var odd = false
-    var i: i64
-    loop {
-        let span = list.lengths[i] as i64
-        if index < span { return odd }
-        index -= span
-        odd = !odd
-        i += 1
-        if i == list.count { i = 0 }
-    }
-}
-
-// Integer line stepping with a single write at each connected endpoint.
-fn draw_line(p: *Paint, x1: i64, y1: i64, x2: i64, y2: i64,
-    last: bool, offset: i64) -> i64 {
-    let dx = abs_i64(x2 - x1)
-    let dy = abs_i64(y2 - y1)
-    let span = max_i64(dx, dy)
-    let next = offset + span
-    let pen = max_i64(1, p.gc.values[4] as i64)
-    if max_i64(x1, x2) + pen < 0 || min_i64(x1, x2) - pen >= p.surface.width ||
-        max_i64(y1, y2) + pen < 0 || min_i64(y1, y2) - pen >= p.surface.height { return next }
-    var sx: i64 = 1
-    var sy: i64 = 1
-    if x2 < x1 { sx = -1 }
-    if y2 < y1 { sy = -1 }
-    var x = x1
-    var y = y1
-    var error = dx - dy
-    var n = span
-    if last && p.gc.values[6] != 0 { n += 1 }
-    for i in 0..n {
-        let odd = p.gc.values[5] != 0 && dash_odd(p, offset + i)
-        if !odd || p.gc.values[5] == 2 {
-            if pen == 1 { paint_point(p, x, y, odd) }
-            else if dx >= dy {
-                let top = y - pen / 2
-                paint_box(p, x, top, x + 1, top + pen, odd)
-            } else {
-                let left = x - pen / 2
-                paint_box(p, left, y, left + pen, y + 1, odd)
-            }
-        }
-        let twice = 2 * error
-        if twice >= -dy { x += sx; error -= dy }
-        if twice <= dx { y += sy; error += dx }
-    }
-    return next
-}
-
 fn draw_points(c: *Client, q: []const u8, p: *Paint) {
     if q[1] > 1 { send_error(c, q[0], 2, q[1] as u32); return }
-    if q[0] == 64 { paint_colors(p) }
+    if q[0] == 64 {
+        paint_colors(p)
+        if q[1] == 0 && !c.big { paint_points(p, (&q[8] + 4) as *const [2]i16, (q.len - 12) / 4); return }
+    }
     var x: i64
     var y: i64
     var distance: i64
@@ -1190,7 +1143,7 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
     match op {
         64, 65 => { draw_points(c, q, &p) }
         66, 67, 70 => { draw_rects(c, q, &p) }
-        68, 71 => { draw_arcs(c, q, &p) }
+        68, 71 => { draw_arcs(c, q, &p, (s.draw as *DrawState).curves[..]) }
         69 => { draw_polygon(c, q, &p) }
         _ => { send_error(c, op, 1, 0) }
     }
@@ -1200,14 +1153,54 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
 // combine before the fill rule is applied, including self-intersections.
 struct FillEdge {
     next: *FillEdge, x: i64, y: i64, dx: i64, dy: i64, stop: i64, sign: i64,
+    // The crossing with this row, as a whole number and what is left over dy,
+    // and what a row adds to them.
+    at: i64, rest: i64, turn: i64, extra: i64,
+}
+// So many edges in a row are kept in order. With more, all columns are counted.
+const FILL_SORTED = 32
+
+fn edge_enter(e: *FillEdge, row: i64) {
+    let dist = (row - e.y) * e.dx
+    e.at = e.x + dist / e.dy
+    e.rest = dist % e.dy
+    if e.rest < 0 { e.at -= 1; e.rest += e.dy }
+    e.turn = e.dx / e.dy
+    e.extra = e.dx % e.dy
+    if e.extra < 0 { e.turn -= 1; e.extra += e.dy }
 }
 
-fn edge_crossing(e: *FillEdge, row: i64) -> i64 {
-    // Ceil the exact rational intersection (integer division truncates toward zero).
-    let dist = (row - e.y) * e.dx
-    var x = e.x + dist / e.dy
-    if dist % e.dy > 0 { x += 1 }
-    return x
+fn edge_column(e: *const FillEdge, width: i64) -> i64 {
+    var x = e.at
+    if e.rest > 0 { x += 1 }
+    return max_i64(0, min_i64(width, x))
+}
+
+// The edges from left to right, and the inside between them. Answers false
+// when there are too many.
+fn fill_row(p: *Paint, active: *FillEdge, row: i64, width: i64) -> bool {
+    var at: [FILL_SORTED]i64
+    var signs: [FILL_SORTED]i64
+    var count: i64
+    var e = active
+    while e != null {
+        if count == FILL_SORTED { return false }
+        let x = edge_column(e, width)
+        var i = count
+        while i > 0 && at[i - 1] > x { at[i] = at[i - 1]; signs[i] = signs[i - 1]; i -= 1 }
+        at[i] = x
+        signs[i] = e.sign
+        count += 1
+        e = e.next
+    }
+    var winding: i64
+    let any = p.gc.values[9] == 1
+    for i in 0..count {
+        let odd = (winding & 1) != 0 || (any && winding != 0)
+        if odd { paint_row(p, at[i - 1], at[i], row, false) }
+        winding += signs[i]
+    }
+    return true
 }
 
 fn draw_polygon(c: *Client, q: []const u8, p: *Paint) {
@@ -1269,45 +1262,60 @@ fn draw_polygon(c: *Client, q: []const u8, p: *Paint) {
         var entering = buckets[row]
         while entering != null {
             let next = entering.next
+            edge_enter(entering, row)
             entering.next = active
             active = entering
             entering = next
         }
-        var left = width
-        var right: i64
         var link = &active
         while link[0] != null {
             let e = link[0]
-            if e.stop <= row { link[0] = e.next; continue }
-            let col = max_i64(0, min_i64(width, edge_crossing(e, row)))
-            steps[col] += e.sign
-            left = min_i64(left, col)
-            right = max_i64(right, col)
-            link = &e.next
+            if e.stop <= row { link[0] = e.next } else { link = &e.next }
         }
-        var winding: i64
-        var begin: i64 = -1
-        for col in left..right + 1 {
-            winding += steps[col]
-            steps[col] = 0
-            let inside = (winding & 1) != 0 || (p.gc.values[9] == 1 && winding != 0)
-            if inside && begin < 0 { begin = col }
-            if !inside && begin >= 0 { paint_box(p, begin, row, col, row + 1, false); begin = -1 }
+        if !fill_row(p, active, row, width) { fill_columns(p, active, row, width, steps) }
+        var e = active
+        while e != null {
+            e.at += e.turn
+            e.rest += e.extra
+            if e.rest >= e.dy { e.rest -= e.dy; e.at += 1 }
+            e = e.next
         }
     }
 }
 
-fn ellipse_outline_point(p: *Paint, x: i64, y: i64,
-    w: i64, h: i64, X: i64, Y: i64) {
+// `steps` is all zero, before and after.
+fn fill_columns(p: *Paint, active: *FillEdge, row: i64, width: i64, steps: *i64) {
+    var left = width
+    var right: i64
+    var e = active
+    while e != null {
+        let col = edge_column(e, width)
+        steps[col] += e.sign
+        left = min_i64(left, col)
+        right = max_i64(right, col)
+        e = e.next
+    }
+    var winding: i64
+    var begin: i64 = -1
+    for col in left..right + 1 {
+        winding += steps[col]
+        steps[col] = 0
+        let inside = (winding & 1) != 0 || (p.gc.values[9] == 1 && winding != 0)
+        if inside && begin < 0 { begin = col }
+        if !inside && begin >= 0 { paint_row(p, begin, col, row, false); begin = -1 }
+    }
+}
+
+fn ellipse_outline_point(pen: *CurvePen, w: i64, h: i64, X: i64, Y: i64) {
     let px = (X + w) / 2
     let py = (h - Y) / 2
     let rx = w - px
     let ry = h - py
-    paint_point(p, x + px, y + py, false)
-    if rx != px { paint_point(p, x + rx, y + py, false) }
+    curve_add(pen, px, py)
+    if rx != px { curve_add(pen, rx, py) }
     if ry != py {
-        paint_point(p, x + px, y + ry, false)
-        if rx != px { paint_point(p, x + rx, y + ry, false) }
+        curve_add(pen, px, ry)
+        if rx != px { curve_add(pen, rx, ry) }
     }
 }
 
@@ -1573,29 +1581,17 @@ fn draw_ellipse_outline_geometric(p: *Paint, x: i64, y: i64,
     }
 }
 
-fn draw_ellipse_outline(p: *Paint, x: i64, y: i64, w: i64, h: i64) {
-    if w == 0 && h == 0 { return }
-    if w == 0 {
-        for row in 0..h + 1 { paint_point(p, x, y + row, false) }
-        return
-    }
-    if h == 0 {
-        for col in 0..w + 1 { paint_point(p, x + col, y, false) }
-        return
-    }
-    if w != h && max_i64(w, h) > ELLIPSE_GEOMETRIC_LIMIT {
-        draw_ellipse_outline_geometric(p, x, y, w, h)
-        return
-    }
+// Both sides are more than zero.
+fn draw_ellipse_outline(pen: *CurvePen, w: i64, h: i64) {
     let a2 = (w as u64) * (w as u64)
     let b2 = (h as u64) * (h as u64)
     let ymin = h & 1
     var X = w & 1
     var Y = h
-    ellipse_outline_point(p, x, y, w, h, X, Y)
+    ellipse_outline_point(pen, w, h, X, Y)
     if X == 0 && w >= 2 {
         X = 2
-        ellipse_outline_point(p, x, y, w, h, X, Y)
+        ellipse_outline_point(pen, w, h, X, Y)
     }
     loop {
         if X == w && Y == ymin { break }
@@ -1627,32 +1623,11 @@ fn draw_ellipse_outline(p: *Paint, x: i64, y: i64, w: i64, h: i64) {
         if !step_x && !step_y { break }
         if step_x { X += 2 }
         if step_y { Y -= 2 }
-        ellipse_outline_point(p, x, y, w, h, X, Y)
+        ellipse_outline_point(pen, w, h, X, Y)
     }
 }
 
-fn draw_arc_path(p: *Paint, cx: f64, cy: f64, rx: f64, ry: f64,
-    start: f64, sweep: f64, closed: bool) {
-    // Sample the parametric path at subpixel intervals and connect distinct
-    // rounded vertices. X11's positive angles travel toward decreasing y.
-    let bound = max_i64(rx as i64, ry as i64) + 1
-    let n = 1 + (abs_f64(sweep) * (2 * bound) as f64) as i64
-    var x = floor_f64(cx + rx * cos_f64(start) + 0.5) as i64
-    var y = floor_f64(cy - ry * sin_f64(start) + 0.5) as i64
-    var distance: i64
-    for i in 1..n + 1 {
-        let angle = start + sweep * (i as f64) / (n as f64)
-        let a = floor_f64(cx + rx * cos_f64(angle) + 0.5) as i64
-        let b = floor_f64(cy - ry * sin_f64(angle) + 0.5) as i64
-        if a == x && b == y { continue }
-        distance = draw_line(p, x, y, a, b, false, distance)
-        x = a
-        y = b
-    }
-    if !closed { draw_line(p, x, y, x, y, true, distance) }
-}
-
-fn draw_arcs(c: *Client, q: []const u8, p: *Paint) {
+fn draw_arcs(c: *Client, q: []const u8, p: *Paint, curves: []Curve) {
     for off in 12..q.len by 12 {
         let x = read16(q, off, c.big) as i16 as i64
         let y = read16(q, off + 2, c.big) as i16 as i64
@@ -1667,14 +1642,13 @@ fn draw_arcs(c: *Client, q: []const u8, p: *Paint) {
         let closed = turn >= 23040
         if q[0] == 68 {
             if closed && p.gc.values[4] == 0 && p.gc.values[5] == 0 {
-                draw_ellipse_outline(p, x, y, w, h)
+                if w == 0 && h == 0 { continue }
+                if w == 0 || h == 0 { paint_box(p, x, y, x + w + 1, y + h + 1, false) }
+                else if w != h && max_i64(w, h) > ELLIPSE_GEOMETRIC_LIMIT { draw_ellipse_outline_geometric(p, x, y, w, h) }
+                else { draw_curve(p, curves, x, y, w, h, 0, 0, true) }
                 continue
             }
-            let rx = w as f64 * 0.5
-            let ry = h as f64 * 0.5
-            let start = a1 as f64 * MATH_TAU / 23040.0
-            let sweep = clamp_f64(a2 as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
-            draw_arc_path(p, x as f64 + rx, y as f64 + ry, rx, ry, start, sweep, closed)
+            draw_curve(p, curves, x, y, w, h, a1, a2, false)
             continue
         }
         if w == 0 || h == 0 { continue }
@@ -1715,13 +1689,15 @@ fn draw_arcs(c: *Client, q: []const u8, p: *Paint) {
         }
         let hh = (h * h) as u64
         let ww = (w * w) as u64
-        for row in max_i64(0, y)..min_i64(p.surface.height, y + h) {
+        for row in max_i64(p.bounds.top, y)..min_i64(p.bounds.bottom, y + h) {
             let dy = h - 2 * (row - y)
             if dy == 1 && above { continue }
             // Doubled coordinates retain half-pixel centers. Evaluate
             // dx^2 h^2 <= (h^2 - dy^2) w^2 exactly, even at 65535².
             let extent = (hh - (dy * dy) as u64) * ww
-            let span = @sqrt((extent / hh) as f64) as i64
+            var span = (w as f64 * @sqrt((h * h - dy * dy) as f64) / h as f64) as i64
+            while (span * span) as u64 * hh > extent { span -= 1 }
+            while ((span + 1) * (span + 1)) as u64 * hh <= extent { span += 1 }
             let left = x + (w - span + 1) / 2
             var right = x + (w + span) / 2 + 1
             // Include a tangent at the top, but omit exact right edges.
@@ -1733,14 +1709,14 @@ fn draw_arcs(c: *Client, q: []const u8, p: *Paint) {
                 if pie { arc_clip(&run, &last, 2 * x + w, dy) }
             }
             if !reflex {
-                if run.left < run.right { paint_box(p, run.left, row, run.right, row + 1, false) }
+                if run.left < run.right { paint_row(p, run.left, run.right, row, false) }
             } else if run.left >= run.right {
-                paint_box(p, left, row, right, row + 1, false)
+                paint_row(p, left, right, row, false)
             } else {
                 // Disjoint spans ensure XOR and other non-idempotent
                 // operations are applied exactly once at shared edges.
-                if left < run.left { paint_box(p, left, row, run.left, row + 1, false) }
-                if run.right < right { paint_box(p, run.right, row, right, row + 1, false) }
+                if left < run.left { paint_row(p, left, run.left, row, false) }
+                if run.right < right { paint_row(p, run.right, right, row, false) }
             }
         }
     }

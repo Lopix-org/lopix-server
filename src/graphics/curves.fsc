@@ -1,0 +1,155 @@
+// Thin and dashed arcs as lists of points. Programs draw the same few sizes
+// again and again, like round corners, so the last lists are kept.
+import std.math
+import std.mem
+import core.model
+import graphics.draw
+import graphics.lines
+import graphics.paint
+
+const CURVE_SLOTS = 64
+const CURVE_POINTS = 4096
+// Closer to the edge of a pixel than this, rounding decides.
+const CURVE_EDGE: f64 = 0.0000001
+// So many samples of an arc come from the one before.
+const CURVE_TURNS = 64
+
+// The points of a curve in the order of drawing, the row in the upper half of
+// a word, from the corner of its rectangle.
+struct Curve {
+    width: i64, height: i64, start: i64, sweep: i64, whole: bool,
+    // Some sample lies on the edge of a pixel. Then the list is good for this place only.
+    placed: bool, x: i64, y: i64,
+    points: *u32, count: i64,
+}
+
+// Collects points of an arc in a rectangle of this size. A list that gets too long is drawn piece by piece.
+struct CurvePen {
+    paint: *Paint, x: i64, y: i64, width: i64, height: i64,
+    // A path of steps, not only points: its distance so far.
+    path: bool, distance: i64, spilled: bool,
+    points: *u32, count: i64,
+}
+
+fn curves_free(curves: []Curve) {
+    for i in 0..curves.len { heap_free(curves[i].points as *u8); curves[i] = Curve {} }
+}
+
+fn curve_add(pen: *CurvePen, x: i64, y: i64) {
+    if pen.count == CURVE_POINTS {
+        pen.spilled = true
+        if pen.path {
+            // The step from the last point needs the next one.
+            curve_steps(pen, false)
+            pen.distance += pen.count - 1
+            pen.points[0] = pen.points[pen.count - 1]
+            pen.count = 1
+        } else { curve_spots(pen, pen.count); pen.count = 0 }
+    }
+    pen.points[pen.count] = (y << 16 | x) as u32
+    pen.count += 1
+}
+
+fn curve_spots(pen: *CurvePen, count: i64) {
+    paint_spots(pen.paint, pen.x, pen.y, pen.width, pen.height, pen.points, count)
+}
+
+// Every step of a path, and its last point for a path with an open end.
+fn curve_steps(pen: *CurvePen, open: bool) {
+    let p = pen.paint
+    let gc = p.gc
+    var count = pen.count - 1
+    if open && gc.values[6] != 0 { count += 1 }
+    let style = gc.values[5]
+    if style == 0 && gc.values[4] <= 1 { curve_spots(pen, count); return }
+    var dash: Dash
+    if style != 0 { dash = dash_at(gc, pen.distance) }
+    let wide = max_i64(1, gc.values[4] as i64)
+    let half = wide / 2
+    for i in 0..count {
+        if style != 0 && dash.left == 0 { dash_next(gc, &dash) }
+        dash.left -= 1
+        if dash.odd && style != 2 { continue }
+        let at = pen.points[i]
+        let x = pen.x + (at & 0xffff) as i64
+        let y = pen.y + (at >> 16) as i64
+        // A bar across the way the path goes.
+        if i + 1 < pen.count && ((at ^ pen.points[i + 1]) & 0xffff) == 0 {
+            paint_box(p, x - half, y, x - half + wide, y + 1, dash.odd)
+        } else { paint_box(p, x, y - half, x + 1, y - half + wide, dash.odd) }
+    }
+}
+
+// `whole` takes the exact outline of an ellipse, for thin and solid lines.
+fn draw_curve(p: *Paint, curves: []Curve, x: i64, y: i64, w: i64, h: i64, start: i64, sweep: i64, whole: bool) {
+    var pen = CurvePen { paint: p, x: x, y: y, width: w + 1, height: h + 1, path: !whole }
+    let open = !whole && abs_i64(sweep) < 23040
+    let hash = (((w * 31 + h) * 31 + start) * 31 + sweep) as u64 * 0x9e3779b97f4a7c15
+    let kept = &curves[(hash >> 58) as i64]
+    if kept.points != null && kept.width == w && kept.height == h && kept.start == start && kept.sweep == sweep &&
+        kept.whole == whole && (!kept.placed || (kept.x == x && kept.y == y)) {
+        pen.points = kept.points
+        pen.count = kept.count
+        if whole { curve_spots(&pen, pen.count) } else { curve_steps(&pen, open) }
+        return
+    }
+    var points: [CURVE_POINTS]u32
+    pen.points = &points[0]
+    var placed = false
+    if whole { draw_ellipse_outline(&pen, w, h) } else { placed = curve_sample(&pen, w, h, start, sweep) }
+    if whole { curve_spots(&pen, pen.count) } else { curve_steps(&pen, open) }
+    if pen.spilled || pen.count <= 0 || pen.count > CURVE_POINTS { return }
+    let list = heap_alloc(pen.count * 4) as *u32
+    if list == null { return }
+    mem_copy_bytes(list as *u8, pen.points as *u8, pen.count * 4)
+    heap_free(kept.points as *u8)
+    kept[0] = Curve { width: w, height: h, start: start, sweep: sweep, whole: whole, placed: placed, x: x, y: y, points: list, count: pen.count }
+}
+
+fn curve_near(v: f64) -> bool {
+    let part = v - floor_f64(v)
+    return part < CURVE_EDGE || part > 1.0 - CURVE_EDGE
+}
+
+// Samples the path at subpixel intervals and keeps each new rounded point. The
+// next one is never more than one pixel away. X11's positive angles travel
+// toward decreasing y. True if the place of the arc had a say in it.
+fn curve_sample(pen: *CurvePen, w: i64, h: i64, start: i64, sweep: i64) -> bool {
+    let rx = w as f64 * 0.5
+    let ry = h as f64 * 0.5
+    let begin = start as f64 * MATH_TAU / 23040.0
+    let turn = clamp_f64(sweep as f64 * MATH_TAU / 23040.0, -MATH_TAU, MATH_TAU)
+    let bound = max_i64(rx as i64, ry as i64) + 1
+    let n = 1 + (abs_f64(turn) * (2 * bound) as f64) as i64
+    let step_c = cos_f64(turn / n as f64)
+    let step_s = sin_f64(turn / n as f64)
+    var c: f64
+    var s: f64
+    var placed = false
+    var x: i64 = -1
+    var y: i64 = -1
+    for i in 0..n + 1 {
+        if i % CURVE_TURNS == 0 {
+            let angle = begin + turn * (i as f64) / (n as f64)
+            c = cos_f64(angle)
+            s = sin_f64(angle)
+        }
+        let u = rx + rx * c + 0.5
+        let v = ry - ry * s + 0.5
+        var a = floor_f64(u) as i64
+        var b = floor_f64(v) as i64
+        if curve_near(u) || curve_near(v) {
+            placed = true
+            let angle = begin + turn * (i as f64) / (n as f64)
+            a = floor_f64(pen.x as f64 + rx + rx * cos_f64(angle) + 0.5) as i64 - pen.x
+            b = floor_f64(pen.y as f64 + ry - ry * sin_f64(angle) + 0.5) as i64 - pen.y
+        }
+        if a != x || b != y { curve_add(pen, a, b) }
+        x = a
+        y = b
+        let next = c * step_c - s * step_s
+        s = s * step_c + c * step_s
+        c = next
+    }
+    return placed
+}
