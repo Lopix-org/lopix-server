@@ -151,6 +151,13 @@ record-live: $(BINARY) build/test-record_live
 
 test-software: record-live
 
+# What the server writes when it crashes.
+.PHONY: crash-live
+crash-live: $(BINARY) build/test-crash_live
+	@echo "build/test-crash_live"; $(SOFTWARE_SESSION) timeout 30 build/test-crash_live
+
+test-software: crash-live
+
 # What 60 pictures a second cost beside XGetImage and MIT-SHM, about 3 minutes.
 CAPTURE_SIZES ?= "1920 1080" "3840 2160"
 capture-measure: $(BINARY) build/test-capture_live
