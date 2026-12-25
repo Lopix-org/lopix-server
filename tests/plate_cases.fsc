@@ -14,12 +14,15 @@ import backends.native.kms
 import backends.native.native_display
 import backends.native.plates
 import backends.native.scale
+import backends.native.away
+import backends.native.ports
 import card_stage
 import core.metrics
 import core.model
 import core.windows
 import display.composite
 import display.dpms
+import display.frameclock
 import display.modes as rr
 import display.monitors
 import display.scanout
@@ -29,6 +32,7 @@ import gpu.gbm
 import graphics.draw
 import graphics.gles
 import graphics.image
+import graphics.recover
 import graphics.render
 import graphics.render_gate
 import graphics.renderer
@@ -426,6 +430,314 @@ fn refusals() {
     first_layout = 0
 }
 
+// ---- Away and back ----
+
+fn lose() {
+    let g = server.images.renderer.ctx as *Gles
+    mutex_lock(&g.lock)
+    g.lose_in = 2
+    mutex_unlock(&g.lock)
+}
+
+// Without the seat only the renderer goes on.
+fn idle(ms: i64) { for i in 0..ms { let _ = renderer_poll(server); os_sleep_ms(1) } }
+
+// The renderer is lost and works again.
+fn recovered(before: i64) -> bool {
+    let rec = &server.images.recovery
+    let until = os_clock_ns() + 8000000000
+    while os_clock_ns() < until {
+        if native.heads.list[0].fd >= 0 { go() } else { idle(1) }
+        if rec.restarts > before && rec.state == RECOVER_NONE && !server.images.renderer.lost { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+// The windows are drawn again, as their clients do it.
+fn redraw(seed: i64) {
+    let s = server
+    let c = &s.clients[0]
+    for i in 0..4 {
+        fill(s, c, c.base + 10 + i as u32, 0x102030 * (i + 1) + seed, 0, wide(70, 50))
+        fill(s, c, c.base + 20 + i as u32, 0x302010 * (i + 1) + seed, 0, wide(30, 25))
+    }
+    fill(s, c, c.base + 1, 0x445566 + seed, 0, wide(64, 48))
+    ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 102) as i64, 0x1000 + seed, 0x80002000, 0, wide(24, 24)][..])
+}
+
+// The processor paints a few times: in the place of an old buffer, and while the
+// renderer makes new ones and proves them. Then the renderer paints again.
+fn plated(what: *const u8) {
+    for i in 0..5 {
+        test_expect(rest(), what)
+        var all = true
+        for j in 0..native.heads.count { all = all && (head(j).disabled || head(j).plates.shown != 0) }
+        server.repaint = true
+        if all { break }
+    }
+    let good = same_all(what)
+    for i in 0..native.heads.count {
+        let k = head(i)
+        if k.active && !k.disabled { test_expect(k.plates.state == PLATES_READY && k.plates.shown != 0, "the renderer paints") }
+    }
+    test_expect(good, what)
+}
+
+// The second monitor is pulled (2) or plugged in (1), and some seconds go by.
+fn cable(state: i32) {
+    test_expect(rest(), "calm before the cable")
+    drm.links[1].connection = state
+    ports_event(&native.ports, os_clock_ns())
+    for i in 0..12 { turn(i * SECOND / 4) }
+}
+
+fn leave() {
+    drm.no_master = true
+    release_output(server, &native)
+}
+fn back() -> bool {
+    drm.no_master = false
+    for i in 0..MAX_OUTPUTS { head(i).plates.make = memory_plate }
+    return acquire_output(server, &native, queue)
+}
+
+fn comes_and_goes(atomic: bool) {
+    if !start(2, atomic) { test_expect(false, "two outputs"); return }
+    let s = server
+    let c = &s.clients[0]
+    let rec = &s.images.recovery
+    rec.rest_ns = 10000000
+    furnish()
+    plated("before")
+
+    // To another VT in the middle of a picture. Clients go on drawing.
+    let proofs = made
+    redraw(1)
+    go()
+    leave()
+    redraw(2)
+    idle(20)
+    test_expect(head(0).fd < 0 && !s.outputs[0].clock.active, "nothing of the card is left")
+    test_expect(back() && ours(head(0), 0) && ours(head(1), 1) && blank(0) > 1000, "the processor has the first picture")
+    plated("back from another VT")
+    test_expect(made > proofs, "with new buffers that were proven")
+
+    // The renderer goes while the server is away, and while a picture is under way.
+    for way in 0..2 {
+        let restarts = rec.restarts
+        if way == 0 { leave() }
+        lose()
+        redraw(3 + way)
+        if way == 1 { go() }
+        test_expect(recovered(restarts), "the renderer is back")
+        if way == 0 { test_expect(back(), "and the seat") }
+        redraw(5 + way)
+        plated("after a loss")
+    }
+
+    // Sleep.
+    let clock = &s.outputs[0].clock
+    let now = os_clock_ns()
+    let _ = away_slept(&native, now)
+    test_expect(!away_slept(&native, now), "awake")
+    native.slept_ns -= 3 * SECOND
+    test_expect(away_slept(&native, now) && !away_slept(&native, now), "the machine has slept")
+    let frame = frame_msc(clock, now as u64 / 1000)
+    let old = made
+    redraw(7)
+    go()
+    away_woke(s, &native, os_clock_ns())
+    test_expect(clock.active && frame_msc(clock, os_clock_ns() as u64 / 1000) - frame < 60, "no frames are made up for the time asleep")
+    plated("after sleep")
+    test_expect(made > old && native.ports.waiting == 0, "all is proven and probed again")
+
+    // Other modes and cables while the renderer paints.
+    for i in 0..12 {
+        redraw(10 + i)
+        go()
+        let list = &s.outputs[1].monitor.list
+        let mode = (i + 1) % 2
+        if kms_select(s, 1, mode, list.x, list.y) { list.current = mode; s.repaint = true } else { test_expect(false, "another mode") }
+        if i % 3 == 0 { plated("in another mode") }
+    }
+    test_expect(rest(), "calm")
+    redraw(30)
+    go()
+    cable(2)
+    test_expect(!head(1).active && head(1).plates.list[0].fb == 0 && head(1).plates.shown == 0, "a cable is pulled")
+    test_expect(rest() && differs(0) == 0, "the other output goes on")
+    cable(1)
+    let list = &s.outputs[1].monitor.list
+    test_expect(head(1).active && kms_select(s, 1, 0, list.x, list.y), "and plugged in again")
+    list.current = 0
+    s.repaint = true
+    plated("with both cables")
+
+    // The card itself goes in the middle of a flip.
+    if atomic {
+        drm.fail_at = drm.commits + 1
+        drm.fail = -19
+        redraw(40)
+        for i in 0..2000 { go(); if native.heads.list[0].fd < 0 { break } os_sleep_ms(1) }
+        test_expect(native.heads.list[0].fd < 0 && native.reconnect > os_clock_ns() + SECOND, "the server waits for the card")
+        drm.unlisted = true
+        redraw(41)
+        idle(5)
+        test_expect(!back(), "it is not there yet")
+        drm.unlisted = false
+        test_expect(back(), "it comes back")
+        redraw(42)
+        plated("after the card was gone")
+    }
+    test_expect(drm.bad_handle == 0 && drm.handles == 0 && drm.bad_fence == 0, "no handle is closed twice or left")
+    release()
+    test_expect(drm.dumb == 0 && no_blobs_left(), "nothing of the card is left")
+}
+
+// ---- A long session in seconds ----
+
+struct Census { files: i64, threads: i64, pages: i64, handles: i64, dumb: i64, frames: i64, blobs: i64, images: i64, device: i64 }
+
+fn entries(path: *const u8) -> i64 {
+    let fd = @syscall(2, path, 0x10000, 0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var block: [8192]u8
+    var count: i64
+    loop {
+        let n = @syscall(217, fd, &block[0], 8192)
+        if n <= 0 { break }
+        var at: i64
+        while at < n { count += 1; at += read16(block[..], at + 16, false) as i64 }
+    }
+    return count
+}
+
+fn resident() -> i64 {
+    let fd = @syscall(2, "/proc/self/statm", 0, 0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var text: [100]u8
+    let n = @syscall(0, fd, &text[0], 99)
+    var at: i64
+    while at < n && text[at] != 32 { at += 1 }
+    var v: i64
+    at += 1
+    while at < n && text[at] >= 48 { v = v * 10 + text[at] as i64 - 48; at += 1 }
+    return v
+}
+
+fn census() -> Census {
+    var out = Census { files: entries("/proc/self/fd"), threads: entries("/proc/self/task"), pages: resident(), dumb: drm.dumb,
+        images: server.images.owned, device: server.images.device }
+    for bit in 0..64 { out.handles += ((drm.handles >> bit) & 1) as i64 }
+    for id in drm.fbs_known { out.frames += (id != 0) as i64 }
+    for i in 0..fake.STAND_BLOBS { out.blobs += (drm.blobs[i].id != 0) as i64 }
+    return out
+}
+
+// The most of each that was seen.
+fn most(all: *Census, c: *const Census) {
+    all.files = max_i64(all.files, c.files)
+    all.threads = max_i64(all.threads, c.threads)
+    all.pages = max_i64(all.pages, c.pages)
+    all.handles = max_i64(all.handles, c.handles)
+    all.dumb = max_i64(all.dumb, c.dumb)
+    all.frames = max_i64(all.frames, c.frames)
+    all.blobs = max_i64(all.blobs, c.blobs)
+    all.images = max_i64(all.images, c.images)
+    all.device = max_i64(all.device, c.device)
+}
+
+fn told(c: *Census) {
+    let names = ["descriptors ", ", threads ", ", handles ", ", own buffers ", ", framebuffers ", ", blobs ", ", image bytes ", ", on the device ", ", pages "]
+    let values = [c.files, c.threads, c.handles, c.dumb, c.frames, c.blobs, c.images, c.device, c.pages]
+    for i in 0..9 { io_print(names[i]); io_print_i64(values[i]) }
+    io_println("")
+}
+
+// A program that starts, draws, is looked at and ends.
+fn visit(d: *Dice) {
+    let s = server
+    let _ = person(s, 1)
+    let c = &s.clients[1]
+    let b = c.base as i64
+    context(s, c)
+    for i in 0..6 {
+        ask(s, c, 1, 24, [b + 10 + i, ROOT as i64, wide(roll(d, 90), roll(d, 60)), wide(40, 30), 0, VISUAL as i64, 0][..])
+        ask(s, c, 8, 0, [b + 10 + i][..])
+        fill(s, c, c.base + 10 + i as u32, roll(d, 1 << 24), 0, wide(40, 30))
+        pixmap(s, c, c.base + 30 + i as u32, 50, 40)
+        ask(s, c, RENDER_OPCODE, 4, [b + 40 + i, b + 30 + i, RF_RGB as i64, 0][..])
+        ask(s, c, RENDER_OPCODE, 26, [1, b + 40 + i, roll(d, 1 << 32), 0xffff0000, 0, wide(50, 40)][..])
+        ask(s, c, 62, 0, [b + 30 + i, b + 10 + i, b + GC as i64, 0, wide(5, 5), wide(20, 20)][..])
+    }
+    go()
+    // Half of it is left for the end of the program.
+    for i in 0..3 {
+        ask(s, c, 4, 0, [b + 10 + i][..])
+        ask(s, c, RENDER_OPCODE, 7, [b + 40 + i][..])
+        ask(s, c, 54, 0, [b + 30 + i][..])
+    }
+    ask(s, c, 73, 2, [ROOT as i64, 0, wide(WIDE, HIGH), 0xffffffff][..])
+    server_disconnect(s, 1)
+}
+
+fn long(atomic: bool) {
+    if !start(2, atomic) { test_expect(false, "two outputs"); return }
+    let s = server
+    let rec = &s.images.recovery
+    furnish()
+    var d = Dice { state: 5 }
+    var first: Census
+    var last: Census
+    let rounds = 120
+    for i in 0..rounds {
+        for k in 0..6 { act(&d); if k % 2 == 0 { go() } }
+        visit(&d)
+        if i % 2 == 0 {
+            let list = &s.outputs[1].monitor.list
+            let mode = i / 2 % 2
+            if kms_select(s, 1, mode, list.x, list.y) { list.current = mode; s.repaint = true }
+        }
+        if i % 3 == 0 { leave(); redraw(i); idle(1); test_expect(back(), "back") }
+        if i % 5 == 0 { away_woke(s, &native, os_clock_ns()) }
+        if i % 4 == 0 {
+            let before = rec.restarts
+            rec.rest_ns = 1000000
+            rec.losses = 0
+            lose()
+            redraw(i)
+            if !recovered(before) { test_expect(false, "the renderer is back"); break }
+        }
+        if i % 7 == 0 {
+            cable(2)
+            cable(1)
+        }
+        // What is there at the same point, early and late. The windows are
+        // the same, but not which of them have their own pixels already.
+        if i % 10 == 9 {
+            let list = &s.outputs[1].monitor.list
+            if kms_select(s, 1, 0, list.x, list.y) { list.current = 0 }
+            s.repaint = true
+            redraw(i)
+            plated("in a long session")
+            let here = census()
+            if i < 60 { most(&first, &here) } else { most(&last, &here) }
+        }
+    }
+    told(&first)
+    told(&last)
+    test_expect(first.files > 0 && last.files <= first.files + 1 && last.threads <= first.threads, "no descriptor or thread stays")
+    test_expect(last.handles == 0 && drm.bad_handle == 0 && last.dumb <= first.dumb && last.frames <= first.frames && last.blobs <= first.blobs, "nothing on the card stays")
+    test_expect(last.images <= first.images + 70 * 50 * 4 && last.device <= first.device + 2 * 70 * 50 * 4, "no picture stays")
+    test_expect(drm.bad_blob == 0 && drm.bad_fence == 0 && s.images.renderer.shows[0].fence <= 0, "and no fence")
+    // In 60 rounds the renderer starts 15 times.
+    test_expect(last.pages - first.pages < 512, "memory does not grow")
+    release()
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc != 2 || !stage_open() { return 1 }
     memory.ready.ep = -1
@@ -435,6 +747,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
         49 => { pictures(true) }
         50 => { pictures(false) }
         51 => { costs(); refusals() }
+        53 => { comes_and_goes(true); comes_and_goes(false) }
+        54 => { long(true) }
+        55 => { long(false) }
         _ => { failures() }
     }
     return test_finish()
