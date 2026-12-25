@@ -1,0 +1,195 @@
+// Variable refresh: FreeSync, Adaptive-Sync and what G-Sync calls compatible.
+// The monitor waits for the next frame instead of showing the old one again, so
+// a frame of a full-screen program goes out when it is ready.
+//
+// It is on for an output while all of this is true, and off with the first page
+// flip after that:
+//   the monitor and the driver can do it, with atomic control
+//   no other output is on
+//   one window covers the output with nothing above it (display/coverage.fsc)
+//   the window asks for it, see vrr_allows
+//
+// It goes on and off with a page flip, never with a mode change, so the monitor
+// does not go dark. A driver that refuses gets the same flip without it, and is
+// not asked again before the next mode change. Every mode change, and giving the
+// card back, puts the property back too (atomic.fsc).
+import std.math
+import core.model
+import core.properties
+import core.windows
+import display.coverage
+import display.frameclock
+import display.modes as rr
+import display.monitors
+import display.output_vrr
+import display.present
+import gpu.timeline
+import graphics.pixman
+import backends.native.atomic
+import backends.native.card
+import backends.native.kms
+
+const VRR_WINDOW = "_VARIABLE_REFRESH"
+// A pointer that the server paints waits so long for the next frame. Each of its
+// moves would otherwise be a refresh, and the frames would come at uneven times.
+const VRR_POINTER_NS: i64 = 20000000
+
+const TEAR_UNKNOWN: u8 = 0
+const TEAR_YES: u8 = 1
+const TEAR_NO: u8 = 2
+
+struct Vrr {
+    // For the next page flip, and what the kernel has taken.
+    want: bool, on: bool, refused: bool,
+    // The window it is for.
+    owner: u32,
+    // A frame was copied into that window and is not on the screen yet.
+    fed: bool,
+    look_ns: i64,
+    // The next flip may happen in the middle of a picture, and whether the
+    // driver can do that.
+    tear: bool, tears: u8,
+}
+
+fn vrr_able(k: *Kms) -> bool {
+    return kms_atomic(k) && k.way.crtc != null && k.way.connector != null && k.way.connector.vrr &&
+        k.way.crtc.prop[CRTC_VRR].id != 0
+}
+
+fn vrr_turns(k: *Kms) -> bool { return k.vrr.want != k.vrr.on && k.way.crtc != null && k.way.crtc.prop[CRTC_VRR].id != 0 }
+
+fn vrr_turned(k: *Kms) {
+    k.vrr.on = k.vrr.want
+    k.vrr.fed = false
+    if k.clock != null { k.clock.variable = k.vrr.on }
+}
+
+fn vrr_refused(k: *Kms) {
+    k.vrr.refused = true
+    k.vrr.want = false
+}
+
+// After a mode change, which has switched it off.
+fn vrr_reset(k: *Kms) {
+    k.vrr = Vrr { tears: k.vrr.tears }
+    if k.clock != null { k.clock.variable = false }
+}
+
+// What the window says, or a window around it: 1 yes, 0 no, -1 nothing. The
+// innermost one counts. Mesa's drivers set the property to 1 for programs that
+// profit, and take it away for others, such as browsers and video players.
+fn vrr_word(s: *Server, w: *Window) -> i64 {
+    let atom = atom_intern(s, VRR_WINDOW[0..17], true)
+    if atom == 0 { return -1 }
+    var at = w
+    while at != null && at.id != ROOT {
+        let p = *lookup_property(property_state(s), at.id, atom)
+        if p != null && p.format == 32 && p.bytes >= 4 { return ((property_data(p) as *u32)[0] != 0) as i64 }
+        at = at.meta.parent
+    }
+    return -1
+}
+
+// A window without the property counts as "no", because that is what it means
+// for the drivers that set it. The switch of the output can say otherwise.
+fn vrr_allows(s: *Server, k: *Kms, w: *Window) -> bool {
+    let choice = s.outputs[k.index].vrr.choice
+    if w == null || k.vrr.refused || choice == VRR_NEVER || !vrr_able(k) || kms_others_lit(k) { return false }
+    let word = vrr_word(s, w)
+    return word == 1 || (word < 0 && choice == VRR_ALWAYS)
+}
+
+// The part of the screen that an output shows.
+fn vrr_area(s: *Server, k: *Kms) -> PxBox {
+    let list = &s.outputs[k.index].monitor.list
+    var w = k.mode.width as i32
+    var h = k.mode.height as i32
+    let view = rr.mode_active(&k.options)
+    if view != null && view.scale != 0 { w = view.width as i32; h = view.height as i32 }
+    let x = list.x as i32
+    let y = list.y as i32
+    return PxBox { x1: x, y1: y, x2: x + w, y2: y + h }
+}
+
+// Decides for the server's own next picture. Direct scanout decides for itself.
+fn vrr_prepare(s: *Server, k: *Kms) {
+    if (!k.vrr.on && !vrr_able(k)) || k.pending || !(k.scene_dirty || k.cursor_dirty) { return }
+    let area = vrr_area(s, k)
+    let w = window_owner(s, &area)
+    vrr_decide(s, k, w)
+}
+
+fn vrr_decide(s: *Server, k: *Kms, w: *Window) {
+    k.vrr.want = vrr_allows(s, k, w)
+    k.vrr.owner = 0
+    if k.vrr.want { k.vrr.owner = w.id }
+}
+
+// The pointer alone does not pull the next refresh nearer.
+fn vrr_pointer_waits(k: *Kms, now: i64) -> bool {
+    if !k.vrr.on || !k.vrr.want || k.scene_dirty || !k.cursor_dirty || k.pending || k.plates.next != 0 { return false }
+    if now >= k.sent_ns + VRR_POINTER_NS { return false }
+    k.vrr.look_ns = k.sent_ns + VRR_POINTER_NS
+    return true
+}
+
+// The output of a Present job when it has variable refresh now.
+fn vrr_output(s: *Server, job: *PresentJob) -> *Kms {
+    let owner = s.native_ctx as *Kms
+    if owner == null || job.pixmap == null { return null }
+    let k = kms_at(owner, max_i64(crtc_number(job.crtc), 0))
+    if !k.vrr.on || !k.vrr.want || job.target.window != k.vrr.owner { return null }
+    return k
+}
+
+// Whether a frame need not wait for its time. The monitor waits for it, so what
+// is meant for the next refresh goes out now, once the frame before it is on the
+// screen. A frame for a later refresh keeps its time. When this says no, the time
+// of a fixed refresh still counts, so no program waits longer than it would there.
+fn vrr_early(s: *Server, job: *PresentJob, clock: *FrameClock) -> bool {
+    let k = vrr_output(s, job)
+    if k == null || k.pending || k.vrr.fed || k.scene_dirty || k.plates.next != 0 || s.repaint || s.scene.count != 0 { return false }
+    if job.ust_target || job.grid { return false }
+    return job.soon || (clock.observed && job.due <= frame_add(clock.anchor.msc, 1))
+}
+
+fn vrr_copied(s: *Server, job: *PresentJob) {
+    let k = vrr_output(s, job)
+    if k != null { k.vrr.fed = true }
+}
+
+// Whether the kernel can change the buffer in the middle of a picture.
+fn vrr_tears(k: *Kms) -> bool {
+    if k == null || k.fd < 0 { return false }
+    if k.vrr.tears == TEAR_UNKNOWN {
+        // DRM_CAP_ASYNC_PAGE_FLIP and DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP.
+        var cap: u64 = 7
+        if kms_atomic(k) { cap = 0x15 }
+        var value: u64
+        k.vrr.tears = TEAR_NO
+        if drmGetCap(k.fd as i32, cap, &value) == 0 && value != 0 { k.vrr.tears = TEAR_YES }
+    }
+    return k.vrr.tears == TEAR_YES
+}
+
+// Whether Present can offer it on a CRTC: only client images are shown that way.
+fn vrr_offers_tearing(s: *Server, crtc: u32) -> bool {
+    let owner = s.native_ctx as *Kms
+    let n = crtc_number(crtc)
+    return s.direct_enabled && owner != null && n >= 0 && n < kms_count(owner) && vrr_tears(kms_at(owner, n))
+}
+
+// Tell RandR clients what the monitor can do.
+fn vrr_publish(s: *Server, k: *Kms) {
+    let o = k.way.connector
+    var told: bool
+    var able: bool
+    var usable: bool
+    if k.active && k.card != null {
+        var c = o
+        if c == null { c = card_find(k.card, 0xc0c0c0c0, k.connector) }
+        if c != null { told = c.vrr_told; able = c.vrr }
+        usable = told && kms_atomic(k) && k.way.crtc != null && k.way.crtc.prop[CRTC_VRR].id != 0
+    }
+    output_vrr_told(s, k.index, told, able, usable)
+}
