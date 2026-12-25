@@ -52,8 +52,8 @@ build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-image_cases build/test-renderer_cases: tests/picture_script.fsc
-build/test-renderer_cases: tests/fake_renderer.fsc
+build/test-image_cases build/test-renderer_cases build/test-gles_cases: tests/picture_script.fsc
+build/test-renderer_cases build/test-gles_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
@@ -128,6 +128,13 @@ present-metrics: $(BINARY) build/test-present_metrics
 	@echo "build/test-present_metrics"; $(SOFTWARE_SESSION) timeout 45 build/test-present_metrics
 
 test-software: present-metrics
+
+# Drawing with OpenGL ES in Mesa's software driver, compared with the processor.
+.PHONY: gles-software
+gles-software: build/test-gles_cases
+	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
+
+test-software: gles-software
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.

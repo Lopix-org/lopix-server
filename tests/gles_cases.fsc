@@ -1,0 +1,212 @@
+// OpenGL ES in software, compared with the processor pixel by pixel: random
+// drawing, graphics buffers of clients, and what happens when it fails. Files in
+// main memory stand for graphics buffers. No graphics card is opened.
+import std.env
+import std.math
+import std.mem
+import std.os
+import std.sync
+import std.testing
+import core.model
+import core.windows
+import display.composite
+import display.present
+import fake_renderer
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.gles
+import graphics.gles_calls
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.renderer
+import picture_script
+import protocol.wire
+import render_pair
+
+fn color(x: i64, y: i64, seed: i64) -> u32 { return ((x * 0x010307 + y * 0x112b0d + seed * 0x5bd1e995) & 0xffffffff) as u32 }
+
+// A pixmap in a buffer with a start and a gap after each row.
+fn buffer_pixmap(s: *Server, c: *Client, state: *DriState, id: u32, width: i64, height: i64, depth: u8, modifier: u64) -> *Pixmap {
+    let stride = ((width * 4 + 255) & ~255) + 256
+    let offset: i64 = 4096
+    let size = offset + stride * height
+    let fd = @syscall(319, "buffer", 1)
+    if fd < 0 || size <= 0 || @syscall(77, fd, size) != 0 { return null }
+    let row = heap_alloc(width * 4) as *u32
+    if row == null { return null }
+    defer heap_free(row as *u8)
+    for y in 0..height {
+        for x in 0..width { row[x] = color(x, y, id as i64) }
+        if @syscall(18, fd, row, width * 4, offset + y * stride) != width * 4 { return null }
+    }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bytes: size, layout: DriLayout { width: width as u32, height: height as u32,
+        depth: depth, modifier: modifier, count: 1 } }
+    buf.layout.strides[0] = stride as u32
+    buf.layout.offsets[0] = offset as u32
+    ask(s, c, 53, depth, [id as i64, ROOT as i64, 1 | 1 << 16][..])
+    let pm = pixmap_lookup(s, id)
+    let image = image_of_buffer(&s.images, c.slot, buf, true)
+    if pm == null || image == null { return null }
+    image_drop(pm.image)
+    pm.image = image
+    pm.dma = buf as *void
+    pm.surface = Surface { width: width, height: height, depth: depth }
+    buf.pm = pm
+    return pm
+}
+
+fn shows(s: *Server, c: *Client, id: u32, width: i64, height: i64, from: u32, dx: i64, dy: i64, area: PxBox, under: u32) -> bool {
+    ask(s, c, 73, 2, [id as i64, 0, wide(width, height), 0xffffffff][..])
+    if c.request_error || c.out_len != 32 + width * height * 4 { return false }
+    for y in 0..height {
+        for x in 0..width {
+            var want = under
+            if x >= area.x1 as i64 && x < area.x2 as i64 && y >= area.y1 as i64 && y < area.y2 as i64 { want = color(x - dx, y - dy, from as i64) & 0xffffff }
+            if read32(c.output[0..c.out_len], 32 + (y * width + x) * 4, false) != want { return false }
+        }
+    }
+    return true
+}
+
+fn shown_all(s: *Server) -> bool {
+    let state = s.present as *PresentState
+    let until = os_clock_ns() + 3000000000
+    while state.count != 0 && os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(1) }
+    return state.count == 0
+}
+
+fn presents(s: *Server, c: *Client, w: u32, pm: u32, x: i64, y: i64, update: i64) {
+    ask(s, c, PRESENT_OPCODE, 1, [w as i64, pm as i64, 1, 0, update, wide(x, y), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])
+}
+
+fn open(s: *Server) -> *Gles {
+    if !gles_start(s, GLES_ON, true) { test_expect(false, "OpenGL ES in software"); return null }
+    s.images.renderer.eager = false
+    s.metrics.on = true
+    return s.images.renderer.ctx as *Gles
+}
+
+// Frames in the buffers of clients.
+fn buffers() {
+    let state = heap_alloc_zeroed(sizeof(DriState)) as *DriState
+    if state == null { test_expect(false, "state"); return }
+    defer heap_free(state as *u8)
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "display"); return }
+    s.keep_session = true
+    state.ready.ep = -1
+    let g = open(s)
+    if g == null { return }
+    test_expect(g.accepted[0].count == 2 && g.accepted[1].count == 2, "both plain layouts are proven")
+    let c = person(s, 0)
+    context(s, c)
+    let w = c.base + 1
+    let a = c.base + 2
+    let r = &s.images.renderer
+    window(s, c, w, 301, 203)
+    let whole = PxBox { x2: 301, y2: 203 }
+    test_expect(buffer_pixmap(s, c, state, a, 301, 203, 24, DRM_MOD_LINEAR) != null, "a buffer")
+    presents(s, c, w, a, 0, 0, 0)
+    test_expect(shown_all(s) && s.frames == 1 && s.dma_frames == 1, "a whole frame")
+    test_expect(r.saved_bytes == 0 && r.loaded_bytes == 0 && s.metrics.present_cpu_bytes == 0 && s.metrics.cpu_map_reads == 0 &&
+        r.copied_bytes == 301 * 203 * 4, "none of it passed the processor")
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0) && r.saved_bytes == 301 * 203 * 4, "the pixels, brought back once")
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0) && r.saved_bytes == 301 * 203 * 4, "and no second time")
+
+    // A part of it, moved, over what is there. The layout is implied.
+    let b = c.base + 3
+    fill(s, c, w, 0x123456, 0, wide(301, 203))
+    test_expect(buffer_pixmap(s, c, state, b, 100, 80, 24, DRM_MOD_INVALID) != null, "a small buffer")
+    presents(s, c, w, b, 250, -10, 0)
+    test_expect(shown_all(s) && shows(s, c, w, 301, 203, b, 250, -10, PxBox { x1: 250, x2: 301, y2: 70 }, 0x123456), "cut off at the edges")
+    // An update region of two boxes would be one box at a time here.
+    fill(s, c, w, 0x654321, 0, wide(301, 203))
+    ask(s, c, FIXES_OPCODE, 0, [5, 0][..])
+    ask(s, c, FIXES_OPCODE, 5, [(c.base + 20) as i64, wide(7, 9), wide(30, 20)][..])
+    presents(s, c, w, b, 40, 30, (c.base + 20) as i64)
+    test_expect(shown_all(s) && shows(s, c, w, 301, 203, b, 40, 30, PxBox { x1: 47, y1: 39, x2: 77, y2: 59 }, 0x654321), "only the update region")
+
+    // Alpha comes through as it is.
+    let d = c.base + 4
+    let e = c.base + 5
+    test_expect(buffer_pixmap(s, c, state, d, 64, 64, 32, DRM_MOD_LINEAR) != null, "a buffer with alpha")
+    ask(s, c, 53, 32, [e as i64, ROOT as i64, wide(64, 64)][..])
+    test_expect(device_copy(s, 0, d, e, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_SENT, "a copy of it")
+    fake_finish(s, null)
+    ask(s, c, 73, 2, [e as i64, 0, wide(64, 64), 0xffffffff][..])
+    var equal = c.out_len == 32 + 64 * 64 * 4
+    if equal { for i in 0..64 * 64 { if read32(c.output[0..c.out_len], 32 + i * 4, false) != color(i % 64, i / 64, d as i64) { equal = false } } }
+    test_expect(equal, "all four bytes")
+
+    // Clients drop the name at once. The buffer goes when the device is done.
+    let before = s.images.imported
+    presents(s, c, w, a, 0, 0, 0)
+    ask(s, c, 54, 0, [a as i64][..])
+    test_expect(shown_all(s) && s.images.imported < before && shows(s, c, w, 301, 203, a, 0, 0, whole, 0), "a frame without a name")
+
+    // A layout that nobody proved is not for the device, and one that the
+    // driver refuses is not tried again.
+    let odd = c.base + 6
+    test_expect(buffer_pixmap(s, c, state, odd, 64, 64, 24, 0x0100000000000001) != null, "another layout")
+    test_expect(device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_NO, "is left to the processor")
+    g.accepted[0].ids[g.accepted[0].count] = 0x0100000000000001
+    g.accepted[0].count += 1
+    var h = Heard { ordered: true }
+    test_expect(device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, &h) == RENDER_SENT, "one that seems to be fine")
+    fake_finish(s, null)
+    test_expect(h.count == 1 && device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_NO && !r.tired, "only one try")
+    fake_finish(s, null)
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0), "the window keeps its picture")
+    server_free(s)
+}
+
+// Refusals at the start and later. The server goes on and loses nothing.
+fn failures() {
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "display"); return }
+    s.keep_session = true
+    test_expect(!gles_start(s, GLES_ON, false) && !s.images.renderer.on, "no graphics card")
+    test_expect(!gles_start(s, GLES_AUTO, true) && !s.images.renderer.on, "software only when asked for")
+    let g = open(s)
+    if g == null { return }
+    let c = person(s, 0)
+    context(s, c)
+    let a = c.base + 1
+    let w = c.base + 2
+    pixmap(s, c, a, 32, 32)
+    window(s, c, w, 32, 32)
+    fill(s, c, a, 0x010203, 0, wide(32, 32))
+    test_expect(device_copy(s, 0, a, w, Spot { w: 32, h: 32 }, 0, 0, null) == RENDER_SENT, "a frame")
+    fake_finish(s, null)
+    pixmap(s, c, c.base + 3, g.side + 1, 1)
+    test_expect(device_fill(s, 0, c.base + 3, Spot { w: 1, h: 1 }, 1, null) == RENDER_NO, "wider than the device can")
+    // The graphics card is reset. Its thread says so with the next job.
+    mutex_lock(&g.lock)
+    g.lost = "the graphics card was reset"
+    mutex_unlock(&g.lock)
+    test_expect(device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x040506, null) == RENDER_SENT, "the next job")
+    c.out_len = 0
+    while renderer_busy(s) { let _ = renderer_poll(s) }
+    test_expect(s.images.renderer.lost, "is the last one")
+    ask(s, c, 73, 2, [w as i64, 0, wide(9, 1), 0xffffffff][..])
+    test_expect(c.out_len == 32 + 36 && read32(c.output[0..c.out_len], 32, false) == 0x040506 && read32(c.output[0..c.out_len], 64, false) == 0, "main memory goes on with what it had")
+    fill(s, c, w, 0x0a0b0c, 0, wide(32, 32))
+    ask(s, c, 73, 2, [w as i64, 0, wide(1, 1), 0xffffffff][..])
+    test_expect(read32(c.output[0..c.out_len], 32, false) == 0x0a0b0c, "and with all that comes")
+    server_free(s)
+
+    // No driver at all.
+    let _ = env_set("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null")
+    test_expect(gles_has("one two", "two") && !gles_has("one twofold", "two") && !gles_has(null, "a"), "names of extensions")
+}
+
+fn main() -> i64 {
+    buffers()
+    failures()
+    for seed in 1..9 { compared(seed, 3000, false) }
+    return test_finish()
+}
