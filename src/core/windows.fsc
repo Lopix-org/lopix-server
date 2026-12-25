@@ -2,6 +2,7 @@
 // See X Window System Protocol, sections 8, 10 and 11 and Appendix B.
 import core.slots
 import core.model
+import display.storage
 import protocol.wire
 import graphics.draw
 import graphics.image
@@ -59,7 +60,11 @@ struct WindowMeta {
     saver: *Window,
     retained_image: bool,
     // See graphics/visible.fsc, which alone reads it.
-    visible: *PxRegion,
+    visible: *PxRegion, visible_at: i64,
+    // Whether it was a part of its parent, and where, see storage_mark.
+    shown: bool, cover: *PxRegion,
+    // What the window lost when it left a storage, until it can be seen again.
+    lost: *PxRegion,
     parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
     // Clients with this window in their save set, as SAVED_* bits.
     saved: SlotMasks,
@@ -209,6 +214,7 @@ fn win_expose(s: *Server, w: *Window) {
         write16(event[..], 14, w.height, c.big)
         send_event(c, event[..])
     }
+    storage_told(s, w)
 }
 
 // The parent and lower siblings supply the previous image on first map.
@@ -233,7 +239,7 @@ fn win_expose_tree(s: *Server, root: *Window) {
     var at = root
     loop {
         if at.mapped {
-            let kept = at.meta.retained_image && at.pixels != null
+            let kept = at.meta.retained_image && at.pixels != null && at.meta.lost == null
             at.meta.retained_image = false
             win_initial_pixels(s, at)
             if !kept { win_expose(s, at) }
@@ -263,22 +269,31 @@ fn win_map(s: *Server, w: *Window, slot: i64) {
         return
     }
     let old_pointer = pointer_window(s)
+    var change: StoreChange
+    storage_begin(s, w, &change, false)
     w.mapped = true
     window_shifted(w)
     win_notify(s, w, 19, 0)
     if window_viewable(w) { win_expose_tree(s, w) }
+    storage_end(s, &change, true)
     composite_window_mapped(s, w)
     input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
 }
 
-fn win_unmap(s: *Server, w: *Window, from_configure: u8) {
+fn win_unmap(s: *Server, w: *Window, from_configure: u8) { win_take_off(s, w, from_configure, true) }
+
+// Without `keep` nobody needs its pixels again.
+fn win_take_off(s: *Server, w: *Window, from_configure: u8, keep: bool) {
     if !w.mapped || w.id == ROOT { return }
     let old_pointer = pointer_window(s)
     w.meta.retained_image = w.pixels != null
+    var change: StoreChange
+    storage_begin(s, w, &change, false)
     w.mapped = false
     window_shifted(w)
     win_notify(s, w, 18, from_configure)
-    composite_window_unmapped(s, w)
+    storage_end(s, &change, keep)
+    composite_window_unmapped(s, w, keep)
     input_unmapped(s, w)
     input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
 }
@@ -304,7 +319,7 @@ fn win_reparent(s: *Server, w: *Window, parent: *Window, x: i16, y: i16, slot: i
 // before its parent so DestroyNotify always names a still-live parent.
 fn win_destroy(s: *Server, w: *Window) {
     if w.id == ROOT { return }
-    win_unmap(s, w, 0)
+    win_take_off(s, w, 0, false)
     var at = w
     loop {
         while at.meta.bottom != null { at = at.meta.bottom }
@@ -330,6 +345,8 @@ fn win_destroy(s: *Server, w: *Window) {
         slot_free(&at.randr_masks)
         slot_free(&at.meta.saved)
         visible_lost(at)
+        window_lost(s, at, null)
+        picture_free_clip(at.meta.cover)
         at[0] = Window {}
         if at == w { return }
         at = parent
@@ -566,7 +583,9 @@ fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
     let viewable = window_viewable(w)
     win_commit(s, w, &copy)
     win_select(w)
-    if (read32(q, 8, c.big) & 12) != 0 && w.border != 0 {
+    // Without a width it is still there between the two shapes of a window.
+    if (read32(q, 8, c.big) & 12) != 0 && (w.border != 0 || window_shaped(w)) {
+        storage_border(s, w)
         composite_transition(s, w, old_outer, viewable, window_viewable(w))
     }
     if changed {
@@ -775,7 +794,11 @@ fn win_circulate(s: *Server, c: *Client, w: *Window, direction: u8) {
                 win_notify_at(s, w, at, MASK_REDIRECT, 27, direction)
             } else {
                 let old_pointer = pointer_window(s)
-                if !win_restack(at, null, direction) { return }
+                var change: StoreChange
+                storage_begin(s, at, &change, false)
+                let moved = win_restack(at, null, direction)
+                storage_end(s, &change, true)
+                if !moved { return }
                 composite_window_moved(s, at, window_outer(at))
                 input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
                 win_notify(s, at, 26, direction)
@@ -824,7 +847,7 @@ fn win_screen_commit(s: *Server, width: u16, height: u16, @consume next: *Image)
     draw_set_window(root, next)
     let before = pointer_window(s)
     let old = window_outer(root)
-    backing_detach(s, root)
+    backing_detach(s, root, true, true)
     root.width = width
     root.height = height
     window_shifted(root)
@@ -833,7 +856,7 @@ fn win_screen_commit(s: *Server, width: u16, height: u16, @consume next: *Image)
     win_gravity(s, root, dw, dh, 0, 0)
     let overlay = find_window(s, OVERLAY_ID)
     if overlay != null {
-        backing_detach(s, overlay)
+        backing_detach(s, overlay, false, true)
         draw_free_window(s, overlay)
         overlay.width = width
         overlay.height = height
@@ -941,19 +964,31 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
     let dx = cfg.x as i64 - w.x as i64 + db
     let dy = cfg.y as i64 - w.y as i64 + db
     let resized = dw != 0 || dh != 0
-    if resized && !draw_resize(s, w, cfg.width, cfg.height, dx, dy) {
+    var next: *Image
+    if resized && !draw_prepare_resize(s, w, cfg.width, cfg.height, dx, dy, &next) {
         send_error(c, 12, 11, 0)
         return
     }
     let old_pointer = pointer_window(s)
     let outer = window_outer(w)
-    if resized || db != 0 { backing_detach(s, w) }
-    if resized { w.meta.retained_image = false }
+    var change: StoreChange
+    storage_begin(s, w, &change, false)
+    let stored = w.store != null
+    if resized || db != 0 {
+        if change.store != null && w.store == change.store { storage_leave(s, w, !resized, true) }
+        backing_detach(s, w, !resized, true)
+    }
+    if resized {
+        if w.pixels != null || stored { draw_set_window(w, next) }
+        w.meta.retained_image = false
+    }
     w.x = cfg.x
     w.y = cfg.y
     w.width = cfg.width
     w.height = cfg.height
     w.border = cfg.border
+    // What was not taken over is asked for below, or when it is seen.
+    if resized && stored { window_lost_all(s, w) }
     window_shifted(w)
     let moved = (mask & 64) != 0 && win_restack(w, sibling, cfg.mode)
     if resized || dx != 0 || dy != 0 || db != 0 || moved {
@@ -964,10 +999,11 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
             win_gravity(s, w, dw, dh, dx, dy)
             if window_viewable(w) { win_expose(s, w) }
         }
+        storage_end(s, &change, true)
         let viewable = window_viewable(w)
         if resized || db != 0 { composite_transition(s, w, outer, viewable, viewable) }
         else { composite_window_moved(s, w, outer) }
-    }
+    } else { storage_end(s, &change, true) }
 }
 
 fn win_reparent_request(s: *Server, c: *Client, w: *Window, q: []const u8) {

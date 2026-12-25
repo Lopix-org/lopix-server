@@ -4,6 +4,7 @@ import core.slots
 import std.mem
 import std.math
 import core.model
+import display.storage
 import protocol.wire
 import core.windows
 import graphics.regions
@@ -58,6 +59,11 @@ fn raster_op(op: u32, src: u32, dst: u32) -> u32 {
 struct Surface {
     width: i64, height: i64, depth: u8, pixels: *u32, visual: u32,
     window: *Window, server: *Server, pitch: i64,
+    // Where its first pixel is, counted from `pixels`. Not zero in a storage, and
+    // negative for a window that hangs out of it to the left or above.
+    at: i64,
+    // Two drawables with the same one share their pixels.
+    image: *Image,
 }
 
 fn surface_pitch(d: *Surface) -> i64 {
@@ -143,6 +149,9 @@ fn draw_set_window(w: *Window, image: *Image) {
     if w.image != null { w.image.window = null }
     image_drop(w.image)
     w.image = image
+    w.store = null
+    w.store_x = 0
+    w.store_y = 0
     w.pixels = null
     if image != null { w.pixels = image.pixels; image.window = w }
 }
@@ -172,12 +181,27 @@ fn window_open(w: *Window, write: bool) -> bool {
     return w.image == null || image_open(w.image, write)
 }
 
-fn draw_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64) -> bool {
-    if w.pixels == null || (w.width == width && w.height == height) { return true }
-    var next: *Image
-    if !draw_prepare_resize(s, w, width, height, move_x, move_y, &next) { return false }
-    draw_set_window(w, next)
-    return true
+// Puts what can be read of a window into a picture for its next size, dx, dy
+// further.
+fn draw_carry(w: *Window, made: *Image, dx: i64, dy: i64) {
+    let whole = PxBox { x2: w.width as i32, y2: w.height as i32 }
+    var count: i32 = 1
+    var boxes = &whole as *const PxBox
+    if w.store != null {
+        let visible = visible_region(w)
+        if visible == null { return }
+        boxes = pixman_region32_rectangles(visible, &count)
+    }
+    let pitch = window_pitch(w)
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        let left = max_i64(b.x1 as i64, -dx)
+        let right = min_i64(b.x2 as i64, made.width - dx)
+        if left >= right { continue }
+        for y in max_i64(b.y1 as i64, -dy)..min_i64(b.y2 as i64, made.height - dy) {
+            mem_copy_bytes((made.pixels + (y + dy) * made.width + left + dx) as *u8, (w.pixels + (window_start(w) + y * pitch + left)) as *u8, (right - left) * 4)
+        }
+    }
 }
 
 // Prepare storage separately so a hardware modeset can still fail without
@@ -201,33 +225,14 @@ fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: 
             image_drop(made)
             return false
         }
-        if composite_manual(w) {
-            let sx1 = max_i64(0, move_x)
-            let sx2 = min_i64(old_stride, new_stride + move_x)
-            let sy1 = max_i64(0, move_y)
-            let sy2 = min_i64(w.height as i64, height as i64 + move_y)
-            if sx2 > sx1 && sy2 > sy1 {
-                for oy in sy1..sy2 {
-                    mem_copy_bytes((made.pixels + (oy - move_y) * new_stride + sx1 - move_x) as *u8,
-                        (w.pixels + oy * old_stride + sx1) as *u8, (sx2 - sx1) * 4)
-                }
-            }
-        }
+        if composite_manual(w) { draw_carry(w, made, -move_x, -move_y) }
     } else {
         made = draw_window_buffer(s, w, new_stride, height as i64)
         if made == null { return false }
     }
     let dx = gravity_delta(w.meta.bit_gravity as i64, new_stride - old_stride, move_x, false)
     let dy = gravity_delta(w.meta.bit_gravity as i64, height as i64 - w.height as i64, move_y, true)
-    let rows = min_i64(w.height as i64, height as i64 - dy)
-    let start = max_i64(0, -dx)
-    let len = (min_i64(old_stride, new_stride - dx) - start) * 4
-    if w.meta.bit_gravity != 0 && len > 0 && rows > max_i64(0, -dy) {
-        for y in max_i64(0, -dy)..rows {
-            mem_copy_bytes((made.pixels + (y + dy) * new_stride + start + dx) as *u8,
-                (w.pixels + y * old_stride + start) as *u8, len)
-        }
-    }
+    if w.meta.bit_gravity != 0 { draw_carry(w, made, dx, dy) }
     out[0] = made
     return true
 }
@@ -250,13 +255,15 @@ fn draw_open(s: *Server, id: u32, out: *Surface, write: bool) -> u8 {
         if w.input_only { return 8 }
         if !draw_fill_window(s, w) || !window_open(w, write) { return 11 }
         out[0] = Surface { width: w.width as i64, height: w.height as i64, depth: w.depth,
-            pixels: w.pixels, visual: w.visual, window: w, server: s }
+            pixels: w.pixels, visual: w.visual, window: w, server: s, image: w.image }
+        if w.store != null { out.pitch = window_pitch(w); out.at = window_start(w) }
         return 0
     }
     let pm = pixmap_lookup(s, id)
     if pm == null { return 9 }
     if !pixmap_open(pm, write) { return 11 }
     out[0] = pm.surface
+    out.image = pm.image
     return 0
 }
 
@@ -399,9 +406,9 @@ fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
         }
         let child = draw_child(at, u, v)
         if child == null {
-            if at.pixels == null { return window_background(at, u, v) }
+            if at.pixels == null || (!storage_inside(at) && !storage_has(at, u, v)) { return window_background(at, u, v) }
             let _ = window_open(at, false)
-            return at.pixels[v * at.width as i64 + u]
+            return at.pixels[window_start(at) + v * window_pitch(at) + u]
         }
         u -= child.x as i64 + child.border as i64
         v -= child.y as i64 + child.border as i64
@@ -635,8 +642,7 @@ fn image_stride(width: i64, depth: u8) -> i64 {
 fn draw_linear(d: *Surface) -> bool {
     // A ShapeInput region affects hit testing only. Toolkit windows often
     // install one even when every drawable pixel is directly accessible.
-    return d.pixels != null && (d.window == null ||
-        (!has_inferiors(d.window) && shape_part(d.window, 0) == null && shape_part(d.window, 1) == null))
+    return d.pixels != null && (d.window == null || window_whole(d.window))
 }
 
 // Intersect a rectangular GC clip once per operation in drawable coordinates.
@@ -998,7 +1004,76 @@ fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *Graphic
     let valid = DrawBox { left: max_i64(target.left, -dx), top: max_i64(target.top, -dy),
         right: min_i64(target.right, src.width - dx), bottom: min_i64(target.bottom, src.height - dy) }
     if !box_empty(valid) && !copy_area(s, id, &src, dest, gc, valid, dx, dy, plane) { send_error(c, q[0], 11, 0); return }
-    if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
+    // Windows without a storage keep what is hidden of them.
+    if src.window != null && src.window.store != null && copy_limited(&src, gc) { copy_missing(s, c, q, &src, dest, gc, target, valid, dx, dy) }
+    else if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
+}
+
+// Whether only a part of the source may be read.
+fn copy_limited(src: *Surface, gc: *GraphicsContext) -> bool {
+    let w = src.window
+    if w == null { return false }
+    return (gc.values[15] == 0 && has_inferiors(w)) || !storage_open(w)
+}
+
+// That part, or null. The caller frees `made`.
+fn copy_limit(src: *Surface, gc: *GraphicsContext, made: **PxRegion) -> *PxRegion {
+    if !copy_limited(src, gc) { return null }
+    let w = src.window
+    if gc.values[15] == 0 && (!window_shaped(w) || w.store != null) && w.meta.saver == null { return visible_region(w) }
+    if gc.values[15] == 0 { made[0] = region_beside(w, true) }
+    else {
+        made[0] = region_new()
+        if made[0] != null { pixman_region32_init_rect(made[0], 0, 0, w.width as u32, w.height as u32) }
+        // Beside its shape the storage has other windows.
+        let bounds = shape_part(w, 0)
+        if made[0] != null && bounds != null && pixman_region32_intersect(made[0], made[0], bounds) == 0 { return null }
+    }
+    if made[0] != null && !storage_cut(w, made[0]) { return null }
+    return made[0]
+}
+
+// The client hears which part of the copy the source did not have. A window shows its
+// background there.
+fn copy_missing(s: *Server, c: *Client, q: []const u8, src: *Surface, dest: *Surface, gc: *GraphicsContext, target: DrawBox, valid: DrawBox, dx: i64, dy: i64) {
+    var made: *PxRegion
+    defer picture_free_clip(made)
+    let limit = copy_limit(src, gc, &made)
+    var missing: PxRegion
+    var there: PxRegion
+    core_region(&missing, target)
+    core_region(&there, valid)
+    defer pixman_region32_fini(&missing)
+    defer pixman_region32_fini(&there)
+    if limit == null { return }
+    pixman_region32_translate(&there, dx as i32, dy as i32)
+    let _ = pixman_region32_intersect(&there, &there, limit)
+    pixman_region32_translate(&there, -dx as i32, -dy as i32)
+    let _ = pixman_region32_subtract(&missing, &missing, &there)
+    if missing.extents.x1 != missing.extents.x2 && dest.window != null && window_has_background(dest.window) {
+        let e = missing.extents
+        var p: Paint
+        defer paint_close(&p)
+        if paint_open(&p, dest, null, DrawBox { left: e.x1 as i64, top: e.y1 as i64, right: e.x2 as i64, bottom: e.y2 as i64 }) &&
+            part_limit(&p.one, &missing, 0, 0) { paint_background(&p, dest.window) }
+    }
+    if gc.values[16] == 0 { return }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&missing, &count)
+    var event: [32]u8
+    write32(event[..], 4, read32(q, 8, c.big), c.big)
+    if count == 0 { event[0] = 14; event[10] = q[0]; send_event(c, event[..]); return }
+    event[0] = 13
+    event[20] = q[0]
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        write16(event[..], 8, b.x1 as u16, c.big)
+        write16(event[..], 10, b.y1 as u16, c.big)
+        write16(event[..], 12, (b.x2 - b.x1) as u16, c.big)
+        write16(event[..], 14, (b.y2 - b.y1) as u16, c.big)
+        write16(event[..], 18, (count as i64 - 1 - i) as u16, c.big)
+        send_event(c, event[..])
+    }
 }
 
 // False without memory.
@@ -1006,31 +1081,37 @@ fn copy_area(s: *Server, id: u32, src: *Surface, dest: *Surface, gc: *GraphicsCo
     var p: Paint
     defer paint_close(&p)
     if !paint_open(&p, dest, gc, valid) { return false }
-    let area = p.bounds
-    if box_empty(area) { return true }
+    if box_empty(p.bounds) { return true }
     var beside: *PxRegion
     defer picture_free_clip(beside)
-    if src.window != null && gc.values[15] == 0 && has_inferiors(src.window) {
-        // The windows inside the source are not a part of it.
-        var visible = visible_region(src.window)
-        if window_shaped(src.window) || src.window.meta.saver != null {
-            beside = region_beside(src.window, true)
-            visible = beside
-        }
-        if visible == null || !part_limit(&p.one, visible, -dx, -dy) { return false }
+    // The windows inside the source are not a part of it, nor is what hides it.
+    let limit = copy_limit(src, gc, &beside)
+    if limit == null && copy_limited(src, gc) { return false }
+    var part = p.first
+    while part != null && limit != null {
+        if part.count != 0 && !part_limit(part, limit, -dx, -dy) { return false }
+        part = part.next
     }
-    var from = PaintSource { pixels: src.pixels, pitch: surface_pitch(src), dx: dx, dy: dy, plane: plane, mask: 0xffffffff }
+    if limit != null {
+        let e = limit.extents
+        p.bounds = box_cut(p.bounds, DrawBox { left: e.x1 as i64 - dx, top: e.y1 as i64 - dy, right: e.x2 as i64 - dx, bottom: e.y2 as i64 - dy })
+        if box_empty(p.bounds) { return true }
+    }
+    let area = p.bounds
+    var from = PaintSource { pixels: src.pixels, at: src.at, pitch: surface_pitch(src), dx: dx, dy: dy, plane: plane, mask: 0xffffffff }
     let width = area.right - area.left
     let height = area.bottom - area.top
     let simple = p.plain && plane == 0 && gc.clip_mask == null
-    let same = src.pixels == dest.pixels
+    let same = src.pixels == dest.pixels && src.at == dest.at
+    // Two views of one storage.
+    let shared = !same && src.image != null && src.image == dest.image
     if same && simple && dx == 0 && dy == 0 && p.first == &p.one { return true }
     // A picture of its own: for a source of several windows or with a border,
     // and where a pixel could be written before it is read.
     let made = src.window != null && (window_shaped(src.window) || (gc.values[15] != 0 && has_inferiors(src.window)))
     var copy: *u32
     defer heap_free(copy as *u8)
-    if made || (p.first != &p.one && src.window != null) || (same && !simple) {
+    if made || (p.first != &p.one && src.window != null) || (same && !simple) || shared {
         let count = width * height
         if count <= 0 || count > DRAW_PIXEL_LIMIT { return false }
         copy = heap_alloc(count * 4) as *u32
@@ -1039,10 +1120,11 @@ fn copy_area(s: *Server, id: u32, src: *Surface, dest: *Surface, gc: *GraphicsCo
             if !window_read(src, area.left + dx, area.top + dy, width, height, copy, width) { return false }
         } else {
             for y in 0..height {
-                row_copy(copy + y * width, src.pixels + (area.top + dy + y) * from.pitch + area.left + dx, width)
+                row_copy(copy + y * width, src.pixels + (src.at + (area.top + dy + y) * from.pitch + area.left + dx), width)
             }
         }
         from.pixels = copy
+        from.at = 0
         from.pitch = width
         from.dx = -area.left
         from.dy = -area.top

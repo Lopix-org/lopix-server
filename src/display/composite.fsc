@@ -1,5 +1,5 @@
-// DAMAGE 1.1 and Composite 0.4. The CPU backend already keeps independent
-// window contents. Redirection controls parent clipping and external names.
+// DAMAGE 1.1 and Composite 0.4. A redirected window without a name keeps pixels
+// of its own like any other. With one it shares them, see display/storage.fsc.
 import std.mem
 import std.math
 import core.model
@@ -19,6 +19,7 @@ import display.composite_device
 import display.saver
 import display.scanout
 import display.scene_part
+import display.storage
 import core.slots
 
 const DAMAGE_OPCODE: u8 = 140
@@ -35,6 +36,9 @@ struct Damage {
 
 struct CompositeBacking {
     window: *Window, refs: i64, surface: Surface, border: i64, tile_refs: i64,
+    // Changes with everything that can hide a part of a window in it, and the
+    // most windows that lie inside each other.
+    layout: i64, deep: i64,
     // The same one as in the pixmaps that name this storage.
     image: *Image,
     // The same picture in graphics memory, when a client asked for that.
@@ -56,6 +60,10 @@ struct CompositeState {
     // A backing that still lacks what was drawn in this box of its window.
     // Only while one client's requests run, see composite_before_request.
     late: *CompositeBacking, late_area: PxBox, may_wait: bool,
+    // A window with pixels of its own was copied into a storage.
+    guests: bool,
+    // Windows with WindowMeta.lost.
+    lost_count: i64,
 }
 
 fn composite_init(s: *Server) -> bool {
@@ -175,12 +183,13 @@ fn composite_overlay(w: *Window) -> *Window {
     return null
 }
 
-// Whether a Composite backing holds a copy of what this window shows.
+// Whether a Composite backing holds a copy of what this window shows, and not
+// the same pixels.
 fn composite_copied(w: *Window) -> bool {
     var at = w
     while at != null {
         let redirect = at.composite as *Redirect
-        if redirect != null && redirect.backing != null { return true }
+        if redirect != null && redirect.backing != null && redirect.backing != w.store { return true }
         at = at.meta.parent
     }
     return false
@@ -188,24 +197,21 @@ fn composite_copied(w: *Window) -> bool {
 
 fn backing_drop(s: *Server, backing: *CompositeBacking) {
     backing.refs -= 1
-    if backing.refs == 1 && backing.window != null {
-        backing_detach(s, backing.window)
-        return
-    }
     if backing.refs != 0 { return }
     lend_free(s, backing)
     image_drop(backing.image)
     heap_free(backing as *u8)
 }
 
-fn backing_detach(s: *Server, w: *Window) {
+// The window goes on without its storage. `keep` and `inside` say whether it and
+// the windows in it need their pixels again.
+fn backing_detach(s: *Server, w: *Window, keep: bool, inside: bool) {
     let r = w.composite as *Redirect
     if r == null || r.backing == null { return }
     let state = s.composite as *CompositeState
-    composite_catch_up(s)
-    state.backing_count -= 1
     let backing = r.backing
-    backing.window = null
+    storage_release(s, backing, keep, inside)
+    state.backing_count -= 1
     r.backing = null
     backing_drop(s, backing)
 }
@@ -213,7 +219,7 @@ fn backing_detach(s: *Server, w: *Window) {
 fn composite_free_window(s: *Server, w: *Window) {
     damage_forget(s, w.id)
     if w.composite == null { return }
-    backing_detach(s, w)
+    backing_detach(s, w, false, false)
     let r = w.composite as *Redirect
     if r != null { slot_free(&r.clients) }
     heap_free(w.composite as *u8)
@@ -282,6 +288,7 @@ fn composite_disconnect(s: *Server, slot: i64) {
     state.damage_versions[slot] = 0
     state.versions[slot] = 0
     let _ = slot_put(&state.overlay_users, slot, 0)
+    for i in 0..s.window_top { storage_mark(&s.windows[i]) }
     for i in 0..state.damage_top {
         let d = &state.damages[i]
         if !s.clients[slot].retained && d.id != 0 && d.owner == slot { damage_release(state, d) }
@@ -300,8 +307,12 @@ fn composite_disconnect(s: *Server, slot: i64) {
         if w.composite != null && !redirected(w) {
             let r = w.composite as *Redirect
             if r.backing != null { changed = true }
-            backing_detach(s, w)
+            backing_detach(s, w, true, true)
         }
+    }
+    if changed {
+        for i in 0..s.window_top { if s.windows[i].id != 0 { storage_settle(s, &s.windows[i]) } }
+        storage_found(s)
     }
     let overlay = composite_overlay(&s.windows[0])
     if overlay != null {
@@ -454,78 +465,59 @@ fn damage_subtract(s: *Server, c: *Client, d: *Damage, q: []const u8) {
     if repair != null && damage_geometry(s, d.drawable, &geometry) { damage_emit(s, d, &d.pending, &geometry) }
 }
 
+// The windows with pixels of their own, painted into the storage around them.
 fn backing_update(back: *CompositeBacking, clip: *PxBox) {
-    if back.lent == null { backing_paint(back, clip); return }
+    if back.window == null { return }
     let before = back.image.serial
     let b = back.border as i32
-    backing_paint(back, clip)
+    var region: PxRegion
+    pixman_region32_init_rect(&region, clip.x1, clip.y1, max_i64(0, clip.x2 as i64 - clip.x1 as i64) as u32, max_i64(0, clip.y2 as i64 - clip.y1 as i64) as u32)
+    let _ = storage_paint(null, back, &region, false)
+    pixman_region32_fini(&region)
+    if back.lent == null { return }
     lend_note(back, before, PxBox { x1: max_i64(0, (clip.x1 + b) as i64) as i32, y1: max_i64(0, (clip.y1 + b) as i64) as i32,
         x2: min_i64(back.surface.width, (clip.x2 + b) as i64) as i32, y2: min_i64(back.surface.height, (clip.y2 + b) as i64) as i32 })
 }
 
-fn backing_paint(back: *CompositeBacking, clip: *PxBox) {
-    let w = back.window
-    if w == null { return }
-    let b = back.border
-    let width = back.surface.width
-    let height = back.surface.height
-    let left = max_i64(0, clip.x1 as i64 + b)
-    let top = max_i64(0, clip.y1 as i64 + b)
-    let right = min_i64(width, clip.x2 as i64 + b)
-    let bottom = min_i64(height, clip.y2 as i64 + b)
-    if left >= right || top >= bottom || backing_on_device(back, left, top, right, bottom) { return }
-    if !image_open_area(back.image, PxBox { x1: left as i32, y1: top as i32, x2: right as i32, y2: bottom as i32 }) { return }
-    if b == 0 && w.meta.top == null && w.meta.saver == null && composite_overlay(w) == null &&
-        !window_shaped(w) && w.pixels != null && window_open(w, false) {
-        let at = top * width + left
-        // In one go when the rows follow each other, that is much faster.
-        if right - left == width { mem_copy_bytes((back.surface.pixels + at) as *u8, (w.pixels + at) as *u8, width * (bottom - top) * 4) }
-        else { picture_rows(back.surface.pixels + at, width, w.pixels + at, width, right - left, bottom - top, false) }
-        return
-    }
-    var ok = true
-    let clip_width = right - left
-    let clip_height = bottom - top
-    let origin_x = (left - b) as i32
-    let origin_y = (top - b) as i32
-    var target = ScanOutput { pixels: back.surface.pixels + top * width + left, pitch: width,
-        depth: 0, first: null, x: origin_x, y: origin_y,
-        width: clip_width as u32, height: clip_height as u32 }
-    if !scanout_tree(w, &target) { ok = false }
-    if ok {
-        var visible: PxRegion
-        pixman_region32_init_rect(&visible, origin_x, origin_y, clip_width as u32, clip_height as u32)
-        var frame: PxRegion
-        pixman_region32_init_rect(&frame, origin_x, origin_y, clip_width as u32, clip_height as u32)
-        if !shape_intersect(w, &visible) || pixman_region32_subtract(&frame, &frame, &visible) == 0 {
-            ok = false
-        } else {
-            var count: i32
-            let boxes = pixman_region32_rectangles(&frame, &count)
-            for i in 0..count as i64 {
-                let box = boxes[i]
-                let x = box.x1 as i64 + b
-                let y = box.y1 as i64 + b
-                if x < left || y < top || box.x2 as i64 + b > right || box.y2 as i64 + b > bottom {
-                    ok = false
-                    break
-                }
-                let dst_width = (box.x2 - box.x1) as i64
-                let dst_height = (box.y2 - box.y1) as i64
-                let dst = back.surface.pixels + y * width + x
-                if w.meta.border_pixmap != null {
-                    scanout_tile(dst, width, dst_width, dst_height, w.meta.border_pixmap, box.x1 as i64, box.y1 as i64)
-                } else {
-                    scanout_solid(dst, dst_width, dst_height, width, w.meta.border_pixel)
-                }
-            }
-        }
-        pixman_region32_fini(&frame)
-        pixman_region32_fini(&visible)
-    }
-    if !ok {
-        for y in top..bottom {
-            for x in left..right { back.surface.pixels[y * width + x] = draw_window_pixel(w, x - b, y - b) }
+// `drawn` has changed in this region, which is in the window of the storage. Its
+// pixels are there already, or they are copied. Whoever watches a name hears of it.
+fn storage_drawn(s: *Server, back: *CompositeBacking, drawn: *Window, region: *PxRegion) {
+    let border = back.border as i32
+    let shared = drawn.store == back
+    if !shared { backing_changed(s, back, &region.extents) }
+    pixman_region32_translate(region, border, border)
+    if shared { lend_drawn(back, &region.extents) }
+    damage_aliases(s, back, region, 0)
+    pixman_region32_translate(region, -border, -border)
+}
+
+fn window_in(w: *Window, top: *Window) -> bool {
+    var at = w
+    while at != null && at != top { at = at.meta.parent }
+    return at != null
+}
+
+// A request went through all windows inside this one. Those with pixels of their own
+// are copied again, whichever storage they are shown in. A storage can be shown in
+// another one, so the inner ones come first.
+fn storages_over(s: *Server, w: *Window) {
+    var level: i64
+    var next: i64 = MAX_WINDOWS
+    while next > 0 {
+        level = next
+        next = 0
+        for i in 0..s.window_top {
+            let at = &s.windows[i]
+            let r = at.composite as *Redirect
+            if at.id == 0 || r == null || r.backing == null { continue }
+            var deep: i64
+            var up = at
+            while up != null { deep += 1; up = up.meta.parent }
+            if deep < level { next = max_i64(next, deep) }
+            if deep != level || (!window_in(at, w) && !window_in(w, at)) || !storage_guests(r.backing) { continue }
+            let b = at.border as i32
+            var all = PxBox { x1: -b, y1: -b, x2: at.width as i32 + b, y2: at.height as i32 + b }
+            backing_changed(s, r.backing, &all)
         }
     }
 }
@@ -534,6 +526,7 @@ fn backing_paint(back: *CompositeBacking, clip: *PxBox) {
 // all that a client draws in a row is enough, when nobody can look in between.
 fn backing_changed(s: *Server, back: *CompositeBacking, area: *PxBox) {
     let state = s.composite as *CompositeState
+    state.guests = true
     // A window may have this one as its background, which any drawing can need.
     let wait = state.may_wait && back.tile_refs == 0
     if state.late == back {
@@ -567,6 +560,8 @@ fn composite_catch_up(s: *Server) {
 fn composite_before_request(s: *Server, c: *Client, q: []const u8) {
     let state = s.composite as *CompositeState
     if state == null || state.backing_count == 0 || request_keeps(q[0]) { return }
+    // Only a window with pixels of its own leaves something to be copied.
+    if !state.guests { state.may_wait = false; return }
     state.may_wait = !direct_busy(s) && draws_windows_only(s, c, q)
     if !state.may_wait { composite_catch_up(s) }
 }
@@ -646,7 +641,7 @@ fn backing_refresh(s: *Server, back: *CompositeBacking) {
     let b = back.border as i32
     var all: PxRegion
     pixman_region32_init_rect(&all, -b, -b, back.surface.width as u32, back.surface.height as u32)
-    backing_update(back, &all.extents)
+    if storage_guests(back) { backing_update(back, &all.extents) }
     pixman_region32_translate(&all, b, b)
     damage_aliases(s, back, &all, 0)
     pixman_region32_fini(&all)
@@ -661,6 +656,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
     var changed: PxRegion
     if w != null {
         if w.input_only { return }
+        if s.images.over { s.images.over = false; if state.backing_count != 0 { storages_over(s, w) } }
         var x: i64
         var y: i64
         window_origin(w, &x, &y)
@@ -680,14 +676,10 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
     if w != null && !window_viewable(w) {
         if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
         let r = w.composite as *Redirect
-        if r != null && r.backing != null {
-            backing_changed(s, r.backing, &changed.extents)
-            let border = r.backing.border as i32
-            pixman_region32_translate(&changed, border, border)
-            damage_aliases(s, r.backing, &changed, 0)
-        }
+        if r != null && r.backing != null { storage_drawn(s, r.backing, w, &changed) }
         return
     }
+    let drawn = w
     var source: *CompositeBacking
     if w == null {
         damage_at(s, drawable, &changed, &geometry)
@@ -696,29 +688,10 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
         source = pm.backing
         damage_aliases(s, source, &changed, drawable)
         if source.window == null { return }
-        // A named pixmap can also be a drawing target. Copy changed pixels to
-        // the live window while the name still refers to its current storage.
-        let back = pm.backing
-        w = back.window
-        var dst: Surface
-        let done = name_on_device(w, back, &changed)
-        if !done && (!pixmap_open(pm, false) || draw_surface(s, w.id, &dst) != 0) { return }
-        let b = back.border
-        var count: i32
-        let boxes = pixman_region32_rectangles(&changed, &count)
-        for i in 0..count as i64 {
-            if done { break }
-            let rect = boxes[i]
-            let left = max_i64(b, rect.x1 as i64)
-            let top = max_i64(b, rect.y1 as i64)
-            let right = min_i64(b + dst.width, rect.x2 as i64)
-            let bottom = min_i64(b + dst.height, rect.y2 as i64)
-            if right <= left { continue }
-            for y in top..bottom {
-                mem_copy_bytes((dst.pixels + (y - b) * dst.width + left - b) as *u8,
-                    (pm.surface.pixels + y * pm.surface.width + left) as *u8, (right - left) * 4)
-            }
-        }
+        // The windows show the same pixels, so there is nothing to copy.
+        w = source.window
+        let b = source.border
+        lend_drawn(source, &changed.extents)
         if !window_viewable(w) { return }
         pixman_region32_translate(&changed, -b as i32, -b as i32)
         if !damage_geometry(s, w.id, &geometry) { return }
@@ -726,13 +699,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
     while w != null {
         if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
         let r = w.composite as *Redirect
-        if r != null && r.backing != null && r.backing != source {
-            backing_changed(s, r.backing, &changed.extents)
-            let border = r.backing.border as i32
-            pixman_region32_translate(&changed, border, border)
-            damage_aliases(s, r.backing, &changed, 0)
-            pixman_region32_translate(&changed, -border, -border)
-        }
+        if r != null && r.backing != null && r.backing != source { storage_drawn(s, r.backing, drawn, &changed) }
         damage_at(s, w.id, &changed, &geometry)
         if composite_manual(w) || !w.mapped { return }
         let dx = w.x as i32 + w.border as i32
@@ -780,14 +747,13 @@ fn damage_window_full(s: *Server, w: *Window) {
     damage_at(s, w.id, &changed, &geometry)
 }
 
-fn composite_window_changed(s: *Server, w: *Window, detach: bool) {
-    if detach { backing_detach(s, w) }
+fn composite_window_changed(s: *Server, w: *Window) {
     let viewable = window_viewable(w)
     composite_transition(s, w, window_outer(w), viewable, viewable)
 }
 
-fn composite_window_unmapped(s: *Server, w: *Window) {
-    backing_detach(s, w)
+fn composite_window_unmapped(s: *Server, w: *Window, keep: bool) {
+    backing_detach(s, w, keep, keep)
     let parent = w.meta.parent
     let was = parent != null && window_viewable(parent)
     composite_transition(s, w, window_outer(w), was, false)
@@ -866,6 +832,7 @@ fn composite_transition(s: *Server, w: *Window, old: PxBox, was_viewable: bool, 
 
 fn composite_place(s: *Server, w: *Window, old: PxBox, was_viewable: bool, now_viewable: bool, same_pixels: bool) {
     if s.composite == null || w.input_only { return }
+    storage_found(s)
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
     let r = w.composite as *Redirect
@@ -1164,6 +1131,7 @@ fn redirect_window(s: *Server, c: *Client, w: *Window, q: []const u8) {
     if manual { kind = REDIRECT_MANUAL }
     if children { kind = kind * REDIRECT_CHILDREN_AUTO }
     let held = slot_get(&r.clients, c.slot)
+    if children { storage_mark(w) } else { storage_mark(w.meta.parent) }
     if !enable {
         if (held & kind) != 0 { let _ = redirect_hold(r, c.slot, held & ~kind) }
         else if children || !redirect_part(w, c.slot, kind, true) { send_error(c, COMPOSITE_OPCODE, 2, q[8] as u32); return }
@@ -1188,14 +1156,18 @@ fn redirect_window(s: *Server, c: *Client, w: *Window, q: []const u8) {
         redirect_together(w)
         var child = w.meta.bottom
         while child != null {
-            if !redirected(child) { backing_detach(s, child) }
+            if !redirected(child) { backing_detach(s, child, true, true) }
             child = child.meta.above
         }
+        storage_settle(s, w)
+        storage_found(s)
         if manual && window_viewable(w) { win_expose(s, w) }
         damage_post(s, w.id, 0, 0, w.width as u32, w.height as u32)
     } else {
-        if !redirected(w) { backing_detach(s, w) }
+        if !redirected(w) { backing_detach(s, w, true, true) }
         let parent = w.meta.parent
+        storage_settle(s, parent)
+        storage_found(s)
         if manual && parent != null && window_viewable(parent) { win_expose(s, parent) }
         if parent != null { damage_post(s, parent.id, 0, 0, parent.width as u32, parent.height as u32) }
     }
@@ -1246,8 +1218,8 @@ fn composite_clip(s: *Server, c: *Client, w: *Window, id: u32) {
     dest.owner = c.slot
 }
 
-// All names share one border-inclusive storage snapshot. Further changes to
-// this hierarchy refresh only its damaged area until resize, unmap or unredirect.
+// All names share one storage with the border, which the windows draw into, until
+// resize, unmap or unredirect.
 fn composite_name_pixmap(s: *Server, c: *Client, w: *Window, id: u32) {
     if !valid_new_id(s, c, id) { send_error(c, COMPOSITE_OPCODE, 14, id); return }
     if !window_viewable(w) || !redirected(w) { send_error(c, COMPOSITE_OPCODE, 8, w.id); return }
@@ -1255,25 +1227,10 @@ fn composite_name_pixmap(s: *Server, c: *Client, w: *Window, id: u32) {
     let r = redirect_get(w)
     if slot == null || r == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
     if r.backing == null {
-        let b = w.border as i64
-        let width = w.width as i64 + 2 * b
-        let height = w.height as i64 + 2 * b
-        if width > 65535 || height > 65535 { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
-        let back = heap_alloc_zeroed(sizeof(CompositeBacking)) as *CompositeBacking
-        if back == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
-        let image = image_new(&s.images, w.owner, width, height, w.depth, 0)
-        if image == null { heap_free(back as *u8); send_error(c, COMPOSITE_OPCODE, 11, 0); return }
-        back.window = w
-        back.refs = 1
-        image.derived = true
-        back.image = image
-        back.surface = Surface { width: width, height: height, pixels: image.pixels, depth: w.depth }
-        back.border = b
-        r.backing = back
+        r.backing = storage_make(s, w)
+        if r.backing == null { send_error(c, COMPOSITE_OPCODE, 11, 0); return }
         let state = s.composite as *CompositeState
         state.backing_count += 1
-        var all = PxBox { x1: -b as i32, y1: -b as i32, x2: (width - b) as i32, y2: (height - b) as i32 }
-        backing_update(back, &all)
     }
     slot[0] = Pixmap { id: id, owner: c.slot, refs: 1, surface: r.backing.surface, backing: r.backing,
         image: image_hold(r.backing.image) }
@@ -1285,7 +1242,7 @@ fn composite_name_pixmap(s: *Server, c: *Client, w: *Window, id: u32) {
 fn overlay_end(s: *Server, overlay: *Window) {
     overlay.mapped = false
     window_shifted(overlay)
-    composite_window_unmapped(s, overlay)
+    composite_window_unmapped(s, overlay, true)
     for kind in 0..3 { if shape_part(overlay, kind as u8) != null { let _ = shape_apply(s, overlay, kind as u8, 0, null, 0, 0) } }
 }
 

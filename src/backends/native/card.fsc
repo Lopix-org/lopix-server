@@ -56,7 +56,8 @@ struct CardObject {
     mask: u32,
     // For planes: what they are and what they can show.
     use: u32, sdr: bool, hdr: bool, alpha: bool,
-    // The CRTC a plane is on and its framebuffer, after the last commit.
+    // The CRTC a plane or a connector is on, and the framebuffer of a plane, after
+    // the last commit.
     lit: u32, shown: u32,
     // Layouts of XRGB buffers that a plane can show, if the driver tells.
     layout_count: i64, layouts: [CARD_LAYOUTS]u64,
@@ -174,6 +175,7 @@ fn card_add(card: *Card, kind: u32, id: u32) -> *CardObject {
         if name.slot < 0 || !name.writable { continue }
         o.prop[name.slot] = CardProp { id: name.id, blob: name.blob, old: list.values[i] }
     }
+    if kind == hc.CONNECTOR { o.lit = o.prop[CON_CRTC].old as u32 }
     if kind != hc.PLANE { away_recall(card, o) }
     if place == card.count { card.count += 1 }
     return o
@@ -268,6 +270,94 @@ fn card_open(card: *Card, fd: i32, crtcs: []const u32, connectors: []const u32, 
     if ready && !card_planes(card) { ready = false }
     if !ready && !old { hc.drmSetClientCap(fd, 3, 0) }
     card.atomic = ready
+    if ready { card_forget_empty(card) }
+}
+
+fn card_forget(card: *Card, p: *CardProp) {
+    if p.copy != 0 { hc.drmModeDestroyPropertyBlob(card.fd, p.copy) }
+    p.copy = 0
+    p.old = 0
+}
+
+// It is still there, so it counts as written: the next commit clears it. What the
+// server wrote itself, or knows from away_recall, has its first value already.
+fn card_forget_mark(card: *Card, p: *CardProp) {
+    if p.wrote || p.old == 0 { return }
+    card_forget(card, p)
+    p.wrote = true
+}
+
+// A server that leaves for another one has lost the control of the card by then.
+// It can only remove its framebuffers, and many drivers keep the CRTCs on without
+// one. That is no picture to give back: such an output was off. A pointer alone is
+// no picture either, and HDR and variable refresh were for the one that is gone.
+fn card_forget_empty(card: *Card) {
+    for i in 0..card.count {
+        let crtc = &card.objects[i]
+        if crtc.kind != hc.CRTC || (crtc.prop[CRTC_ACTIVE].old == 0 && crtc.prop[CRTC_MODE].old == 0) { continue }
+        var picture: bool
+        for j in 0..card.count {
+            let o = &card.objects[j]
+            picture = picture || (o.kind == hc.PLANE && o.use != PLANE_CURSOR &&
+                o.prop[PLANE_CRTC].old == crtc.id as u64 && o.prop[PLANE_FB].old != 0)
+        }
+        if picture { continue }
+        card_forget(card, &crtc.prop[CRTC_ACTIVE])
+        card_forget(card, &crtc.prop[CRTC_MODE])
+        card_forget_mark(card, &crtc.prop[CRTC_VRR])
+        for j in 0..card.count {
+            let o = &card.objects[j]
+            // The CRTC of a connector and of a plane have the same place.
+            if o.kind == hc.CRTC || o.prop[CON_CRTC].old != crtc.id as u64 { continue }
+            card_forget(card, &o.prop[CON_CRTC])
+            if o.kind == hc.PLANE { card_forget(card, &o.prop[PLANE_FB]); continue }
+            card_forget_mark(card, &o.prop[CON_SPACE])
+            card_forget_mark(card, &o.prop[CON_HDR])
+        }
+    }
+}
+
+// The kernel has given this number to a new framebuffer. So a picture from before
+// with the same number is gone, which happens when the program that had it is
+// still busy leaving.
+fn card_new_picture(card: *Card, fb: u32) {
+    if card == null || !card.atomic { return }
+    var found: bool
+    for i in 0..card.count {
+        let o = &card.objects[i]
+        if o.kind != hc.PLANE || fb == 0 || o.prop[PLANE_FB].old != fb as u64 { continue }
+        card_forget(card, &o.prop[PLANE_CRTC])
+        card_forget(card, &o.prop[PLANE_FB])
+        found = true
+    }
+    if found { card_forget_empty(card) }
+}
+
+// Whether a plane other than the pointer's shows something on a CRTC. The old calls
+// say nothing about planes but the first.
+fn card_lit(card: *Card, crtc: u32) -> bool {
+    let list = hc.drmModeGetPlaneResources(card.fd)
+    if list == null { return false }
+    defer hc.drmModeFreePlaneResources(list)
+    for i in 0..(list.count as i64) {
+        let p = hc.drmModeGetPlane(card.fd, list.ids[i])
+        if p == null { continue }
+        let here = p.crtc == crtc && p.fb != 0
+        hc.drmModeFreePlane(p)
+        if here && card_plane_use(card, list.ids[i]) != PLANE_CURSOR { return true }
+    }
+    return false
+}
+
+fn card_plane_use(card: *Card, plane: u32) -> u32 {
+    let list = hc.drmModeObjectGetProperties(card.fd, plane, hc.PLANE)
+    if list == null { return PLANE_OVERLAY }
+    defer hc.drmModeFreeObjectProperties(list)
+    for i in 0..(list.count as i64) {
+        var name: CardName
+        if card_name(card, hc.PLANE, list.ids[i], &name) && name.slot as i64 == SLOT_TYPE { return list.values[i] as u32 }
+    }
+    return PLANE_OVERLAY
 }
 
 // The primary plane for a CRTC. One that is on it already comes first, then
@@ -349,11 +439,12 @@ fn card_edid(card: *Card, count: i32, ids: *u32, values: *u64, out: []u8) -> i64
     return 0
 }
 
-// Keep a copy of a blob that is about to be replaced.
+// Keep a copy of a blob that is about to be replaced. One that is gone went with a
+// program that was still leaving, and there is nothing left to give back.
 fn card_keep(card: *Card, p: *CardProp) -> bool {
     if !p.blob || p.old == 0 || p.copy != 0 || p.wrote { return true }
     let b = hc.drmModeGetPropertyBlob(card.fd, p.old as u32)
-    if b == null { return false }
+    if b == null { p.old = 0; return true }
     defer hc.drmModeFreePropertyBlob(b)
     return b.data != null && b.length > 0 &&
         hc.drmModeCreatePropertyBlob(card.fd, b.data as *void, b.length as u64, &p.copy) == 0

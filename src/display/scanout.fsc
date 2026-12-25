@@ -3,6 +3,7 @@
 import std.mem
 import std.math
 import core.model
+import display.storage
 import graphics.draw
 import core.windows
 import graphics.render
@@ -246,6 +247,9 @@ struct ScanOutput {
     fronts: *Server,
     // The bits of a pixel that are wanted, the others are zero. Zero is all as it is.
     mask: u32,
+    // Into this storage, for a window that is in it. What it has already is left
+    // out, or with `bare` it shows the backgrounds and the clients are told.
+    store: *CompositeBacking, bare: bool, server: *Server,
 }
 
 // Core Background=None leaves the previous same-depth image in place.
@@ -317,10 +321,38 @@ fn scanout_tile(dst: *u32, pitch: i64, width: i64, height: i64, tile: *Pixmap, x
 
 fn scanout_rows(target: *ScanOutput, layer: *ScanLayer, area: *PxRegion, border: bool) {
     let w = layer.window
+    if border || storage_inside(w) || (target.store != null && w.store == target.store) || (target.fronts != null && front_of(target.fronts, w) != null) {
+        scanout_part(target, layer, area, border, false)
+        return
+    }
+    // What hangs out of the storage has no pixels.
+    var here: PxRegion
+    var out: PxRegion
+    pixman_region32_init_rect(&here, -w.store_x, -w.store_y, w.store.surface.width as u32, w.store.surface.height as u32)
+    pixman_region32_init(&out)
+    defer pixman_region32_fini(&here)
+    defer pixman_region32_fini(&out)
+    if pixman_region32_subtract(&out, area, &here) == 0 || pixman_region32_intersect(&here, &here, area) == 0 { target.failed = true; return }
+    if here.extents.x1 != here.extents.x2 { scanout_part(target, layer, &here, false, false) }
+    if out.extents.x1 != out.extents.x2 { scanout_part(target, layer, &out, false, true) }
+}
+
+// With `gone` there are no pixels of the window for it, only its background.
+fn scanout_part(target: *ScanOutput, layer: *ScanLayer, area: *PxRegion, border: bool, gone: bool) {
+    let w = layer.window
     if target.depth != 0 && target.depth != w.depth { return }
+    let bare = target.store != null && w.store == target.store
+    if bare {
+        if !target.bare { return }
+        if !border {
+            win_expose_region(target.server, w, area)
+            if !window_has_background(w) { return }
+        }
+    }
     // Without the newest pixels this shows the ones before them.
-    if !border && target.onto == null { let _ = window_open(w, false) }
+    if !border && !bare && target.onto == null { let _ = window_open(w, false) }
     var pixels = w.pixels
+    if bare || gone { pixels = null }
     // What a compositor drew went with the device, and main memory has a picture
     // of the whole desktop from some time before. It may be from before the
     // screen was locked, so it is not shown again.
@@ -344,19 +376,25 @@ fn scanout_rows(target: *ScanOutput, layer: *ScanLayer, area: *PxRegion, border:
         color = at.background
     }
     if past && !border { pixels = null; tile = null; color = 0 }
-    var stride = w.width as i64
+    var stride = window_pitch(w)
+    var start = window_start(w)
     var image = w.image
+    var left = w.store_x as i64
+    var top = w.store_y as i64
     var front: *PresentJob
     if target.fronts != null && !border {
         front = front_of(target.fronts, w)
         if front != null {
             image = front.pixmap.image
+            left = 0
+            top = 0
+            start = 0
             if target.onto == null && !front_rows(front.pixmap, &pixels, &stride) { target.failed = true; return }
         }
     }
     if target.onto != null {
         if pixels == null { image = null }
-        if !target.failed && !device_rows(target.onto, image, tile, color, area, layer.x + target.left, layer.y + target.top, dx, dy) { target.failed = true }
+        if !target.failed && !device_rows(target.onto, image, tile, color, area, layer.x + target.left, layer.y + target.top, dx, dy, layer.x + target.left - left, layer.y + target.top - top) { target.failed = true }
         if front != null { front_read(target.fronts, front) }
         return
     }
@@ -371,7 +409,7 @@ fn scanout_rows(target: *ScanOutput, layer: *ScanLayer, area: *PxRegion, border:
         let height = box.y2 as i64 - y
         let dst = target.pixels + (layer.y + y) * pitch + (layer.x + x)
         if pixels != null {
-            let src = pixels + y * stride + x
+            let src = pixels + (start + y * stride + x)
             if target.mask != 0 {
                 if width == pitch && width == stride { draw_word_row(dst, src as *const u8, width * height, target.mask) }
                 else { for row in 0..height { draw_word_row(dst + row * pitch, (src + row * stride) as *const u8, width, target.mask) } }
@@ -442,9 +480,16 @@ fn scanout_tree(root: *Window, target: *ScanOutput) -> bool {
     return scanout_stack(root, target, large, MAX_WINDOWS)
 }
 
+// Whether the pixels of a window are the finished picture of all that is in it. A
+// storage has that, but not a frame that a monitor takes from its client.
+fn scanout_ready(target: *ScanOutput, w: *Window) -> bool {
+    return w.store != null && w.store != target.store && target.depth == 0 && (target.fronts == null || !front_inside(target.fronts, w.store))
+}
+
 fn scanout_stack(root: *Window, target: *ScanOutput, stack: *ScanLayer, capacity: i64) -> bool {
     var depth: i64
     var ok = scanout_enter(target, stack, root, null)
+    if scanout_ready(target, root) { stack[0].next = null }
     while depth >= 0 {
         let layer = &stack[depth]
         if ok && layer.area.extents.x1 != layer.area.extents.x2 {
@@ -465,6 +510,7 @@ fn scanout_stack(root: *Window, target: *ScanOutput, stack: *ScanLayer, capacity
                 if depth + 1 == capacity { ok = false; continue }
                 depth += 1
                 ok = scanout_enter(target, &stack[depth], child, &stack[depth - 1])
+                if scanout_ready(target, child) { stack[depth].next = null }
                 continue
             }
             scanout_rows(target, layer, &layer.area, false)

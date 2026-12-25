@@ -5,6 +5,7 @@
 import std.math
 import std.mem
 import core.model
+import display.storage
 import core.windows
 import display.scanout
 import graphics.draw
@@ -24,7 +25,7 @@ const PAINT_HUGE = 2097152
 // draws into the children too (IncludeInferiors).
 struct PaintPart {
     // Its pixels are opened when something is drawn there.
-    window: *Window, pixels: *u32, pitch: i64,
+    window: *Window, pixels: *u32, pitch: i64, at: i64,
     // Its corner in the drawable.
     x: i64, y: i64,
     // Sorted from top to bottom, and at dx, dy in the drawable.
@@ -111,6 +112,7 @@ fn paint_open(p: *Paint, d: *Surface, gc: *GraphicsContext, area: DrawBox) -> bo
     p.first = &p.one
     let part = &p.one
     part.pixels = d.pixels
+    part.at = d.at
     part.pitch = surface_pitch(d)
     var clip: *PxRegion
     var x: i64
@@ -146,7 +148,7 @@ fn paint_open(p: *Paint, d: *Surface, gc: *GraphicsContext, area: DrawBox) -> bo
     if box_empty(p.bounds) { part.count = 0; return true }
     p.whole = PxBox { x1: p.bounds.left as i32, y1: p.bounds.top as i32, x2: p.bounds.right as i32, y2: p.bounds.bottom as i32 }
     let w = d.window
-    if w == null || (!window_shaped(w) && !has_inferiors(w)) { return clip == null || part_limit(part, clip, x, y) }
+    if w == null || window_whole(w) { return clip == null || part_limit(part, clip, x, y) }
     if gc != null && gc.values[15] != 0 && has_inferiors(w) { return paint_inferiors(p, clip, x, y) }
     let visible = visible_region(w)
     if visible == null || !part_limit(part, visible, 0, 0) { return false }
@@ -182,6 +184,7 @@ fn paint_close(p: *Paint) {
 // The window and all in it that has the same depth. Upper windows come first
 // and leave the rest to the ones below them.
 fn paint_inferiors(p: *Paint, clip: *const PxRegion, x: i64, y: i64) -> bool {
+    storage_over(p.surface.window)
     let d = p.surface
     let root = &p.one
     root.window = d.window
@@ -189,7 +192,7 @@ fn paint_inferiors(p: *Paint, clip: *const PxRegion, x: i64, y: i64) -> bool {
     if root.child == null || !root.child.mapped || root.child.input_only { root.child = hider_first(d.window) }
     pixman_region32_init_rect(&root.own, p.whole.x1, p.whole.y1, (p.whole.x2 - p.whole.x1) as u32, (p.whole.y2 - p.whole.y1) as u32)
     root.owned = true
-    if !shape_intersect(d.window, &root.own) { return false }
+    if !shape_intersect(d.window, &root.own) || !storage_cut(d.window, &root.own) { return false }
     if clip != null {
         pixman_region32_translate(&root.own, -x as i32, -y as i32)
         if pixman_region32_intersect(&root.own, &root.own, clip) == 0 { return false }
@@ -249,12 +252,13 @@ fn part_open(p: *Paint, part: *PaintPart) -> bool {
     let w = part.window
     if w == null || !draw_fill_window(p.surface.server, w) || !window_open(w, true) { part.count = 0; return false }
     part.pixels = w.pixels
-    part.pitch = w.width as i64
+    part.at = window_start(w)
+    part.pitch = window_pitch(w)
     return true
 }
 
 fn part_at(part: *PaintPart, x: i64, y: i64) -> *u32 {
-    return part.pixels + (y - part.y) * part.pitch + x - part.x
+    return part.pixels + (part.at + (y - part.y) * part.pitch + x - part.x)
 }
 
 // The first box that ends below this row.
@@ -420,7 +424,7 @@ fn part_spots(p: *Paint, part: *PaintPart, box: DrawBox, inside: bool, x: i64, y
     if inside { spots_write(part_at(part, x, y), pitch, ink, list, count); return }
     // The first point may lie outside the memory.
     let out = part.pixels
-    let start = (y - part.y) * pitch + x - part.x
+    let start = part.at + (y - part.y) * pitch + x - part.x
     for i in 0..count {
         let a = (list[i] & 0xffff) as i64
         let b = (list[i] >> 16) as i64
@@ -474,7 +478,7 @@ fn paint_columns(p: *Paint, columns: *i64, count: i64, y1: i64, y2: i64) -> bool
     }
     let ink = p.ink[0]
     for y in max_i64(y1, p.bounds.top)..min_i64(y2, p.bounds.bottom) {
-        let out = part.pixels + (y - part.y) * part.pitch
+        let out = part.pixels + (part.at + (y - part.y) * part.pitch)
         if ink.keep == 0 { for i in 0..inside { out[columns[i]] = ink.flip }; continue }
         for i in 0..inside {
             let to = out + columns[i]
@@ -525,7 +529,9 @@ fn paint_pattern(p: *Paint, part: *PaintPart, area: DrawBox, ink: RowInk, odd: b
     let x = draw_signed(gc.values[12])
     let y = draw_signed(gc.values[13])
     // Drawing into its own tile, stipple or mask changes what comes next.
-    let own = (pm != null && pm.surface.pixels == part.pixels) || (gc.clip_mask != null && gc.clip_mask.surface.pixels == part.pixels)
+    var image = p.surface.image
+    if part.window != null { image = part.window.image }
+    let own = image != null && ((pm != null && pm.image == image) || (gc.clip_mask != null && gc.clip_mask.image == image))
     if p.plain && gc.values[8] == 1 && pm != null && gc.clip_mask == null && !own {
         scanout_tile(part_at(part, area.left, area.top), part.pitch, area.right - area.left, area.bottom - area.top,
             pm, area.left - x, area.top - y)
@@ -580,7 +586,7 @@ fn mask_row(gc: *GraphicsContext, left: i64, row: i64, out: *u32, count: i64) {
 
 // A picture for the drawable. The pixel for x, y is at pixels[(y + dy) * pitch +
 // x + dx]. With a plane, its bit chooses between the two colours of the context.
-struct PaintSource { pixels: *const u32, pitch: i64, dx: i64, dy: i64, plane: u32,
+struct PaintSource { pixels: *const u32, at: i64, pitch: i64, dx: i64, dy: i64, plane: u32,
     // The bits of the picture that count. The rest of a word is not looked at.
     mask: u32,
     // It is memory of a client that has to be read in one go.
@@ -641,7 +647,7 @@ fn paint_picture_area(p: *Paint, part: *PaintPart, src: *const PaintSource, area
     let width = area.right - area.left
     let height = area.bottom - area.top
     let plain = src.plane == 0 && p.plain && gc.clip_mask == null
-    var from = src.pixels + (area.top + src.dy) * src.pitch + area.left + src.dx
+    var from = src.pixels + (src.at + (area.top + src.dy) * src.pitch + area.left + src.dx)
     var out = part_at(part, area.left, area.top)
     var pitch = src.pitch
     var step = part.pitch

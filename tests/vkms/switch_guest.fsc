@@ -1,0 +1,171 @@
+// Diskless VKMS guest only. Two servers, each on a console of its own and with a
+// picture of its own, and a switch straight from one to the other. The one that
+// leaves has no control of the card any more, so all it can do is remove its
+// framebuffers, and the kernel then leaves CRTCs on that show nothing.
+//
+// What a monitor shows is the kernel's checksum of each output. It has to be the
+// one from when that server came after a text console.
+import std.os
+import std.io
+import std.env
+import std.process
+import boot as machine
+import atomic_guest as g
+import crc
+import backends.native.hdr as hc
+import backends.native.kms
+import backends.native.card
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XSetWindowBackground(d: *void, w: u64, color: u64) -> i32
+extern "libX11.so.6" fn XClearWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+const SWITCHES = 40
+
+struct Session {
+    process: *Process, name: *const u8, socket: *const u8, auth: *const u8, color: u64,
+    display: *void, sums: [2]u64,
+}
+var sessions: [2]Session
+var tty: i64
+var monitors: i64
+
+// The checksum of an output, 0 when it is off.
+fn picture(output: i64) -> u64 {
+    var fd: i64
+    if output == 0 { fd = crc_open() } else { fd = crc_open_second() }
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    os_sleep_ms(40)
+    crc_sample(fd)
+    os_sleep_ms(40)
+    return crc_sample(fd)
+}
+
+fn start(at: i64) -> bool {
+    let s = &sessions[at]
+    var args: [12]*const u8 = ["/bin/lopix-server", s.name, "--native", "/dev/dri/card0", "--width", "1024",
+        "--height", "768", "--stats", "--auth-out", s.auth, null]
+    s.process = proc_spawn(machine.way(args[..]), null)
+    if s.process == null || !g.wait_path(s.socket) { return g.fail("a server does not start") }
+    let _ = env_set("XAUTHORITY", s.auth)
+    for i in 0..50 {
+        s.display = XOpenDisplay(s.name)
+        if s.display != null { break }
+        os_sleep_ms(20)
+    }
+    if s.display == null { return g.fail("no display") }
+    let root = XDefaultRootWindow(s.display)
+    XSetWindowBackground(s.display, root, s.color)
+    XClearWindow(s.display, root)
+    XSync(s.display, 0)
+    os_sleep_ms(300)
+    for i in 0..monitors {
+        s.sums[i] = picture(i)
+        if s.sums[i] == 0 { return g.fail("no checksum") }
+    }
+    return true
+}
+
+fn stop(at: i64) -> bool {
+    let s = &sessions[at]
+    if s.display != null { XCloseDisplay(s.display) }
+    s.display = null
+    if s.process == null { return true }
+    @syscall(62, proc_pid(s.process), 15)
+    var status: ProcStatus
+    let ended = proc_wait(s.process, &status) == 0 && status.exited && status.exit_code == 0
+    s.process = null
+    return ended || g.fail("a server did not end well")
+}
+
+fn right_picture(at: i64) -> bool {
+    var right = true
+    for i in 0..monitors {
+        let sum = picture(i)
+        if sum == sessions[at].sums[i] { continue }
+        io_print("Output "); io_print_i64(i); io_print(" shows "); io_print_hex(sum)
+        io_print(" instead of "); io_print_hex(sessions[at].sums[i]); io_println("")
+        right = false
+    }
+    return right
+}
+
+fn states(what: *const u8) {
+    io_println(what)
+    for i in 0..monitors {
+        let crtc = g.object(hc.CRTC, 0, i)
+        io_print("  output "); io_print_i64(i); io_print(" active "); io_print_i64(g.value(crtc, CRTC_ACTIVE) as i64)
+        io_print(" mode "); io_print_i64((g.value(crtc, CRTC_MODE) != 0) as i64)
+        io_print(" framebuffer "); io_print_i64(g.value(g.object(hc.PLANE, PLANE_PRIMARY, i), PLANE_FB) as i64); io_println("")
+    }
+}
+
+fn walk(count: i64) -> bool {
+    monitors = count
+    io_print("Monitors "); io_print_i64(count); io_println("")
+    var state = "1"
+    if count == 1 { state = "2" }
+    if !g.put("/sys/kernel/config/vkms/two/connectors/b/status", state) || !g.kernel_console(true) { return false }
+    // Each comes after a text console the first time.
+    if !g.switch_to(tty, 1) || !start(0) || !g.switch_to(tty, 2) || !start(1) { return false }
+    if sessions[0].sums[0] == sessions[1].sums[0] { return g.fail("the two pictures are the same") }
+    if !g.switch_to(tty, 3) || !g.switch_to(tty, 1) || !right_picture(0) { return g.fail("the way over a text console") }
+    var wrong: i64
+    for i in 0..SWITCHES {
+        let to = 1 - i % 2
+        if !g.switch_to(tty, to as u16 + 1) { return false }
+        if !right_picture(to) {
+            wrong += 1
+            if wrong == 1 { states("At the first wrong picture") }
+        }
+    }
+    io_print("Direct switches "); io_print_i64(SWITCHES); io_print(", wrong "); io_print_i64(wrong); io_println("")
+    if wrong != 0 { return false }
+    // The first server is in front, and what was there before it was no picture. So
+    // nothing is to be on after it. The kernel's console would hide that.
+    if !g.kernel_console(false) || !g.switch_to(tty, 2) || !g.switch_to(tty, 1) || !stop(0) { return false }
+    var left: bool
+    for i in 0..count {
+        let crtc = g.object(hc.CRTC, 0, i)
+        left = left || g.value(crtc, CRTC_ACTIVE) != 0 || g.value(crtc, CRTC_MODE) != 0
+    }
+    states("After the first server")
+    if left { return g.fail("an output is still on, without a picture") }
+    // And the other one still comes back from there.
+    if !g.switch_to(tty, 2) || !right_picture(1) { return g.fail("the second server after the first") }
+    return stop(1)
+}
+
+fn run() -> bool {
+    let _ = env_set("PATH", "/bin")
+    let _ = env_set("HOME", "/tmp")
+    let _ = env_set("SEATD_VTBOUND", "1")
+    let _ = env_set("LIBSEAT_BACKEND", "seatd")
+    sessions[0] = Session { name: ":71", socket: "/tmp/.X11-unix/X71", auth: "/run/auth-1", color: 0x803020 }
+    sessions[1] = Session { name: ":72", socket: "/tmp/.X11-unix/X72", auth: "/run/auth-2", color: 0x205080 }
+    if !g.setup() { return false }
+    let udev = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !g.wait_path("/run/udev/control") { return false }
+    let seat = ["/bin/seatd"]
+    let broker = proc_spawn(seat[..], null)
+    if broker == null { return false }
+    defer proc_close(broker)
+    if !g.wait_path("/run/seatd.sock") { return false }
+    tty = os_open("/dev/tty0", 0x80102, 0)
+    if tty < 0 { return false }
+    defer os_close(tty)
+    g.fd = os_open("/dev/dri/card0", 0x80002, 0) as i32
+    if g.fd < 0 || g.drmSetMaster(g.fd) != 0 || !kms_read_card(&g.cards, g.fd, false) || g.drmDropMaster(g.fd) != 0 { return g.fail("card") }
+    let two = walk(2)
+    if !two { for i in 0..2 { stop(i) } }
+    return walk(1) && two
+}
+
+fn main() -> i64 { return machine.boot(run, "SWITCH") }

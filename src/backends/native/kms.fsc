@@ -259,17 +259,26 @@ fn kms_user(k: *Kms, crtc: u32) -> *Kms {
 // Prepared, so it can be switched on or off.
 fn kms_ready(k: *Kms) -> bool { return k.connector != 0 }
 
+// Whether a CRTC shows something. One can be on without it: the program that had
+// it has removed its framebuffer and gone, see card_forget_empty. The server is
+// the master of the card here, so nobody else will ever use such a CRTC, and
+// whoever is master later finds it as if it had been off.
+fn kms_crtc_shows(k: *Kms, crtc: *Crtc) -> bool {
+    return crtc.fb != 0 || (crtc.valid != 0 && k.card != null && card_lit(k.card, crtc.id))
+}
+
 fn kms_crtc_unused(k: *Kms, id: u32, out: *Crtc) -> bool {
     let crtc = drmModeGetCrtc(k.fd as i32, id)
     if crtc == null { return false }
     defer drmModeFreeCrtc(crtc)
-    if crtc.valid != 0 || crtc.fb != 0 { return false }
+    if kms_crtc_shows(k, crtc) { return false }
     out[0] = crtc[0]
     return true
 }
 
 // Find a CRTC for a connector: the one it has, or one that nobody uses. True
 // without a CRTC when others have all of them. kms_route can still get one.
+// `assigned` only when there is a picture to give back.
 fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
     let fd = k.fd as i32
     k.crtc = 0
@@ -288,7 +297,15 @@ fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
         if encoder == null { return false }
         let id = encoder.crtc
         drmModeFreeEncoder(encoder)
-        if id != 0 {
+        var empty: Crtc
+        let left = id != 0 && kms_crtc_unused(k, id, &empty)
+        if left && kms_user(k, id) == null {
+            k.previous = empty
+            k.crtc = id
+            return true
+        }
+        // One that is on for nothing can go to another output of the server.
+        if id != 0 && !left {
             // Do not split a clone group which cannot be restored atomically
             // with legacy per-CRTC modesets.
             for i in 0..(r.encoder_count as i64) {
@@ -305,14 +322,20 @@ fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
             k.previous = previous[0]
             drmModeFreeCrtc(previous)
             k.assigned = k.previous.valid != 0 && k.previous.fb != 0
-            if !k.assigned && k.previous.valid != 0 { return false }
             k.crtc = id
             return true
         }
     }
-    for i in 0..min_i64(r.crtc_count as i64, 32) {
-        if (k.routes & (1u32 << i)) == 0 || kms_user(k, r.crtcs[i]) != null { continue }
-        if kms_crtc_unused(k, r.crtcs[i], &k.previous) { k.crtc = r.crtcs[i]; return true }
+    // One that is off first. The others may belong to an output that comes later.
+    for on in 0..2 {
+        for i in 0..min_i64(r.crtc_count as i64, 32) {
+            if (k.routes & (1u32 << i)) == 0 || kms_user(k, r.crtcs[i]) != null { continue }
+            var unused: Crtc
+            if !kms_crtc_unused(k, r.crtcs[i], &unused) || (unused.valid != 0) != (on == 1) { continue }
+            k.previous = unused
+            k.crtc = r.crtcs[i]
+            return true
+        }
     }
     return true
 }
@@ -554,7 +577,7 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
             // fbcon may still be driving this now-disconnected port on
             // VT return. Only disable a freshly resolved exclusive CRTC.
             if k.known && kms_others_known(k) && c.encoder != 0 {
-                if kms_crtc(k, r, c) && k.assigned {
+                if kms_crtc(k, r, c) && k.previous.valid != 0 {
                     if kms_atomic(k) { atomic_drop(k.card, c.id, k.crtc) }
                     else { drmModeSetCrtc(k.fd as i32, k.crtc, 0, 0, 0, null, 0, null) }
                 }
@@ -642,8 +665,17 @@ fn kms_buffer(k: *Kms, buf: *ScanBuffer, mode: *Mode) -> bool {
     if p <= 0 { return false }
     buf.pixels = p as *u32
     mem_set_bytes(p as *u8, 0, buf.size as i64)
-    if k.color.hdr { return hc.hdr_fb(fd, w, h, buf.handle, buf.pitch, &buf.id) }
-    return drmModeAddFB(fd, w, h, 24, 32, buf.pitch, buf.handle, &buf.id) == 0
+    var made: bool
+    if k.color.hdr { made = hc.hdr_fb(fd, w, h, buf.handle, buf.pitch, &buf.id) }
+    else { made = drmModeAddFB(fd, w, h, 24, 32, buf.pitch, buf.handle, &buf.id) == 0 }
+    if made { kms_new_picture(k, buf.id) }
+    return made
+}
+
+// Of each new framebuffer, see card_new_picture.
+fn kms_new_picture(k: *Kms, fb: u32) {
+    card_new_picture(k.card, fb)
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o.previous.fb == fb { o.assigned = false } }
 }
 
 fn kms_free_buffer(k: *Kms, buf: *ScanBuffer) {
@@ -764,6 +796,10 @@ fn kms_retire(k: *Kms, restore: bool) {
         else { io_eprintln("KMS could not switch an output off") }
     } else if k.active && drmIsMaster(fd) == 1 {
         if kms_give_up(k, restore) || (k.pending && !k.flip.gone && flip_finish(k) && kms_give_up(k, restore)) { flip_replaced(k) }
+        else if restore && k.assigned && kms_give_up(k, false) {
+            io_eprintln("KMS switched an output off, the picture from before is gone")
+            flip_replaced(k)
+        }
         else { io_eprintln("KMS could not retire the previous CRTC") }
     }
     hc.hdr_drop(&k.hdr)
