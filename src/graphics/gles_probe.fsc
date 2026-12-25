@@ -9,6 +9,7 @@ import graphics.gles
 import graphics.image
 import graphics.pixman
 import graphics.renderer
+import graphics.stream
 
 const PROOF_W = 61
 const PROOF_H = 35
@@ -40,6 +41,8 @@ fn gles_prove(g: *Gles) -> *const u8 {
         if g.lost != null { return g.lost }
         return "it draws wrong colors"
     }
+    let wrong = gles_prove_blending(g)
+    if wrong != null { return wrong }
     for depth in 0..2 {
         let list = &g.wanted[depth]
         for i in 0..list.count {
@@ -156,4 +159,82 @@ fn proof_memory(p: *Proof, buf: *DriBuffer) -> bool {
     if @syscall(77, buf.fd, bytes) == 0 && os_write(buf.fd, &p.from[0] as *u8, bytes) == bytes { return true }
     os_close(buf.fd)
     return false
+}
+
+const PAIRS = 256 * 256
+
+// Every operator over all pairs of a byte of the source and one of the target,
+// with pixman as the judge.
+struct Blending {
+    top: [65536]u32, low: [65536]u32, mask: [65536]u32, want: [65536]u32, back: [65536]u32,
+    a: DeviceCopy, b: DeviceCopy, c: DeviceCopy,
+}
+
+fn gles_prove_blending(g: *Gles) -> *const u8 {
+    let p = heap_alloc_zeroed(sizeof(Blending)) as *Blending
+    if p == null { return "main memory is full" }
+    defer heap_free(p as *u8)
+    let copies: [3]*DeviceCopy = [&p.a, &p.b, &p.c]
+    for copy in copies { copy[0] = DeviceCopy { width: 256, height: 256, depth: 32 } }
+    defer { for copy in copies { gles_drop(g, copy) } }
+    for i in 0..PAIRS {
+        let x = (i % 256) as u32
+        let y = (i / 256) as u32
+        p.top[i] = x << 24 | (x * 3 & 255) << 16 | x << 8 | (255 - x) / 2
+        p.low[i] = y * 0x01010101
+        p.mask[i] = ((i as u32 * 0x9e3779b1) >> 7) * 0x2545f491
+    }
+    let whole = PxBox { x2: 256, y2: 256 }
+    let a = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.a, load: &p.top[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 1 }
+    let b = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.b, load: &p.mask[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 1 }
+    if !gles_run(g, &a) || !gles_run(g, &b) { return "it cannot copy" }
+    // Its own blending, with one byte of the source for all of the target.
+    let simple: [4]u8 = [3, 6, 8, 12]
+    g.careful = false
+    for op in simple { if !g.careful && !proof_blend(g, p, op, false, false) { g.careful = true } }
+    let careful = g.careful
+    // The shaders, which have to be right in any case.
+    g.careful = true
+    var good = true
+    for op in 0..13 { good = good && proof_blend(g, p, op as u8, true, op % 2 == 1) }
+    g.careful = careful
+    if g.lost != null { return g.lost }
+    if !good { return "it blends wrong colors" }
+    return null
+}
+
+fn proof_blend(g: *Gles, p: *Blending, op: u8, masked: bool, component: bool) -> bool {
+    let whole = PxBox { x2: 256, y2: 256 }
+    let under = RenderCommand { kind: RENDER_FILL, base: RenderInput { copy: &p.c, load: &p.low[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 0 }
+    var d = RenderDraw { kind: DRAW_BLEND, op: op, format: PIXEL_ARGB, copy: &p.c, boxes: &whole, count: 1 }
+    d.source = DrawInput { kind: INPUT_IMAGE, format: PIXEL_ARGB, copy: &p.a, width: 256, height: 256 }
+    if masked {
+        d.mask = DrawInput { kind: INPUT_IMAGE, format: PIXEL_ARGB, copy: &p.b, width: 256, height: 256, component: component, bilinear: true, moved: true, repeat: 1 }
+        // Turned a little, so that neighbours mix.
+        d.mask.matrix = [60000, 9000, -9000, 60000]
+        // The middle of the first pixel: 32768 times both, in 16.16.
+        d.mask.base = [34500, 25500]
+    }
+    let draw = RenderCommand { kind: RENDER_DRAW, draw: &d }
+    let save = RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: &p.c, pitch: 256 }, save: &p.back[0] }
+    if !gles_run(g, &under) || !gles_run(g, &draw) || !gles_run(g, &save) { return false }
+    mem_copy_bytes(&p.want[0] as *u8, &p.low[0] as *u8, PAIRS * 4)
+    let source = pixman_image_create_bits(PX_ARGB, 256, 256, &p.top[0], 1024)
+    let mask = pixman_image_create_bits(PX_ARGB, 256, 256, &p.mask[0], 1024)
+    let target = pixman_image_create_bits(PX_ARGB, 256, 256, &p.want[0], 1024)
+    var same = source != null && mask != null && target != null
+    if same {
+        let turn: [9]i32 = [60000, 9000, 0, -9000, 60000, 0, 0, 0, 65536]
+        same = pixman_image_set_transform(mask, &turn[0]) != 0 && pixman_image_set_filter(mask, 4, null, 0) != 0
+        pixman_image_set_repeat(mask, 1)
+        pixman_image_set_component_alpha(mask, component as i32)
+        var over: *void
+        if masked { over = mask }
+        pixman_image_composite32(op as u32, source, over, target, 0, 0, 0, 0, 0, 0, 256, 256)
+    }
+    if source != null { pixman_image_unref(source) }
+    if mask != null { pixman_image_unref(mask) }
+    if target != null { pixman_image_unref(target) }
+    if same { for i in 0..PAIRS { if p.want[i] != p.back[i] { return false } } }
+    return same
 }
