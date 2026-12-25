@@ -147,7 +147,7 @@ test-software: present-metrics
 .PHONY: gles-software
 gles-software: $(BINARY) build/test-gles_cases build/test-stream_cases
 	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
-	@echo "build/test-stream_cases"; list=; for part in 1 2 3 4; do \
+	@echo "build/test-stream_cases"; list=; for part in 1 2 3 4 6 7; do \
 	    $(SOFTWARE_SESSION) timeout 90 build/test-stream_cases $$part & list="$$list $$!"; done; \
 	    for one in $$list; do wait $$one || exit 1; done
 	@$(SOFTWARE_SESSION) env __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null timeout 20 build/test-gles_cases no-driver
