@@ -11,6 +11,7 @@ import input.input
 import input.touch
 import input.xi
 import protocol.wire
+import std.os
 
 const GESTURE_PINCH = 27u8
 const GESTURE_SWIPE = 30u8
@@ -19,6 +20,8 @@ const GESTURE_PINCH_BITS = 0x38000000u32
 // The last swipe event is bit 32. It is wanted whenever these two are.
 const GESTURE_SWIPE_BITS = 0xc0000000u32
 const GESTURE_FINGERS = 5u8
+// How long an undecided grab may hold the pointer and the keyboard.
+const GESTURE_FREEZE_NS = 100000000
 
 struct GestureStep {
     dx: f64, dy: f64, raw_dx: f64, raw_dy: f64, scale: f64, angle: f64,
@@ -34,6 +37,10 @@ struct Gesture {
     // A synchronous grab has not decided. The movement adds up meanwhile.
     waiting: bool, freeze_keyboard: bool, moved: bool, ended: bool, cancelled: bool,
     on: u32, held: GestureStep,
+    // When it began, for AllowEvents that is meant for an earlier one.
+    time: u32,
+    // After this the devices run again and only the gesture still waits.
+    until: i64, late: bool,
 }
 
 fn gesture_bits(kind: u8) -> u32 {
@@ -149,6 +156,8 @@ fn gesture_choose(s: *Server, g: *Gesture, below: *Window) {
         g.window = gesture_window(s, g.to, leaf, found.window, found.owner_events, g.kind).id
         g.waiting = found.sync_pointer
         g.freeze_keyboard = found.sync_keyboard
+        g.until = os_clock_ns() + GESTURE_FREEZE_NS
+        g.late = false
         return
     }
     g.window = gesture_selected(s, leaf, XI_MASTER_POINTER, g.kind, &g.to)
@@ -162,11 +171,13 @@ fn gesture_wake(s: *Server) {
 
 fn gesture_begin(s: *Server, owner: u16, kind: u8, fingers: i64) {
     let g = &s.devices.gesture
+    // The grab was too slow for a gesture that is over. It keeps that one.
+    if g.owner != 0 && g.ended && g.late { g.waiting = false; gesture_catch_up(s, g) }
     // The first device keeps the master, and one gesture is at a time.
     if s.xi == null || g.owner != 0 || owner == 0 || fingers < 1 { return }
     gesture_wake(s)
     let leaf = pointer_window(s)
-    g[0] = Gesture { owner: owner, kind: kind, fingers: fingers as u32, leaf: leaf.id, scale: 1.0 }
+    g[0] = Gesture { owner: owner, kind: kind, fingers: fingers as u32, leaf: leaf.id, scale: 1.0, time: now_ms() }
     var start = GestureStep { scale: 1.0 }
     g.source = gesture_selected(s, leaf, owner, kind, &g.source_to)
     if g.source != 0 { gesture_packet(s, g, g.source_to, g.source, owner, 0, &start) }
@@ -231,9 +242,9 @@ fn gesture_catch_up(s: *Server, g: *Gesture) {
 
 // AllowEvents from the client whose grab froze the pointer. In the modes of the
 // core request: 0 and 1 thaw the pointer, 2 replays, 3 to 5 are the keyboard's.
-fn gesture_allow(s: *Server, slot: i64, mode: u8) {
+fn gesture_allow(s: *Server, slot: i64, mode: u8, time: u32) {
     let g = &s.devices.gesture
-    if g.owner == 0 || !g.waiting || g.to != slot { return }
+    if g.owner == 0 || !g.waiting || g.to != slot || !input_time_valid(time, g.time, now_ms()) { return }
     if mode == 3 || mode == 4 { g.freeze_keyboard = false; return }
     if mode == 5 { return }
     if mode >= 6 { g.freeze_keyboard = false }
@@ -253,7 +264,21 @@ fn gesture_allow(s: *Server, slot: i64, mode: u8) {
 
 fn gesture_frozen(s: *Server, key: bool) -> bool {
     let g = &s.devices.gesture
-    return g.waiting && (!key || g.freeze_keyboard)
+    return g.waiting && !g.late && (!key || g.freeze_keyboard)
+}
+
+fn gesture_deadline(s: *Server) -> i64 {
+    let g = &s.devices.gesture
+    if g.owner == 0 || !g.waiting || g.late { return -1 }
+    return g.until
+}
+
+// A client that is busy or hangs must not hold the devices.
+fn gesture_expire(s: *Server) {
+    let deadline = gesture_deadline(s)
+    if deadline < 0 || os_clock_ns() < deadline { return }
+    s.devices.gesture.late = true
+    input_drain(s)
 }
 
 fn gesture_disconnect(s: *Server, slot: i64) {
