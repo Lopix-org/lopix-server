@@ -52,8 +52,8 @@ build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-image_cases build/test-renderer_cases build/test-gles_cases: tests/picture_script.fsc
-build/test-renderer_cases build/test-gles_cases: tests/fake_renderer.fsc tests/render_pair.fsc
+build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
+build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
@@ -136,8 +136,9 @@ test-software: present-metrics
 
 # Drawing with OpenGL ES in Mesa's software driver, compared with the processor.
 .PHONY: gles-software
-gles-software: $(BINARY) build/test-gles_cases
+gles-software: $(BINARY) build/test-gles_cases build/test-stream_cases
 	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
+	@echo "build/test-stream_cases"; $(SOFTWARE_SESSION) timeout 90 build/test-stream_cases
 	@$(SOFTWARE_SESSION) env __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null timeout 20 build/test-gles_cases no-driver
 	@$(SOFTWARE_SESSION) timeout 5 $(BINARY) :9 --headless --software --renderer=fast > /dev/null 2>&1; \
 	    test $$? = 2 || { echo "an unknown --renderer has to be refused"; exit 1; }
