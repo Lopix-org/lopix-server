@@ -150,6 +150,13 @@ record-live: $(BINARY) build/test-record_live
 
 test-software: record-live
 
+# Asynchronous grabs and the freeze of the same client's other grab, beside Xvfb.
+.PHONY: async-grab
+async-grab: $(BINARY) build/test-async_grab_live
+	@echo "build/test-async_grab_live"; $(SOFTWARE_SESSION) timeout 45 build/test-async_grab_live
+
+test-software: async-grab
+
 # What the server writes when it crashes.
 .PHONY: crash-live
 crash-live: $(BINARY) build/test-crash_live
