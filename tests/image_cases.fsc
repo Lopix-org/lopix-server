@@ -1,0 +1,158 @@
+// Who pays for a picture and how long it lives: accounts, limits, shared
+// storage and freeing in any order. No renderer and no graphics card.
+import std.mem
+import std.os
+import std.testing
+import core.model
+import core.slots
+import display.composite
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.render
+import picture_script
+
+fn free_order() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "display"); return }
+    defer server_free(s)
+    let all = &s.images
+    s.keep_session = true
+    let c = person(s, 0)
+    let other = person(s, 1)
+    context(s, c)
+    let before = all.owned
+    let pm = c.base + 1
+    pixmap(s, c, pm, 8, 4)
+    let account = all.accounts[0]
+    test_expect(all.owned == before + 128 && account.owned == 128 && account.uses == 1, "a pixmap is on its client's account")
+    // A picture keeps the pixels after the pixmap's name is gone.
+    ask(s, c, RENDER_OPCODE, 4, [(pm + 1) as i64, pm as i64, RF_RGB as i64, 0][..])
+    test_expect(!c.request_error, "picture of the pixmap")
+    ask(s, c, 54, 0, [pm as i64][..])
+    test_expect(pixmap_lookup(s, pm) == null && all.owned == before + 128, "the picture still has the pixels")
+    ask(s, c, RENDER_OPCODE, 7, [(pm + 1) as i64][..])
+    test_expect(all.owned == before && account.owned == 0 && account.uses == 0, "the last use gives them back")
+
+    // A name that another client gave to the contents of a window.
+    let w = c.base + 10
+    let named = other.base + 1
+    window(s, c, w, 6, 5)
+    ask(s, other, COMPOSITE_OPCODE, 1, [w as i64, 1][..])
+    ask(s, other, COMPOSITE_OPCODE, 6, [w as i64, named as i64][..])
+    let shown = pixmap_lookup(s, named)
+    test_expect(!other.request_error && shown != null, "named window contents")
+    if shown == null { return }
+    fill(s, c, w, 0x123456, 0, 6 | 5 << 16)
+    let image = shown.image
+    test_expect(image.account == account && image_open(image, false) && image.pixels[7] == 0x123456, "both names are one image")
+    let serial = image.serial
+    fill(s, c, w, 0x654321, 1, 1 | 1 << 16)
+    test_expect(image.serial > serial && image.memory == image.serial && image.pixels[1] == 0x654321, "a write through the window counts")
+    server_disconnect(s, 0)
+    test_expect(find_window(s, w) == null && all.accounts[0] == null, "the client is gone")
+    test_expect(!account.open && account.owned == image.bytes && image.pixels[7] == 0x123456, "its picture stays with the other client")
+    let next = person(s, 0)
+    context(s, next)
+    pixmap(s, next, next.base + 1, 2, 2)
+    test_expect(all.accounts[0] != account && all.accounts[0].owned == 16, "the next client in the slot pays only for itself")
+    ask(s, other, 54, 0, [named as i64][..])
+    server_disconnect(s, 0)
+    test_expect(all.accounts[0] == null, "nothing is left of either")
+    server_disconnect(s, 1)
+    test_expect(all.owned == s.windows[0].width as i64 * s.windows[0].height as i64 * 4 || all.owned == 0, "only the root is left")
+}
+
+fn limits() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "display"); return }
+    defer server_free(s)
+    let all = &s.images
+    test_expect(all.owned_limit >= IMAGE_LIMIT_LEAST && all.imported_limit >= IMAGE_LIMIT_LEAST, "limits by memory")
+    let c = person(s, 0)
+    context(s, c)
+    all.owned_limit = all.owned + 1000
+    let refused = all.refused
+    pixmap(s, c, c.base + 1, 16, 15)
+    test_expect(!c.request_error, "a pixmap within the limit")
+    pixmap(s, c, c.base + 2, 4, 3)
+    test_expect(failed_with(c, 11) && pixmap_lookup(s, c.base + 2) == null && all.refused == refused + 1, "BadAlloc at the limit")
+    window(s, c, c.base + 3, 20, 10)
+    test_expect(!c.request_error, "a window without pixels costs nothing")
+    fill(s, c, c.base + 3, 1, 0, 1 | 1 << 16)
+    test_expect(failed_with(c, 11), "BadAlloc for drawing into it")
+    ask(s, c, 54, 0, [(c.base + 1) as i64][..])
+    fill(s, c, c.base + 3, 1, 0, 1 | 1 << 16)
+    test_expect(!c.request_error, "room again after a free")
+    all.owned_limit = IMAGE_LIMIT_LEAST
+    // Many small ones are no trouble.
+    var made: bool = true
+    for i in 0..5000 {
+        pixmap(s, c, c.base + 1000 + i as u32, 1, 1)
+        if c.request_error { made = false }
+    }
+    test_expect(made, "thousands of pixmaps")
+}
+
+fn buffer(state: *DriState, fd: i64) -> *DriBuffer {
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bytes: 4096, layout: DriLayout { width: 16, height: 16, depth: 24 } }
+    return buf
+}
+
+fn imports() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "display"); return }
+    defer server_free(s)
+    let state = heap_alloc_zeroed(sizeof(DriState)) as *DriState
+    if state == null { test_expect(false, "state"); return }
+    defer heap_free(state as *u8)
+    state.ready.ep = -1
+    let all = &s.images
+    let fd = @syscall(319, "one", 1)
+    let more = @syscall(319, "two", 1)
+    let again = @syscall(32, fd)
+    test_expect(fd >= 0 && more >= 0 && again >= 0, "descriptors")
+    let a = image_of_buffer(all, 1, buffer(state, fd), true)
+    let b = image_of_buffer(all, 2, buffer(state, again), true)
+    let c = image_of_buffer(all, 2, buffer(state, more), true)
+    if a == null || b == null || c == null { test_expect(false, "images of buffers"); return }
+    test_expect(image_same_storage(a, b) && !image_same_storage(a, c) && image_twin(a) == b && image_twin(c) == null, "one buffer, two imports")
+    test_expect(all.imported == 8192 && all.accounts[1].imported == 4096 && all.accounts[2].imported == 4096, "paid once")
+    image_drop(a)
+    test_expect(all.imported == 8192 && all.accounts[1].imported == 0 && all.accounts[2].imported == 8192, "the other import takes it over")
+    all.imported_limit = 8192
+    let late = buffer(state, @syscall(319, "three", 1))
+    test_expect(image_of_buffer(all, 1, late, true) == null && all.refused == 1, "no import over the limit")
+    dri3_drop(late)
+    image_drop(b)
+    image_drop(c)
+    test_expect(all.imported == 0 && all.buffers == null && all.imported_peak == 8192, "all given back")
+}
+
+// Whoever opens for a write makes the other copies old, whoever reads does not.
+fn serials() {
+    let s = server_new(8, 8)
+    if s == null { test_expect(false, "display"); return }
+    defer server_free(s)
+    let image = image_new(&s.images, -1, 4, 4, 8, 7)
+    if image == null { test_expect(false, "image"); return }
+    test_expect(image.account == &s.images.server && image.pixels[15] == 7, "an image of the server")
+    let serial = image.serial
+    test_expect(image_open(image, false) && image.serial == serial && image.memory == serial, "reading changes nothing")
+    test_expect(image_open(image, true) && image.serial == serial + 1 && image.memory == image.serial, "a write makes a new serial")
+    let held = image_hold(image)
+    image_drop(image)
+    test_expect(held.pixels[0] == 7, "held after its owner let go")
+    image_drop(held)
+    test_expect(s.images.server.owned == s.images.owned, "no bytes lost")
+}
+
+fn main() -> i64 {
+    free_order()
+    limits()
+    imports()
+    serials()
+    return test_finish()
+}

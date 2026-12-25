@@ -1,0 +1,583 @@
+// The queue for a renderer beside the protocol thread, proven with one that
+// follows a script: order, waiting, limits, failures and freeing in any order.
+import std.mem
+import std.os
+import std.testing
+import core.model
+import core.slots
+import core.windows
+import backends.native.native_display
+import display.composite
+import display.present
+import fake_renderer
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.render
+import graphics.renderer
+import picture_script
+import backends.nested.nested
+import protocol.transport
+import protocol.wire
+
+const ROOMY = 1 << 30
+
+fn wide(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y & 0xffff) << 16 }
+
+fn start(f: *Fake, limit: i64) -> *Server {
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "display"); return null }
+    s.keep_session = true
+    fake_attach(s, f, limit)
+    context(s, person(s, 0))
+    return s
+}
+
+fn stop(s: *Server, f: *Fake) {
+    server_free(s)
+    test_expect(f.closed && f.images == 0, "the renderer has nothing left")
+}
+
+// One pixel as a client reads it.
+fn pixel(s: *Server, c: *Client, id: u32, x: i64, y: i64) -> u32 {
+    fake_spoil(s)
+    ask(s, c, 73, 2, [id as i64, wide(x, y), wide(1, 1), 0xffffffff][..])
+    if c.request_error || c.out_len != 36 { return JUNK }
+    return read32(c.output[0..36], 32, false)
+}
+
+fn queue(c: *Client, op: u8, data: u8, words: []const i64) {
+    let at = c.in_len
+    c.input[at] = op
+    c.input[at + 1] = data
+    write16(c.input[0..c.in_cap], at + 2, (1 + words.len) as u16, false)
+    for i in 0..words.len { write32(c.input[0..c.in_cap], at + 4 + i * 4, words[i] as u32, false) }
+    c.in_len = at + 4 + words.len * 4
+}
+
+fn run(s: *Server, c: *Client) -> i64 {
+    var budget = BatchBudget { started: true, deadline_ns: os_clock_ns() + 10000000000 }
+    c.out_len = 0
+    return run_batch(s, c, &budget)
+}
+
+// Drawing by device and processor in turn, and who has to wait for it.
+fn in_turn() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let other = person(s, 1)
+    var h = Heard { ordered: true }
+    let a = c.base + 1
+    let b = c.base + 2
+    pixmap(s, c, a, 8, 8)
+    pixmap(s, c, b, 8, 8)
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0xff0000, &h) == RENDER_SENT, "red by the device")
+    test_expect(f.ran == 0 && renderer_busy(s), "nothing ran yet")
+    // Exclusive or with blue, by the processor.
+    ask(s, c, 56, 0, [(c.base + GC) as i64, 5, 6, 0x0000ff][..])
+    ask(s, c, 70, 0, [a as i64, (c.base + GC) as i64, wide(0, 0), wide(4, 8)][..])
+    test_expect(f.blocked >= 1 && pixel(s, c, a, 0, 0) == 0xff00ff && pixel(s, c, a, 4, 0) == 0xff0000, "the processor draws on top")
+    test_expect(device_copy(s, 0, a, b, Spot { x: 1, y: 1, w: 7, h: 7 }, 0, 0, &h) == RENDER_SENT, "copy of both")
+    test_expect(device_fill(s, 0, a, Spot { w: 1, h: 1 }, 1, &h) == RENDER_WAIT, "the source cannot change below a copy")
+    test_expect(device_fill(s, 0, b, Spot { w: 1, h: 1 }, 1, &h) == RENDER_WAIT, "nor can its target")
+    test_expect(renderer_poll(s) && !renderer_busy(s) && h.count == 2 && h.good == 2 && h.ordered, "results are published in order")
+    test_expect(device_fill(s, 0, b, Spot { x: 7, y: 7, w: 9, h: 9 }, 0x00ff00, &h) == RENDER_SENT, "a second change on the device")
+    test_expect(renderer_poll(s), "and its result")
+    test_expect(pixel(s, c, b, 0, 0) == 0 && pixel(s, c, b, 1, 1) == 0xff00ff && pixel(s, c, b, 5, 1) == 0xff0000 &&
+        pixel(s, c, b, 7, 7) == 0x00ff00, "all of it shows")
+
+    // Two readers of one image go together.
+    let d = c.base + 3
+    let e = c.base + 4
+    pixmap(s, c, d, 8, 8)
+    pixmap(s, c, e, 8, 8)
+    f.backwards = true
+    test_expect(device_copy(s, 0, a, d, Spot { w: 8, h: 8 }, 0, 0, &h) == RENDER_SENT &&
+        device_copy(s, 0, a, e, Spot { w: 8, h: 8 }, 0, 0, &h) == RENDER_SENT, "two readers")
+    f.manual = true
+    f.allowed = 1
+    test_expect(!renderer_poll(s) && s.images.renderer.open == 1, "one of two results")
+    f.allowed = 1
+    test_expect(renderer_poll(s) && pixel(s, c, e, 0, 0) == 0xff00ff && pixel(s, c, d, 0, 0) == 0xff00ff, "both copies")
+
+    // While a job runs, requests for pixels wait in their client's input.
+    f.allowed = 0
+    f.blocked = 0
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x123456, null) == RENDER_SENT, "a long job")
+    var first: [64]u8
+    var second: [64]u8
+    c.input = &first[0]
+    c.in_cap = 64
+    c.start = 0
+    other.input = &second[0]
+    other.in_cap = 64
+    queue(c, 73, 2, [a as i64, wide(0, 0), wide(1, 1), 0xffffffff][..])
+    queue(other, 14, 0, [a as i64][..])
+    test_expect(run(s, c) == BATCH_IDLE && c.out_len == 0 && c.start == 0, "GetImage waits")
+    test_expect(run(s, other) == BATCH_IDLE && other.out_len == 32 && other.output[0] == 1, "GetGeometry of another client does not")
+    test_expect(renderer_deadline(s) > os_clock_ns(), "the loop looks after the job")
+    f.allowed = 1
+    test_expect(renderer_poll(s) && renderer_deadline(s) == -1, "the loop goes on at once")
+    let _ = run(s, c)
+    test_expect(c.out_len == 36 && read32(c.output[0..36], 32, false) == 0x123456 && f.blocked == 1, "then the pixels come")
+    c.input = null
+    c.in_cap = 0
+    c.in_len = 0
+    c.start = 0
+    other.input = null
+    other.in_cap = 0
+    other.in_len = 0
+    other.start = 0
+    stop(s, &f)
+}
+
+// Names and clients go away while their jobs run.
+fn gone_early() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    var h = Heard { ordered: true }
+    let a = c.base + 1
+    let b = c.base + 2
+    f.manual = true
+    let before = s.images.owned
+    pixmap(s, c, a, 8, 8)
+    pixmap(s, c, b, 8, 8)
+    test_expect(device_copy(s, 0, a, b, Spot { w: 8, h: 8 }, 0, 0, &h) == RENDER_SENT, "a copy")
+    ask(s, c, 54, 0, [a as i64][..])
+    ask(s, c, 54, 0, [b as i64][..])
+    test_expect(s.images.owned == before + 512, "the job keeps both images")
+    pixmap(s, c, b, 8, 8)
+    let stale = s.images.renderer.stale
+    f.allowed = 1
+    test_expect(renderer_poll(s) && h.count == 1 && h.good == 0 && s.images.renderer.stale == stale + 1, "the name means another pixmap now")
+    test_expect(pixel(s, c, b, 0, 0) == 0 && s.images.owned == before + 256, "which stays as it is")
+
+    // The window's client leaves during a job, and the window with it.
+    let gone = person(s, 5)
+    context(s, gone)
+    let w = gone.base + 1
+    window(s, gone, w, 10, 10)
+    test_expect(device_fill(s, 5, w, Spot { w: 10, h: 10 }, 5, &h) == RENDER_SENT, "a window drawn by the device")
+    let account = s.images.accounts[5]
+    server_disconnect(s, 5)
+    test_expect(find_window(s, w) == null && !account.open && account.jobs == 1 && account.owned == 400, "its account waits for the job")
+    let next = person(s, 5)
+    context(s, next)
+    window(s, next, w, 4, 4)
+    f.allowed = 1
+    test_expect(renderer_poll(s) && h.count == 2 && h.good == 0 && s.images.owned == before + 256 + 64, "then all of it is free")
+    test_expect(pixel(s, next, w, 0, 0) == 0, "the next window with this number is not touched")
+
+    // A result nobody asked for.
+    let late = s.images.renderer.stale
+    f.stray = 12345
+    test_expect(!renderer_poll(s) && s.images.renderer.stale == late + 1, "a stray result")
+    test_expect(device_fill(s, 0, b, Spot { w: 8, h: 8 }, 9, &h) == RENDER_SENT, "a job")
+    let number = s.images.renderer.clock
+    f.allowed = 1
+    test_expect(renderer_poll(s), "its result")
+    f.stray = number
+    let serial = image_named(s, b).serial
+    test_expect(!renderer_poll(s) && image_named(s, b).serial == serial && h.count == 3, "a result that comes twice")
+
+    // A new session waits for the jobs of the old one.
+    test_expect(device_fill(s, 0, b, Spot { w: 8, h: 8 }, 1, &h) == RENDER_SENT, "a last job")
+    s.keep_session = false
+    server_disconnect(s, 5)
+    server_disconnect(s, 0)
+    test_expect(reset_session(s) && s.reset_pending, "no reset yet")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(reset_session(s) && !s.reset_pending && s.images.renderer.on, "the reset, with the renderer still there")
+    s.keep_session = true
+    let again = person(s, 0)
+    context(s, again)
+    pixmap(s, again, a, 2, 2)
+    test_expect(device_fill(s, 0, a, Spot { w: 2, h: 2 }, 77, &h) == RENDER_SENT, "a job in the new session")
+    // This one is still on the way when the server ends.
+    stop(s, &f)
+    test_expect(h.count == 5, "every job is answered once")
+}
+
+fn bounds() {
+    var f: Fake
+    let s = start(&f, 64 * 64 * 4 * 3)
+    if s == null { return }
+    var h = Heard { ordered: true }
+    f.manual = true
+    var sent: i64
+    for slot in 0..5 {
+        let c = &s.clients[slot]
+        if slot != 0 { let _ = person(s, slot) }
+        for i in 0..RENDER_SHARE + 1 {
+            let id = c.base + 1 + i as u32
+            pixmap(s, c, id, 2, 2)
+            let result = device_fill(s, slot, id, Spot { w: 2, h: 2 }, slot as u32 * 100 + i as u32, &h)
+            if result == RENDER_SENT { sent += 1 }
+            else { test_expect(result == RENDER_WAIT && (i == RENDER_SHARE || slot == 4), "only the share or a full queue makes a job wait") }
+        }
+    }
+    test_expect(sent == RENDER_JOBS && s.images.renderer.open_peak == RENDER_JOBS, "the queue is full")
+    // Reading still works, it has a place of its own.
+    let c = &s.clients[0]
+    test_expect(pixel(s, c, c.base + 3, 1, 1) == 2, "GetImage with a full queue")
+    test_expect(s.images.renderer.open == 0 && renderer_busy(s) && h.count == 0, "it waited for all, but nobody heard of them yet")
+    test_expect(renderer_poll(s) && h.count == RENDER_JOBS && h.good == RENDER_JOBS && h.ordered, "all are done")
+    test_expect(s.images.accounts[0].jobs == 0, "the share is free again")
+    let last = &s.clients[3]
+    test_expect(pixel(s, last, last.base + 16, 0, 0) == 315, "the last job of another client")
+
+    // The device has room for three of these at most.
+    let refused = s.images.refused
+    let big = c.base + 50
+    for i in 0..4 { pixmap(s, c, big + i as u32, 64, 64) }
+    f.manual = false
+    test_expect(device_fill(s, 0, big, Spot { w: 64, h: 64 }, 1, &h) == RENDER_SENT &&
+        device_fill(s, 0, big + 1, Spot { w: 64, h: 64 }, 2, &h) == RENDER_SENT && renderer_poll(s), "two fit")
+    test_expect(device_fill(s, 0, big + 2, Spot { w: 64, h: 64 }, 3, &h) == RENDER_NO && s.images.refused == refused + 1, "no more than the device has")
+    ask(s, c, 54, 0, [big as i64][..])
+    test_expect(device_fill(s, 0, big + 2, Spot { w: 64, h: 64 }, 3, &h) == RENDER_SENT && renderer_poll(s), "room after a free")
+    // Things that are no job.
+    test_expect(device_fill(s, 0, big, Spot { w: 1, h: 1 }, 3, &h) == RENDER_NO, "no image")
+    test_expect(device_fill(s, 0, big + 1, Spot { x: 64, w: 1, h: 1 }, 3, &h) == RENDER_NO, "nothing inside")
+    test_expect(device_copy(s, 0, big + 1, big + 1, Spot { w: 1, h: 1 }, 0, 0, &h) == RENDER_NO, "onto itself")
+    stop(s, &f)
+}
+
+fn failures() {
+    var f: Fake
+    var s = start(&f, ROOMY)
+    if s == null { return }
+    var c = &s.clients[0]
+    var h = Heard { ordered: true }
+    let a = c.base + 1
+    let b = c.base + 2
+    pixmap(s, c, a, 8, 8)
+    pixmap(s, c, b, 8, 8)
+    // The contents are on the device alone when the next job fails.
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x111111, &h) == RENDER_SENT && renderer_poll(s), "a job that works")
+    fake_spoil(s)
+    f.fails = 1
+    test_expect(device_fill(s, 0, a, Spot { x: 2, y: 2, w: 2, h: 2 }, 0x222222, &h) == RENDER_SENT && renderer_poll(s), "one that fails")
+    test_expect(h.good == 2 && pixel(s, c, a, 2, 2) == 0x222222 && pixel(s, c, a, 4, 4) == 0x111111, "is done in main memory")
+    f.fails = 1
+    test_expect(device_copy(s, 0, a, b, Spot { x: 1, y: 1, w: 4, h: 4 }, 1, 1, &h) == RENDER_SENT, "a copy that fails")
+    test_expect(pixel(s, c, b, 2, 2) == 0x222222 && pixel(s, c, b, 1, 1) == 0x111111 && pixel(s, c, b, 0, 0) == 0, "also when somebody waits for it")
+    test_expect(renderer_poll(s) && h.count == 3 && h.good == 3, "it is still published")
+
+    // Silence. The window had contents that only the device knew.
+    let w = c.base + 3
+    window(s, c, w, 8, 8)
+    fill(s, c, w, 0x333333, 0, wide(8, 8))
+    ask(s, c, 2, 0, [w as i64, 2048, 0x8000][..])
+    test_expect(device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x444444, &h) == RENDER_SENT && renderer_poll(s), "a newer picture on the device")
+    f.silent = true
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x555555, &h) == RENDER_SENT, "a job without an answer")
+    test_expect(!renderer_poll(s) && !s.images.renderer.lost, "it may take a while")
+    for i in 0..RENDER_JOBS { s.images.renderer.jobs[i].sent_ns -= RENDER_WAIT_NS }
+    c.out_len = 0
+    test_expect(renderer_poll(s) && s.images.renderer.lost, "but not for ever")
+    test_expect(c.out_len == 32 && c.output[0] == 12 && read32(c.output[0..32], 4, false) == w, "the window asks to be drawn again")
+    test_expect(pixel(s, c, a, 0, 0) == 0x555555 && pixel(s, c, w, 0, 0) == 0x333333, "main memory took over")
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 1, &h) == RENDER_NO && h.count == 5 && h.good == 5, "no more jobs")
+    // The lost renderer still writes when it wakes up. Nothing it uses is free.
+    var held: i64
+    for i in 0..RENDER_JOBS + 1 { if s.images.renderer.jobs[i].held { held += 1 } }
+    test_expect(held == 1, "its last job is kept")
+    ask(s, c, 54, 0, [a as i64][..])
+    f.silent = false
+    let _ = renderer_poll(s)
+    test_expect(f.count == 0 && !s.images.renderer.jobs[0].held && pixel(s, c, w, 0, 0) == 0x333333, "a late result only frees")
+    stop(s, &f)
+
+    // Bringing back fails or never ends: older contents, no hang and no crash.
+    for how in 0..2 {
+        s = start(&f, ROOMY)
+        if s == null { return }
+        c = &s.clients[0]
+        pixmap(s, c, a, 8, 8)
+        fill(s, c, a, 0x101010, 0, wide(8, 8))
+        test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x202020, null) == RENDER_SENT && renderer_poll(s), "only on the device")
+        if how == 0 { f.no_saves = true } else { f.silent = true }
+        ask(s, c, 73, 2, [a as i64, 0, wide(1, 1), 0xffffffff][..])
+        test_expect(c.out_len == 36 && read32(c.output[0..36], 32, false) == 0x101010 && s.images.renderer.lost, "what main memory had")
+        ask(s, c, 54, 0, [a as i64][..])
+        stop(s, &f)
+    }
+}
+
+// The same buffer under two images is one thing for the queue.
+fn shared_buffers() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let state = heap_alloc_zeroed(sizeof(DriState)) as *DriState
+    if state == null { test_expect(false, "state"); return }
+    defer heap_free(state as *u8)
+    state.ready.ep = -1
+    let fd = @syscall(319, "one", 1)
+    let all = &s.images
+    let a = image_of_buffer(all, 1, shared(state, fd), true)
+    let b = image_of_buffer(all, 2, shared(state, @syscall(32, fd)), true)
+    let plain = image_new(all, 0, 16, 16, 24, 3)
+    if a == null || b == null || plain == null { test_expect(false, "images"); return }
+    f.manual = true
+    test_expect(device_send(s, RenderAsk { kind: RENDER_FILL, target: a, pixel: 1 }, Spot { w: 4, h: 4 }, null) == RENDER_SENT, "a job into a buffer")
+    test_expect(device_send(s, RenderAsk { kind: RENDER_COPY, source: b, target: plain }, Spot { w: 4, h: 4 }, null) == RENDER_WAIT, "its other name waits")
+    image_drop(a)
+    image_drop(b)
+    test_expect(all.imported == 4096 && all.buffers != null, "the job keeps the buffer")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(all.imported == 0 && all.buffers == null, "and lets go of it")
+    image_drop(plain)
+    stop(s, &f)
+}
+
+fn shared(state: *DriState, fd: i64) -> *DriBuffer {
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bytes: 4096, layout: DriLayout { width: 16, height: 16, depth: 24 } }
+    return buf
+}
+
+// The real event loop: a held back request goes on when the result comes, with
+// nothing else to wake it.
+fn event_loop() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let a = c.base + 1
+    pixmap(s, c, a, 4, 4)
+    test_expect(device_fill(s, 0, a, Spot { w: 4, h: 4 }, 0xabcdef, null) == RENDER_SENT, "a job")
+    let ep = @syscall(291, 0x80000)
+    let wake = @syscall(283, 1, 0x80800)
+    let end = @syscall(283, 1, 0x80800)
+    var pair: [2]i32
+    test_expect(ep >= 0 && wake >= 0 && end >= 0 && @syscall(53, 1, 0x80801, 0, &pair[0]) == 0, "descriptors")
+    defer os_close(ep)
+    defer os_close(wake)
+    defer os_close(end)
+    defer os_close(pair[1] as i64)
+    let soon: [4]i64 = [0, 0, 0, 30000000]
+    let later: [4]i64 = [0, 0, 0, 300000000]
+    f.ready_ns = os_clock_ns() + 25000000
+    s.images.renderer.fd = wake
+    c.out_len = 0
+    c.fd = pair[0] as i64
+    c.watched = 1
+    test_expect(@syscall(286, wake, 0, &soon, null) == 0 && @syscall(286, end, 0, &later, null) == 0 &&
+        watch_fd(ep, 1, wake, 1, TOKEN_RENDER) && watch_fd(ep, 1, end, 1, TOKEN_STOP) &&
+        watch_fd(ep, 1, c.fd, 1, client_token(c)), "timers")
+    var q: [20]u8
+    q[0] = 73
+    q[1] = 2
+    write16(q[..], 2, 5, false)
+    write32(q[..], 4, a, false)
+    write32(q[..], 12, 0x10001, false)
+    write32(q[..], 16, 0xffffffff, false)
+    test_expect(os_write(pair[1] as i64, &q[0], 20) == 20, "GetImage sent")
+    var host: HostDisplay
+    var native: NativeDisplay
+    test_expect(service(s, ep, -1, -1, &host, &native, 1024) == 0, "the loop ends")
+    var back: [64]u8
+    test_expect(os_read(pair[1] as i64, &back[0], 64) == 36 && read32(back[..], 32, false) == 0xabcdef && f.blocked == 1, "the answer came without another wake")
+    stop(s, &f)
+}
+
+fn presented() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let a = c.base + 1
+    let w = c.base + 2
+    pixmap(s, c, a, 8, 8)
+    window(s, c, w, 8, 8)
+    fill(s, c, w, 1, 0, wide(8, 8))
+    f.manual = true
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x778899, null) == RENDER_SENT, "the frame is being drawn")
+    ask(s, c, PRESENT_OPCODE, 1, [w as i64, a as i64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])
+    test_expect(!c.request_error, "PresentPixmap")
+    let state = s.present as *PresentState
+    let image = image_named(s, w)
+    let serial = image.serial
+    var until = os_clock_ns() + 60000000
+    while os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(2) }
+    test_expect(state.count == 1 && image.serial == serial && f.blocked == 0, "the frame waits without holding up the loop")
+    f.allowed = 1
+    until = os_clock_ns() + 1000000000
+    while state.count != 0 && os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(2) }
+    test_expect(state.count == 0 && pixel(s, c, w, 3, 3) == 0x778899, "then it is shown")
+    stop(s, &f)
+}
+
+// The same drawing on two servers. One of them gives part of it to the device,
+// which fails now and then. Whatever is read has to be the same.
+struct Dice { state: u64 }
+
+fn roll(d: *Dice, sides: i64) -> i64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    return (d.state >> 33) as i64 % sides
+}
+
+struct Pair { with: *Server, without: *Server, f: Fake, dice: Dice, jobs: i64, differ: i64, name: u32 }
+
+fn both(p: *Pair, op: u8, data: u8, words: []const i64) {
+    ask(p.without, &p.without.clients[0], op, data, words)
+    asked(p, op, data, words)
+}
+
+fn asked(p: *Pair, op: u8, data: u8, words: []const i64) {
+    // Requests for pixels wait until all jobs are done and heard of.
+    if renderer_blocks(p.with, op) { p.f.manual = false; let _ = renderer_poll(p.with) }
+    fake_spoil(p.with)
+    ask(p.with, &p.with.clients[0], op, data, words)
+}
+
+fn same(p: *Pair, id: u32, width: i64, height: i64) {
+    both(p, 73, 2, [id as i64, 0, wide(width, height), 0xffffffff][..])
+    let a = &p.without.clients[0]
+    let b = &p.with.clients[0]
+    var equal = a.out_len == b.out_len && a.out_len == 32 + width * height * 4
+    // All but the number of the request.
+    if equal { for i in 4..a.out_len { if a.output[i] != b.output[i] { equal = false; break } } }
+    if !equal { p.differ += 1 }
+}
+
+fn step(p: *Pair) {
+    let d = &p.dice
+    let c = &p.with.clients[0]
+    let base = c.base as i64
+    let gc = base + GC as i64
+    // Two pixmaps, a window and the name of its contents.
+    let things: [4]i64 = [base + 1, base + 2, base + 3, p.name as i64]
+    let id = things[roll(d, 4)]
+    let from = things[roll(d, 4)]
+    let at = Spot { x: roll(d, 14), y: roll(d, 10), w: 1 + roll(d, 16), h: 1 + roll(d, 12) }
+    let x = roll(d, 6)
+    let y = roll(d, 6)
+    let color = roll(d, 0x1000000)
+    if roll(d, 9) == 0 { p.f.fails = 1 }
+    p.f.backwards = roll(d, 2) == 0
+    p.f.manual = roll(d, 2) == 0
+    p.f.allowed = roll(d, 3)
+    let what = roll(d, 14)
+    if what < 7 {
+        both(p, 56, 0, [gc, 4, color][..])
+        var result: i64
+        fake_spoil(p.with)
+        if what < 4 { result = device_fill(p.with, 0, id as u32, at, color as u32, null) }
+        else { result = device_copy(p.with, 0, from as u32, id as u32, at, x, y, null) }
+        // A client whose job does not fit waits, and here it draws itself.
+        let plain = result != RENDER_SENT
+        if !plain { p.jobs += 1 }
+        let rect: [4]i64 = [id, gc, wide(at.x, at.y), wide(at.w, at.h)]
+        let area: [6]i64 = [from, id, gc, wide(x, y), wide(at.x, at.y), wide(at.w, at.h)]
+        if what < 4 {
+            ask(p.without, &p.without.clients[0], 70, 0, rect[..])
+            if plain { asked(p, 70, 0, rect[..]) }
+        } else {
+            ask(p.without, &p.without.clients[0], 62, 0, area[..])
+            if plain { asked(p, 62, 0, area[..]) }
+        }
+    } else if what == 7 {
+        both(p, 72, 2, [id, gc, wide(2, 1), wide(at.x, at.y), 24 << 8, color, color / 3][..])
+    } else if what == 8 {
+        // Tiled with a pixmap that the device may have drawn.
+        both(p, 56, 0, [base + 91, 1024, base + 2][..])
+        both(p, 70, 0, [base + 1, base + 91, wide(at.x, at.y), wide(at.w, at.h)][..])
+    } else if what == 9 {
+        // Through a clip mask, which is a copy of the pixmap's bits.
+        let sent = device_fill(p.with, 0, c.base + 4, at, 1, null)
+        both(p, 56, 0, [base + 93, 4, 1][..])
+        ask(p.without, &p.without.clients[0], 70, 0, [base + 4, base + 93, wide(at.x, at.y), wide(at.w, at.h)][..])
+        if sent != RENDER_SENT { asked(p, 70, 0, [base + 4, base + 93, wide(at.x, at.y), wide(at.w, at.h)][..]) }
+        both(p, 56, 0, [base + 92, 4 | 1 << 19, color, base + 4][..])
+        both(p, 70, 0, [id, base + 92, 0, wide(12, 12)][..])
+    } else if what == 10 {
+        both(p, RENDER_OPCODE, 8, [3, base + 101, base + 105, base + 103, 0, wide(x, y), wide(at.x, at.y), wide(at.w, at.h)][..])
+    } else if what == 11 {
+        // The window gets other pixels, the old ones keep their name.
+        both(p, 12, 0, [base + 3, 12, 12 + x, 10 + y][..])
+        same(p, p.name, 8, 8)
+        both(p, 54, 0, [p.name as i64][..])
+        p.name += 1
+        both(p, COMPOSITE_OPCODE, 6, [base + 3, p.name as i64][..])
+    } else if what == 12 {
+        both(p, 61, 0, [base + 3, wide(x, y), wide(at.w, at.h)][..])
+    } else {
+        both(p, 65, 0, [id, gc, 0, wide(at.w, at.h)][..])
+    }
+    if roll(d, 3) == 0 { let _ = renderer_poll(p.with) }
+    if roll(d, 4) == 0 { same(p, things[roll(d, 3)] as u32, 8, 8) }
+    if roll(d, 12) == 0 { same(p, ROOT, 64, 48) }
+}
+
+fn prepare(s: *Server) {
+    let c = person(s, 0)
+    let base = c.base as i64
+    context(s, c)
+    pixmap(s, c, c.base + 1, 16, 12)
+    pixmap(s, c, c.base + 2, 16, 12)
+    ask(s, c, 53, 1, [base + 4, ROOT as i64, wide(16, 12)][..])
+    ask(s, c, 53, 8, [base + 5, ROOT as i64, wide(16, 12)][..])
+    // Its bits do not move when the size changes.
+    ask(s, c, 1, 24, [base + 3, ROOT as i64, wide(2, 1), wide(14, 12), 1 << 16, VISUAL as i64, 2 | 16, 0x40, 1][..])
+    ask(s, c, 8, 0, [base + 3][..])
+    ask(s, c, 55, 0, [base + 91, ROOT as i64, 256, 1][..])
+    ask(s, c, 55, 0, [base + 92, ROOT as i64, 0][..])
+    ask(s, c, 55, 0, [base + 93, base + 4, 4, 1][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 101, base + 1, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 103, base + 3, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [base + 105, base + 5, RF_A8 as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, base + 105, 0, 0x8080 << 16, 0, wide(9, 9)][..])
+    ask(s, c, COMPOSITE_OPCODE, 1, [base + 3, 0][..])
+    ask(s, c, COMPOSITE_OPCODE, 6, [base + 3, base + 1000][..])
+    test_expect(!c.request_error && pixmap_lookup(s, c.base + 1000) != null, "the scene is ready")
+}
+
+fn compared(seed: i64) {
+    let p = heap_alloc_zeroed(sizeof(Pair)) as *Pair
+    if p == null { test_expect(false, "pair"); return }
+    defer heap_free(p as *u8)
+    p.with = server_new(64, 48)
+    p.without = server_new(64, 48)
+    if p.with == null || p.without == null { test_expect(false, "displays"); return }
+    p.dice.state = seed as u64
+    fake_attach(p.with, &p.f, ROOMY)
+    prepare(p.with)
+    prepare(p.without)
+    p.name = p.with.clients[0].base + 1000
+    for i in 0..3000 {
+        step(p)
+        if p.differ != 0 { break }
+    }
+    p.f.manual = false
+    let _ = renderer_poll(p.with)
+    let base = p.with.clients[0].base
+    same(p, base + 1, 16, 12)
+    same(p, base + 2, 16, 12)
+    same(p, ROOT, 64, 48)
+    test_expect(p.differ == 0, "the device changes nothing that is read")
+    test_expect(p.jobs > 700 && !p.with.images.renderer.lost, "and it did a good part of the work")
+    server_free(p.without)
+    stop(p.with, &p.f)
+}
+
+fn main() -> i64 {
+    in_turn()
+    gone_early()
+    bounds()
+    failures()
+    shared_buffers()
+    event_loop()
+    presented()
+    for seed in 1..9 { compared(seed) }
+    return test_finish()
+}
