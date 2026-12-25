@@ -1,0 +1,243 @@
+// Atomic control of outputs. One commit carries everything that belongs
+// together: route, mode, plane and color of one output or of both. The kernel
+// takes all of it or nothing.
+//
+// Each new configuration is first sent as TEST_ONLY. A passed test is no
+// promise, so the commit can still fail. After a failed commit the planes are
+// read back. When they are not as before, nobody knows what the display reads:
+// ATOMIC_UNSURE, and the device is given back.
+//
+// Page flips carry one framebuffer, do not block and are not tested first.
+// Their events come the same way as those of the old calls.
+//
+// Cursor and overlay planes, variable refresh and fences for the display get
+// their properties in card.fsc and one more line in atomic_show.
+import std.mem
+import backends.native.card
+import backends.native.hdr as hc
+import backends.native.kms
+
+const ATOMIC_ITEMS = 160
+const ATOMIC_TEST: u32 = 0x100
+const ATOMIC_NONBLOCK: u32 = 0x200
+const ATOMIC_MODESET: u32 = 0x400
+const ATOMIC_EVENT: u32 = 1
+const ATOMIC_INVALID: i64 = -22
+const ATOMIC_UNSURE: i64 = -100000
+
+// The driver says no to what was asked, and would do so again. Everything else
+// passes by itself or means that the device is gone.
+fn atomic_refusal(error: i64) -> bool {
+    match error {
+        0, -4, -6, -11, -12, -13, -16, -19, ATOMIC_UNSURE => { return false }
+        _ => { return true }
+    }
+}
+
+// The objects that one output uses.
+struct AtomicHead { connector: *CardObject, crtc: *CardObject, plane: *CardObject }
+
+struct AtomicItem { object: *CardObject, slot: i64, value: u64 }
+struct AtomicChange {
+    card: *Card, count: i64, items: [ATOMIC_ITEMS]AtomicItem,
+    // Something the change needs does not exist.
+    broken: bool,
+}
+
+// What an output is to show. Framebuffer 0 switches it off.
+struct AtomicSet { k: *Kms, fb: u32, mode: *Mode }
+
+fn atomic_put(c: *AtomicChange, o: *CardObject, slot: i64, value: u64) {
+    if c.count == ATOMIC_ITEMS || o == null || o.prop[slot].id == 0 { c.broken = true; return }
+    c.items[c.count] = AtomicItem { object: o, slot: slot, value: value }
+    c.count += 1
+}
+
+// Another program may have left a value that would change the picture.
+fn atomic_neutral(c: *AtomicChange, o: *CardObject, slot: i64, value: u64) {
+    let p = &o.prop[slot]
+    if p.id != 0 && (p.old != value || p.wrote) { atomic_put(c, o, slot, value) }
+}
+
+fn atomic_original(c: *AtomicChange, o: *CardObject, slot: i64) {
+    if o.prop[slot].wrote { atomic_put(c, o, slot, card_old(&o.prop[slot])) }
+}
+
+fn atomic_clear_planes(c: *AtomicChange, crtc: u32, keep: *CardObject) {
+    for i in 0..c.card.count {
+        let o = &c.card.objects[i]
+        if o.kind != hc.PLANE || o == keep || o.lit != crtc { continue }
+        atomic_put(c, o, PLANE_CRTC, 0)
+        atomic_put(c, o, PLANE_FB, 0)
+    }
+}
+
+fn atomic_show(c: *AtomicChange, k: *Kms, mode: u32, fb: u32, m: *Mode) {
+    let link = &k.way
+    atomic_put(c, link.connector, CON_CRTC, link.crtc.id as u64)
+    // A failed link training is tried again only when this is good.
+    if link.connector.prop[CON_LINK].id != 0 { atomic_put(c, link.connector, CON_LINK, 0) }
+    if k.color.hdr {
+        atomic_put(c, link.connector, CON_SPACE, k.hdr.space)
+        atomic_put(c, link.connector, CON_BPC, 10)
+        atomic_put(c, link.connector, CON_HDR, k.hdr.metadata as u64)
+    } else {
+        atomic_neutral(c, link.connector, CON_SPACE, 0)
+        atomic_neutral(c, link.connector, CON_HDR, 0)
+    }
+    atomic_put(c, link.crtc, CRTC_ACTIVE, 1)
+    atomic_put(c, link.crtc, CRTC_MODE, mode as u64)
+    for slot in CRTC_VRR..(CRTC_MATRIX + 1) { atomic_neutral(c, link.crtc, slot, 0) }
+    atomic_clear_planes(c, link.crtc.id, link.plane)
+    atomic_put(c, link.plane, PLANE_CRTC, link.crtc.id as u64)
+    atomic_put(c, link.plane, PLANE_FB, fb as u64)
+    let w = m.width as u64
+    let h = m.height as u64
+    let place: [8]u64 = [0, 0, w << 16, h << 16, 0, 0, w, h]
+    for i in 0..8 { atomic_put(c, link.plane, PLANE_SRC + i, place[i]) }
+    atomic_neutral(c, link.plane, PLANE_TURN, 1)
+    atomic_neutral(c, link.plane, PLANE_ALPHA, 0xffff)
+}
+
+fn atomic_hide(c: *AtomicChange, connector: *CardObject, crtc: *CardObject) {
+    atomic_put(c, connector, CON_CRTC, 0)
+    if connector != null { for slot in CON_SPACE..(CON_HDR + 1) { atomic_original(c, connector, slot) } }
+    atomic_put(c, crtc, CRTC_ACTIVE, 0)
+    atomic_put(c, crtc, CRTC_MODE, 0)
+    if crtc != null { atomic_clear_planes(c, crtc.id, null) }
+}
+
+fn atomic_send(c: *AtomicChange, flags: u32, tag: u64) -> i64 {
+    let r = hc.drmModeAtomicAlloc()
+    if r == null { return -12 }
+    defer hc.drmModeAtomicFree(r)
+    for i in 0..c.count {
+        let item = &c.items[i]
+        let p = &item.object.prop[item.slot]
+        if !card_keep(c.card, p) { return ATOMIC_INVALID }
+        if hc.drmModeAtomicAddProperty(r, item.object.id, p.id, item.value) < 0 { return -12 }
+    }
+    return hc.drmModeAtomicCommit(c.card.fd, r, flags, tag as *void) as i64
+}
+
+fn atomic_accepted(c: *AtomicChange) {
+    for i in 0..c.count {
+        let item = &c.items[i]
+        let o = item.object
+        o.prop[item.slot].wrote = true
+        if o.kind == hc.PLANE && item.slot == PLANE_CRTC { o.lit = item.value as u32 }
+        if o.kind == hc.PLANE && item.slot == PLANE_FB { o.shown = item.value as u32 }
+    }
+}
+
+// After an error: do the planes of this change still have what they had? If
+// not, all of it may have been made, so all of it has to be undone.
+fn atomic_unchanged(c: *AtomicChange) -> bool {
+    var same = true
+    for i in 0..c.count {
+        let o = c.items[i].object
+        if o.kind != hc.PLANE || c.items[i].slot != PLANE_FB { continue }
+        let p = hc.drmModeGetPlane(c.card.fd, o.id)
+        if p == null { return false }
+        let shown = p.fb
+        let lit = p.crtc
+        hc.drmModeFreePlane(p)
+        if shown == o.shown { continue }
+        for j in 0..c.count { c.items[j].object.prop[c.items[j].slot].wrote = true }
+        o.shown = shown
+        o.lit = lit
+        same = false
+    }
+    return same
+}
+
+fn atomic_apply(c: *AtomicChange, test_only: bool) -> i64 {
+    if c.broken { return ATOMIC_INVALID }
+    if c.count == 0 { return 0 }
+    var error = atomic_send(c, ATOMIC_TEST | ATOMIC_MODESET, 0)
+    if error != 0 || test_only { return error }
+    error = atomic_send(c, ATOMIC_MODESET, 0)
+    if error == 0 { atomic_accepted(c); return 0 }
+    if !atomic_unchanged(c) { return ATOMIC_UNSURE }
+    return error
+}
+
+// Change one output, or several in the same moment. 0 or a negative errno.
+fn atomic_set(list: []const AtomicSet, test_only: bool) -> i64 {
+    var c: AtomicChange
+    c.card = list[0].k.card
+    var modes: [2]u32
+    if list.len > 2 { return ATOMIC_INVALID }
+    for i in 0..list.len {
+        let want = &list[i]
+        if want.fb == 0 { atomic_hide(&c, want.k.way.connector, want.k.way.crtc); continue }
+        if want.k.way.plane == null || hc.drmModeCreatePropertyBlob(c.card.fd, want.mode as *void, 68, &modes[i]) != 0 {
+            c.broken = true
+            continue
+        }
+        atomic_show(&c, want.k, modes[i], want.fb, want.mode)
+    }
+    let error = atomic_apply(&c, test_only)
+    // The kernel keeps a mode for as long as an output uses it.
+    for i in 0..2 { if modes[i] != 0 { hc.drmModeDestroyPropertyBlob(c.card.fd, modes[i]) } }
+    return error
+}
+
+fn atomic_flip(k: *Kms, fb: u32) -> i64 {
+    var c: AtomicChange
+    c.card = k.card
+    atomic_put(&c, k.way.plane, PLANE_FB, fb as u64)
+    if c.broken { return ATOMIC_INVALID }
+    let error = atomic_send(&c, ATOMIC_NONBLOCK | ATOMIC_EVENT, k.tag)
+    if error == 0 { atomic_accepted(&c); return 0 }
+    if !atomic_unchanged(&c) { return ATOMIC_UNSURE }
+    return error
+}
+
+// Find the objects of an output whose connector and CRTC are chosen.
+fn atomic_claim(k: *Kms) -> bool {
+    var taken: *CardObject
+    if k.peer != null { taken = k.peer.way.plane }
+    // A dock can add connectors later.
+    let connector = card_add(k.card, hc.CONNECTOR, k.connector)
+    let crtc = card_find(k.card, hc.CRTC, k.previous.id)
+    if connector == null || connector.prop[CON_CRTC].id == 0 || crtc == null { return false }
+    let plane = card_primary(k.card, crtc, k.color.hdr, taken)
+    if plane == null { return false }
+    k.way = AtomicHead { connector: connector, crtc: crtc, plane: plane }
+    return true
+}
+
+// Switch off what another program left on for a monitor that is gone.
+fn atomic_drop(card: *Card, connector: u32, crtc: u32) -> i64 {
+    var c: AtomicChange
+    c.card = card
+    atomic_hide(&c, card_add(card, hc.CONNECTOR, connector), card_find(card, hc.CRTC, crtc))
+    return atomic_apply(&c, false)
+}
+
+const GIVEN_BACK = 0
+const GIVEN_OFF = 1     // the old picture is gone, so the outputs are off
+const GIVEN_NOT = 2
+
+// Return every property the server ever wrote to its first value, on all
+// outputs at once. Cursor planes and color of the next program included.
+fn atomic_give_back(card: *Card) -> i64 {
+    for round in 0..2 {
+        var c: AtomicChange
+        c.card = card
+        for i in 0..card.count {
+            let o = &card.objects[i]
+            for slot in 0..CARD_SLOTS {
+                let p = &o.prop[slot]
+                if !p.wrote || (o.kind == hc.CONNECTOR && slot == CON_LINK) { continue }
+                var value = card_old(p)
+                if round == 1 && ((o.kind == hc.CONNECTOR && slot == CON_CRTC) ||
+                   (o.kind != hc.CONNECTOR && slot <= 1)) { value = 0 }
+                atomic_put(&c, o, slot, value)
+            }
+        }
+        if atomic_apply(&c, false) == 0 { return round }
+    }
+    return GIVEN_NOT
+}
