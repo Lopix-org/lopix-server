@@ -151,13 +151,16 @@ test-software: gles-software
 # Only this render node is there, neither a display node nor the user's session:
 #   make gpu-check RENDER_NODE=/dev/dri/renderD128
 .PHONY: gpu-check
-gpu-check: $(BINARY) build/test-gpu_check
+gpu-check: $(BINARY) build/test-gpu_check build/test-stream_cases
 	@test -n "$(RENDER_NODE)" || { echo "Name the graphics card, for example RENDER_NODE=/dev/dri/renderD128"; exit 2; }
 	@bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
 	    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /sys /sys --proc /proc \
 	    --dev /dev --dev-bind "$(RENDER_NODE)" "$(RENDER_NODE)" --tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix \
 	    --setenv PATH /usr/bin --setenv HOME /tmp --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
-	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check timeout 150 /tmp/gpu_check /tmp/lopix-server "$(RENDER_NODE)"
+	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check --ro-bind "$(CURDIR)/build/test-stream_cases" /tmp/stream_cases \
+	    sh -c 'timeout 150 /tmp/gpu_check /tmp/lopix-server "$$0" || exit 1; for part in 1 2 3 4; do \
+	        timeout 90 /tmp/stream_cases $$part card "$$0" || { echo "GPU check FAILED: the card draws other pixels than the processor"; exit 1; }; done; \
+	        echo "GPU check passed: windows, blur, shadows and text look the same as from the processor"' "$(RENDER_NODE)"
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.
@@ -584,8 +587,8 @@ endif
 VIRGL_LIBS += $(VIRGL_APP_TOOLS) $(VIRGL_APP_LIBS) $(VIRGL_APP_EXTRA) $(VIRGL_APP_TEST)
 virgl: $(VIRGL_APP_TEST)
 endif
-virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT) build/test-gpu_check $(GLES_LIBS)
-virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-gpu_check build/test-virtual_monitor
+virgl: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(VIRGL_CLIENT) build/test-gpu_check build/test-stream_cases $(GLES_LIBS)
+virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-gpu_check build/test-stream_cases build/test-virtual_monitor
 	$(VM_BASE)
 	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d
 	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
@@ -594,6 +597,7 @@ virgl: $(VM_SERVER) $(VM_CHECK) build/virgl/init $(VIRGL_CLIENT) build/test-gpu_
 	cp /usr/share/glvnd/egl_vendor.d/50_mesa.json $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d/
 	cp $(VIRGL_CLIENT) $(VKMS_ROOT)/bin/test-virgl
 	cp build/test-gpu_check $(VKMS_ROOT)/bin/gpu-check
+	cp build/test-stream_cases $(VKMS_ROOT)/bin/stream-cases
 	cp -L $(GLES_LIBS) $(VKMS_ROOT)/usr/lib/
 ifeq ($(VIRGL_VULKAN),1)
 	mkdir -p $(VKMS_ROOT)/usr/share/vulkan/icd.d
