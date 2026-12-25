@@ -103,6 +103,21 @@ present-metrics: $(BINARY) build/test-present_metrics
 	@echo "build/test-present_metrics"; $(SOFTWARE_SESSION) timeout 45 build/test-present_metrics
 
 test-software: present-metrics
+
+# What lopix-composite with shadows and blur makes the server draw, from a copy
+# of the source with counters. Measures, checks nothing, about a minute.
+LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
+PAINT_BLUR ?= 10
+.PHONY: paint-cost
+build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | build
+	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
+	patch -s -d build/probe/src -p1 < tests/paint_probe.patch
+	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) src/main.fsc -o ../lopix-server-probe
+build/test-paint_cost: tests/present_live.fsc
+paint-cost: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/paint_cost.sh" /work/paint_cost.sh
+paint-cost: build/lopix-server-probe build/test-paint_cost
+	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) "1920 1080 1" "3840 2160 2"
+
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live

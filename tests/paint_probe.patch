@@ -1,0 +1,196 @@
+--- a/backends/nested/nested.fsc
++++ b/backends/nested/nested.fsc
+@@ -1,5 +1,7 @@
+ // Development display backend. The host sees a single ordinary X11 window.
+ // Child XIDs, drawing and input policy belong to the independent Lopix server.
++import core.probe
++import std.os
+ import std.dynlib
+ import std.mem
+ import std.io
+@@ -762,8 +764,12 @@
+         let time = now_ms()
+         // Render only the active viewport, in its child-root coordinates.
+         // The XImage retains the startup stride and can hold every mode.
++        let area_all = view.width as i64 * view.height as i64
++        let output_ns = os_clock_ns()
+         scanout_view_at(s, h.pixels + offset, pitch, h.inside, view.x, view.y,
+             view.width, view.height, time)
++        probe_kind(PROBE_OUTPUT, area_all, output_ns)
++        let compare_ns = os_clock_ns()
+         var plan = HostPlan {}
+         if same_view {
+             plan = host_plan(h.pixels + offset, h.previous + offset, pitch,
+@@ -773,8 +779,11 @@
+             plan.rects[0] = HostArea { width: view.width as i64, height: view.height as i64 }
+             plan.count = 1
+         }
++        probe_kind(PROBE_COMPARE, area_all, compare_ns)
+         for i in 0..plan.count {
+             let area = plan.rects[i]
++            let upload_ns = os_clock_ns()
++            defer probe_kind(PROBE_UPLOAD, area.width * area.height, upload_ns)
+             let source_x = view.x as i64 + area.x
+             let source_y = view.y as i64 + area.y
+             let dest_x = area.x
+--- a/core/probe.fsc
++++ b/core/probe.fsc
+@@ -0,0 +1,64 @@
++// Counts and times the drawing of the server. Only in the probe build.
++import std.io
++import std.os
++
++struct ProbeRow { count: i64, pixels: i64, ns: i64 }
++const PROBE_COPY = 0
++const PROBE_OVER = 1
++const PROBE_SOLID = 2
++const PROBE_MASK = 3
++const PROBE_FRONT = 4
++const PROBE_OTHER = 5
++const PROBE_FILL = 6
++const PROBE_CONVERT = 7
++const PROBE_BACKING = 8
++const PROBE_OUTPUT = 9
++const PROBE_COMPARE = 10
++const PROBE_UPLOAD = 11
++const PROBE_KINDS = 12
++var probe_rows: [PROBE_KINDS]ProbeRow
++var probe_ops: [8448]ProbeRow
++var probe_wall: i64
++var probe_cpu: i64
++
++struct ProbeTime { sec: i64, nsec: i64 }
++extern "libc.so.6" fn clock_gettime(id: i32, t: *ProbeTime) -> i32
++fn probe_cpu_now() -> i64 {
++    var t: ProbeTime
++    let _ = clock_gettime(2, &t)
++    return t.sec * 1000000000 + t.nsec
++}
++fn probe_add(row: *ProbeRow, pixels: i64, start: i64) {
++    row.count += 1
++    row.pixels += pixels
++    row.ns += os_clock_ns() - start
++}
++fn probe_kind(kind: i64, pixels: i64, start: i64) { probe_add(&probe_rows[kind], pixels, start) }
++fn probe_op(op: u8, minor: u8, pixels: i64, start: i64) {
++    var at = op as i64
++    if op >= 128 { at = 256 + (op as i64 - 128) * 64 + (minor & 63) as i64 }
++    probe_add(&probe_ops[at], pixels, start)
++}
++fn probe_line(name: *const u8, id: i64, row: *ProbeRow) {
++    io_print("probe ") io_print(name)
++    if id >= 0 { io_print(" ") io_print_i64(id) }
++    io_print(" ") io_print_i64(row.count)
++    io_print(" ") io_print_i64(row.pixels)
++    io_print(" ") io_print_i64(row.ns)
++    io_println("")
++    *row = ProbeRow {}
++}
++// Prints what happened since the last call and starts again.
++fn probe_flush() {
++    let wall = os_clock_ns()
++    let cpu = probe_cpu_now()
++    var whole = ProbeRow { count: 1, pixels: wall - probe_wall, ns: cpu - probe_cpu }
++    probe_line("whole", -1, &whole)
++    let names: [PROBE_KINDS]*const u8 = ["copy", "over", "over-solid", "over-mask", "front", "other", "fill",
++        "convert", "backing", "output", "compare", "upload"]
++    for i in 0..PROBE_KINDS { probe_line(names[i], -1, &probe_rows[i]) }
++    for i in 0..8448 { if probe_ops[i].count > 0 { probe_line("op", i, &probe_ops[i]) } }
++    io_println("probe end")
++    probe_wall = os_clock_ns()
++    probe_cpu = probe_cpu_now()
++}
+--- a/display/composite.fsc
++++ b/display/composite.fsc
+@@ -1,5 +1,7 @@
+ // DAMAGE 1.1 and Composite 0.4. The CPU backend already keeps independent
+ // window contents. Redirection controls parent clipping and external names.
++import core.probe
++import std.os
+ import std.mem
+ import std.math
+ import core.model
+@@ -382,6 +384,8 @@
+     let right = min_i64(width, clip.x2 as i64 + b)
+     let bottom = min_i64(height, clip.y2 as i64 + b)
+     if left >= right || top >= bottom { return }
++    let probe_start = os_clock_ns()
++    defer probe_kind(PROBE_BACKING, (right - left) * (bottom - top), probe_start)
+     if b == 0 && w.meta.top == null && w.meta.saver == null && composite_overlay(w) == null &&
+         w.shape == null && w.pixels != null {
+         for y in top..bottom {
+--- a/graphics/render.fsc
++++ b/graphics/render.fsc
+@@ -1,5 +1,7 @@
+ // X Rendering Extension. Request numbering and formats follow renderproto
+ // and the public xcb-proto render.xml wire descriptions.
++import core.probe
++import std.os
+ import std.mem
+ import std.math
+ import core.model
+@@ -326,6 +328,8 @@
+     if d.depth <= 16 {
+         let stride = v.stride
+         let height = d.height
++        let probe_start = os_clock_ns()
++        defer probe_kind(PROBE_CONVERT, d.width * d.height, probe_start)
+         // Word-padded rows fit in the drawable's four bytes per pixel.
+         let bytes = stride * height
+         if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
+@@ -522,6 +526,18 @@
+     defer view_finish(&dst, true)
+     if !view_open(s, source, &src, false) || (mask != null && !view_open(s, mask, &alpha, false)) ||
+         !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
++    var kind: i64 = PROBE_OTHER
++    if q[4] == 1 && mask == null { kind = PROBE_COPY; if target.window != null { kind = PROBE_FRONT } }
++    if q[4] == 3 {
++        kind = PROBE_OVER
++        if mask != null { kind = PROBE_SOLID; if mask.source == null { kind = PROBE_MASK } }
++    }
++    let probe_x = render_i16(c, q, 28) as i64
++    let probe_y = render_i16(c, q, 30) as i64
++    let probe_w = min_i64(dst.color.surface.width, probe_x + read16(q, 32, c.big) as i64) - max_i64(0, probe_x)
++    let probe_h = min_i64(dst.color.surface.height, probe_y + read16(q, 34, c.big) as i64) - max_i64(0, probe_y)
++    let probe_start = os_clock_ns()
++    defer probe_kind(kind, max_i64(0, probe_w) * max_i64(0, probe_h), probe_start)
+     pixman_image_composite32(q[4] as u32, src.color.image, alpha.color.image, dst.color.image,
+         render_i16(c, q, 20), render_i16(c, q, 22), render_i16(c, q, 24), render_i16(c, q, 26),
+         render_i16(c, q, 28), render_i16(c, q, 30), read16(q, 32, c.big) as i32, read16(q, 34, c.big) as i32)
+@@ -545,6 +561,8 @@
+     if !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
+     defer view_finish(&dst, true)
+     for off in 20..q.len by 8 {
++        let probe_start = os_clock_ns()
++        defer probe_kind(PROBE_FILL, read16(q, off + 4, c.big) as i64 * read16(q, off + 6, c.big) as i64, probe_start)
+         pixman_image_composite32(q[4] as u32, src, null, dst.color.image, 0, 0, 0, 0,
+             render_i16(c, q, off), render_i16(c, q, off + 2),
+             read16(q, off + 4, c.big) as i32, read16(q, off + 6, c.big) as i32)
+--- a/protocol/dispatch.fsc
++++ b/protocol/dispatch.fsc
+@@ -1,4 +1,6 @@
+ import std.io
++import core.probe
++import std.os
+ import std.mem
+ import protocol.wire
+ import display.saver
+@@ -41,6 +43,8 @@
+ }
+ 
+ fn dispatch_request(s: *Server, c: *Client, q: []const u8) {
++    let probe_start = os_clock_ns()
++    defer probe_done(s, c, q, probe_start)
+     guarded_expire(s)
+     if q[0] != PRESENT_OPCODE { direct_leave(s) }
+     if s.direct_failed { client_fail(c, "the direct display failed"); return }
+@@ -64,3 +68,9 @@
+     dispatch_request_body(s, c, q)
+     composite_request_repaint(s, c, q)
+ }
++fn probe_done(s: *Server, c: *Client, q: []const u8, start: i64) {
++    var pixels: i64
++    if q[0] == 62 && q.len >= 28 { pixels = read16(q, 24, c.big) as i64 * read16(q, 26, c.big) as i64 }
++    probe_op(q[0], q[1], pixels, start)
++    if q[0] == 127 { probe_flush() }
++}
