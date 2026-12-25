@@ -1,0 +1,100 @@
+// What a Present job whose time has come still waits for: the acquire point of
+// its timeline, its wait fence, or the drawing into its image. The event loop
+// sleeps meanwhile. gpu/ready.fsc wakes it where the kernel can tell, requests
+// wake it for ordinary fences, and a timer that slows down covers the rest.
+import std.os
+import core.model
+import core.syncproto
+import display.present
+import gpu.dri3
+import gpu.ready
+import gpu.timeline
+import graphics.draw
+
+const WAIT_SLEEP: i64 = -1
+const WAIT_POLL_NS: i64 = 2000000
+// Look again even when a wake was promised.
+const WAIT_CHECK_NS: i64 = 1000000000
+// A copy that failed is tried again this long.
+const RETRY_NS: i64 = 4000000
+const RETRY_LIMIT_NS: i64 = 100000000
+
+struct PresentWait {
+    since: i64, failed: i64, armed: bool,
+    // In its turn already. Later frames for the same window stay behind it.
+    holds: bool,
+}
+
+fn present_later(now_ns: i64, delay: i64) -> i64 {
+    if now_ns > 0x7fffffffffffffff - delay { return 0x7fffffffffffffff }
+    return now_ns + delay
+}
+
+fn present_recheck(job: *PresentJob, now_ns: i64, promised: bool) -> i64 {
+    let w = &job.waiting
+    if w.since == 0 { w.since = now_ns }
+    if promised { return present_later(now_ns, WAIT_CHECK_NS) }
+    // A fence that is late already may be a little later.
+    let age = now_ns - w.since
+    if age < 100000000 { return present_later(now_ns, WAIT_POLL_NS) }
+    if age < 1000000000 { return present_later(now_ns, 2 * WAIT_POLL_NS) }
+    return present_later(now_ns, 8 * WAIT_POLL_NS)
+}
+
+fn present_acquired(s: *Server, job: *PresentJob) -> bool {
+    let r = &(s.dri3 as *DriState).ready
+    if !r.ops.signalled(job.acquire, job.acquire_point) {
+        if job.waiting.armed { return false }
+        job.waiting.armed = ready_arm(r, job.acquire, job.acquire_point)
+        // It may have been signalled between the look and the request.
+        if !job.waiting.armed || !r.ops.signalled(job.acquire, job.acquire_point) { return false }
+    }
+    if job.waiting.armed { job.waiting.armed = false; job.acquire.waits -= 1 }
+    return true
+}
+
+// True while the job cannot run. `until` is the time to look again, or
+// WAIT_SLEEP when a request or an event of this server ends the wait.
+fn present_waits(s: *Server, job: *PresentJob, now_ns: i64, until: *i64) -> bool {
+    until[0] = WAIT_SLEEP
+    if job.acquire != null && !present_acquired(s, job) {
+        until[0] = present_recheck(job, now_ns, job.waiting.armed)
+        return true
+    }
+    if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
+        if sync_fence_shared(s, job.wait) { until[0] = present_recheck(job, now_ns, false) }
+        return true
+    }
+    if job.pixmap != null && job.pixmap.dma != null {
+        let buf = job.pixmap.dma as *DriBuffer
+        if !ready_buffer(buf) {
+            let promised = buf.state != null && ready_arm_buffer(&buf.state.ready, buf)
+            until[0] = present_recheck(job, now_ns, promised)
+            job.waiting.holds = true
+            return true
+        }
+    }
+    return false
+}
+
+// An earlier frame for the same window has its turn but is not done.
+fn present_behind(state: *PresentState, job: *PresentJob, earlier: i64) -> bool {
+    if job.pixmap == null { return false }
+    for i in 0..earlier {
+        let other = state.queue[i]
+        if other.waiting.holds && other.target.window == job.target.window { return true }
+    }
+    return false
+}
+
+// Not every copy that fails is lost: memory may come back, a buffer may only
+// have been busy. The image is untouched and nobody was told anything, so try
+// again for a short while. False when the time is up.
+fn present_retry(job: *PresentJob, now_ns: i64, until: *i64) -> bool {
+    let w = &job.waiting
+    if w.failed == 0 { w.failed = now_ns }
+    if now_ns - w.failed >= RETRY_LIMIT_NS { return false }
+    w.holds = true
+    until[0] = present_later(now_ns, RETRY_NS)
+    return true
+}

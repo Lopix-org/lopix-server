@@ -1,0 +1,123 @@
+// Wakes the event loop when a timeline point or a graphics buffer is ready.
+// Everything hangs on one epoll descriptor of its own, so the loop watches a
+// single one and needs no table of what woke it: a wake only means "look
+// again", and a late or foreign one costs one look.
+//
+// The kernel offers no way to take a registration on a timeline back. One that
+// is no longer wanted stays until the point is signalled or the timeline is
+// gone, so each timeline carries a limited number and is polled past it.
+import std.mem
+import std.os
+import gpu.dri3
+import gpu.gbm
+import gpu.timeline
+
+const READY_PER_TIMELINE = 64
+const READY_POINTS: u64 = 0
+const READY_BUFFER: u64 = 1
+// _IOWR('d', 0xcf, struct drm_syncobj_eventfd) of drm.h, Linux 6.6 and later.
+const SYNCOBJ_EVENTFD = 0xc01864cf
+
+@packed struct ReadyEvent { flags: u32, token: u64 }
+struct SyncobjEventfd { handle: u32, flags: u32, point: u64, fd: i32, pad: u32 }
+
+// The two questions to the kernel, so that a test can answer them.
+struct ReadyOps {
+    signalled: fn(*Timeline, u64) -> bool,
+    arm: fn(*Timeline, u64, i64) -> bool,
+}
+struct ReadySet {
+    on: bool, points: bool, ep: i64, event: i64, wakes: i64, ops: ReadyOps,
+}
+
+fn ready_arm_kernel(obj: *Timeline, point: u64, event: i64) -> bool {
+    var ask = SyncobjEventfd { handle: obj.handle, point: point, fd: event as i32 }
+    return @syscall(16, obj.fd, SYNCOBJ_EVENTFD, &ask) == 0
+}
+
+fn ready_watch(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
+    var event = ReadyEvent { flags: flags, token: token }
+    return @syscall(233, ep, op, fd, &event) == 0
+}
+
+// Without it every wait falls back to a timer.
+fn ready_open(r: *ReadySet) -> bool {
+    r[0] = ReadySet { ops: ReadyOps { signalled: timeline_ready, arm: ready_arm_kernel } }
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { return false }
+    let event = @syscall(290, 0, 0x80800)
+    if event < 0 || !ready_watch(ep, 1, event, 1, READY_POINTS) {
+        if event >= 0 { os_close(event) }
+        os_close(ep)
+        return false
+    }
+    r.ep = ep
+    r.event = event
+    r.on = true
+    return true
+}
+
+fn ready_close(r: *ReadySet) {
+    if !r.on { return }
+    os_close(r.event)
+    os_close(r.ep)
+    r[0] = ReadySet {}
+}
+
+fn ready_readable(fd: i64) -> bool {
+    var p = DmaPoll { fd: fd as i32, events: 1 }
+    return @syscall(7, &p, 1, 0) == 1
+}
+
+// Ask for a point that is signalled later, then signal it.
+fn ready_probe(r: *ReadySet, fd: i32) {
+    if !r.on { return }
+    var own = Timeline { fd: fd }
+    if drmSyncobjCreate(fd, 0, &own.handle) != 0 { return }
+    defer drmSyncobjDestroy(fd, own.handle)
+    r.points = ready_arm_kernel(&own, 2, r.event) && timeline_signal(&own, 1) && !ready_readable(r.event) &&
+        timeline_signal(&own, 2) && ready_readable(r.event)
+    ready_drain(r)
+}
+
+fn ready_drain(r: *ReadySet) {
+    if !r.on { return }
+    var events: [16]ReadyEvent
+    let count = @syscall(232, r.ep, &events[0], 16, 0)
+    for i in 0..count {
+        r.wakes += 1
+        if events[i].token != READY_POINTS { continue } // a buffer reports once
+        var fired: u64
+        let _ = os_read(r.event, &fired as *u8, 8)
+    }
+}
+
+fn ready_arm(r: *ReadySet, obj: *Timeline, point: u64) -> bool {
+    if !r.on || !r.points || obj.waits >= READY_PER_TIMELINE || !r.ops.arm(obj, point, r.event) { return false }
+    obj.waits += 1
+    return true
+}
+
+// The fences a driver attached to a buffer by itself. Drawing into it is over
+// when it becomes readable. A descriptor without this answers at once.
+fn ready_buffer(buf: *DriBuffer) -> bool {
+    var p = DmaPoll { fd: buf.fd as i32, events: 1 }
+    return @syscall(7, &p, 1, 0) != 0
+}
+
+// One wake, asked for again each time the buffer is found busy. Clients hold
+// the same open file, so closing ours does not end the watch by itself.
+fn ready_arm_buffer(r: *ReadySet, buf: *DriBuffer) -> bool {
+    if !r.on { return false }
+    var op: i64 = 1
+    if buf.watched { op = 3 }
+    if !ready_watch(r.ep, op, buf.fd, 0x40000001, READY_BUFFER) { return false }
+    buf.watched = true
+    return true
+}
+
+fn ready_forget_buffer(r: *ReadySet, buf: *DriBuffer) {
+    if !buf.watched { return }
+    ready_watch(r.ep, 2, buf.fd, 0, 0)
+    buf.watched = false
+}

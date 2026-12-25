@@ -1,6 +1,7 @@
 import core.slots
 import std.testing
 import std.mem
+import std.os
 import core.model
 import core.properties
 import core.syncproto
@@ -11,34 +12,44 @@ import graphics.regions
 import graphics.pixman
 import display.composite
 import display.present
+import display.present_job
 import display.scanout
 import protocol.dispatch
 import gpu.dri3
 import gpu.gbm
+import backends.native.flip
 import backends.native.kms
 import backends.native.direct
 
 var acquired: u32
 var released: i64
-var restored: i64
 var result: i64
-var failed_restore: bool
 var scanning: u32
+var flying: u32
 
 fn acquire(k: *Kms, buf: *DriBuffer) -> u32 { return acquired }
-fn flip(k: *Kms, id: u32) -> i64 {
-    if result != FLIP_REJECTED { scanning = id }
+fn send(k: *Kms, id: u32) -> i64 {
+    if result == 0 { flying = id }
     return result
 }
-fn restore(k: *Kms, s: *Server) -> bool {
-    restored += 1
-    if failed_restore { return false }
-    scanning = 0
-    return true
-}
 fn release(k: *Kms, buf: *DriBuffer, id: u32) {
-    test_expect(id != scanning || failed_restore, "release follows replacement")
+    test_expect(id != scanning && id != flying, "release follows replacement")
     released += 1
+}
+// The display answers: the image, or one of the server's own buffers.
+fn arrive(s: *Server) {
+    let k = s.native_ctx as *Kms
+    test_expect(k.pending, "a flip is under way")
+    scanning = flying
+    flying = 0
+    flip_done(k)
+    direct_advance(s, os_clock_ns())
+}
+fn own_picture(s: *Server) {
+    let k = s.native_ctx as *Kms
+    test_expect(!k.pending && flying == 0, "ready for an ordinary flip")
+    k.pending = true
+    arrive(s)
 }
 
 fn make_job(pm: *Pixmap, w: *Window, serial: u32, idle: u32) -> *PresentJob {
@@ -55,9 +66,9 @@ fn make_job(pm: *Pixmap, w: *Window, serial: u32, idle: u32) -> *PresentJob {
     return job
 }
 
-fn submit(s: *Server, @consume job: *PresentJob, ops: DirectOps) -> bool {
-    if direct_try_with(s, job, ops) { return true }
-    present_drop(s, job)
+fn submit(s: *Server, @consume job: *PresentJob) -> bool {
+    if direct_try(s, job, os_clock_ns()) == DIRECT_TAKEN { return true }
+    present_discard(s, job)
     return false
 }
 
@@ -119,9 +130,6 @@ fn lifecycle() {
     k.dark = true
     test_expect(!direct_scene(s, &k, w), "output switched off")
     k.dark = false
-    k.pending = true
-    test_expect(!direct_scene(s, &k, w), "pending ordinary flip")
-    k.pending = false
     s.saver.active = true
     test_expect(!direct_scene(s, &k, w), "saver")
     s.saver.active = false
@@ -161,66 +169,96 @@ fn lifecycle() {
     let idle = c.base + 5
     fences.counter_top = 11
     fences.counters[10] = SyncCounter { id: idle, fence: true, shared_fd: -1 }
-    let ops = DirectOps { acquire: acquire, flip: flip, restore: restore, release: release }
-    state.count = 1
+    let d = &state.direct
+    d.ops = DirectOps { acquire: acquire, flip: send, release: release }
     let a = make_job(&pm, w, 1, idle)
-    if a == null { state.count = 0; test_expect(false, "job"); return }
+    if a == null { test_expect(false, "job"); return }
     a.whole = false
     acquired = 1
-    result = FLIP_DONE
-    test_expect(!direct_try_with(s, a, ops), "copy option or restricted region")
+    test_expect(direct_try(s, a, 0) == DIRECT_NO, "copy option or restricted region")
     a.whole = true
     acquired = 0
-    test_expect(!direct_try_with(s, a, ops) && released == 0, "import failure falls back")
+    test_expect(direct_try(s, a, 0) == DIRECT_NO && released == 0, "import failure falls back")
     acquired = 1
-    result = FLIP_REJECTED
-    test_expect(!direct_try_with(s, a, ops) && released == 1 && c.out_len == 0, "rejected flip cleaned up")
-    result = FLIP_UNKNOWN
-    test_expect(!direct_try_with(s, a, ops) && restored == 1 && released == 2, "lost event recovers before copy")
-    result = FLIP_DONE
-    test_expect(submit(s, a, ops), "first direct flip")
+    result = -22
+    test_expect(direct_try(s, a, 0) == DIRECT_NO && released == 1 && c.out_len == 0 && !k.pending, "rejected flip cleaned up")
+    result = 0
+    k.pending = true
+    test_expect(direct_try(s, a, 0) == DIRECT_WAIT && released == 1, "waits for an ordinary flip under way")
+    k.pending = false
+    d.barred = 5
+    test_expect(direct_try(s, a, 4) == DIRECT_NO, "barred after a loss")
+    test_expect(submit(s, a), "first direct flip")
+    test_expect(pm.refs == 2 && c.out_len == 0 && k.pending && s.direct_frames == 0, "accepted is not shown")
+    arrive(s)
     test_expect(pm.refs == 2 && sync_fence_state(s, idle) == 0 && c.out_len == 40 && c.output[11] == 1,
         "flip complete without idle or fence")
     test_expect(w.pixels[0] == 0 && s.direct_frames == 1, "no backing copy on entry")
     let b = make_job(&next_pm, w, 2, 0)
-    if b == null { state.count = 0; test_expect(false, "job"); return }
+    if b == null { test_expect(false, "job"); return }
     acquired = 2
-    test_expect(submit(s, b, ops), "replacement")
+    test_expect(submit(s, b) && pm.refs == 2 && sync_fence_state(s, idle) == 0, "the front stays until the replacement is shown")
+    arrive(s)
     test_expect(pm.refs == 1 && next_pm.refs == 2 && sync_fence_state(s, idle) == 1 &&
         c.out_len == 112 && c.output[48] == 2 && c.output[83] == 1 && w.pixels[0] == 0,
         "only previous front idle, still no copy")
-    state.direct.expires = 0
-    test_expect(direct_tick(s) == -1 && state.direct.job == null && next_pm.refs == 1 &&
-        c.out_len == 144 && released == 4, "timeout retires single-buffer client")
+    let again = make_job(&next_pm, w, 9, 0)
+    if again == null { test_expect(false, "job"); return }
+    test_expect(direct_shares(d, again) && !d.leaving, "an image that is on the screen")
+    present_discard(s, again)
+    test_expect(direct_tick(s, d.expires - 1) == 1 && direct_tick(s, d.expires) == -1 && d.leaving &&
+        next_pm.refs == 2 && s.repaint, "a client that stopped gets its image back")
     test_expect(w.pixels[0] == 20 && w.pixels[1] == 21 && w.pixels[2] == 22 && w.pixels[3] == 23,
         "snapshot latest frame excluding padding")
+    let sent = c.out_len
+    own_picture(s)
+    test_expect(!direct_held(d) && next_pm.refs == 1 && c.out_len == sent + 32 && released == 3, "after the server's picture is shown")
     let cursor_job = make_job(&pm, w, 3, 0)
-    if cursor_job == null { state.count = 0; test_expect(false, "job"); return }
+    if cursor_job == null { test_expect(false, "job"); return }
     var cursor: ScanCursor
     k.cursor = &cursor
     acquired = 3
-    test_expect(submit(s, cursor_job, ops), "enter before cursor change")
+    test_expect(submit(s, cursor_job) && !s.repaint, "enter before cursor change")
+    arrive(s)
     cursor.native_dirty = true
-    test_expect(direct_tick(s) == -1 && pm.refs == 1 && w.pixels[0] == 10, "leave before latching cursor damage")
+    test_expect(direct_tick(s, 0) == -1 && d.leaving && w.pixels[0] == 10, "leave before latching cursor damage")
+    own_picture(s)
+    test_expect(pm.refs == 1, "the image is back")
+    cursor.native_dirty = false
     let read_job = make_job(&next_pm, w, 4, 0)
-    if read_job == null { state.count = 0; test_expect(false, "job"); return }
+    if read_job == null { test_expect(false, "job"); return }
     acquired = 4
-    test_expect(submit(s, read_job, ops), "enter before a core request")
+    test_expect(submit(s, read_job), "enter before a core request")
+    arrive(s)
     var noop: [4]u8 = [127, 0, 1, 0]
     dispatch_request(s, c, noop[..])
-    test_expect(next_pm.refs == 1 && w.pixels[0] == 20 && state.direct.job == null, "dispatch restores backing")
+    test_expect(!d.leaving && w.pixels[0] == 10, "a request without pixels changes nothing")
+    var clear: [16]u8
+    clear[0] = 61
+    clear[2] = 4
+    write32(clear[..], 4, w.id, c.big)
+    clear[12] = 1
+    clear[14] = 1
+    dispatch_request(s, c, clear[..])
+    test_expect(d.leaving && next_pm.refs == 2 && w.pixels[0] == 20 && w.pixels[3] == 23,
+        "a drawing request finds the pixels in place and does not wait")
+    own_picture(s)
     test_expect(s.metrics.present_flip == 4 && s.metrics.present_flip == s.direct_frames && s.metrics.present_copy == 0 &&
-        s.metrics.present_cpu_bytes == 0, "one flip counted per confirmed frame, none for a refused or lost one")
+        s.metrics.present_cpu_bytes == 48, "one flip counted per confirmed frame, three copies of 16 bytes on the way out")
     let before = c.out_len
     let lost = make_job(&pm, w, 5, idle)
-    if lost == null { state.count = 0; test_expect(false, "job"); return }
+    if lost == null { test_expect(false, "job"); return }
     fences.counters[10].value = 0
-    result = FLIP_UNKNOWN
-    failed_restore = true
-    test_expect(submit(s, lost, ops) && s.direct_failed && pm.refs == 1 &&
-        sync_fence_state(s, idle) == 0 && c.out_len == before, "uncertain ownership never reports reuse")
-    test_expect(s.metrics.present_flip == 4, "an unproved flip is not counted")
-    state.count = 0
+    test_expect(submit(s, lost), "a flip whose event is lost")
+    let limit = k.sent_ns + FLIP_LIMIT_NS
+    test_expect(!flip_watch(&k, s, limit - 1) && flip_watch(&k, s, limit), "given up after the limit")
+    test_expect(pm.refs == 2 && sync_fence_state(s, idle) == 0 && c.out_len == before && w.pixels[0] == 10 && d.barred == limit + DIRECT_BAR_NS,
+        "uncertain ownership never reports reuse")
+    scanning = flying
+    flying = 0
+    own_picture(s)
+    test_expect(pm.refs == 1 && sync_fence_state(s, idle) == 1 && s.metrics.present_flip == 4 && s.metrics.present_copy == 1,
+        "proved by the next picture, and never counted as a flip")
     s.native_ctx = null
 }
 
@@ -238,7 +276,7 @@ fn main() -> i64 {
         "direct completion preserves dumb index")
     k.tag = 0xfffffffffffffffcu64
     test_expect(kms_next_tag(&k) && k.tag == 0xfffffffffffffffeu64, "last even tag")
-    test_expect(direct_flip(&k, 1) == FLIP_REJECTED && k.tag == 0xfffffffffffffffeu64, "reject tag wrap")
+    test_expect(!kms_next_tag(&k) && k.tag == 0xfffffffffffffffeu64, "reject tag wrap")
     k.pending = true
     test_expect(kms_events(&k, event[..]) && k.pending, "late completion cannot retire a new flip")
     lifecycle()

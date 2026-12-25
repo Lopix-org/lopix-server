@@ -44,11 +44,11 @@ one() { # width height scale window action
         }' /tmp/server.log
 }
 
+# "1920 1080 1" runs all four windows and actions, "1920 1080 1 glass move" one.
 for shape in "$@"; do
-    for window in plain glass; do
-        for action in move scroll; do
-            # shellcheck disable=SC2086
-            one $shape $window $action || exit 1
-        done
+    # shellcheck disable=SC2086
+    set -- $shape
+    for window in ${4:-plain glass}; do
+        for action in ${5:-move scroll}; do one "$1" "$2" "$3" $window $action || exit 1; done
     done
 done

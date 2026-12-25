@@ -1,0 +1,112 @@
+// The parts of the screen that changed since the last frame, for an output
+// that can keep the rest. Only drawing whose place is certain is noted here.
+// Everything else asks for the whole screen with Server.repaint, which also
+// covers what is noted.
+import std.math
+import core.model
+import protocol.wire
+import graphics.draw
+import graphics.pixman
+import graphics.render
+import display.composite
+
+const SCENE_PARTS = 8
+struct SceneParts { count: i64, boxes: [SCENE_PARTS]PxBox }
+
+fn scene_dirty(s: *Server) -> bool { return s.repaint || s.scene.count != 0 }
+
+// Boxes may overlap. When there are too many, one box around all replaces them.
+fn scene_add(scene: *SceneParts, box: PxBox) {
+    if box.x1 >= box.x2 || box.y1 >= box.y2 { return }
+    var all = box
+    for i in 0..scene.count {
+        let b = &scene.boxes[i]
+        if b.x1 <= box.x1 && b.y1 <= box.y1 && b.x2 >= box.x2 && b.y2 >= box.y2 { return }
+        if b.x1 >= box.x1 && b.y1 >= box.y1 && b.x2 <= box.x2 && b.y2 <= box.y2 { b[0] = box; return }
+        all.x1 = min_i64(all.x1 as i64, b.x1 as i64) as i32
+        all.y1 = min_i64(all.y1 as i64, b.y1 as i64) as i32
+        all.x2 = max_i64(all.x2 as i64, b.x2 as i64) as i32
+        all.y2 = max_i64(all.y2 as i64, b.y2 as i64) as i32
+    }
+    if scene.count == SCENE_PARTS { scene.boxes[0] = all; scene.count = 1; return }
+    scene.boxes[scene.count] = box
+    scene.count += 1
+}
+
+// The window a request draws into and the rectangle it stays in.
+fn scene_target(s: *Server, c: *Client, q: []const u8, box: *PxBox) -> *Window {
+    var pos: i64
+    var size: i64
+    var id: u32
+    var rects: i64
+    match q[0] {
+        70 => { rects = 12; id = read32(q, 4, c.big) }
+        62, 63 => { pos = 20; size = 24; id = read32(q, 8, c.big) }
+        72 => { pos = 16; size = 12; id = read32(q, 4, c.big) }
+        SHM_REQUEST_OPCODE => {
+            if q[1] != 3 { return null }
+            pos = 24
+            size = 20
+            id = read32(q, 4, c.big)
+        }
+        RENDER_OPCODE => {
+            if q[1] != 8 && q[1] != 26 { return null }
+            let p = render_request_target_picture(s, c, q)
+            // Drawing through an alpha map also changes the map.
+            if p == null || p.window == null || p.alpha != null { return null }
+            pos = 28
+            size = 32
+            if q[1] == 26 { rects = 20 }
+            id = p.window.id
+        }
+        _ => { return null }
+    }
+    if rects != 0 {
+        if rects + 8 > q.len { return null }
+        box[0] = PxBox { x1: 32767, y1: 32767, x2: -32768, y2: -32768 }
+        for at in rects..q.len - 7 by 8 {
+            let x = render_i16(c, q, at)
+            let y = render_i16(c, q, at + 2)
+            if x < box.x1 { box.x1 = x }
+            if y < box.y1 { box.y1 = y }
+            box.x2 = max_i64(box.x2 as i64, x as i64 + read16(q, at + 4, c.big) as i64) as i32
+            box.y2 = max_i64(box.y2 as i64, y as i64 + read16(q, at + 6, c.big) as i64) as i32
+        }
+        return find_window(s, id)
+    }
+    if size + 4 > q.len || pos + 4 > q.len { return null }
+    let x = render_i16(c, q, pos)
+    let y = render_i16(c, q, pos + 2)
+    box[0] = PxBox { x1: x, y1: y, x2: x + read16(q, size, c.big) as i32, y2: y + read16(q, size + 2, c.big) as i32 }
+    return find_window(s, id)
+}
+
+// Notes what a finished drawing request changed on the screen. False when the
+// place is not certain: the caller asks for the whole screen then.
+fn scene_note(s: *Server, c: *Client, q: []const u8) -> bool {
+    if !s.nested || s.repaint { return false }
+    var box: PxBox
+    let w = scene_target(s, c, q, &box)
+    if w == null || composite_manual_hidden(w) { return false }
+    box.x1 = max_i64(0, box.x1 as i64) as i32
+    box.y1 = max_i64(0, box.y1 as i64) as i32
+    box.x2 = min_i64(w.width as i64, box.x2 as i64) as i32
+    box.y2 = min_i64(w.height as i64, box.y2 as i64) as i32
+    // The storage of a window on the way up may be a background elsewhere.
+    var at = w
+    while at != null {
+        let redirect = at.composite as *Redirect
+        if redirect != null && redirect.backing != null && redirect.backing.tile_refs != 0 { return false }
+        if at.id == ROOT { break }
+        let dx = at.x as i32 + at.border as i32
+        let dy = at.y as i32 + at.border as i32
+        box.x1 += dx
+        box.y1 += dy
+        box.x2 += dx
+        box.y2 += dy
+        at = at.meta.parent
+    }
+    if at == null { return false }
+    scene_add(&s.scene, box)
+    return true
+}
