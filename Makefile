@@ -150,6 +150,13 @@ record-live: $(BINARY) build/test-record_live
 
 test-software: record-live
 
+# The lock and the socket of a display number after a crash and beside living servers.
+.PHONY: display-claim
+display-claim: $(BINARY) build/test-display_claim_live
+	@echo "build/test-display_claim_live"; $(SOFTWARE_SESSION) timeout 60 build/test-display_claim_live
+
+test-software: display-claim
+
 # Asynchronous grabs and the freeze of the same client's other grab, beside Xvfb.
 .PHONY: async-grab
 async-grab: $(BINARY) build/test-async_grab_live

@@ -1,0 +1,262 @@
+// The lock and the socket of a display after a crash, for two starts at once,
+// for a process number that is used again, and beside living servers. Runs only
+// where /tmp is private.
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import protocol.display_claim
+
+const SERVER = "build/lopix-server"
+const LOCK = "/tmp/.X63-lock"
+const SOCK = "/tmp/.X11-unix/X63"
+const OLD_NS: i64 = 3600000000000
+
+struct Run { process: *Process, pid: i64, ready: bool }
+
+fn start(r: *Run, args: []const *const u8) {
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    r[0] = Run { process: proc_spawn(args, &opts) }
+    if r.process != null { r.pid = proc_pid(r.process) }
+}
+// True for a server that is ready, false for one that has given up.
+fn ready(r: *Run) -> bool {
+    var byte: u8
+    while r.process != null && proc_read_stdout(r.process, &byte, 1) == 1 { if byte == 10 { r.ready = true; break } }
+    return r.ready
+}
+fn lopix(r: *Run) -> bool { start(r, [SERVER, ":63", "--headless", "--software", "--no-reset"][..]); return ready(r) }
+// With -displayfd it would write no lock.
+fn xvfb(r: *Run, unix: bool) -> bool {
+    if unix { start(r, ["/usr/bin/Xvfb", ":63", "-nolisten", "tcp", "-ac", "-noreset"][..]) }
+    else { start(r, ["/usr/bin/Xvfb", ":63", "-listen", "tcp", "-nolisten", "unix", "-nolisten", "local", "-ac", "-noreset"][..]) }
+    for _ in 0..1000 {
+        var info: [128]u8
+        // WNOHANG, WEXITED and WNOWAIT: ended, and end() still gets the result.
+        if r.process == null || (@syscall(247, 1, r.pid, &info[0], 0x1000005, null) == 0 && info[0] != 0) { return false }
+        if files().pid == r.pid && ((unix && claim_answers(SOCK, false)) || (!unix && claim_answers_tcp(63))) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn end(r: *Run, signal: i64) -> i64 {
+    if r.process == null { return -1 }
+    if signal != 0 { @syscall(62, r.pid, signal) }
+    var status: ProcStatus
+    if proc_wait(r.process, &status) != 0 { return -1 }
+    r.process = null
+    if !status.exited { return 1000 + status.signal as i64 }
+    return status.exit_code as i64
+}
+fn refused() -> bool {
+    var r: Run
+    let was_ready = lopix(&r)
+    if was_ready { end(&r, 15); return false }
+    return end(&r, 0) == 1
+}
+
+struct Files { lock: u64, sock: u64, pid: i64, mode: u32, size: i64 }
+fn files() -> Files {
+    var f: Files
+    var stat: FsStat
+    let fd = lock_read(LOCK, &stat, &f.pid)
+    if fd >= 0 { os_close(fd); f.lock = stat.ino; f.mode = stat.mode & 511; f.size = stat.size }
+    if fs_lstat(SOCK, &stat) == 0 { f.sock = stat.ino }
+    return f
+}
+fn same(a: Files, b: Files) -> bool { return a.lock == b.lock && a.sock == b.sock && a.pid == b.pid }
+fn nothing_left() -> bool {
+    let f = files()
+    if f.lock != 0 || f.sock != 0 { return false }
+    let dir = fs_dir_open("/tmp")
+    if dir == null { return false }
+    defer fs_dir_close(dir)
+    var entry: FsDirEntry
+    while fs_dir_next(dir, &entry) { if entry.name_len > 12 && mem_cmp_bytes(&entry.name[0], ".lopix-lock-", 12) == 0 { return false } }
+    return true
+}
+
+fn write_lock(text: *const u8) {
+    fs_unlink(LOCK)
+    let fd = os_open(LOCK, 0x800c1, 292)
+    test_expect(fd >= 0 && os_write(fd, text, str_len(text)) == str_len(text), "write a lock")
+    if fd >= 0 { os_close(fd) }
+}
+fn write_number(pid: i64) {
+    var text: StrBuf
+    strbuf_init(&text, 32)
+    defer strbuf_free(&text)
+    strbuf_push_i64(&text, pid)
+    while text.len < 10 { strbuf_push_byte(&text, ' ') }
+    strbuf_push_byte(&text, '\n')
+    write_lock(strbuf_cstr(&text))
+}
+// The lock was written an hour ago.
+fn age_lock() {
+    let then = clock_of(0) - OLD_NS
+    let times: [4]i64 = [then / 1000000000, 0, then / 1000000000, 0]
+    test_expect(@syscall(280, -100, LOCK, &times[0], 0) == 0, "age the lock")
+}
+// Leaves what a crash leaves. The number is free and nobody waits for it.
+fn crash() -> Files {
+    var r: Run
+    test_expect(lopix(&r), "a server that will crash")
+    test_expect(end(&r, 9) == 1009, "and has crashed")
+    return files()
+}
+
+fn after_a_crash() {
+    var first: Run
+    test_expect(lopix(&first), "the first server")
+    let a = files()
+    test_expect(a.pid == first.pid && a.mode == 292 && a.size == 11 && a.sock != 0, "its lock has its number")
+    @syscall(62, first.pid, 9)
+    os_sleep_ms(100)
+    // Its parent has not asked for it yet, as in a session that starts the next one at once.
+    test_expect(files().pid == first.pid && files().sock != 0, "a crash leaves both files")
+    var second: Run
+    test_expect(lopix(&second) && claim_answers(SOCK, false), "the next server has the same number")
+    test_expect(files().pid == second.pid, "and its own lock")
+    end(&first, 0)
+    test_expect(end(&second, 15) == 0 && nothing_left(), "a clean end leaves nothing")
+
+    let b = crash()
+    test_expect(b.pid != 0 && b.sock != 0, "again, and now nobody has the number")
+    test_expect(lopix(&second), "the next server")
+    test_expect(end(&second, 15) == 0 && nothing_left(), "nothing is left again")
+
+    crash()
+    fs_unlink(LOCK)
+    test_expect(lopix(&second), "a socket without a lock, from an older server")
+    end(&second, 15)
+    crash()
+    fs_unlink(SOCK)
+    test_expect(lopix(&second), "a lock without a socket")
+    test_expect(end(&second, 15) == 0 && nothing_left(), "nothing is left after both")
+}
+
+fn at_once(left_behind: bool) {
+    var runs: [6]Run
+    for _ in 0..12 {
+        if left_behind { crash() }
+        for i in 0..6 { start(&runs[i], [SERVER, ":63", "--headless", "--software", "--no-reset"][..]) }
+        var winner: i64 = -1
+        var count: i64
+        for i in 0..6 { if ready(&runs[i]) { count += 1; winner = i } }
+        var codes: i64
+        for i in 0..6 { if i != winner && end(&runs[i], 0) == 1 { codes += 1 } }
+        test_expect(count == 1 && codes == 5, "one of six has the display, the others say no")
+        if winner < 0 { return }
+        test_expect(files().pid == runs[winner].pid && claim_answers(SOCK, false) && claim_answers(SOCK, true), "it keeps its files")
+        test_expect(end(&runs[winner], 15) == 0 && nothing_left(), "and removes them")
+    }
+}
+
+fn number_again() {
+    var other: Run
+    start(&other, ["/usr/bin/sleep", "60"][..])
+    crash()
+    write_number(other.pid)
+    age_lock()
+    var r: Run
+    test_expect(lopix(&r) && files().pid == r.pid, "the number belongs to an unrelated, younger process")
+    test_expect(end(&r, 15) == 0 && nothing_left(), "nothing is left")
+    test_expect(@syscall(62, other.pid, 0) == 0, "that process lives")
+    // It was there before the lock, so it may be a server that starts.
+    crash()
+    write_number(other.pid)
+    let before = files()
+    test_expect(refused() && same(before, files()), "an older process keeps the lock")
+    end(&other, 9)
+    test_expect(lopix(&r), "until it ends")
+    end(&r, 15)
+    test_expect(lock_holder(@syscall(39), 0) == LockHolder.Gone, "the own number is from an earlier life")
+}
+
+fn living() {
+    var r: Run
+    test_expect(lopix(&r), "a living server")
+    let mine = files()
+    test_expect(refused() && same(mine, files()) && claim_answers(SOCK, false), "stays as it is")
+    @syscall(62, r.pid, 19)
+    test_expect(refused() && same(mine, files()), "also while it is stopped")
+    @syscall(62, r.pid, 18)
+    var other: Run
+    test_expect(!xvfb(&other, true) && same(mine, files()), "Xvfb respects the lock")
+    end(&other, 0)
+    end(&r, 15)
+
+    test_expect(xvfb(&r, true), "a living Xvfb")
+    let its = files()
+    test_expect(its.pid == r.pid && refused() && same(its, files()), "stays as it is")
+    age_lock()
+    test_expect(refused() && same(its, files()), "also after the clock was set")
+    write_number(999999)
+    let odd = files()
+    test_expect(refused() && same(odd, files()), "also when its number is from somewhere else")
+    fs_unlink(LOCK)
+    test_expect(refused() && files().lock == 0 && files().sock == its.sock && claim_answers(SOCK, false), "also without its lock")
+    end(&r, 15)
+    fs_unlink(LOCK); fs_unlink(SOCK)
+
+    test_expect(xvfb(&r, false) && files().sock == 0, "Xvfb with TCP alone")
+    age_lock()
+    let far = files()
+    test_expect(refused() && same(far, files()), "is heard as well")
+    end(&r, 15)
+    fs_unlink(LOCK)
+
+    test_expect(xvfb(&r, true) && end(&r, 9) == 1009 && files().sock != 0, "an Xvfb that crashed")
+    test_expect(lopix(&r) && files().pid == r.pid, "makes room")
+    end(&r, 15)
+}
+
+// lopix-session-launcher puts its own number into the lock and starts the server.
+fn reserved() {
+    write_number(@syscall(39))
+    let before = files()
+    var r: Run
+    test_expect(lopix(&r) && files().lock == before.lock, "a server on the number that its parent has taken")
+    test_expect(refused() && files().lock == before.lock && claim_answers(SOCK, false), "only one of them")
+    test_expect(end(&r, 9) == 1009 && lopix(&r), "and the next after a crash")
+    test_expect(end(&r, 15) == 0 && same(before, files()), "the lock stays with the parent")
+    fs_unlink(LOCK)
+}
+
+fn strange_files() {
+    write_lock("")
+    let empty = files()
+    test_expect(refused() && same(empty, files()), "a lock without a number stays")
+    fs_unlink(LOCK)
+    test_expect(app_text("/tmp/note", "   4000000\n") && @syscall(88, "/tmp/note", LOCK) == 0, "a link")
+    var stat: FsStat
+    test_expect(refused() && fs_exists("/tmp/note") && fs_lstat(LOCK, &stat) == 0 && stat.kind == FS_KIND_SYMLINK, "a link in its place stays")
+    fs_unlink(LOCK)
+    test_expect(app_text(SOCK, "text") && refused() && fs_exists(SOCK) && files().lock == 0, "a file in the place of the socket stays")
+    fs_unlink(SOCK)
+    test_expect(lock_number("       123\n"[0..11]) == 123 && lock_number("12 3"[0..4]) == 0 && lock_number("0"[0..1]) == 0 &&
+        lock_number("99999999999"[0..11]) == 0 && lock_number("-5"[0..2]) == 0, "numbers in locks")
+}
+fn app_text(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, 0x800c1, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, text, str_len(text)) == str_len(text)
+}
+
+fn main() -> i64 {
+    // Never beside a real display.
+    if !fs_exists("/work/build/lopix-server") || !nothing_left() { io_eprintln("Only in the sandbox of make display-claim"); return 1 }
+    after_a_crash()
+    at_once(false)
+    at_once(true)
+    number_again()
+    living()
+    reserved()
+    strange_files()
+    test_expect(nothing_left(), "no file of this test is left")
+    return test_finish()
+}
