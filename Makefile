@@ -3,6 +3,9 @@ FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
 COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
+# Other flags than last time build everything again.
+FLAGS_USED := build/flags
+$(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
 MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 SOURCES := $(shell find src -type f -name '*.fsc')
 BINARY := build/lopix-server
@@ -13,7 +16,7 @@ all: $(BINARY)
 build:
 	mkdir -p build
 
-$(BINARY): $(SOURCES) VERSION Makefile | build
+$(BINARY): $(SOURCES) VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 check:
@@ -62,7 +65,7 @@ build/test-modes_live: tests/app_display.fsc tests/clipboard_live.fsc tests/vidm
 build/test-fullscreen_live: tests/fullscreen_wm.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/app_display.fsc
 MODE_CLIENTS = build/test-modes_live build/test-fullscreen_live
 
-build/test-%: tests/%.fsc $(SOURCES) VERSION Makefile | build
+build/test-%: tests/%.fsc $(SOURCES) VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 RENDER_NODE ?=
@@ -70,7 +73,7 @@ RENDER_ARG = $(if $(RENDER_NODE),--render-node "$(RENDER_NODE)")
 
 # DPMS through the KMS code with a stand-in for libdrm and no DRM device.
 .PHONY: test-power-kms
-build/drm-stand-in.so: tests/drm_stand_in.fsc tests/drm_stand_state.fsc Makefile | build
+build/drm-stand-in.so: tests/drm_stand_in.fsc tests/drm_stand_state.fsc Makefile $(FLAGS_USED) | build
 	$(COMPILE) --shared $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 build/test-power_kms: tests/drm_stand_state.fsc
 test-power-kms: build/test-power_kms build/drm-stand-in.so
@@ -119,15 +122,36 @@ test-software: present-metrics
 # of the source with counters. Measures, checks nothing, about a minute.
 LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
 PAINT_BLUR ?= 10
+PAINT_CASES ?= "1920 1080 1" "3840 2160 2"
 .PHONY: paint-cost
-build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | build
+build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile $(FLAGS_USED) | build
 	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
 	patch -s -d build/probe/src -p1 < tests/paint_probe.patch
 	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) src/main.fsc -o ../lopix-server-probe
 build/test-paint_cost: tests/present_live.fsc
 paint-cost: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/paint_cost.sh" /work/paint_cost.sh
 paint-cost: build/lopix-server-probe build/test-paint_cost
-	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) "1920 1080 1" "3840 2160 2"
+	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) $(PAINT_CASES)
+
+# The same scene on two pairs of server and compositor. Every picture has to be
+# the same. Give the older pair as OLD_SERVER= and OLD_COMPOSITE=.
+PAINT_SAME := $(addprefix paint-same-,nested-18-10 nested-0-0 nested-24-0 nested-none-0 two-18-10)
+.PHONY: paint-same $(PAINT_SAME)
+OLD_COMPOSITE ?= $(LOPIX_COMPOSITE)
+build/test-paint_same: tests/present_live.fsc
+paint-same: $(PAINT_SAME)
+$(PAINT_SAME): SOFTWARE_FIXTURES = --ro-bind "$(CURDIR)/tests/paint_same.sh" /work/paint_same.sh
+$(PAINT_SAME): $(BINARY) build/test-paint_same
+	@test -x "$(OLD_SERVER)" || { echo "paint-same needs OLD_SERVER="; exit 2; }
+	@set -- $(subst -, ,$(@:paint-same-%=%)); \
+	$(patsubst %--,%,$(SOFTWARE_SESSION)) --ro-bind "$(OLD_SERVER)" /work/build/lopix-server --ro-bind "$(OLD_COMPOSITE)" /work/build/lopix-composite -- \
+	    sh paint_same.sh $$@ > build/$@.old & old=$$!; \
+	set -- $(subst -, ,$(@:paint-same-%=%)); \
+	$(patsubst %--,%,$(SOFTWARE_SESSION)) --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite -- sh paint_same.sh $$@ > build/$@.new; new=$$?; \
+	wait $$old && [ $$new = 0 ] || { echo "$@: a run failed"; tail -3 build/$@.old build/$@.new; exit 1; }; \
+	grep -v ^moving build/$@.old > build/$@.old.steps; grep -v ^moving build/$@.new > build/$@.new.steps; \
+	diff build/$@.old.steps build/$@.new.steps && echo "$@: $$(wc -l < build/$@.new.steps) pictures are the same"; same=$$?; \
+	grep -h ^moving build/$@.old | sed 's/^/  old /'; grep -h ^moving build/$@.new | sed 's/^/  new /'; exit $$same
 
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
@@ -325,10 +349,10 @@ build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
-build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile | build
+build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
-build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build
+build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile $(FLAGS_USED) | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
@@ -941,7 +965,7 @@ endif
 	grep -q '^LOPIX_DUAL_PASS' $(VM_DIR)/console.log
 	grep -q ' control $(VM_WAY)' $(VM_DIR)/console.log
 
-build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile
+build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile $(FLAGS_USED)
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@
 
@@ -958,6 +982,6 @@ native-color: $(VM_SERVER) build/native-color/init
 	grep -q '^LOPIX_NATIVE_COLOR_PASS' $(VM_DIR)/console.log
 	grep -q ' control $(VM_WAY)' $(VM_DIR)/console.log
 
-build/native-color/init: tests/vkms/native_color.fsc $(wildcard tests/vkms/*.fsc) tests/present_live.fsc tests/dri3_live.fsc Makefile
+build/native-color/init: tests/vkms/native_color.fsc $(wildcard tests/vkms/*.fsc) tests/present_live.fsc tests/dri3_live.fsc Makefile $(FLAGS_USED)
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@
