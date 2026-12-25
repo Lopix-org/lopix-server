@@ -9,8 +9,10 @@ import graphics.regions
 import graphics.pixman
 import graphics.draw
 import graphics.image
+import graphics.paint
 import graphics.render
 import graphics.visible
+import backends.native.direct
 import display.composite_device
 import display.saver
 import display.scanout
@@ -47,6 +49,9 @@ struct Redirect {
 struct CompositeState {
     damages: [DAMAGE_LIMIT]Damage, damage_count: i64, damage_top: i64, backing_count: i64,
     overlay_users: SlotMasks, damage_versions: [MAX_CLIENTS]u8, versions: [MAX_CLIENTS]u8,
+    // A backing that still lacks what was drawn in this box of its window.
+    // Only while one client's requests run, see composite_before_request.
+    late: *CompositeBacking, late_area: PxBox, may_wait: bool,
 }
 
 fn composite_init(s: *Server) -> bool {
@@ -192,6 +197,7 @@ fn backing_detach(s: *Server, w: *Window) {
     let r = w.composite as *Redirect
     if r == null || r.backing == null { return }
     let state = s.composite as *CompositeState
+    composite_catch_up(s)
     state.backing_count -= 1
     let backing = r.backing
     backing.window = null
@@ -456,11 +462,11 @@ fn backing_update(back: *CompositeBacking, clip: *PxBox) {
     if left >= right || top >= bottom || backing_on_device(back, left, top, right, bottom) { return }
     if !image_open_area(back.image, PxBox { x1: left as i32, y1: top as i32, x2: right as i32, y2: bottom as i32 }) { return }
     if b == 0 && w.meta.top == null && w.meta.saver == null && composite_overlay(w) == null &&
-        w.shape == null && w.pixels != null && window_open(w, false) {
-        for y in top..bottom {
-            let offset = y * width + left
-            mem_copy_bytes((back.surface.pixels + offset) as *u8, (w.pixels + offset) as *u8, (right - left) * 4)
-        }
+        !window_shaped(w) && w.pixels != null && window_open(w, false) {
+        let at = top * width + left
+        // In one go when the rows follow each other, that is much faster.
+        if right - left == width { mem_copy_bytes((back.surface.pixels + at) as *u8, (w.pixels + at) as *u8, width * (bottom - top) * 4) }
+        else { picture_rows(back.surface.pixels + at, width, w.pixels + at, width, right - left, bottom - top, false) }
         return
     }
     var ok = true
@@ -509,6 +515,96 @@ fn backing_update(back: *CompositeBacking, clip: *PxBox) {
         }
     }
 }
+
+// Text, lines and points count as a change of the whole window. One copy for
+// all that a client draws in a row is enough, when nobody can look in between.
+fn backing_changed(s: *Server, back: *CompositeBacking, area: *PxBox) {
+    let state = s.composite as *CompositeState
+    // A window may have this one as its background, which any drawing can need.
+    let wait = state.may_wait && back.tile_refs == 0
+    if state.late == back {
+        let old = &state.late_area
+        let both = PxBox { x1: min_i64(old.x1 as i64, area.x1 as i64) as i32, y1: min_i64(old.y1 as i64, area.y1 as i64) as i32,
+            x2: max_i64(old.x2 as i64, area.x2 as i64) as i32, y2: max_i64(old.y2 as i64, area.y2 as i64) as i32 }
+        // Two small places far apart are less work one by one.
+        if wait && box_pixels(&both) <= 2 * (box_pixels(old) + box_pixels(area)) {
+            state.late_area = both
+            return
+        }
+    }
+    composite_catch_up(s)
+    if !wait { backing_update(back, area); return }
+    state.late = back
+    state.late_area = area[0]
+}
+
+fn box_pixels(box: *const PxBox) -> i64 { return (box.x2 as i64 - box.x1 as i64) * (box.y2 as i64 - box.y1 as i64) }
+
+fn composite_catch_up(s: *Server) {
+    let state = s.composite as *CompositeState
+    if state == null || state.late == null { return }
+    let back = state.late
+    state.late = null
+    backing_update(back, &state.late_area)
+}
+
+// Before each request of a client, also before the look at what it waits for.
+// Only drawing to a window that reads no backing lets one stay behind.
+fn composite_before_request(s: *Server, c: *Client, q: []const u8) {
+    let state = s.composite as *CompositeState
+    if state == null || state.backing_count == 0 || request_keeps(q[0]) { return }
+    state.may_wait = !direct_busy(s) && draws_windows_only(s, c, q)
+    if !state.may_wait { composite_catch_up(s) }
+}
+
+fn composite_after_requests(s: *Server) {
+    let state = s.composite as *CompositeState
+    if state == null { return }
+    state.may_wait = false
+    composite_catch_up(s)
+}
+
+// Contexts and pixmaps come and go without a look at pixels. A backing that
+// goes with them is brought up to date by backing_detach.
+fn request_keeps(op: u8) -> bool { return op == 127 || (op >= 53 && op <= 60) }
+
+fn draws_windows_only(s: *Server, c: *Client, q: []const u8) -> bool {
+    if q.len < 12 { return false }
+    let op = q[0]
+    if op == RENDER_OPCODE {
+        match q[1] {
+            8 => {
+                if q.len < 20 || !picture_plain(render_picture(s, read32(q, 8, c.big))) { return false }
+                let mask = read32(q, 12, c.big)
+                if mask != 0 && !picture_plain(render_picture(s, mask)) { return false }
+            }
+            23, 24, 25 => { if !picture_plain(render_picture(s, read32(q, 8, c.big))) { return false } }
+            26 => {}
+            _ => { return false }
+        }
+        let p = render_request_target_picture(s, c, q)
+        return p != null && p.window != null && p.alpha == null
+    }
+    var context: u32
+    match op {
+        61 => { return find_window(s, read32(q, 4, c.big)) != null }
+        62 => {
+            if q.len < 16 { return false }
+            let pm = pixmap_lookup(s, read32(q, 4, c.big))
+            if pm != null && pm.backing != null { return false }
+            context = read32(q, 12, c.big)
+        }
+        64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77 => { context = read32(q, 8, c.big) }
+        SHM_REQUEST_OPCODE => { if q[1] != 3 { return false }; context = read32(q, 8, c.big) }
+        _ => { return false }
+    }
+    let gc = draw_gc(s, context)
+    return gc != null && find_window(s, core_request_target(c, q)) != null &&
+        pixmap_plain(gc.tile) && pixmap_plain(gc.stipple) && pixmap_plain(gc.clip_mask)
+}
+
+fn pixmap_plain(pm: *Pixmap) -> bool { return pm == null || pm.backing == null }
+fn picture_plain(p: *Picture) -> bool { return p != null && p.alpha == null && pixmap_plain(p.pixmap) }
 
 fn damage_at(s: *Server, id: u32, changed: *PxRegion, geometry: *PxBox) {
     let state = s.composite as *CompositeState
@@ -570,7 +666,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
         if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
         let r = w.composite as *Redirect
         if r != null && r.backing != null {
-            backing_update(r.backing, &changed.extents)
+            backing_changed(s, r.backing, &changed.extents)
             let border = r.backing.border as i32
             pixman_region32_translate(&changed, border, border)
             damage_aliases(s, r.backing, &changed, 0)
@@ -616,7 +712,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
         if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
         let r = w.composite as *Redirect
         if r != null && r.backing != null && r.backing != source {
-            backing_update(r.backing, &changed.extents)
+            backing_changed(s, r.backing, &changed.extents)
             let border = r.backing.border as i32
             pixman_region32_translate(&changed, border, border)
             damage_aliases(s, r.backing, &changed, 0)

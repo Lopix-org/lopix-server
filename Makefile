@@ -222,7 +222,7 @@ COMPARE_CASE ?=
 COMPARE_CPUS ?= 5 4 3
 build/test-compare: tests/present_live.fsc
 compare: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/compare.sh" /work/compare.sh \
-	--setenv COMPARE_WAYS "$(COMPARE_WAYS)" $(if $(OLD_SERVER),--ro-bind "$(OLD_SERVER)" /work/build/old-server)
+	--setenv COMPARE_WAYS "$(COMPARE_WAYS)" --setenv COMPARE_LOG "$(COMPARE_LOG)" $(if $(OLD_SERVER),--ro-bind "$(OLD_SERVER)" /work/build/old-server)
 compare: $(BINARY) build/test-compare
 	@$(SOFTWARE_SESSION) sh compare.sh $(COMPARE_ROUNDS) "$(COMPARE_CPUS)" "$(COMPARE_CASE)"
 

@@ -37,13 +37,13 @@ one() { # server way
     case $2 in
         alone) cases=all ;;
         busy) taskset -c "$on_other" $work/test-compare busy > /tmp/beside.log 2>&1 & beside=$!; wait_for /tmp/beside.log busy || return 1 ;;
-        composite) taskset -c "$on_other" $work/lopix-composite --backend xrender --profile /tmp/profile > /tmp/beside.log 2>&1 & beside=$!; wait_for /tmp/beside.log ready || return 1 ;;
+        composite) taskset -c "$on_other" $work/lopix-composite --stats --backend xrender --profile /tmp/profile > /tmp/beside.log 2>&1 & beside=$!; wait_for /tmp/beside.log ready || return 1 ;;
     esac
     taskset -c "$on_client" timeout 60 $work/test-compare $server $cases ${part:+"$part"} > /tmp/out; result=$?
     if [ -n "$beside" ]; then
         # It has to live until the end, or this was another measurement.
         kill "$beside" 2>/dev/null || { echo "compare: the program beside it ended"; cat /tmp/beside.log; result=1; }
-        wait "$beside"
+        wait "$beside"; [ -z "$COMPARE_LOG" ] || cat /tmp/beside.log
     fi
     kill $server; wait $server
     rm -f /tmp/.X11-unix/X77 /tmp/.X77-lock
