@@ -1,5 +1,8 @@
-// Preloaded in the place of the libdrm calls that tests/power_kms.fsc and
-// tests/flip_cases.fsc reach. It has no device: it records what the KMS code asks for.
+// Preloaded in the place of the libdrm calls that tests/power_kms.fsc,
+// tests/flip_cases.fsc and tests/atomic_cases.fsc reach. It has no device: it
+// records what the KMS code asks for. With `whole` it also keeps the state of
+// a card and checks each change by the rules of Documentation/gpu/drm-kms.
+import std.mem
 import drm_stand_state
 
 var state: StandIn
@@ -11,7 +14,9 @@ fn drmIsMaster(fd: i32) -> i32 { return (!state.no_master) as i32 }
 // CRTC n drives connector n.
 @export
 fn drmModeSetCrtc(fd: i32, crtc: u32, fb: u32, x: u32, y: u32, connectors: *u32, count: i32, mode: *void) -> i32 {
+    if state.whole { state.old_calls += 1 }
     if state.on_set != null { return state.on_set(crtc, fb) }
+    if state.whole { return old_set(crtc, fb, mode) }
     if crtc < 1 || crtc > 2 || (fb == 0) != (count == 0) || (fb != 0 && connectors[0] != crtc) { return -22 }
     if (fb == 0 && state.refuse_off == crtc) || (fb != 0 && state.refuse_on == crtc) { return -16 }
     state.fbs[crtc - 1] = fb
@@ -20,6 +25,7 @@ fn drmModeSetCrtc(fd: i32, crtc: u32, fb: u32, x: u32, y: u32, connectors: *u32,
 }
 @export
 fn drmModePageFlip(fd: i32, crtc: u32, fb: u32, flags: u32, tag: *void) -> i32 {
+    if state.whole { state.old_calls += 1 }
     if state.on_flip != null { return state.on_flip(crtc, fb, tag as u64) }
     if state.fbs[crtc - 1] == 0 { return -16 }
     state.flips += 1
@@ -31,14 +37,368 @@ fn drmModeGetConnector(fd: i32, id: u32) -> *StandConnector { return drmModeGetC
 fn drmModeGetConnectorCurrent(fd: i32, id: u32) -> *StandConnector {
     let c = &state.links[id - 1]
     c.modes = &state.mode
+    if state.whole {
+        let at = (id - 1) as i64
+        c.encoder = 0
+        if state.values[at * 16] != 0 { c.encoder = state.values[at * 16] as u32 }
+        c.encoder_count = 1
+        c.encoders = &pair[at]
+        edid_value[at] = state.values[at * 16 + 5]
+        c.property_count = 1
+        c.properties = &edid_id
+        c.values = &edid_value[at]
+    }
     return c
 }
 @export
 fn drmModeFreeConnector(c: *StandConnector) {}
-// No second acquisition here. The VKMS guest covers it.
+// Without `whole` there is no second acquisition. The VKMS guest covers it.
 @export
-fn drmModeGetResources(fd: i32) -> *void { return null }
+fn drmModeGetResources(fd: i32) -> *Resources {
+    if !state.whole || state.unlisted { return null }
+    resources = Resources { crtc_count: 2, crtcs: &pair[0], connector_count: 2, connectors: &pair[0],
+        encoder_count: 2, encoders: &pair[0] }
+    return &resources
+}
 @export
-fn drmModeRmFB(fd: i32, id: u32) -> i32 { return 0 }
+fn drmModeFreeResources(r: *Resources) {}
+@export
+fn drmModeRmFB(fd: i32, id: u32) -> i32 {
+    for i in 0..4 {
+        if !state.whole || state.values[S_PLANE + i * 16 + 1] != id as u64 { continue }
+        // The kernel takes it off the screen first.
+        state.shown_removed += 1
+        state.values[S_PLANE + i * 16] = 0
+        state.values[S_PLANE + i * 16 + 1] = 0
+        if i < 2 { state.values[i * 16] = 0; state.values[S_CRTC + i * 16] = 0; state.values[S_CRTC + i * 16 + 1] = 0 }
+    }
+    for i in 0..32 { if state.fbs_known[i] == id { state.fbs_known[i] = 0 } }
+    return 0
+}
 @export
 fn drmModeDestroyDumbBuffer(fd: i32, handle: u32) -> i32 { return 0 }
+
+struct Resources {
+    fb_count: i32, fbs: *u32, crtc_count: i32, crtcs: *u32, connector_count: i32, connectors: *u32,
+    encoder_count: i32, encoders: *u32, min_w: u32, max_w: u32, min_h: u32, max_h: u32,
+}
+struct Encoder { id: u32, kind: u32, crtc: u32, possible: u32, clones: u32 }
+struct Crtc { id: u32, fb: u32, x: u32, y: u32, width: u32, height: u32, valid: i32, mode: StandMode, gamma: i32 }
+struct Blob { id: u32, length: u32, data: *u8 }
+struct Values { count: u32, ids: *u32, values: *u64 }
+struct Property {
+    id: u32, flags: u32, name: [32]u8, count: i32, values: *u64,
+    enums: i32, entries: *void, blobs: i32, ids: *u32,
+}
+struct Planes { count: u32, ids: *u32 }
+struct Plane {
+    count: u32, formats: *u32, id: u32, crtc: u32, fb: u32,
+    cx: u32, cy: u32, x: u32, y: u32, possible: u32, gamma: u32,
+}
+struct Ask { count: i64, object: [160]u32, id: [160]u32, value: [160]u64 }
+
+var edid_id: u32 = 105
+var edid_value: [2]u64
+var real_fd: i64 = -1
+struct EnumValue { value: u64, name: [32]u8 }
+var spaces: [2]EnumValue
+var depths: [2]u64 = [8, 12]
+var resources: Resources
+var pair: [2]u32 = [1, 2]
+var plane_ids: [4]u32 = [31, 32, 41, 42]
+var formats: [2]u32 = [0x34325258, 0x30335258]
+var encoder: Encoder
+var crtc_info: Crtc
+var plane_list: Planes
+var plane_info: Plane
+var values: Values
+var value_ids: [16]u32
+var value_data: [16]u64
+var property: Property
+var blob_info: Blob
+var ask: Ask
+
+@export
+fn drmModeGetEncoder(fd: i32, id: u32) -> *Encoder {
+    encoder = Encoder { id: id, crtc: state.values[(id - 1) as i64 * 16] as u32, possible: 1u32 << (id - 1) }
+    return &encoder
+}
+@export
+fn drmModeFreeEncoder(e: *Encoder) {}
+@export
+fn drmModeGetCrtc(fd: i32, id: u32) -> *Crtc {
+    let at = S_CRTC + (id - 1) as i64 * 16
+    crtc_info = Crtc { id: id, fb: state.values[S_PLANE + (id - 1) as i64 * 16 + 1] as u32, valid: (state.values[at + 1] != 0) as i32 }
+    let b = find_blob(state.values[at + 1] as u32)
+    if b != null { mem_copy_bytes(&crtc_info.mode.data[0], &b.data[0], 68) }
+    return &crtc_info
+}
+@export
+fn drmModeFreeCrtc(c: *Crtc) {}
+
+fn new_fb(id: *u32) -> i32 {
+    state.last_fb += 1
+    for i in 0..32 { if state.fbs_known[i] == 0 { state.fbs_known[i] = 500 + state.last_fb; id[0] = state.fbs_known[i]; return 0 } }
+    return -12
+}
+@export
+fn drmModeAddFB(fd: i32, w: u32, h: u32, depth: u8, bpp: u8, pitch: u32, handle: u32, id: *u32) -> i32 {
+    unmap_fd(fd)
+    return new_fb(id)
+}
+@export
+fn drmModeAddFB2(fd: i32, w: u32, h: u32, format: u32, handles: *u32, pitches: *u32, offsets: *u32, id: *u32, flags: u32) -> i32 {
+    unmap_fd(fd)
+    return new_fb(id)
+}
+// The server maps buffers through the device, which here is a pipe. It is a
+// memory file for the moment of the map.
+fn unmap_fd(fd: i32) {
+    if real_fd < 0 { return }
+    @syscall(292, real_fd, fd as i64, 0x80000)
+    @syscall(3, real_fd)
+    real_fd = -1
+}
+@export
+fn drmModeCreateDumbBuffer(fd: i32, w: u32, h: u32, bpp: u32, flags: u32, handle: *u32, pitch: *u32, bytes: *u64) -> i32 {
+    handle[0] = 1
+    pitch[0] = w * 4
+    bytes[0] = 4096
+    return 0
+}
+@export
+fn drmModeMapDumbBuffer(fd: i32, handle: u32, offset: *u64) -> i32 {
+    offset[0] = 0
+    real_fd = @syscall(32, fd as i64)
+    @syscall(292, state.map_fd, fd as i64, 0x80000)
+    return 0
+}
+
+@export
+fn drmSetClientCap(fd: i32, cap: u64, value: u64) -> i32 {
+    if cap != 3 || !state.atomic { return -95 }
+    return 0
+}
+
+fn stand_name(id: u32) -> *const u8 {
+    let slot = (id % 100) as i64
+    let a = ["CRTC_ID", "Colorspace", "max bpc", "HDR_OUTPUT_METADATA", "link-status", "EDID"]
+    let b = ["ACTIVE", "MODE_ID", "VRR_ENABLED", "GAMMA_LUT", "DEGAMMA_LUT", "CTM"]
+    let c = ["CRTC_ID", "FB_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
+        "rotation", "alpha", "type", "zpos"]
+    if id < 200 { return a[slot] }
+    if id < 300 { return b[slot] }
+    return c[slot]
+}
+
+// Where the state of an object is: connectors, CRTCs, planes.
+fn place(object: u32, id: u32) -> i64 {
+    let slot = (id % 100) as i64
+    if id < 200 { return S_CONNECTOR + (object as i64 - 1) * 16 + slot }
+    if id < 300 { return S_CRTC + (object as i64 - 1) * 16 + slot }
+    for i in 0..4 { if plane_ids[i] == object { return S_PLANE + i * 16 + slot } }
+    return -1
+}
+
+@export
+fn drmModeObjectGetProperties(fd: i32, object: u32, kind: u32) -> *Values {
+    if !state.whole { return null }
+    var first: u32 = 100
+    var n: i64 = 6
+    if kind == 0xcccccccc { first = 200 }
+    if kind == 0xeeeeeeee { first = 300; n = 14 }
+    var count: i64
+    for i in 0..n {
+        let id = first + i as u32
+        if id == state.missing { continue }
+        value_ids[count] = id
+        value_data[count] = state.values[place(object, id)]
+        count += 1
+    }
+    values = Values { count: count as u32, ids: &value_ids[0], values: &value_data[0] }
+    return &values
+}
+@export
+fn drmModeFreeObjectProperties(v: *Values) {}
+@export
+fn drmModeGetProperty(fd: i32, id: u32) -> *Property {
+    property = Property { id: id }
+    let name = stand_name(id)
+    mem_copy_bytes(&property.name[0], name, str_len(name))
+    if str_equal(name, "type") || str_equal(name, "EDID") { property.flags = 4 }
+    if is_blob(id) { property.flags |= 16 }
+    if id == 101 {
+        spaces[1].value = 9
+        mem_copy_bytes(&spaces[1].name[0], "BT2020_RGB", 11)
+        property.flags = 8
+        property.enums = 2
+        property.entries = &spaces[0] as *void
+    }
+    if id == 102 { property.flags = 2; property.count = 2; property.values = &depths[0] }
+    return &property
+}
+@export
+fn drmModeFreeProperty(p: *Property) {}
+fn is_blob(id: u32) -> bool { return id == 103 || id == 105 || id == 201 || id == 203 || id == 204 || id == 205 }
+
+// A blob lives while its maker or the state of the card has it.
+fn find_blob(id: u32) -> *StandBlob {
+    if id == 0 { return null }
+    for i in 0..STAND_BLOBS { if state.blobs[i].id == id { return &state.blobs[i] } }
+    return null
+}
+fn sweep_blobs() {
+    for i in 0..STAND_BLOBS {
+        let b = &state.blobs[i]
+        if b.id == 0 || b.owned { continue }
+        var used: bool
+        for object in 0..4 {
+            for slot in 0..6 {
+                if (is_blob(100 + slot as u32) && state.values[object * 16 + slot] == b.id as u64) ||
+                   (is_blob(200 + slot as u32) && state.values[S_CRTC + object * 16 + slot] == b.id as u64) { used = true }
+            }
+        }
+        if !used { b.id = 0 }
+    }
+}
+@export
+fn drmModeCreatePropertyBlob(fd: i32, data: *void, size: u64, id: *u32) -> i32 {
+    for i in 0..STAND_BLOBS {
+        let b = &state.blobs[i]
+        if b.id != 0 { continue }
+        state.last_blob += 1
+        b[0] = StandBlob { id: 1000 + state.last_blob, length: size as u32, owned: true }
+        mem_copy_bytes(&b.data[0], data as *u8, min_i64(size as i64, 256))
+        id[0] = b.id
+        return 0
+    }
+    return -12
+}
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { return a } return b }
+@export
+fn drmModeDestroyPropertyBlob(fd: i32, id: u32) -> i32 {
+    let b = find_blob(id)
+    if b == null || !b.owned { state.bad_blob += 1; return -22 }
+    b.owned = false
+    sweep_blobs()
+    return 0
+}
+@export
+fn drmModeGetPropertyBlob(fd: i32, id: u32) -> *Blob {
+    let b = find_blob(id)
+    if b == null { return null }
+    blob_info = Blob { id: id, length: b.length, data: &b.data[0] }
+    return &blob_info
+}
+@export
+fn drmModeFreePropertyBlob(b: *Blob) {}
+@export
+fn drmModeGetPlaneResources(fd: i32) -> *Planes { plane_list = Planes { count: 4, ids: &plane_ids[0] }; return &plane_list }
+@export
+fn drmModeFreePlaneResources(p: *Planes) {}
+@export
+fn drmModeGetPlane(fd: i32, id: u32) -> *Plane {
+    let at = place(id, 300)
+    plane_info = Plane { count: 2, formats: &formats[0], id: id, crtc: state.values[at] as u32,
+        fb: state.values[at + 1] as u32, possible: 1u32 << ((id % 10) - 1) }
+    return &plane_info
+}
+@export
+fn drmModeFreePlane(p: *Plane) {}
+
+@export
+fn drmModeAtomicAlloc() -> *Ask { ask.count = 0; return &ask }
+@export
+fn drmModeAtomicFree(r: *Ask) {}
+@export
+fn drmModeAtomicAddProperty(r: *Ask, object: u32, id: u32, value: u64) -> i32 {
+    if r.count == 160 { return -12 }
+    r.object[r.count] = object
+    r.id[r.count] = id
+    r.value[r.count] = value
+    r.count += 1
+    return r.count as i32
+}
+
+fn known_fb(id: u64) -> bool {
+    for i in 0..32 { if state.fbs_known[i] as u64 == id { return true } }
+    return state.on_set != null
+}
+
+// The rules a driver has for a whole configuration.
+fn allowed(next: *u64, flags: u32) -> i32 {
+    var lit: i64
+    for i in 0..2 {
+        let on = next[S_CRTC + i * 16] != 0
+        let mode = next[S_CRTC + i * 16 + 1]
+        var routes: i64
+        for j in 0..2 { if next[j * 16] == i as u64 + 1 { routes += 1 } }
+        if (mode != 0) != (routes == 1) || (on && mode == 0) { return -22 }
+        if mode != 0 && find_blob(mode as u32) == null { return -22 }
+        lit += on as i64
+        if (flags & 0x400) == 0 {
+            if next[S_CRTC + i * 16] != state.values[S_CRTC + i * 16] || mode != state.values[S_CRTC + i * 16 + 1] ||
+               next[i * 16] != state.values[i * 16] { return -22 }
+        }
+    }
+    for i in 0..4 {
+        let at = S_PLANE + i * 16
+        if (next[at] != 0) != (next[at + 1] != 0) { return -22 }
+        if next[at + 1] != 0 && (!known_fb(next[at + 1]) || next[S_CRTC + (next[at] as i64 - 1) * 16 + 1] == 0) { return -2 }
+        if next[at + 1] != 0 && (next[at + 4] == 0 || next[at + 8] == 0 || next[at + 4] != next[at + 8] << 16) { return -34 }
+    }
+    if lit == 2 && state.one_only { return -28 }
+    return 0
+}
+
+@export
+fn drmModeAtomicCommit(fd: i32, r: *Ask, flags: u32, tag: *void) -> i32 {
+    if !state.atomic || (flags & 0x101) == 0x101 { return -22 }
+    state.commits += 1
+    if state.fail_at == state.commits && !state.late { return state.fail }
+    if state.never { return -22 }
+    var next = state.values
+    for i in 0..r.count {
+        let at = place(r.object[i], r.id[i])
+        if at < 0 || r.id[i] == state.missing { return -2 }
+        if is_blob(r.id[i]) && r.value[i] != 0 && find_blob(r.value[i] as u32) == null { return -22 }
+        next[at] = r.value[i]
+    }
+    let rc = allowed(&next[0], flags)
+    if rc != 0 { return rc }
+    if (flags & 0x100) != 0 { state.tests += 1; return 0 }
+    for i in 0..2 {
+        var named: bool
+        for j in 0..r.count {
+            let at = place(r.object[j], r.id[j])
+            named = named || at / 16 == S_PLANE / 16 + i || at / 16 == S_CRTC / 16 + i
+        }
+        if !named { continue }
+        let fb = next[S_PLANE + i * 16 + 1] as u32
+        var answer: i32
+        if (flags & 0x400) == 0 && state.on_flip != null { answer = state.on_flip(i as u32 + 1, fb, tag as u64) }
+        else if state.on_set != null { answer = state.on_set(i as u32 + 1, fb) }
+        if answer != 0 { return answer }
+    }
+    if (flags & 0x400) != 0 { state.sets += 1 } else { state.flips += 1 }
+    state.values = next
+    sweep_blobs()
+    if state.fail_at == state.commits { state.broke = true; return state.fail }
+    return 0
+}
+
+// The old mode call changes the same state.
+fn old_set(crtc: u32, fb: u32, mode: *void) -> i32 {
+    let i = crtc as i64 - 1
+    if fb != 0 && !known_fb(fb as u64) { return -2 }
+    var blob: u32
+    if fb != 0 && drmModeCreatePropertyBlob(0, mode, 68, &blob) != 0 { return -12 }
+    state.values[i * 16] = crtc as u64 * (fb != 0) as u64
+    state.values[S_CRTC + i * 16] = (fb != 0) as u64
+    state.values[S_CRTC + i * 16 + 1] = blob as u64
+    state.values[S_PLANE + i * 16] = crtc as u64 * (fb != 0) as u64
+    state.values[S_PLANE + i * 16 + 1] = fb as u64
+    if blob != 0 { drmModeDestroyPropertyBlob(0, blob) }
+    sweep_blobs()
+    return 0
+}
