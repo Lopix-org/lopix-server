@@ -15,6 +15,7 @@ import protocol.wire
 import display.present
 import gpu.dri3
 import gpu.gbm
+import backends.native.flip
 import backends.native.kms
 import backends.native.direct
 
@@ -112,7 +113,19 @@ fn checksum(fd: i64) -> u64 {
     return sample
 }
 
-fn submit(s: *Server, w: *Window, pm: *Pixmap, serial: u32, idle: u32) -> bool {
+// One turn of the server's loop for this output.
+fn turn(s: *Server, k: *Kms) -> bool {
+    if flip_poll(k, 5) > 0 && !kms_dispatch(k) { return fail("page-flip events") }
+    let now = os_clock_ns()
+    direct_advance(s, now)
+    present_poll_ns(s, now)
+    direct_tick(s, now)
+    kms_latch_damage(k, s)
+    flip_watch(k, s, now)
+    return kms_present(k, s, now) && !k.flip.gone
+}
+
+fn request(s: *Server, w: *Window, pm: *Pixmap, serial: u32, idle: u32) -> bool {
     var q: [72]u8
     q[0] = PRESENT_OPCODE
     q[1] = 1
@@ -122,17 +135,24 @@ fn submit(s: *Server, w: *Window, pm: *Pixmap, serial: u32, idle: u32) -> bool {
     write32(q[..], 12, serial, false)
     write32(q[..], 36, idle, false)
     dispatch_request(s, &s.clients[0], q[..])
-    let state = s.present as *PresentState
-    if state.count != 1 { return fail("PresentPixmap not queued") }
+    return (s.present as *PresentState).count == 1 || fail("PresentPixmap not queued")
+}
+
+fn submit(s: *Server, k: *Kms, w: *Window, pm: *Pixmap, serial: u32, idle: u32) -> bool {
+    if !request(s, w, pm, serial, idle) { return false }
+    let d = &(s.present as *PresentState).direct
     let deadline = os_clock_ns() + 500000000
-    while state.count != 0 && os_clock_ns() < deadline {
-        present_tick(s)
-        if state.count != 0 { os_sleep_ms(1) }
+    while os_clock_ns() < deadline {
+        if !turn(s, k) { return fail("the output failed") }
+        if d.front.job != null && d.front.job.pixmap == pm { return true }
     }
-    if s.direct_failed || state.count != 0 || state.direct.job == null || state.direct.job.pixmap != pm {
-        return fail("PresentPixmap failed to enter direct scanout")
-    }
-    return true
+    return fail("PresentPixmap failed to enter direct scanout")
+}
+
+fn returned(s: *Server, k: *Kms) -> bool {
+    let deadline = os_clock_ns() + 500000000
+    while direct_busy(s) && os_clock_ns() < deadline { if !turn(s, k) { return fail("the output failed") } }
+    return !direct_busy(s) || fail("the image never came back")
 }
 
 fn idle_event(c: *Client, off: i64, serial: u32, pixmap: u32, fence: u32) -> bool {
@@ -150,9 +170,11 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     w.meta.parent = &s.windows[0]
     win_insert(w.meta.parent, w, null)
     let regions = s.regions as *RegionState
-    regions.hidden = 1
+    let _ = slot_put(&regions.hidden, 0, 1)
     s.direct_enabled = true
     s.native_ctx = k as *void
+    // The mode change has shown the empty screen already.
+    k.scene_dirty = false
     let draw = s.draw as *DrawState
     let first = &draw.pixmaps[0]
     let second = &draw.pixmaps[1]
@@ -161,17 +183,21 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     second[0] = first[0]
     second.id += 1
     second.dma = b as *void
+    draw.pixmap_top = 2
     let state = s.present as *PresentState
     state.used = 1
+    state.top = 1
     state.listeners[0] = PresentListener { id: c.base + 4, window: w.id, mask: 6 }
     let fences = s.sync_state as *SyncState
     let idle = c.base + 5
+    fences.counter_top = 12
     fences.counters[10] = SyncCounter { id: idle, fence: true, shared_fd: -1 }
     fences.counters[11] = SyncCounter { id: idle + 1, fence: true, shared_fd: -1 }
     a.pm = first
     b.pm = second
     defer {
         direct_leave(s)
+        returned(s, k)
         present_forget(s, 0, w.id)
         dri3_end(a)
         dri3_end(b)
@@ -189,16 +215,16 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     io_print(" and ")
     io_print_i64(back as i64)
     io_println("")
-    if !submit(s, w, first, 1, idle) { return false }
-    let one = state.direct.id
+    if !submit(s, k, w, first, 1, idle) { return false }
+    let one = state.direct.front.id
     if one == front || one == back || k.flips != 1 || !observe(observer, k, one, FIRST) ||
        first.refs != 2 || sync_fence_state(s, idle) != 0 || w.pixels[0] != 0 ||
        c.out_len != 40 || c.output[8] != 1 || c.output[11] != 1 || c.output[20] != 1 {
         return fail("first flip must complete without idle or backing copy")
     }
     let crc_a = checksum(crc_fd)
-    if !submit(s, w, second, 2, idle + 1) { return false }
-    let two = state.direct.id
+    if !submit(s, k, w, second, 2, idle + 1) { return false }
+    let two = state.direct.front.id
     if two == one || two == front || two == back || k.flips != 2 || !observe(observer, k, two, SECOND) ||
        first.refs != 1 || second.refs != 2 || a.failed || w.pixels[0] != 0 ||
        sync_fence_state(s, idle) != 1 || sync_fence_state(s, idle + 1) != 0 ||
@@ -209,7 +235,8 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     let crc_b = checksum(crc_fd)
     if !retired(observer, one) { return false }
     if crc_a == 0 || crc_b == 0 || crc_a == crc_b { return fail("missing or unchanged CRC") }
-    // GetImage at the bottom right must leave direct mode before reading.
+    // GetImage at the bottom right reads the frame at once, with the image
+    // still on the screen. The server's own picture follows.
     var q: [20]u8
     q[0] = 73
     q[1] = 2
@@ -220,16 +247,48 @@ fn exercise(s: *Server, k: *Kms, observer: i32, a: *DriBuffer, b: *DriBuffer) ->
     q[12] = 1
     q[14] = 1
     write32(q[..], 16, 0xffffff, false)
+    let asked = os_clock_ns()
     dispatch_request(s, c, q[..])
-    if s.direct_failed || state.direct.job != null || second.refs != 1 || b.failed ||
+    let answered = (os_clock_ns() - asked) / 1000
+    io_print("GetImage answered after us ")
+    io_print_i64(answered)
+    io_println("")
+    if c.out_len != 148 || c.output[112] != 1 || read32(c.output[0..148], 144, false) != SECOND + HEIGHT as u32 - 1 ||
+       second.refs != 2 || sync_fence_state(s, idle + 1) != 0 || !observe(observer, k, two, SECOND) {
+        return fail("GetImage must read the latest pixel and leave the image with the display")
+    }
+    if !returned(s, k) { return false }
+    if second.refs != 1 || b.failed ||
        sync_fence_state(s, idle + 1) != 1 || c.out_len != 180 ||
-       !idle_event(c, 112, 2, second.id, idle + 1) || c.output[144] != 1 ||
-       read32(c.output[0..180], 176, false) != SECOND + HEIGHT as u32 - 1 ||
+       !idle_event(c, 148, 2, second.id, idle + 1) ||
        k.front != 1 || k.flips != 3 || s.direct_frames != 2 || !observe(observer, k, back, SECOND) {
-        return fail("GetImage must restore server FB, idle second pixmap and reply with latest pixel")
+        return fail("the way out must restore the server FB and idle the second pixmap")
     }
     if checksum(crc_fd) != crc_b { return fail("CRC changed on fallback") }
     if !retired(observer, two) { return false }
+    return lose_event(s, k, observer, w, first)
+}
+
+// Take the event away before the server sees it. The kernel accepts the next
+// flip, whose event is the proof that the image is off the screen.
+fn lose_event(s: *Server, k: *Kms, observer: i32, w: *Window, pm: *Pixmap) -> bool {
+    let c = &s.clients[0]
+    let sent = c.out_len
+    if !request(s, w, pm, 3, 0) { return false }
+    let deadline = os_clock_ns() + 500000000
+    let d = &(s.present as *PresentState).direct
+    while d.next.job == null && os_clock_ns() < deadline { present_poll_ns(s, os_clock_ns()) }
+    var event: [64]u8
+    if d.next.job == null || flip_poll(k, 200) != 1 || os_read(k.fd, &event[0], 64) != 32 { return fail("no event to lose") }
+    let begin = os_clock_ns()
+    if !returned(s, k) { return false }
+    let took = (os_clock_ns() - begin) / 1000000
+    io_print("Lost event handled after ms ")
+    io_print_i64(took)
+    io_println("")
+    if took > 300 || pm.refs != 1 || c.out_len != sent + 72 || c.output[sent + 32 + 11] != 0 ||
+       !idle_event(c, sent, 3, pm.id, 0) || k.flip.lost != 1 || s.direct_frames != 2 ||
+       !observe(observer, k, k.screens[k.front].id, FIRST) { return fail("a lost event must end as a copy") }
     return true
 }
 

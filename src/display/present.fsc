@@ -40,7 +40,7 @@ struct PresentJob {
     x: i32, y: i32, update: PxRegion, whole: bool, steps: PresentSteps, waiting: PresentWait,
 }
 struct PresentState {
-    direct: DirectFrame,
+    direct: DirectState,
     listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
     // No listener at or past this is in use.
     top: i64,
@@ -177,6 +177,21 @@ fn present_fence_gone(s: *Server, id: u32) {
         if job.wait == id { job.wait = 0 }
         if job.idle == id { job.idle = 0 }
     }
+    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
+    for i in 0..2 { if held[i] != null && held[i].idle == id { held[i].idle = 0 } }
+}
+
+// True when the job was cancelled, because its client or its window is gone.
+fn present_unlink(job: *PresentJob, slot: i64, window: u32) -> bool {
+    if job.slot == slot || job.target.window == window {
+        present_cancel(job)
+        job.slot = -1
+        job.target.window = 0
+        job.count = 0
+        return true
+    }
+    for j in 0..job.count { if job.extra[j].window == window { job.extra[j].window = 0 } }
+    return false
 }
 
 fn present_forget(s: *Server, slot: i64, window: u32) {
@@ -194,20 +209,25 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
     var n: i64
     for i in 0..state.count {
         let job = state.queue[i]
-        if job.slot == slot || job.target.window == window { present_discard(s, job); continue }
-        for j in 0..job.count {
-            if job.extra[j].window == window { job.extra[j].window = 0 }
-        }
+        // The display may still read this very image for an earlier frame.
+        // Then the job keeps it until present_poll_ns finds it free.
+        if present_unlink(job, slot, window) && !direct_shares(&state.direct, job) { present_discard(s, job); continue }
         state.queue[n] = job
         n += 1
     }
     state.count = n
+    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
+    for i in 0..2 { if held[i] != null { present_unlink(held[i], slot, window) } }
 }
 
 fn present_destroy(s: *Server) {
     let state = s.present as *PresentState
     if state == null { return }
     for i in 0..state.count { present_discard(s, state.queue[i]) }
+    // Sessions end after the display let go of these, see reset_session and
+    // release_output. Never signal them here.
+    if state.direct.front.job != null { present_free(s, state.direct.front.job) }
+    if state.direct.next.job != null { present_free(s, state.direct.next.job) }
     table_free(state as *u8, sizeof(PresentState))
     s.present = null
 }
@@ -375,16 +395,8 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     if pixmap {
         job.whole = !synced && options == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
     }
-    // Never allow a queued cancellation or a second presentation of the
-    // same storage to issue Idle while its previous scanout is active.
-    let held = state.direct.job
-    if held != null && pixmap {
-        if state.count != 0 || !job.whole || job.pixmap.dma == null ||
-           (job.idle != 0 && job.idle == held.idle) || job.pixmap == held.pixmap ||
-           dma_same_storage((job.pixmap.dma as *DriBuffer).fd, (held.pixmap.dma as *DriBuffer).fd) {
-            direct_leave(s)
-        }
-    }
+    // The display still shows this image. Start to free it, the job waits.
+    if pixmap && direct_shares(&state.direct, job) { direct_leave(s) }
     state.queue[state.count] = job
     state.count += 1
     metrics_queued(&s.metrics, pixmap, state.count)
@@ -495,7 +507,9 @@ fn present_wait_deadline_ns(deadline: u64, now_us: u64, now_ns: i64) -> i64 {
 // deadline, or -1 when no jobs remain. Zero asks the caller to poll again.
 fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let state = s.present as *PresentState
-    if state == null || state.count == 0 { return -1 }
+    if state == null { return -1 }
+    direct_advance(s, now_ns)
+    if state.count == 0 { return -1 }
     var timeout: i64 = -1
     var n: i64
     var progressed: bool
@@ -503,6 +517,13 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let now_us = (now_ns / 1000) as u64
     for i in 0..state.count {
         let job = state.queue[i]
+        if job.steps.cancelled {
+            if !direct_shares(&state.direct, job) { present_discard(s, job); progressed = true; continue }
+            direct_leave(s)
+            state.queue[n] = job
+            n += 1
+            continue
+        }
         // Never compare MSC across outputs. On removal keep the last
         // predicted time even if the backend already reset the old clock.
         var crtc = job.crtc
@@ -531,13 +552,14 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         } else if holding && present_behind(state, job, n) {
             job.waiting.holds = true
         } else if !present_waits(s, job, now_ns, &wait) {
-            var done = !s.direct_failed && direct_try(s, job)
-            if !done {
+            let direct = direct_try(s, job, now_ns)
+            if direct == DIRECT_TAKEN { progressed = true; continue }
+            // The event of the flip under way, or its time limit, wakes the loop.
+            if direct == DIRECT_WAIT { job.waiting.holds = true }
+            else {
                 if job.pixmap != null { direct_leave(s) }
-                done = s.direct_failed || present_complete(s, job, now_ns, &wait)
-                if done { present_free(s, job) }
+                if present_complete(s, job, now_ns, &wait) { present_free(s, job); progressed = true; continue }
             }
-            if done { progressed = true; continue }
         }
         if job.waiting.holds { holding = true }
         state.queue[n] = job

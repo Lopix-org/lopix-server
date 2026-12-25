@@ -1,0 +1,164 @@
+// What to do when a page flip is refused, lost or late. Every output has its
+// own answer: one flip under way at most, a deadline for it, and a memory of
+// what went wrong. Nothing here waits for a flip while frames go on.
+//
+//   refused    ask again a few times within 60 ms, then set the mode again with
+//              the same picture, which needs no flip
+//   lost       after 200 ms stop waiting and flip again. Two losses within 60
+//              flips: use mode changes for two seconds
+//   no device  give the whole device back and acquire it again
+//
+// A mode change is synchronous. When it succeeds, whatever was shown or under
+// way before is off the screen, and a late event for it carries an old tag.
+import std.os
+import core.model
+import backends.native.direct
+import backends.native.kms
+
+const FLIP_LIMIT_NS: i64 = 200000000
+const FLIP_RETRY_NS: i64 = 4000000
+const FLIP_RETRIES = 4
+const FLIP_LOSSES = 2
+const FLIP_GOOD = 60
+const FLIP_AGAIN_NS: i64 = 2000000000
+// A mode change can take a refresh, so leave time between two of them.
+const FLIP_SYNC_NS: i64 = 50000000
+
+struct FlipState {
+    lost: i64, good: i64, refused: i64,
+    // Not before this time. Zero is at once.
+    retry_ns: i64,
+    // After two losses: use mode changes until then.
+    again_ns: i64,
+    gone: bool,
+    // News for direct scanout: a client's image or one of the server's own
+    // buffers is now on the screen. direct_settle takes them.
+    image_shown: bool, own_shown: bool,
+}
+
+struct FlipWait { fd: i32, events: i16, ready: i16 }
+
+// The event of the flip under way.
+fn flip_done(k: *Kms) {
+    k.pending = false
+    if k.direct_wait { k.flip.image_shown = true }
+    else { k.front = 1 - k.front; k.flip.own_shown = true }
+    k.direct_wait = false
+    k.flips += 1
+    k.flip.good += 1
+    if k.flip.good >= FLIP_GOOD { k.flip.lost = 0 }
+}
+
+// 1 with an event to read, 0 without, -1 when the device is gone.
+fn flip_poll(k: *Kms, timeout_ms: i64) -> i64 {
+    var wait = FlipWait { fd: k.fd as i32, events: 1 }
+    let rc = @syscall(7, &wait, 1, timeout_ms)
+    if rc != 1 { return 0 }
+    if (wait.ready & 1) != 0 { return 1 }
+    if (wait.ready & 24) != 0 { return -1 }
+    return 0
+}
+
+// Take the events that are there already.
+fn flip_drain(k: *Kms) {
+    for i in 0..16 {
+        let ready = flip_poll(k, 0)
+        if ready == 0 { return }
+        if ready < 0 || !kms_dispatch(k) { k.flip.gone = true; return }
+    }
+}
+
+// Only for a driver that refuses a mode change during a flip, and never past
+// the time that this flip has left.
+fn flip_finish(k: *Kms) -> bool {
+    var end = k.sent_ns + FLIP_LIMIT_NS
+    let latest = os_clock_ns() + FLIP_LIMIT_NS
+    if end > latest { end = latest }
+    while k.pending {
+        let left = end - os_clock_ns()
+        if left <= 0 { return false }
+        let ready = flip_poll(k, (left + 999999) / 1000000)
+        if ready < 0 || (ready > 0 && !kms_dispatch(k)) { k.flip.gone = true; return false }
+    }
+    return true
+}
+
+fn flip_replaced(k: *Kms) {
+    k.pending = false
+    k.direct_wait = false
+    k.flip.own_shown = true
+}
+
+// Show a buffer, or nothing with 0, without a flip.
+fn flip_set(k: *Kms, fb: u32, m: *Mode) -> bool {
+    flip_drain(k)
+    if !kms_modeset(k, fb, m) && (!k.pending || !flip_finish(k) || !kms_modeset(k, fb, m)) { return false }
+    flip_replaced(k)
+    for i in 0..2 { if fb != 0 && k.screens[i].id == fb { k.front = i } }
+    return true
+}
+
+fn flip_set_frame(k: *Kms, s: *Server, fb: u32, now: i64) -> bool {
+    if !flip_set(k, fb, &k.mode) { return false }
+    kms_painted(k, s)
+    k.flip.refused = 0
+    // No event tells when to paint again.
+    k.flip.retry_ns = now + FLIP_SYNC_NS
+    return true
+}
+
+fn flip_wants_mode(k: *Kms, now: i64) -> bool {
+    if k.flip.lost < FLIP_LOSSES { return false }
+    if now < k.flip.again_ns { return true }
+    // One flip to see whether events come again.
+    k.flip.lost = FLIP_LOSSES - 1
+    return false
+}
+
+// The kernel did not take the flip, so nothing changed on the screen and the
+// frame is still to be shown. False when it cannot be shown at all.
+fn flip_refused(k: *Kms, s: *Server, fb: u32, error: i64, now: i64) -> bool {
+    if flip_no_device(error) { k.flip.gone = true; return true }
+    k.flip.refused += 1
+    // EBUSY, EAGAIN, EINTR and ENOMEM pass by themselves.
+    let passing = error == -16 || error == -11 || error == -4 || error == -12
+    if passing && k.flip.refused <= FLIP_RETRIES {
+        k.flip.retry_ns = now + (FLIP_RETRY_NS << (k.flip.refused - 1))
+        return true
+    }
+    return flip_set_frame(k, s, fb, now)
+}
+
+// ENODEV and ENXIO.
+fn flip_no_device(error: i64) -> bool { return error == -19 || error == -6 }
+
+// Called in every pass. The event may be there and only be unread. True when
+// a flip was given up.
+fn flip_watch(k: *Kms, s: *Server, now: i64) -> bool {
+    if !k.pending || now - k.sent_ns < FLIP_LIMIT_NS { return false }
+    flip_drain(k)
+    if !k.pending || k.flip.gone { return true }
+    k.pending = false
+    k.flip.lost += 1
+    k.flip.good = 0
+    k.flip.again_ns = now + FLIP_AGAIN_NS
+    if k.direct_wait {
+        k.direct_wait = false
+        direct_lost(s, now)
+    } else {
+        // Most likely it is on the screen and only the event is missing. Paint
+        // the other buffer next.
+        k.front = 1 - k.front
+        kms_buffer_invalidate(&k.screens[1 - k.front])
+    }
+    k.scene_dirty = true
+    return true
+}
+
+// When this output needs another look, as an absolute time.
+fn flip_deadline(k: *Kms, now: i64) -> i64 {
+    var next = k.poll_ns
+    if k.pending && k.sent_ns + FLIP_LIMIT_NS < next { next = k.sent_ns + FLIP_LIMIT_NS }
+    if !k.pending && (k.scene_dirty || k.cursor_dirty) && k.flip.retry_ns > now && k.flip.retry_ns < next { next = k.flip.retry_ns }
+    return next
+}

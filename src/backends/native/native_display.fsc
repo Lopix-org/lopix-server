@@ -8,6 +8,7 @@ import backends.native.seat
 import backends.native.native_input
 import backends.native.kms
 import backends.native.direct
+import backends.native.flip
 import display.scanout
 import display.frameclock
 import display.monitors
@@ -23,6 +24,8 @@ struct NativeDisplay {
     second: Kms, reconnect: i64, cursor: ScanCursor,
 }
 
+// Give the card back. Closing it proves that the display reads no image of a
+// client any more, whatever the last mode change said.
 fn release_output(s: *Server, n: *NativeDisplay) {
     direct_leave(s)
     s.native_ctx = null
@@ -31,9 +34,19 @@ fn release_output(s: *Server, n: *NativeDisplay) {
     kms_retire(&n.second, true)
     n.second.fd = -1
     kms_close(&n.output, &n.session)
+    direct_end(s, &n.output, os_clock_ns())
+    n.output.flip = FlipState {}
+    n.second.flip = FlipState {}
     frame_detach(&s.frame_clock)
     frame_detach(&s.frame_clock2)
     n.cursor.native_dirty = false
+}
+
+// The clients keep their connections and their windows.
+fn lose_device(s: *Server, n: *NativeDisplay) {
+    io_eprintln("The display device is gone. Trying to open it again")
+    release_output(s, n)
+    n.reconnect = os_clock_ns() + 2000000000
 }
 
 fn native_close(s: *Server, n: *NativeDisplay) {
@@ -168,6 +181,11 @@ fn native_open(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     return native_resume(s, n, ep, true)
 }
 
+fn output_event(s: *Server, n: *NativeDisplay, flags: u32, now: i64) {
+    if (flags & 24) != 0 || !kms_dispatch(&n.output) { lose_device(s, n) }
+    else { direct_advance(s, now) }
+}
+
 fn native_event_batch(s: *Server, n: *NativeDisplay, ep: i64, events: []const PollEvent) -> bool {
     // A pause can be delivered in the same batch as stale input or page
     // flips. Complete the handoff first and discard old device readiness.
@@ -188,10 +206,7 @@ fn native_event_batch(s: *Server, n: *NativeDisplay, ep: i64, events: []const Po
         if event.token == TOKEN_INPUT {
             if (event.flags & 24) != 0 || !native_input_dispatch(&n.devices) { return false }
         } else if event.token == TOKEN_DRM && n.output.fd >= 0 {
-            if (event.flags & 24) != 0 || !kms_dispatch(&n.output) {
-                release_output(s, n)
-                n.reconnect = os_clock_ns() + 2000000000
-            }
+            output_event(s, n, event.flags, os_clock_ns())
         }
     }
     return true
@@ -207,15 +222,23 @@ fn retire_head(s: *Server, k: *Kms, st: *MonState) {
     s.native_flips += k.flips
     let unplugged = k.unplugged
     kms_retire(k, false)
+    if !k.secondary {
+        // No proof that the display left the image: the device has to go.
+        if !k.flip.own_shown && direct_busy(s) { k.flip.gone = true }
+        direct_advance(s, os_clock_ns())
+    }
     frame_detach(k.clock)
     if unplugged { lost_head(s, st) }
 }
 
 fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
+    let news = flip_watch(k, s, now)
+    if k.flip.gone { return 0 }
     if now >= k.poll_ns {
         if k.active {
-            if k.relight || !kms_connected(k) || (k.pending && now - k.sent_ns > 2000000000) {
+            if k.relight || !kms_connected(k) {
                 retire_head(s, k, st)
+                if k.flip.gone { return 0 }
             } else { output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel) }
         }
         if !k.active {
@@ -245,11 +268,12 @@ fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
         }
         k.poll_ns = now + 1000000000
     }
-    if !kms_present(k, s) {
+    if !kms_present(k, s, now) {
         retire_head(s, k, st)
         k.poll_ns = now + 250000000
     }
-    return (k.poll_ns - now + 999999) / 1000000
+    if news || k.flip.gone { return 0 }
+    return (flip_deadline(k, now) - now + 999999) / 1000000
 }
 
 fn native_tick(s: *Server, n: *NativeDisplay, ep: i64) -> i64 {
@@ -262,9 +286,17 @@ fn native_tick(s: *Server, n: *NativeDisplay, ep: i64) -> i64 {
     }
     if k.fd < 0 { return earlier_delay(delay, (n.reconnect - now + 999999) / 1000000) }
     delay = earlier_delay(delay, scanout_cursor_tick(s, &n.cursor, true))
-    delay = earlier_delay(delay, direct_tick(s))
-    if s.direct_failed { return 0 }
+    return earlier_delay(delay, output_tick(s, n, now))
+}
+
+fn output_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
+    let k = &n.output
+    var delay = direct_tick(s, now)
     kms_latch_damage(k, s)
     delay = earlier_delay(delay, tick_head(s, k, &s.monitor, now))
-    return earlier_delay(delay, tick_head(s, &n.second, &s.monitor2, now))
+    delay = earlier_delay(delay, tick_head(s, &n.second, &s.monitor2, now))
+    if k.flip.gone || n.second.flip.gone { lose_device(s, n); return 0 }
+    // A mode change has no event. Frames that waited for it go on at once.
+    if direct_advance(s, now) { return 0 }
+    return delay
 }

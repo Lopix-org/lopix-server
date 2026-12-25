@@ -16,6 +16,7 @@ import backends.native.scale
 import display.output_color
 import backends.native.hdr as hc
 import backends.native.direct
+import backends.native.flip
 
 struct Mode {
     clock: u32, width: u16, h_start: u16, h_end: u16, h_total: u16, h_skew: u16,
@@ -68,7 +69,8 @@ struct ScanBuffer {
 }
 struct Kms {
     transformed: bool, color: OutputColor, hdr: hc.Hdr, crtc_mask: u32,
-    direct_wait: bool,
+    // The flip under way shows a client's image, not one of `screens`.
+    direct_wait: bool, flip: FlipState,
     peer: *Kms, secondary: bool, tag: u64, scene_dirty: bool, cursor_dirty: bool,
     port_kind: u32, port_number: u32, known: bool, mode_count: i32,
     fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
@@ -456,34 +458,41 @@ fn kms_color_open(k: *Kms, spec: *const u8) -> bool {
     return true
 }
 
+fn kms_give_up(k: *Kms, restore: bool) -> bool {
+    let old = &k.previous
+    if restore && k.assigned {
+        return drmModeSetCrtc(k.fd as i32, old.id, old.fb, old.x, old.y, &k.connector, 1, &old.mode) == 0
+    }
+    return drmModeSetCrtc(k.fd as i32, old.id, 0, 0, 0, null, 0, null) == 0
+}
+
 // Only the card owner closes the seat device. Preserve port identity and
 // the cookie sequence even when a head is retired with events in flight.
+// flip.own_shown tells whether the display certainly left its last picture.
 fn kms_retire(k: *Kms, restore: bool) {
     if k.fd < 0 { return }
     let fd = k.fd as i32
-    let old = &k.previous
+    if k.active || k.hdr.applied { flip_drain(k) }
     if k.hdr.applied {
-        kms_finish_flip(k)
+        // One attempt only, so let a flip that is on time finish first.
+        if k.pending && !k.flip.gone { flip_finish(k) }
         // A failed flip also retires a head. Restore its original FB when
         // the same sink is still attached, even on a retry without VT exit.
         let original = restore || (!k.unplugged && kms_connected(k))
         if drmIsMaster(fd) != 1 || !hc.hdr_restore(&k.hdr, original, hc.hdr_submit) {
             io_eprintln("KMS failed to restore original connector, mode and plane state")
-        }
+        } else { flip_replaced(k) }
     } else if k.active && drmIsMaster(fd) == 1 {
-        kms_finish_flip(k)
-        var result: i32
-        if restore && k.assigned {
-            result = drmModeSetCrtc(fd, old.id, old.fb, old.x, old.y, &k.connector, 1, &old.mode)
-        } else { result = drmModeSetCrtc(fd, old.id, 0, 0, 0, null, 0, null) }
-        if result != 0 { io_eprintln("KMS could not retire the previous CRTC") }
+        if kms_give_up(k, restore) || (k.pending && !k.flip.gone && flip_finish(k) && kms_give_up(k, restore)) { flip_replaced(k) }
+        else { io_eprintln("KMS could not retire the previous CRTC") }
     }
     hc.hdr_drop(&k.hdr)
     color_free(&k.color)
     for i in 0..2 { kms_free_buffer(k, &k.screens[i]) }
     if k.staging != null { heap_free(k.staging as *u8) }
     let next = Kms { fd: k.fd, peer: k.peer, secondary: k.secondary, clock: k.clock,
-        cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag }
+        cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag,
+        flip: FlipState { gone: k.flip.gone, image_shown: k.flip.image_shown, own_shown: k.flip.own_shown } }
     k[0] = next
 }
 
@@ -529,7 +538,7 @@ fn kms_activate(k: *Kms, s: *Server) -> bool {
 // RandR state. The Present clock goes on at the same rate without vblanks.
 fn kms_darken(k: *Kms) -> bool {
     if k.fd < 0 || !k.active || k.disabled || k.dark { return true }
-    if drmIsMaster(k.fd as i32) != 1 || !kms_finish_flip(k) || !kms_modeset(k, 0, null) { return false }
+    if drmIsMaster(k.fd as i32) != 1 || !flip_set(k, 0, null) { return false }
     k.dark = true
     frame_detach(k.clock)
     return true
@@ -572,8 +581,9 @@ fn kms_power(s: *Server, on: bool) -> bool {
     if k == null { return false }
     if !on {
         direct_leave(s)
-        if s.direct_failed { return false }
-        if kms_darken(k) && (k.peer == null || kms_darken(k.peer)) { return true }
+        let dark = kms_darken(k)
+        direct_advance(s, os_clock_ns())
+        if dark && (k.peer == null || kms_darken(k.peer)) { return true }
     }
     kms_lighten(k, s)
     if k.peer != null { kms_lighten(k.peer, s) }
@@ -602,9 +612,7 @@ fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
             if k.clock != null && usec < 1000000 {
                 frame_observe(k.clock, sequence, sec as u64 * 1000000 + usec as u64, received)
             }
-            if !k.direct_wait { k.front = 1 - k.front }
-            k.pending = false
-            k.flips += 1
+            flip_done(k)
         }
         pos += n
     }
@@ -648,24 +656,6 @@ fn kms_connected(k: *Kms) -> bool {
         if !has_timing(c, &k.available[i]) { return false }
     }
     kms_panel(k, c)
-    return true
-}
-
-struct FlipWait { fd: i32, events: i16, ready: i16 }
-
-// SetCrtc is synchronous. Drain the last asynchronous flip first so it
-// cannot later invert the front buffer or corrupt the new MSC anchor.
-fn kms_finish_flip(k: *Kms) -> bool {
-    if !k.pending { return true }
-    let deadline = os_clock_ns() + 200000000
-    var wait = FlipWait { fd: k.fd as i32, events: 1 }
-    while k.pending {
-        let left = deadline - os_clock_ns()
-        if left <= 0 { return false }
-        let rc = @syscall(7, &wait, 1, (left + 999999) / 1000000)
-        if rc == -4 { continue }
-        if rc != 1 || (wait.ready & 25) != 1 || !kms_dispatch(k) { return false }
-    }
     return true
 }
 
@@ -822,6 +812,11 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
 fn kms_commit_present(k: *Kms, s: *Server) {
     k.pending = true
     k.sent_ns = os_clock_ns()
+    kms_painted(k, s)
+}
+
+// All damage so far is in a frame that the display has accepted.
+fn kms_painted(k: *Kms, s: *Server) {
     k.scene_dirty = false
     k.cursor_dirty = false
     if k.peer == null {
@@ -842,12 +837,14 @@ fn kms_select2(s: *Server, slot: i64, x: u16, y: u16) -> bool {
 
 fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     direct_leave(s)
-    if s.direct_failed { return false }
+    defer direct_advance(s, os_clock_ns())
     if k == null || k.fd < 0 || !k.active || slot < -1 || slot >= k.count ||
-        drmIsMaster(k.fd as i32) != 1 || !kms_finish_flip(k) { return false }
+        drmIsMaster(k.fd as i32) != 1 { return false }
+    // An event that is there already decides which buffer is free.
+    flip_drain(k)
     if !kms_connected(k) { k.poll_ns = 0; return false }
     if slot < 0 {
-        if !kms_modeset(k, 0, null) { return false }
+        if !flip_set(k, 0, null) { return false }
         k.disabled = true
         kms_buffer_invalidate(&k.screens[0])
         kms_buffer_invalidate(&k.screens[1])
@@ -874,7 +871,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     var ready = true
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
     else { kms_paint(k, s, back, x, y, m) }
-    if !ready || !kms_modeset(k, back.id, m) {
+    if !ready || !flip_set(k, back.id, m) {
         if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }
         else { kms_buffer_invalidate(back) }
         return false
@@ -886,10 +883,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
         }
         k.front = 0
         kms_buffer_invalidate(&k.screens[1])
-    } else {
-        kms_buffer_invalidate(&k.screens[k.front])
-        k.front = 1 - k.front
-    }
+    } else { kms_buffer_invalidate(&k.screens[1 - k.front]) }
     k.disabled = false
     k.mode = m[0]
     k.options.current = slot
@@ -906,13 +900,19 @@ fn kms_next_tag(k: *Kms) -> bool {
     return true
 }
 
-fn kms_present(k: *Kms, s: *Server) -> bool {
+// Show new damage, if the output is ready for it. False when it cannot be shown.
+fn kms_present(k: *Kms, s: *Server, now: i64) -> bool {
+    if k.flip.gone || now < k.flip.retry_ns { return true }
     let action = kms_prepare_present(k, s)
     if action == KMS_PRESENT_ERROR { return false }
     if action == KMS_PRESENT_IDLE { return true }
     let next = &k.screens[1 - k.front]
+    if flip_wants_mode(k, now) { return flip_set_frame(k, s, next.id, now) }
     if !kms_next_tag(k) { return false }
-    if drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, k.tag as *void) != 0 { return false }
+    let rc = drmModePageFlip(k.fd as i32, k.previous.id, next.id, 1, k.tag as *void)
+    if rc != 0 { return flip_refused(k, s, next.id, rc as i64, now) }
+    k.flip.refused = 0
     kms_commit_present(k, s)
+    k.sent_ns = now
     return true
 }

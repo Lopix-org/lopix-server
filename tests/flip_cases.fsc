@@ -1,224 +1,430 @@
-// What the server does today with display events that are late, lost, refused
-// or doubled. The expected logs describe the present behavior, also where it
-// is a fault. docs/frame-measurements.md explains them. Run it only with the
+// What the server does with display events that are late, lost, refused or
+// doubled.  Run it only with the
 // libdrm stand-in: make test-flip-script.
 import std.dynlib
 import std.fmt
 import std.io
 import std.mem
-import std.os
 import std.testing
 import backends.native.direct
 import backends.native.kms
-import backends.native.native_display
 import core.model
-import core.properties
 import display.present
 import display.present_job
+import display.monitors
+import display.saver
+import core.slots
+import core.syncproto
+import input.input
+import protocol.dispatch
+import protocol.wire
+import graphics.pixman
+import backends.native.flip
+import backends.native.native_display
+import gpu.dri3
+import std.os
 import drm_stand_state as fake
 import flip_script
 
 var card: *fake.StandIn
-var one: Kms
-var two: Kms
 
-fn begin() -> bool {
-    let ok = open_stage(card, &one, &two, false)
+fn begin(dual: bool) -> bool {
+    let ok = open_stage(card, dual)
     test_expect(ok, "stage")
     return ok
 }
 
 // Prints what happened, so a run is also a readable record.
-fn finish(name: *const u8, expected: *const u8, away: i64, least: i64, most: i64) {
+fn finish(name: *const u8, expected: *const u8) {
     let log = strbuf_cstr(&stage.log)
     io_print(name)
-    io_print(" [")
-    io_print_i64(away)
-    io_print(" ms]: ")
+    io_print(": ")
     io_println(log)
     test_expect(str_equal(log, expected), name)
-    test_expect(away >= least && away <= most, "the time the server was away")
     test_expect(stage.breaks == 0, "no early release, no second result, no unproved flip")
+    test_expect(stage.lit_freed == 0, "no framebuffer removed while it is on the screen")
+    test_expect(stage.spins == 0, "the loop sleeps")
     close_stage()
 }
 
+fn steady(serial: i64, i: i64) { frame(serial, i); run(REFRESH) }
+
 fn on_time() {
-    if !begin() { return }
-    var away = frame(1, 0) + frame(2, 1)
-    test_expect(!window_shows(1), "no copy while the display reads the image itself")
-    test_expect(question() && window_shows(1), "the next request brings the pixels back first")
-    test_expect(stage.s.metrics.present_flip == 2 && stage.s.metrics.present_cpu_bytes == 0, "two flips, no copy")
-    finish("on time", "show:A flip:A show:B free:A idle:A flip:B show:own free:B idle:B reply", away, 0, 190)
+    if !begin(false) { return }
+    frame(1, 0)
+    test_expect(question() && holding(), "another client is answered while the flip is under way")
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(!window_shows(1) && stage.s.metrics.present_cpu_bytes == 0, "no copy while the display reads the image itself")
+    test_expect(question() && holding() && !(stage.s.present as *PresentState).direct.leaving, "a question that needs no pixels changes nothing")
+    test_expect(look() == 1 && window_shows(1), "a reader has the frame at once")
+    test_expect(holding() && stage.showing[0] == FB_IMAGE + 1, "before the display has another picture")
+    run(REFRESH + 1)
+    test_expect(own_shows(1) && !holding(), "then the server's own picture replaces it")
+    test_expect(stage.s.metrics.present_flip == 2 && stage.s.metrics.present_copy == 0 && stage.s.metrics.present_cpu_bytes == 128,
+        "two flips, one copy on the way out")
+    finish("on time", "show:A reply flip:A show:B free:A idle:A flip:B reply read show:own free:B idle:B")
+
+    if !begin(false) { return }
+    steady(1, 0)
+    run(240)
+    test_expect(holding(), "a client that draws slowly")
+    run(40)
+    test_expect(!holding() && own_shows(0), "a quarter of a second without a new frame gives the only image back")
+    finish("no new frame", "show:A flip:A show:own free:A idle:A")
 }
 
 fn late() {
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_LATE, 60)
     cue(FLIP_LATE, 60)
-    let start = os_clock_ns()
-    let away = frame(1, 0)
-    test_expect(question(), "another client is answered")
-    let answered = (os_clock_ns() - start) / 1000000
-    test_expect(away >= 60 && answered >= 120, "it waited for both flips, into and out of direct scanout")
-    finish("late", "show:A flip:A show:own free:A idle:A reply", answered, 120, 1000)
+    frame(1, 0)
+    test_expect(question(), "another client is answered at once")
+    test_expect(look() == -1, "a reader gets the last frame that was shown, not one that is not")
+    submit(2, 1)
+    run(30)
+    test_expect(stage.results[1] == 0 && stage.results[2] == 0, "no result before the picture")
+    run(120)
+    finish("60 ms late", "show:A reply read flip:A show:B free:A idle:A flip:B")
+
+    if !begin(false) { return }
+    cue(FLIP_LATE, 260)
+    frame(1, 0)
+    run(300)
+    test_expect(own_shows(0), "copied after the limit")
+    test_expect(stage.n.output.flips == 1 && stage.s.metrics.present_flip == 0, "the old answer is ignored")
+    finish("260 ms late, over the limit", "show:A busy:own busy:own busy:own busy:own show:own free:A idle:A copy:A")
 }
 
 fn lost() {
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_LOST, 0)
-    let away = frame(1, 0)
-    test_expect(window_shows(0) && stage.s.metrics.present_copy == 1 && stage.s.metrics.present_flip == 0, "ends as a copy")
-    finish("lost, first frame", "show:A mode:own free:A idle:A copy:A", away, 200, 1500)
+    frame(1, 0)
+    run(190)
+    test_expect(question() && holding() && stage.results[1] == 0, "nothing is said before the limit")
+    run(40)
+    test_expect(!holding() && own_shows(0) && stage.s.metrics.present_copy == 1 && stage.s.metrics.present_flip == 0, "ends as a copy")
+    frame(2, 1)
+    run(1700)
+    test_expect(own_shows(1), "the next frames are copied")
+    run(300)
+    frame(3, 2)
+    test_expect(holding(), "two seconds later direct scanout is tried again")
+    run(REFRESH)
+    finish("lost, first frame", "show:A reply show:own free:A idle:A copy:A idle:B copy:B show:own show:C flip:C")
 
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
     cue(FLIP_LOST, 0)
-    let _ = frame(1, 0)
-    let second = frame(2, 1)
-    finish("lost, second frame", "show:A flip:A show:B mode:own free:A idle:A free:B idle:B copy:B", second, 200, 1500)
+    steady(1, 0)
+    frame(2, 1)
+    submit(3, 2)
+    run(180)
+    test_expect(stage.results[3] == 0, "a later frame waits its turn")
+    run(60)
+    finish("lost, second frame", "show:A flip:A show:B show:own free:A idle:A free:B idle:B copy:B idle:C copy:C show:own")
 
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
     cue(FLIP_LOST, 0)
-    let _ = frame(1, 0)
-    let start = os_clock_ns()
-    test_expect(question() && window_shows(0), "a question waits for the lost event")
-    finish("lost, on the way out", "show:A flip:A show:own mode:own free:A idle:A reply", (os_clock_ns() - start) / 1000000, 200, 1500)
+    steady(1, 0)
+    test_expect(look() == 0, "the reader does not wait for the lost event")
+    run(210)
+    test_expect(holding(), "the image stays with the display while nothing is proved")
+    run(30)
+    test_expect(!holding() && own_shows(0), "the next flip proves it")
+    finish("lost, on the way out", "show:A flip:A read show:own show:own free:A idle:A")
+
+    if !begin(false) { return }
+    for i in 0..8 { cue(FLIP_LOST, 0) }
+    frame(1, 0)
+    run(420)
+    test_expect(!holding() && own_shows(0), "a mode change after two losses")
+    frame(2, 1)
+    run(60)
+    test_expect(own_shows(1) && !stage.n.output.pending, "and for the frames after it")
+    finish("lost every time", "show:A show:own mode:own free:A idle:A copy:A idle:B copy:B mode:own")
+
+    if !begin(false) { return }
+    cue(FLIP_STUCK, 0)
+    frame(1, 0)
+    run(300)
+    test_expect(!holding() && own_shows(0), "not even in the way for long")
+    finish("lost and never shown", "show:A busy:own busy:own busy:own busy:own busy:own mode:own free:A idle:A copy:A")
 }
 
-// Nothing is learned from a lost event: the next frame tries again.
+// The bar grows: 2, 4, 8 seconds and so on.
 fn lost_again() {
-    if !begin() { return }
-    for i in 0..3 { cue(FLIP_LOST, 0) }
-    let away = frame(1, 0) + frame(2, 1) + frame(3, 2)
-    finish("lost every time", "show:A mode:own free:A idle:A copy:A show:B mode:own free:B idle:B copy:B show:C mode:own free:C idle:C copy:C", away, 600, 3000)
-}
-
-// The answer comes after the server gave up. It must not end the next flip.
-fn too_late() {
-    if !begin() { return }
-    cue(FLIP_LATE, 260)
-    let away = frame(1, 0)
-    let _ = frame(2, 1)
-    test_expect(one.flips == 1, "the old answer is ignored")
-    finish("later than the limit", "show:A mode:own free:A idle:A copy:A show:B flip:B", away, 260, 1500)
+    if !begin(false) { return }
+    let d = &(stage.s.present as *PresentState).direct
+    var bar = 2000 * MS
+    for i in 0..3 {
+        cue(FLIP_LOST, 0)
+        if i == 0 { cue(FLIP_ON_TIME, 0) }
+        frame(i + 1, i)
+        run(190)
+        let since = stage.now
+        run(40)
+        test_expect(!holding() && d.barred - since >= bar - 20 * MS && d.barred - since <= bar + 20 * MS, "each loss doubles the time without direct flips")
+        bar *= 2
+        stage.now = d.barred
+    }
+    finish("lost, then lost again later", "show:A show:own free:A idle:A copy:A show:B mode:own free:B idle:B copy:B show:C mode:own free:C idle:C copy:C")
 }
 
 fn refused() {
-    if !begin() { return }
-    cue(FLIP_REFUSED, 0)
-    let first = frame(1, 0)
-    finish("refused, first frame", "refused:A free:A idle:A copy:A", first, 0, 190)
+    if !begin(false) { return }
+    cue(FLIP_REFUSED, 22)
+    frame(1, 0)
+    run(REFRESH)
+    test_expect(own_shows(0), "copied")
+    finish("refused, first frame", "refused:A free:A idle:A copy:A show:own")
 
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
-    cue(FLIP_REFUSED, 0)
-    let _ = frame(1, 0)
-    let second = frame(2, 1)
-    finish("refused, second frame", "show:A flip:A refused:B free:B show:own free:A idle:A idle:B copy:B", second, 0, 190)
+    cue(FLIP_REFUSED, 16)
+    steady(1, 0)
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(own_shows(1), "copied over the first")
+    finish("refused, second frame", "show:A flip:A refused:B free:B idle:B copy:B show:own free:A idle:A")
 
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
-    cue(FLIP_REFUSED, 0)
-    let _ = frame(1, 0)
-    test_expect(question() && window_shows(0), "a mode change replaces the refused flip")
-    finish("refused, on the way out", "show:A flip:A refused:own mode:own free:A idle:A reply", 0, 0, 190)
+    cue(FLIP_REFUSED, 16)
+    cue(FLIP_REFUSED, 12)
+    steady(1, 0)
+    test_expect(look() == 0, "read")
+    run(40)
+    finish("refused for a moment, on the way out", "show:A flip:A read refused:own refused:own show:own free:A idle:A")
+
+    if !begin(false) { return }
+    cue(FLIP_ON_TIME, 0)
+    cue(FLIP_REFUSED, 22)
+    steady(1, 0)
+    test_expect(look() == 0, "read")
+    run(1)
+    test_expect(own_shows(0), "a mode change replaces the refused flip")
+    finish("refused for good, on the way out", "show:A flip:A read refused:own mode:own free:A idle:A")
 }
 
 fn doubled() {
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_TWICE, 0)
     cue(FLIP_FOREIGN, 0)
-    let away = frame(1, 0) + frame(2, 1)
-    test_expect(one.flips == 2 && stage.s.metrics.present_flip == 2, "each flip counts once")
-    finish("twice, then a foreign one", "show:A flip:A show:B free:A idle:A flip:B", away, 0, 190)
+    frame(1, 0)
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(stage.n.output.flips == 2 && stage.s.metrics.present_flip == 2, "each flip counts once")
+    finish("twice, then a foreign one", "show:A flip:A show:B free:A idle:A flip:B")
 }
 
 fn device_lost() {
-    if !begin() { return }
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
     cue(FLIP_GONE, 0)
-    stage.refuse_sets = 1
-    let _ = frame(1, 0)
-    let away = frame(2, 1)
-    test_expect(stage.s.direct_failed && stage.lit_freed == 1, "the server gives up and removes the image on the screen")
-    test_expect(!question(), "every client loses its connection")
-    test_expect(stage.s.metrics.present_flip == 1 && stage.s.metrics.present_copy == 0, "no result for the second frame")
-    finish("device gone, mode refused", "show:A flip:A show:B mode-refused free:A free:B no-reply", away, 0, 190)
+    steady(1, 0)
+    stage.refuse_sets = 9
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(stage.shut == 1 && stage.n.output.fd == -1 && !holding(), "the card is closed, then the images go back")
+    test_expect(question() && look() == 1, "the clients stay, with the last frame")
+    test_expect(stage.n.reconnect > os_clock_ns(), "the server will open the card again")
+    frame(3, 2)
+    test_expect(window_shows(2), "frames go on without a screen")
+    finish("device gone, mode refused", "show:A flip:A show:B mode-refused close idle:A idle:B copy:B reply read idle:C copy:C")
+
+    if !begin(false) { return }
+    cue(FLIP_ON_TIME, 0)
+    cue(FLIP_REFUSED, 19)
+    steady(1, 0)
+    frame(2, 1)
+    test_expect(stage.shut == 1 && question() && window_shows(1), "a flip that finds no device")
+    finish("no device for a flip", "show:A flip:A refused:B free:B idle:B copy:B mode:off close idle:A reply")
 }
 
-fn client_leaves() {
-    if !begin() { return }
+fn destroy_window() {
+    var q: [8]u8
+    q[0] = 4
+    q[2] = 2
+    write32(q[..], 4, stage.window.id, false)
+    dispatch_request(stage.s, stage.app, q[..])
+    catch_up()
+}
+
+// Something else happens while a direct flip is under way: B on its way to the
+// screen, A on it.
+fn halfway(name: *const u8, what: fn(), expected: *const u8) {
+    if !begin(false) { return }
     cue(FLIP_ON_TIME, 0)
     cue(FLIP_LATE, 60)
-    let _ = frame(1, 0)
-    let start = os_clock_ns()
-    let state = stage.s.present as *PresentState
-    server_disconnect(stage.s, 0)
-    test_expect(state.direct.job == null && stage.showing[0] == FB_OWN + 1, "the screen is the server's again")
-    finish("the client leaves", "show:A flip:A show:own free:A", (os_clock_ns() - start) / 1000000, 60, 1000)
+    steady(1, 0)
+    frame(2, 1)
+    stage.log.len = 0
+    test_expect(holding() && stage.n.output.pending, "a flip is under way")
+    what()
+    run(400)
+    test_expect(!holding(), "both images come back")
+    finish(name, expected)
 }
 
-// Ordinary flips do not block: `now` is simulated here.
-fn ordinary() {
-    if !open_stage(card, &one, &two, true) { test_expect(false, "two outputs"); return }
-    let s = stage.s
-    cue(FLIP_LOST, 0)
-    cue(FLIP_TWICE, 0)
-    var now = os_clock_ns()
-    s.repaint = true
-    kms_latch_damage(&one, s)
-    let start = os_clock_ns()
-    tick_head(s, &one, &s.monitor, now)
-    tick_head(s, &two, &s.monitor2, now)
-    test_expect(one.pending && two.pending && question(), "another client is answered while both flips are under way")
-    test_expect(kms_dispatch(&one) && one.pending && !two.pending && two.front == 1 && two.flips == 1,
-        "one output goes on without the other, a doubled answer counts once")
-    now += 1500000000
-    one.poll_ns = now
-    one.sent_ns = now - 1500000000
-    tick_head(s, &one, &s.monitor, now)
-    test_expect(one.active && one.pending, "after 1.5 seconds the output still waits")
-    let quick = (os_clock_ns() - start) / 1000000
-    test_expect(quick < 190, "none of this blocked")
-    now += 1000000000
-    let stuck = os_clock_ns()
-    tick_head(s, &one, &s.monitor, now)
-    let away = (os_clock_ns() - stuck) / 1000000
-    test_expect(!one.active && two.active, "after more than 2 seconds the output is taken down")
-    finish("ordinary, lost", "show:own show:own reply mode:off", away, 200, 1500)
+fn read_image() { test_expect(look() == 0, "the last frame on the screen") }
+fn end_window() {
+    let id = stage.window.id
+    stage.silent = true
+    destroy_window()
+    // The same number for a new window must not hear of the old frame.
+    stage.window[0] = Window { id: id, owner: 0, parent: ROOT, width: SCREEN_W as u16, height: SCREEN_H as u16, depth: 24, visual: VISUAL }
+    stage.window.meta.parent = &stage.s.windows[0]
+    let state = stage.s.present as *PresentState
+    state.listeners[0] = PresentListener { id: stage.app.base + 2, window: id, mask: 6 }
+    state.used = 1
+}
+fn end_client() { server_disconnect(stage.s, 0) }
+fn end_all() {
+    server_disconnect(stage.s, 1)
+    server_disconnect(stage.s, 0)
+    test_expect(stage.s.reset_pending, "the session ends")
+    turn()
+    test_expect(stage.s.reset_pending && stage.images[0].surface.pixels[0] == 0x111100, "but not while the display reads its images")
+    run(100)
+    test_expect(!stage.s.reset_pending && stage.s.window_top == 1, "then it starts again")
+    for i in 0..IMAGES {
+        heap_free(stage.buffers[i].mapping)
+        os_close(stage.buffers[i].fd)
+        stage.images[i] = null
+    }
+}
+fn end_seat() { release_output(stage.s, &stage.n) }
+fn end_plug() {
+    stage.io.links[0].connection = 2
+    stage.n.output.poll_ns = stage.now
+}
+fn new_mode() { test_expect(kms_select(stage.s, 0, 0, 0), "mode set") }
+fn no_mode() { test_expect(kms_select(stage.s, -1, 0, 0), "output off") }
+fn no_power() { test_expect(kms_power(stage.s, false), "dark"); test_expect(kms_power(stage.s, true), "light") }
+fn same_image() { submit(3, 1) }
+// This client insists on a copy (option 2), so C may not overtake B.
+fn other_frame() { submit_with(3, 2, 2) }
+// The client presents B again and goes: that job must not give B back early.
+fn same_image_gone() {
+    submit(3, 1)
+    test_expect((stage.s.present as *PresentState).count == 1, "queued")
+    server_disconnect(stage.s, 0)
+    test_expect((stage.s.present as *PresentState).count == 1, "the cancelled job waits for the display")
+}
+fn end_fence() {
+    var q: [8]u8
+    q[0] = SYNC_OP
+    q[1] = 17
+    q[2] = 2
+    write32(q[..], 4, stage.fences[1], false)
+    dispatch_request(stage.s, stage.app, q[..])
+    stage.silent = true
+    test_expect((stage.s.present as *PresentState).direct.next.job.idle == 0, "the fence is gone")
+}
 
-    if !open_stage(card, &one, &two, false) { test_expect(false, "one output"); return }
-    cue(FLIP_REFUSED, 0)
+fn interrupted() {
+    halfway("GetImage halfway", read_image, "read free:A idle:A flip:B show:own free:B idle:B")
+    halfway("window destroyed halfway", end_window, "free:A show:own free:B")
+    halfway("client gone halfway", end_client, "free:A show:own free:B")
+    halfway("last client gone halfway", end_all, "free:A show:own free:B show:own")
+    halfway("seat lost halfway", end_seat, "mode:off close idle:A idle:B copy:B")
+    halfway("cable pulled halfway", end_plug, "mode:off free:A idle:A free:B idle:B copy:B")
+    halfway("fence destroyed halfway", end_fence, "free:A idle:A flip:B show:own free:B idle:B")
+    halfway("mode change halfway", new_mode, "mode:own free:A idle:A free:B idle:B copy:B show:own")
+    halfway("output switched off halfway", no_mode, "mode:off free:A idle:A free:B idle:B copy:B")
+    halfway("power off and on halfway", no_power, "mode:off free:A idle:A free:B idle:B copy:B mode:own show:own")
+    halfway("a frame to copy halfway", other_frame, "free:A idle:A flip:B idle:C copy:C show:own free:B idle:B")
+    halfway("the same image again halfway", same_image, "free:A idle:A flip:B show:own free:B idle:B show:B flip:B show:own free:B idle:B")
+    halfway("the same image again, then the client is gone", same_image_gone, "free:A show:own free:B")
+}
+
+fn key() {
+    if !begin(false) { return }
+    cue(FLIP_LATE, 100)
+    let c = stage.other
+    let _ = slot_put(&stage.window.masks, c.slot, 1)
+    frame(1, 0)
+    var event = DeviceEvent { kind: 2, detail: 38 }
+    let before = c.out_len
+    test_expect(input_inject(stage.s, &event) && c.out_len == before + 32 && c.output[before] == 2 && stage.n.output.pending,
+        "a key arrives while the flip is under way")
+    run(100)
+    finish("key while a flip is under way", "show:A flip:A")
+}
+
+// Without direct scanout, on two outputs.
+fn ordinary() {
+    if !begin(true) { return }
+    let k = &stage.n.output
+    let p = &stage.n.second
+    cue(FLIP_LOST, 0)
     stage.s.repaint = true
-    kms_latch_damage(&one, stage.s)
-    now = os_clock_ns()
-    tick_head(stage.s, &one, &stage.s.monitor, now)
-    test_expect(!one.active && one.poll_ns == now + 250000000, "one refusal takes the output down for a quarter of a second")
-    finish("ordinary, refused", "refused:own mode:off", 0, 0, 190)
+    run(REFRESH + 1)
+    test_expect(k.pending && !p.pending && p.flips == 1 && question(), "one output waits, the other and the clients go on")
+    stage.s.repaint = true
+    run(150)
+    test_expect(p.flips == 2 && k.flips == 0, "the other output shows the next picture")
+    run(60)
+    test_expect(k.active && k.flips == 1 && !k.pending && !k.scene_dirty, "after 200 ms the first one shows it too")
+    finish("ordinary, lost once", "show:own show:own reply show:own show:own")
+
+    if !begin(true) { return }
+    stage.s.repaint = true
+    stage.cues[1] = Cue {}
+    cue(FLIP_LOST, 0)
+    cue(FLIP_ON_TIME, 0)
+    cue(FLIP_LOST, 0)
+    run(450)
+    test_expect(stage.n.output.active && stage.n.second.active && !stage.n.output.pending, "the output stays on")
+    finish("ordinary, lost twice", "show:own show:own show:own mode:own")
+
+    if !begin(false) { return }
+    cue(FLIP_REFUSED, 16)
+    stage.s.repaint = true
+    run(10)
+    test_expect(stage.n.output.active && stage.n.output.pending, "asked again after 4 ms")
+    finish("ordinary, refused once", "refused:own show:own")
+
+    if !begin(false) { return }
+    cue(FLIP_REFUSED, 22)
+    stage.s.repaint = true
+    run(10)
+    test_expect(stage.n.output.active && !stage.n.output.scene_dirty, "shown without a flip")
+    finish("ordinary, refused for good", "refused:own mode:own")
+
+    if !begin(false) { return }
+    for i in 0..5 { cue(FLIP_REFUSED, 16) }
+    stage.refuse_sets = 1
+    stage.s.repaint = true
+    run(100)
+    test_expect(!stage.n.output.active, "only when the mode change fails too the output is taken down")
+    finish("ordinary, nothing works", "refused:own refused:own refused:own refused:own refused:own mode-refused mode:off")
 }
 
 // The three rules must be able to fail, or the checks above prove nothing.
-fn pretend_restore(k: *Kms, s: *Server) -> bool { return true }
-fn pretend_flip(k: *Kms, id: u32) -> i64 { return FLIP_DONE }
+fn pretend_flip(k: *Kms, id: u32) -> i64 { k.flip.image_shown = true; return 0 }
 
 fn control() {
-    if !begin() { return }
-    stage.ops.restore = pretend_restore
-    let _ = frame(1, 0)
+    if !begin(false) { return }
+    let d = &(stage.s.present as *PresentState).direct
+    steady(1, 0)
     test_expect(stage.breaks == 0, "nothing wrong yet")
-    test_expect(question() && stage.breaks == 2 && stage.lit_freed == 1, "an early release is seen, fence and event")
+    stage.n.output.flip.own_shown = true
+    turn()
+    test_expect(stage.breaks == 2 && stage.lit_freed == 1, "an early release is seen, fence and event")
     close_stage()
 
-    if !begin() { return }
-    stage.ops.flip = pretend_flip
-    let _ = frame(1, 0)
+    if !begin(false) { return }
+    (stage.s.present as *PresentState).direct.ops.flip = pretend_flip
+    frame(1, 0)
     test_expect(stage.breaks == 1, "a flip that never happened is seen")
     close_stage()
 
-    if !begin() { return }
-    let _ = frame(1, 0)
-    let job = (stage.s.present as *PresentState).direct.job
+    if !begin(false) { return }
+    steady(1, 0)
+    let job = (stage.s.present as *PresentState).direct.front.job
     test_expect(!present_finish(stage.s, job, 1), "a job finishes once")
     job.steps.finished = false
     present_finish(stage.s, job, 1)
@@ -242,17 +448,12 @@ fn main() -> i64 {
     late()
     lost()
     lost_again()
-    too_late()
     refused()
     doubled()
     device_lost()
-    client_leaves()
+    interrupted()
+    key()
     ordinary()
     control()
-    // What the server cannot do yet, so nothing here can check it.
-    io_println("PENDING : other clients, keys and the second output go on while a direct flip is under way")
-    io_println("PENDING : a lost direct flip is handled without a wait of 200 ms, and not tried again for every frame")
-    io_println("PENDING : window destroyed, client gone, seat lost or image read while a direct flip is under way")
-    io_println("PENDING : the limits use a clock the test can set")
     return test_finish()
 }
