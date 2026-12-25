@@ -2,7 +2,7 @@
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
-COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
+COMPILE = $(FICSHC) -I src -I tests -I . -I $(FICSH_ROOT) $(FLAGS)
 # Other flags than last time build everything again.
 FLAGS_USED := build/flags
 $(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
@@ -127,6 +127,21 @@ build/test-capture_card: tests/capture_kit.fsc tests/plate_cases.fsc tests/drm_s
 test-capture: build/test-capture_card build/drm-stand-in.so
 	@echo "build/test-capture_card"; for part in 1 2; do \
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-capture_card $$part || exit 1; done
+
+# The same from outside, by the client file that other programs copy.
+build/test-capture_live: client/capture.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+.PHONY: capture-live capture-measure
+capture-live: $(BINARY) build/test-capture_live
+	@set -e; for renderer in cpu gles; do echo "build/test-capture_live $$renderer"; \
+	    $(SOFTWARE_SESSION) timeout 60 build/test-capture_live check $$renderer; done
+
+test-software: capture-live
+
+# What 60 pictures a second cost beside XGetImage and MIT-SHM, about 3 minutes.
+CAPTURE_SIZES ?= "1920 1080" "3840 2160"
+capture-measure: $(BINARY) build/test-capture_live
+	@set -e; for size in $(CAPTURE_SIZES); do for renderer in cpu gles; do \
+	    $(SOFTWARE_SESSION) timeout 120 build/test-capture_live measure $$renderer $$size; done; done
 
 .PHONY: test integration
 test: check $(UNIT_BINS)
