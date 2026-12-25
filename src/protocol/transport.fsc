@@ -3,6 +3,7 @@
 // requiring another read edge.
 import std.math
 import core.slots
+import core.clock
 import std.os
 import std.io
 import std.mem
@@ -71,7 +72,11 @@ const BATCH_EXPIRED: i64 = 3
 const INPUT_PAUSE: i64 = 262144
 const RECEIVED_PAUSE: i64 = 32
 
-struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64 }
+// The clock is read again when the counter of the processor has moved this far,
+// at most a few microseconds. Small requests in between cost no clock at all.
+const SLICE_TICKS: u64 = 10000
+
+struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64, ticks: u64 }
 
 fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
     var event = PollEvent { flags: flags, token: token }
@@ -157,7 +162,7 @@ fn accept_clients(s: *Server, ep: i64, listener: i64, fd_limit: i64) -> bool {
         c.uid = cred[1]
         c.pid = cred[0]
         c.refusal = refusal
-        c.deadline = os_clock_ns() + 10000000000
+        c.deadline = clock_ns() + 10000000000
         c.watched = 1
         if !watch_fd(ep, 1, fd, 1, client_token(c)) { server_disconnect(s, slot) }
     }
@@ -293,7 +298,7 @@ fn wait_timeout_ms(deadline_ns: i64, now_ns: i64) -> i64 {
 }
 
 fn epoll_wait_ms(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64) -> i64 {
-    let timeout = wait_timeout_ms(deadline_ns, os_clock_ns())
+    let timeout = wait_timeout_ms(deadline_ns, clock_ns())
     return @syscall(232, ep, events, max, timeout)
 }
 
@@ -307,7 +312,7 @@ fn epoll_wait_until(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64, pre
             }
             return count
         }
-        let remaining = wait_timeout_ns(deadline_ns, os_clock_ns())
+        let remaining = wait_timeout_ns(deadline_ns, clock_ns())
         var ts = Timespec { sec: remaining / 1000000000, nsec: remaining % 1000000000 }
         let count = @syscall(441, ep, events, max, &ts, null, 8)
         if count == -38 || count == -1 {
@@ -349,12 +354,17 @@ fn request_slice_ns(s: *Server) -> i64 {
 fn slice_expired_with(budget: *BatchBudget, limit_ns: i64) -> bool {
     if !budget.started {
         if limit_ns < 0 { limit_ns = REQUEST_SLICE_NS }
-        budget.start_ns = os_clock_ns()
+        budget.start_ns = clock_ns()
         budget.deadline_ns = budget.start_ns + limit_ns
         budget.started = true
+        budget.ticks = @rdtsc()
         return false
     }
-    return os_clock_ns() >= budget.deadline_ns
+    // A counter that went back also reads the clock.
+    let ticks = @rdtsc()
+    if ticks - budget.ticks < SLICE_TICKS { return false }
+    budget.ticks = ticks
+    return clock_ns() >= budget.deadline_ns
 }
 
 fn slice_expired(budget: *BatchBudget) -> bool {
@@ -463,7 +473,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
     loop {
         var deadline: i64 = -1
         if renderer_poll(s) { poll_now = true }
-        let present_deadline = present_poll_ns(s, os_clock_ns())
+        let present_deadline = present_poll_ns(s, clock_ns())
         if present_deadline == 0 { poll_now = true }
         else if present_deadline > 0 { deadline = deadline_earlier(deadline, present_deadline) }
         // Handle nested input before backend ticks or a full-frame upload.
@@ -473,27 +483,27 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         }
         let saver_delay = saver_tick(s)
         if saver_delay == 0 { poll_now = true }
-        else if saver_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), saver_delay)) }
+        else if saver_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(clock_ns(), saver_delay)) }
         if saver_delay == 0 && flush_outputs(s) { poll_now = true }
         let power_delay = power_tick(s)
         if power_delay == 0 { poll_now = true }
-        else if power_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), power_delay)) }
+        else if power_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(clock_ns(), power_delay)) }
         if s.native_path != null {
             let native_delay = native_tick(s, native, ep)
             if native_delay == 0 { poll_now = true }
-            else if native_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), native_delay)) }
+            else if native_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(clock_ns(), native_delay)) }
             if flush_outputs(s) { poll_now = true }
         }
         if s.nested {
             let cursor_delay = scanout_cursor_tick(s, &host.cursor, host.inside)
             if cursor_delay == 0 { poll_now = true }
-            else if cursor_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), cursor_delay)) }
+            else if cursor_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(clock_ns(), cursor_delay)) }
             if (scene_dirty(s) || host.cursor.dirty) && !renderer_paint_waits(s) {
                 // The host can become readable while backend ticks run; let
                 // input and its replies go out before a large upload.
                 if !host_events(s, host) { return 0 }
                 if flush_outputs(s) { poll_now = true }
-                let upload_ns = os_clock_ns()
+                let upload_ns = clock_ns()
                 let due_ns = frame_upload_deadline_ns(&s.outputs[0].clock, host.last_frame_us)
                 if due_ns == 0 || due_ns <= upload_ns as u64 {
                     let now = upload_ns as u64 / 1000
@@ -510,7 +520,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         }
         let sync_delay = sync_tick(s)
         if sync_delay == 0 { poll_now = true }
-        else if sync_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(os_clock_ns(), sync_delay)) }
+        else if sync_delay > 0 { deadline = deadline_earlier(deadline, delay_deadline_ns(clock_ns(), sync_delay)) }
         // A request, a timer, or a nested input event can enqueue output
         // for any client. Flush and rearm before sleeping, but leave idle
         // clients' epoll registrations alone.
@@ -545,7 +555,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         deadline = deadline_earlier(deadline, accessx_deadline(s))
         deadline = deadline_earlier(deadline, renderer_deadline(s))
         if accept_ns != 0 {
-            if os_clock_ns() >= accept_ns {
+            if clock_ns() >= accept_ns {
                 accept_ns = 0
                 watch_fd(ep, 3, listener, 1, TOKEN_LISTENER)
                 watch_fd(ep, 3, abstract, 1, TOKEN_ABSTRACT)
@@ -556,7 +566,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             // A new client may have waited for this.
             if !s.reset_pending { poll_now = true }
         }
-        if poll_now { deadline = deadline_earlier(deadline, os_clock_ns()) }
+        if poll_now { deadline = deadline_earlier(deadline, clock_ns()) }
         let count = epoll_wait_until(ep, &events[0], EVENT_BATCH, deadline, &precise_wait)
         if count == -4 { continue }
         if count < 0 { return 1 }
@@ -593,7 +603,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                     // A waiting connection would wake the loop without end.
                     watch_fd(ep, 3, listener, 0, TOKEN_LISTENER)
                     watch_fd(ep, 3, abstract, 0, TOKEN_ABSTRACT)
-                    accept_ns = os_clock_ns() + ACCEPT_RETRY_NS
+                    accept_ns = clock_ns() + ACCEPT_RETRY_NS
                 }
                 continue
             }
@@ -636,7 +646,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             let can_run = s.grab < 0 || s.grab == i || c.impervious
             let grab_before = s.grab
             if !c.failed && can_run && c.wake_ns != 0 {
-                let now = os_clock_ns()
+                let now = clock_ns()
                 if c.wake_ns <= now {
                     input_wake(s, c)
                     worked = true
@@ -664,7 +674,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             if s.grab != grab_before { poll_now = true }
             if !c.failed && !c.active {
-                if os_clock_ns() >= c.deadline { client_fail(c, "it did not finish its connection setup in time") }
+                if clock_ns() >= c.deadline { client_fail(c, "it did not finish its connection setup in time") }
             }
             if c.failed {
                 server_disconnect(s, i)
