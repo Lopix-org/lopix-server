@@ -1,0 +1,583 @@
+// The queue of a renderer that draws beside the protocol thread, such as a
+// graphics card. No renderer is part of the server yet: without one attached
+// all of this is idle and every picture is in main memory.
+//
+// A job reads and writes whole images and holds them until its result is taken,
+// whatever happens to their names. Two jobs may read an image at the same time.
+// Nothing else goes together: a job that would have to wait for another one is
+// refused, and its caller waits or draws by itself.
+//
+// Commands go out with plain data and never with a window, a client or a
+// request. Results come back to the protocol thread, which alone changes images.
+// A new result becomes the contents of its image at once. What others hear of
+// it, damage and events, waits for renderer_poll in the event loop.
+//
+// The device never writes over the only valid contents of an image. So a job
+// that fails can always be done again in main memory.
+import std.io
+import std.mem
+import std.os
+import core.model
+import core.windows
+import backends.native.direct
+import display.composite
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.transfer
+
+// Commands on the way. They bound what a slow device can hold back, and one
+// client may only use a part of them. A full queue is no error for anybody.
+const RENDER_JOBS = 64
+const RENDER_SHARE = 16
+// A renderer that is silent for so long is given up.
+const RENDER_WAIT_NS: i64 = 2000000000
+
+const RENDER_FILL: u8 = 1
+const RENDER_COPY: u8 = 2
+// Bring an image back to main memory.
+const RENDER_SAVE: u8 = 3
+
+// What renderer_submit did.
+const RENDER_SENT = 0
+// Another job has to end first, or there is no place in the queue.
+const RENDER_WAIT = 1
+// Not a job for the renderer.
+const RENDER_NO = 2
+
+// An image of the device. `data` belongs to the renderer, which makes the image
+// when it first sees it and frees all of it on release.
+struct DeviceCopy { id: u64, width: i64, height: i64, depth: u8, bytes: i64, data: *void, next: *DeviceCopy }
+
+// What a command reads: an image of the device or a graphics buffer. With
+// `load` the device takes these pixels first.
+struct RenderInput { copy: *DeviceCopy, buffer: *DriBuffer, load: *const u32, pitch: i64 }
+
+// The renderer writes `boxes` of the output. The rest of it comes from `base`,
+// which is the output itself, another image, or nothing when the boxes are all
+// there is. A copy takes each pixel from dx, dy to the left and above.
+struct RenderCommand {
+    id: u64, kind: u8, source: RenderInput, base: RenderInput, output: RenderInput,
+    boxes: *const PxBox, count: i64, dx: i64, dy: i64, pixel: u32,
+    // Where the pixels of a RENDER_SAVE go, in rows without a gap.
+    save: *u32,
+}
+struct RenderResult { id: u64, ok: bool }
+
+struct RendererOps {
+    // Commands run in this order. The command stays in place until its result.
+    submit: fn(*void, *const RenderCommand),
+    // A result, waiting so many nanoseconds for one at most.
+    next: fn(*void, i64, *RenderResult) -> bool,
+    // Commands given before still use the image.
+    release: fn(*void, *DeviceCopy),
+    // Nothing given to the renderer is used any more after this.
+    close: fn(*void),
+}
+
+const JOB_FREE: u8 = 0
+const JOB_SENT: u8 = 1
+// The device did not do it. Main memory still has to.
+const JOB_FAILED: u8 = 2
+// The image has its new contents, others have to hear of it.
+const JOB_DONE: u8 = 3
+
+struct RenderJob {
+    state: u8, ok: bool,
+    // The renderer was given up and may still use what the job holds.
+    held: bool,
+    command: RenderCommand, sent_ns: i64, account: *Account,
+    source: *Image, target: *Image, region: PxRegion,
+    drawable: u32, done: fn(*Server, *RenderJob, bool), data: *void,
+}
+
+// A job to be. The region is in the target. `drawable` names the window or
+// pixmap that gets the damage. `done` is called once from the event loop, with
+// false when the target is no longer what the name stands for.
+struct RenderAsk {
+    kind: u8, slot: i64, source: *Image, target: *Image, region: *const PxRegion,
+    dx: i64, dy: i64, pixel: u32, drawable: u32,
+    done: fn(*Server, *RenderJob, bool), data: *void,
+}
+
+struct Renderer {
+    on: bool, lost: bool,
+    // No new jobs while a session ends.
+    resting: bool,
+    ops: RendererOps, ctx: *void,
+    // Becomes readable when there are results.
+    fd: i64,
+    limit: i64,
+    // Jobs that are sent or failed. They stand in the way of others.
+    open: i64,
+    // Jobs that others have not heard of yet, also when they are done.
+    pending: i64, clock: u64, copies: u64,
+    // The last place is for bringing back an image, which must always work.
+    jobs: [RENDER_JOBS + 1]RenderJob,
+    open_peak: i64, waits: i64, stale: i64, saved_bytes: i64, loaded_bytes: i64,
+}
+
+// The renderer may use `limit` bytes for its images.
+fn renderer_attach(s: *Server, ops: RendererOps, ctx: *void, fd: i64, limit: i64) {
+    s.images.renderer = Renderer { on: true, ops: ops, ctx: ctx, fd: fd, limit: limit }
+}
+
+// Whether opening this image has to wait.
+fn renderer_conflict(r: *Renderer, image: *Image, write: bool) -> bool {
+    if r.open == 0 || image == null { return false }
+    for i in 0..RENDER_JOBS {
+        let job = &r.jobs[i]
+        if job.state != JOB_SENT && job.state != JOB_FAILED { continue }
+        if image_same_storage(job.target, image) { return true }
+        if write && job.source != null && image_same_storage(job.source, image) { return true }
+    }
+    return false
+}
+
+fn image_drop_copies(image: *Image) {
+    if image.copy == null && image.spare == null { return }
+    image_unlink(&image.all.copies, image)
+    renderer_release(image, image.copy)
+    renderer_release(image, image.spare)
+    image.copy = null
+    image.spare = null
+    image.device = 0
+}
+
+fn renderer_release(image: *Image, copy: *DeviceCopy) {
+    if copy == null { return }
+    image.account.device -= copy.bytes
+    image.all.device -= copy.bytes
+    let r = &image.all.renderer
+    r.ops.release(r.ctx, copy)
+}
+
+fn renderer_place(r: *Renderer, image: *Image) -> *DeviceCopy {
+    let bytes = image.width * image.height * 4
+    let all = image.all
+    if bytes > r.limit - all.device { renderer_trim(all) }
+    if bytes > r.limit - all.device { image_refuse(all); return null }
+    let copy = heap_alloc_zeroed(sizeof(DeviceCopy)) as *DeviceCopy
+    if copy == null { image_refuse(all); return null }
+    r.copies += 1
+    copy[0] = DeviceCopy { id: r.copies, width: image.width, height: image.height, depth: image.depth, bytes: bytes }
+    all.device += bytes
+    image.account.device += bytes
+    return copy
+}
+
+// Second places are only there to be faster.
+fn renderer_trim(all: *Images) {
+    var image = all.copies
+    while image != null {
+        if image.spare != null && !renderer_conflict(&all.renderer, image, true) {
+            renderer_release(image, image.spare)
+            image.spare = null
+        }
+        image = image.next
+    }
+}
+
+fn renderer_ensure(r: *Renderer, image: *Image) -> bool {
+    if image.copy != null { return true }
+    image.copy = renderer_place(r, image)
+    if image.copy == null { return false }
+    image_link(&image.all.copies, image)
+    return true
+}
+
+// The pixels are taken along when the device has old ones.
+fn renderer_input(r: *Renderer, image: *Image) -> RenderInput {
+    if image.buffer != null { return RenderInput { buffer: image.buffer } }
+    var input = RenderInput { copy: image.copy, pitch: image.width }
+    if image.device != image.serial {
+        input.load = image.pixels
+        r.loaded_bytes += image.width * image.height * 4
+    }
+    return input
+}
+
+fn renderer_send(r: *Renderer, job: *RenderJob) {
+    r.clock += 1
+    job.command.id = r.clock
+    job.state = JOB_SENT
+    job.sent_ns = os_clock_ns()
+    r.open += 1
+    if r.open > r.open_peak { r.open_peak = r.open }
+    r.ops.submit(r.ctx, &job.command)
+}
+
+fn renderer_submit(s: *Server, ask: *const RenderAsk) -> i64 {
+    let r = &s.images.renderer
+    let target = ask.target
+    let source = ask.source
+    if !r.on || r.lost || r.resting || target == null || (ask.kind != RENDER_FILL && ask.kind != RENDER_COPY) { return RENDER_NO }
+    if ask.kind == RENDER_COPY && (source == null || source.depth != target.depth || image_same_storage(source, target)) { return RENDER_NO }
+    if ask.kind == RENDER_FILL && source != null { return RENDER_NO }
+    // Derived pictures only follow when others hear of a job.
+    if r.pending != 0 && (target.derived || (source != null && source.derived)) { return RENDER_WAIT }
+    if renderer_conflict(r, target, true) || renderer_conflict(r, source, false) { return RENDER_WAIT }
+    let account = account_of(&s.images, ask.slot)
+    if account != &s.images.server && account.jobs >= RENDER_SHARE { return RENDER_WAIT }
+    var job: *RenderJob
+    for i in 0..RENDER_JOBS {
+        if r.jobs[i].state == JOB_FREE && !r.jobs[i].held { job = &r.jobs[i]; break }
+    }
+    if job == null { return RENDER_WAIT }
+
+    var region: PxRegion
+    pixman_region32_init_rect(&region, 0, 0, target.width as u32, target.height as u32)
+    var ready = pixman_region32_intersect(&region, &region, ask.region) != 0
+    if ready && source != null {
+        // Only offsets where the two meet, so that they fit the region.
+        if ask.dx >= target.width || ask.dy >= target.height || ask.dx <= -source.width || ask.dy <= -source.height { ready = false }
+        else {
+            var part: PxRegion
+            pixman_region32_init_rect(&part, ask.dx as i32, ask.dy as i32, source.width as u32, source.height as u32)
+            ready = pixman_region32_intersect(&region, &region, &part) != 0
+            pixman_region32_fini(&part)
+        }
+    }
+    if ready && region.extents.x1 == region.extents.x2 { ready = false }
+    if ready && source != null && source.buffer == null { ready = renderer_ensure(r, source) }
+    var command = RenderCommand { kind: ask.kind, dx: ask.dx, dy: ask.dy, pixel: ask.pixel }
+    if ready && target.buffer != null {
+        command.output = RenderInput { buffer: target.buffer }
+        command.base = command.output
+    } else if ready {
+        // Main memory can stand in when it has the contents too. Otherwise the
+        // new ones go to the second place.
+        ready = renderer_ensure(r, target)
+        if ready && target.memory != target.serial && target.spare == null {
+            target.spare = renderer_place(r, target)
+            ready = target.spare != null
+        }
+        if ready {
+            command.output = RenderInput { copy: target.copy }
+            if target.memory != target.serial { command.output.copy = target.spare }
+            var count: i32
+            let box = pixman_region32_rectangles(&region, &count)
+            if count != 1 || box.x1 != 0 || box.y1 != 0 || box.x2 as i64 != target.width || box.y2 as i64 != target.height {
+                command.base = renderer_input(r, target)
+            }
+        }
+    }
+    if !ready { pixman_region32_fini(&region); return RENDER_NO }
+    if source != null { command.source = renderer_input(r, source) }
+
+    job[0] = RenderJob { command: command, account: account, region: region,
+        source: image_hold(source), target: image_hold(target),
+        drawable: ask.drawable, done: ask.done, data: ask.data }
+    var count: i32
+    job.command.boxes = pixman_region32_rectangles(&job.region, &count)
+    job.command.count = count as i64
+    account.uses += 1
+    account.jobs += 1
+    r.pending += 1
+    renderer_send(r, job)
+    return RENDER_SENT
+}
+
+// Take a result. One that nobody waits for changes nothing.
+fn renderer_take(r: *Renderer, result: *const RenderResult) {
+    var job: *RenderJob
+    for i in 0..RENDER_JOBS + 1 {
+        let j = &r.jobs[i]
+        if j.command.id == result.id && (j.state == JOB_SENT || j.held) { job = j; break }
+    }
+    if job == null { r.stale += 1; return }
+    if job.held {
+        // Given up long ago. Now its images are free as well.
+        job.held = false
+        if job.state == JOB_FREE { renderer_free(job) }
+        return
+    }
+    if job.command.kind == RENDER_SAVE {
+        job.ok = result.ok
+        job.state = JOB_DONE
+        r.open -= 1
+        return
+    }
+    let source = job.source
+    if source != null && job.command.source.load != null {
+        source.device = 0
+        if result.ok { source.device = source.serial }
+    }
+    let target = job.target
+    if !result.ok {
+        // What the device has of the target may be half done.
+        if job.command.output.copy != null && job.command.output.copy == target.copy { target.device = 0 }
+        job.state = JOB_FAILED
+        return
+    }
+    image_changed(target)
+    if target.buffer != null { target.memory = target.serial }
+    else {
+        if job.command.output.copy == target.spare {
+            target.spare = target.copy
+            target.copy = job.command.output.copy
+        }
+        target.device = target.serial
+    }
+    job.ok = true
+    job.state = JOB_DONE
+    r.open -= 1
+}
+
+// Do a failed job in main memory.
+fn renderer_redo(r: *Renderer, job: *RenderJob) {
+    job.state = JOB_DONE
+    r.open -= 1
+    let source = job.source
+    let target = job.target
+    if source != null && !image_open(source, false) { return }
+    if !image_open(target, true) { return }
+    var from: RenderRows
+    var to: RenderRows
+    defer renderer_rows_end(&from)
+    defer renderer_rows_end(&to)
+    if source != null && !renderer_rows(source, true, &from) { return }
+    if !renderer_rows(target, false, &to) { return }
+    let command = &job.command
+    for i in 0..command.count {
+        let box = command.boxes[i]
+        let x = box.x1 as i64
+        let width = box.x2 as i64 - x
+        for y in box.y1 as i64..box.y2 as i64 {
+            let row = to.pixels + y * to.pitch + x
+            if source == null { for k in 0..width { row[k] = command.pixel } }
+            else { mem_copy_bytes(row as *u8, (from.pixels + (y - command.dy) * from.pitch + x - command.dx) as *u8, width * 4) }
+        }
+    }
+    job.ok = true
+}
+
+struct RenderRows { pixels: *u32, pitch: i64, opened: *DriBuffer }
+
+fn renderer_rows(image: *Image, read_only: bool, rows: *RenderRows) -> bool {
+    let buf = image.buffer
+    if buf == null { rows[0] = RenderRows { pixels: image.pixels, pitch: image.width }; return true }
+    let before = buf.pixels != null
+    if !dri3_begin(buf, read_only) { return false }
+    rows[0] = RenderRows { pixels: buf.pixels, pitch: buf.pitch }
+    if !before { rows.opened = buf }
+    return true
+}
+
+fn renderer_rows_end(rows: *RenderRows) {
+    if rows.opened != null { dri3_end(rows.opened) }
+}
+
+// The device is gone. Main memory takes over with what it had last: older
+// contents for an image that was only on the device, so its owner is asked to
+// draw it again.
+fn renderer_lose(all: *Images) {
+    let r = &all.renderer
+    if r.lost { return }
+    r.lost = true
+    io_eprintln("The renderer stopped working. Lopix draws without it from now on")
+    var image = all.copies
+    while image != null {
+        if image.memory != image.serial {
+            image_changed(image)
+            image.memory = image.serial
+            image.lost = true
+        }
+        image.device = 0
+        image = image.next
+    }
+    for i in 0..RENDER_JOBS + 1 {
+        let job = &r.jobs[i]
+        if job.state != JOB_SENT { continue }
+        job.held = true
+        job.state = JOB_FAILED
+        if job.command.kind == RENDER_SAVE { job.state = JOB_FREE; r.open -= 1 }
+    }
+}
+
+// Take one more result, or give the renderer up.
+fn renderer_step(all: *Images) {
+    let r = &all.renderer
+    if r.lost { return }
+    var result: RenderResult
+    if r.ops.next(r.ctx, RENDER_WAIT_NS, &result) { renderer_take(r, &result) }
+    else { renderer_lose(all) }
+}
+
+// Wait until no job is in the way of this image. The event loop holds back
+// requests while jobs run, so this is for the rare rest.
+fn renderer_settle(r: *Renderer, image: *Image, write: bool) {
+    while renderer_conflict(r, image, write) {
+        r.waits += 1
+        if !renderer_redo_one(r) { renderer_step(image.all) }
+    }
+}
+
+fn renderer_redo_one(r: *Renderer) -> bool {
+    if r.open == 0 { return false }
+    for i in 0..RENDER_JOBS {
+        if r.jobs[i].state == JOB_FAILED { renderer_redo(r, &r.jobs[i]); return true }
+    }
+    return false
+}
+
+// Bring the newest contents of an image to main memory.
+fn renderer_fetch(r: *Renderer, image: *Image) -> bool {
+    let job = &r.jobs[RENDER_JOBS]
+    let bytes = image.width * image.height * 4
+    let all = image.all
+    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 || !image_charge(all, &all.server, bytes, false) { return false }
+    let save = heap_alloc(bytes) as *u32
+    if save == null { all.owned -= bytes; all.server.owned -= bytes; image_refuse(all); return false }
+    job[0] = RenderJob { source: image_hold(image),
+        command: RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: image.copy, pitch: image.width }, save: save } }
+    renderer_send(r, job)
+    while job.state == JOB_SENT { renderer_step(all) }
+    if job.held { return true } // lost, and main memory took over
+    if job.ok {
+        mem_copy_bytes(image.pixels as *u8, save as *u8, bytes)
+        image.memory = image.serial
+        r.saved_bytes += bytes
+    } else { renderer_lose(all) }
+    renderer_free(job)
+    return true
+}
+
+// Give back all that a job holds.
+fn renderer_free(job: *RenderJob) {
+    if job.command.save != null {
+        let bytes = job.source.width * job.source.height * 4
+        job.source.all.owned -= bytes
+        job.source.all.server.owned -= bytes
+        heap_free(job.command.save as *u8)
+    } else {
+        pixman_region32_fini(&job.region)
+        job.account.jobs -= 1
+        account_leave(job.account)
+    }
+    let source = job.source
+    let target = job.target
+    job[0] = RenderJob {}
+    image_drop(source)
+    image_drop(target)
+}
+
+fn renderer_publish(s: *Server, job: *RenderJob) {
+    let r = &s.images.renderer
+    r.pending -= 1
+    let w = find_window(s, job.drawable)
+    let pm = pixmap_lookup(s, job.drawable)
+    let named = (w != null && w.image == job.target) || (w == null && pm != null && pm.image == job.target)
+    if !named { r.stale += 1 }
+    else if job.ok {
+        damage_region(s, job.drawable, &job.region)
+        if drawable_needs_repaint(s, job.drawable) { s.repaint = true }
+    }
+    if job.done != null { job.done(s, job, named && job.ok) }
+    job.state = JOB_FREE
+    if !job.held { renderer_free(job) }
+}
+
+// Windows whose newest contents went with the device. Clients draw a window
+// again when they are told that it was uncovered.
+fn renderer_expose_lost(s: *Server) {
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.id == 0 || w.image == null || !w.image.lost { continue }
+        w.image.lost = false
+        if window_viewable(w) { win_expose(s, w) }
+        damage_post(s, w.id, 0, 0, w.width as u32, w.height as u32)
+        s.repaint = true
+    }
+    var image = s.images.copies
+    while image != null { image.lost = false; image = image.next }
+}
+
+// Take what is ready and tell everybody. Never waits. True when requests that
+// were held back may go on.
+fn renderer_poll(s: *Server) -> bool {
+    let r = &s.images.renderer
+    if !r.on { return false }
+    var published: bool
+    var result: RenderResult
+    for i in 0..RENDER_JOBS + 1 {
+        if !r.ops.next(r.ctx, 0, &result) { break }
+        renderer_take(r, &result)
+    }
+    let late = renderer_oldest(r)
+    if late != 0 && os_clock_ns() - late >= RENDER_WAIT_NS { renderer_lose(&s.images) }
+    while renderer_redo_one(r) {}
+    for i in 0..RENDER_JOBS {
+        var first: *RenderJob
+        for k in 0..RENDER_JOBS {
+            let job = &r.jobs[k]
+            if job.state == JOB_DONE && (first == null || job.command.id < first.command.id) { first = job }
+        }
+        if first == null { break }
+        renderer_publish(s, first)
+        published = true
+    }
+    if r.lost { renderer_expose_lost(s) }
+    return published && r.pending == 0
+}
+
+fn renderer_oldest(r: *Renderer) -> i64 {
+    var oldest: i64
+    if r.open == 0 { return 0 }
+    for i in 0..RENDER_JOBS {
+        let job = &r.jobs[i]
+        if job.state == JOB_SENT && (oldest == 0 || job.sent_ns < oldest) { oldest = job.sent_ns }
+    }
+    return oldest
+}
+
+// When renderer_poll has to run again without a wake: 0 at once, -1 never.
+fn renderer_deadline(s: *Server) -> i64 {
+    let r = &s.images.renderer
+    if !r.on { return -1 }
+    for i in 0..RENDER_JOBS {
+        if r.jobs[i].state == JOB_FAILED || r.jobs[i].state == JOB_DONE { return 0 }
+    }
+    let oldest = renderer_oldest(r)
+    if oldest == 0 { return -1 }
+    return oldest + RENDER_WAIT_NS
+}
+
+fn renderer_busy(s: *Server) -> bool { return s.images.renderer.pending != 0 }
+
+// A request that may touch pixels stays in its client's input while jobs run.
+// Others, and other clients with them, go on.
+fn renderer_blocks(s: *Server, op: u8) -> bool {
+    return s.images.renderer.pending != 0 && !direct_ignores(op)
+}
+
+// Finish all jobs while the windows and pixmaps they were for still exist.
+fn renderer_drain(s: *Server) {
+    let r = &s.images.renderer
+    if !r.on { return }
+    r.resting = true
+    while r.open != 0 {
+        if !renderer_redo_one(r) { renderer_step(&s.images) }
+    }
+    let _ = renderer_poll(s)
+    r.resting = false
+}
+
+// Everything comes back to main memory, and the server goes on without.
+fn renderer_close(s: *Server) {
+    let r = &s.images.renderer
+    if !r.on { return }
+    renderer_drain(s)
+    while s.images.copies != null {
+        let image = s.images.copies
+        if !image_open(image, false) { renderer_lose(&s.images) }
+        image_drop_copies(image)
+    }
+    r.ops.close(r.ctx)
+    // Now nothing can be in use any more, also of a renderer that was given up.
+    for i in 0..RENDER_JOBS + 1 {
+        if r.jobs[i].held { r.jobs[i].held = false; renderer_free(&r.jobs[i]) }
+    }
+    r.on = false
+}

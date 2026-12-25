@@ -10,16 +10,20 @@ import gpu.ready
 import core.model
 import protocol.wire
 import graphics.draw
+import graphics.image
+import core.metrics
 import core.syncproto
 
 const DRI3_OPCODE: u8 = 143
+// The largest single buffer. All of them together count as imported memory in
+// graphics/image.fsc.
 const DRI3_LIMIT = 512 * 1024 * 1024
 
 struct DriState {
     transfer: Transfer,
     path: [32]u8,
     driver_transfer: bool,
-    fd: i64, device: *void, used: i64, active: *DriBuffer,
+    fd: i64, device: *void, active: *DriBuffer, metrics: *Metrics,
     rgb: DriModifiers, argb: DriModifiers, timelines: Timelines, ready: ReadySet,
 }
 
@@ -116,13 +120,10 @@ fn dri3_begin(buf: *DriBuffer, read_only: bool) -> bool {
         buf.pixels = ptr as *u32
         buf.pitch = stride as i64 / 4
     }
+    metrics_map(buf.state.metrics, read_only)
     buf.next = buf.state.active
     buf.state.active = buf
     return true
-}
-
-fn dri3_access(pm: *Pixmap) -> bool {
-    return dri3_map(pm, false)
 }
 
 fn dri3_map(pm: *Pixmap, read_only: bool) -> bool {
@@ -164,18 +165,19 @@ fn dri3_drop(buf: *DriBuffer) {
     dri3_end(buf)
     ready_forget_buffer(&buf.state.ready, buf)
     if buf.mapping != null { @syscall(11, buf.mapping, buf.bytes) }
-    gbm_bo_destroy(buf.bo)
+    if buf.bo != null { gbm_bo_destroy(buf.bo) }
     os_close(buf.fd)
-    buf.state.used -= buf.bytes
     heap_free(buf as *u8)
 }
 
+// The pixmap is gone. Its image keeps the buffer while a job uses it.
 fn dri3_release(pm: *Pixmap) {
     if pm.dma == null { return }
     let buf = pm.dma as *DriBuffer
+    dri3_end(buf)
+    buf.pm = null
     pm.dma = null
     pm.surface.pixels = null
-    dri3_drop(buf)
 }
 
 fn dri3_destroy(s: *Server) {
@@ -250,8 +252,7 @@ fn dri3_tiled_fits(state: *DriState, layout: *DriLayout, bytes: i64) -> bool {
 // The caller transfers both the descriptor and the GBM object on all paths.
 fn dri3_adopt(state: *DriState, fd: i64, bo: *void, layout: *DriLayout) -> *DriBuffer {
     let bytes = dma_size(fd)
-    if !dri3_fits(layout, bytes) || bytes > DRI3_LIMIT - state.used ||
-       !dri3_matches(bo, layout) {
+    if !dri3_fits(layout, bytes) || !dri3_matches(bo, layout) {
         os_close(fd)
         gbm_bo_destroy(bo)
         return null
@@ -263,7 +264,6 @@ fn dri3_adopt(state: *DriState, fd: i64, bo: *void, layout: *DriLayout) -> *DriB
         return null
     }
     buf[0] = DriBuffer { state: state, layout: layout[0], fd: fd, bo: bo, bytes: bytes }
-    state.used += bytes
     if layout.modifier == DRM_MOD_LINEAR && !state.driver_transfer {
         let ptr = @syscall(9, 0, bytes, 3, 1, fd, 0) // mmap READ | WRITE, SHARED
         // A linear VRAM buffer may deny direct CPU access. GBM can still
@@ -276,7 +276,7 @@ fn dri3_adopt(state: *DriState, fd: i64, bo: *void, layout: *DriLayout) -> *DriB
 fn dri3_create(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuffer {
     let format = dri3_format(depth)
     if format == 0 || width == 0 || height == 0 || width > 65535 || height > 65535 ||
-       width as i64 * height as i64 * 4 > DRI3_LIMIT - state.used { return null }
+       width as i64 * height as i64 * 4 > DRI3_LIMIT { return null }
     var linear = DRM_MOD_LINEAR
     let bo = gbm_bo_create_with_modifiers2(state.device, width, height, format, &linear, 1, GBM_RENDERING)
     if bo == null { return null }
@@ -294,7 +294,7 @@ fn dri3_create(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuff
 // accessing the buffer so a resizable file cannot be used as pixel storage.
 fn dri3_import(state: *DriState, fd: i64, layout: *DriLayout) -> *DriBuffer {
     let bytes = dma_size(fd)
-    if !dri3_fits(layout, bytes) || bytes > DRI3_LIMIT - state.used { return null }
+    if !dri3_fits(layout, bytes) { return null }
     var bo: *void
     if layout.modifier == DRM_MOD_INVALID || layout.modifier == DRM_MOD_LINEAR {
         bo = gbm_import_linear(state.device, fd, layout.width, layout.height, dri3_format(layout.depth),
@@ -439,6 +439,8 @@ fn dri3_device(s: *Server, path: *const u8) -> bool {
     ready_open(&state.ready)
     if state.timelines.available { ready_probe(&state.ready, fd as i32) }
     transfer_open(&state.transfer)
+    // The probes above are not counted.
+    state.metrics = &s.metrics
     return true
 }
 
@@ -522,19 +524,29 @@ fn dri3_from_buffers(s: *Server, c: *Client, q: []const u8, fd: i64) {
     if (layout.offsets[0] & 3) != 0 { dri3_error(c, 2, layout.offsets[0]); return }
     let buf = dri3_import(state, fd, &layout)
     if buf == null { dri3_error(c, 8, 0); return }
-    let pm = draw_allocate_storage(s, c, id, layout.width as i64, layout.height as i64,
-                                   layout.depth, null, true)
-    if pm == null { dri3_drop(buf); dri3_error(c, 11, 0); return }
+    if !dri3_spare(buf.fd) { image_refuse(&s.images); dri3_drop(buf); dri3_error(c, 11, 0); return }
+    let image = image_of_buffer(&s.images, c.slot, buf, true)
+    if image == null { dri3_drop(buf); dri3_error(c, 11, 0); return }
+    let pm = draw_allocate_pixmap(s, c, id, image.width, image.height, image.depth, image)
+    if pm == null { image_drop(image); dri3_error(c, 11, 0); return }
     buf.pm = pm
     pm.dma = buf as *void
     pm.surface.pitch = buf.pitch
+}
+
+// Each buffer takes a descriptor. A quarter of them stays for clients to
+// connect with, whatever one client imports.
+fn dri3_spare(fd: i64) -> bool {
+    var limit: [2]u64
+    if @syscall(97, 7, &limit[0]) != 0 { return true } // getrlimit, RLIMIT_NOFILE
+    return fd as u64 < limit[0] - limit[0] / 4
 }
 
 // Convert at the first export only. Existing GC and RENDER references retain
 // the same Pixmap, and every later export duplicates this exact backing.
 fn dri3_promote(state: *DriState, pm: *Pixmap) -> bool {
     if pm.dma != null { return true }
-    if pm.backing != null || pm.surface.pixels == null { return false }
+    if pm.backing != null || pm.surface.pixels == null || !image_open(pm.image, true) { return false }
     let d = &pm.surface
     let buf = dri3_create(state, d.width as u32, d.height as u32, d.depth)
     if buf == null { return false }
@@ -545,8 +557,7 @@ fn dri3_promote(state: *DriState, pm: *Pixmap) -> bool {
                        (d.pixels + y * surface_pitch(d)) as *u8, d.width * 4)
     }
     dri3_end(buf)
-    if buf.failed { dri3_drop(buf); return false }
-    heap_free(d.pixels as *u8)
+    if buf.failed || !image_promote(pm.image, buf) { dri3_drop(buf); return false }
     d.pixels = null
     d.pitch = buf.pitch
     buf.pm = pm

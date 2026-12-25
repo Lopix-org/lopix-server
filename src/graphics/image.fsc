@@ -1,0 +1,273 @@
+// Where the pixels of a picture are. Every window, pixmap and Composite backing
+// has an Image, and several of them can share one. It outlives its names for as
+// long as a client's resource or a job still uses it.
+//
+// The pixels are in main memory, in a graphics buffer that others can write to
+// as well, or on the device of the renderer. Each change gives the contents a
+// new serial. A copy is valid when it has the newest one. image_open is the way
+// to the pixels: it waits for a job that still uses them, brings them to main
+// memory and, for a write, makes all other copies old.
+//
+// Everything here also survives the end of a session, because the renderer may
+// still use an image then.
+import std.mem
+import std.math
+import core.model
+import graphics.draw
+import graphics.packed
+import graphics.renderer
+import gpu.dri3
+import gpu.gbm
+
+// Memory for pictures is limited by what the machine has, so that one client
+// cannot push everything else out. This much is always allowed.
+const IMAGE_LIMIT_LEAST = 2 * 1024 * 1024 * 1024
+
+// What the pictures of one client take. It stays until the last of them is
+// gone, which can be after the client.
+struct Account { all: *Images, open: bool, uses: i64, owned: i64, imported: i64, device: i64, jobs: i64 }
+
+struct Image {
+    all: *Images, account: *Account, refs: i64,
+    // Links images with a buffer, or those with a copy on the device.
+    next: *Image, prev: *Image,
+    width: i64, height: i64, depth: u8,
+    // Bytes on the account. An image that shares its buffer with another one
+    // has them there only once.
+    bytes: i64, imported: bool,
+    serial: u64, memory: u64, device: u64,
+    pixels: *u32, packed: *PackedImage,
+    // The storage of the image when it is a graphics buffer, and what names it.
+    buffer: *DriBuffer, node_device: u64, node: u64,
+    // The image on the device, and a second place for its next contents.
+    copy: *DeviceCopy, spare: *DeviceCopy,
+    // Made from the pictures of windows again whenever one of them changes.
+    derived: bool,
+    // The newest contents were lost with the device.
+    lost: bool,
+}
+
+struct Images {
+    buffers: *Image, copies: *Image,
+    accounts: [CLIENT_SLOTS]*Account, server: Account,
+    owned: i64, imported: i64, device: i64, owned_limit: i64, imported_limit: i64,
+    owned_peak: i64, imported_peak: i64, refused: i64,
+    packed: PackedImages, renderer: Renderer,
+}
+
+fn images_init(all: *Images) {
+    all.server.all = all
+    all.owned_limit = IMAGE_LIMIT_LEAST
+    all.imported_limit = IMAGE_LIMIT_LEAST
+    // The first words of struct sysinfo: uptime, three loads, total memory.
+    var info: [16]u64
+    if @syscall(99, &info[0]) != 0 { return }
+    let memory = info[4] as i64 * max_i64(1, (info[13] & 0xffffffff) as i64)
+    if memory <= 0 { return }
+    all.owned_limit = max_i64(all.owned_limit, memory / 2)
+    all.imported_limit = max_i64(all.imported_limit, memory)
+}
+
+fn account_of(all: *Images, slot: i64) -> *Account {
+    if slot < 0 || slot >= CLIENT_SLOTS { return &all.server }
+    if all.accounts[slot] == null {
+        let made = heap_alloc_zeroed(sizeof(Account)) as *Account
+        if made == null { return &all.server }
+        made[0] = Account { all: all, open: true }
+        all.accounts[slot] = made
+    }
+    return all.accounts[slot]
+}
+
+// The next client in this slot starts with an account of its own.
+fn account_close(all: *Images, slot: i64) {
+    let account = all.accounts[slot]
+    if account == null { return }
+    all.accounts[slot] = null
+    account.open = false
+    if account.uses == 0 { heap_free(account as *u8) }
+}
+
+fn images_free(all: *Images) {
+    for i in 0..CLIENT_SLOTS { account_close(all, i) }
+}
+
+fn account_leave(account: *Account) {
+    account.uses -= 1
+    if account.uses == 0 && !account.open && account != &account.all.server { heap_free(account as *u8) }
+}
+
+fn image_refuse(all: *Images) { all.refused += 1 }
+
+fn image_charge(all: *Images, account: *Account, bytes: i64, imported: bool) -> bool {
+    if imported {
+        if bytes < 0 || bytes > all.imported_limit - all.imported { image_refuse(all); return false }
+        account.imported += bytes
+        all.imported += bytes
+        all.imported_peak = max_i64(all.imported_peak, all.imported)
+        return true
+    }
+    if bytes < 0 || bytes > all.owned_limit - all.owned { image_refuse(all); return false }
+    account.owned += bytes
+    all.owned += bytes
+    all.owned_peak = max_i64(all.owned_peak, all.owned)
+    return true
+}
+
+fn image_discharge(image: *Image) {
+    if image.imported { image.account.imported -= image.bytes; image.all.imported -= image.bytes }
+    else { image.account.owned -= image.bytes; image.all.owned -= image.bytes }
+    image.bytes = 0
+}
+
+fn image_link(head: **Image, image: *Image) {
+    image.prev = null
+    image.next = head[0]
+    if head[0] != null { head[0].prev = image }
+    head[0] = image
+}
+
+fn image_unlink(head: **Image, image: *Image) {
+    if image.prev != null { image.prev.next = image.next }
+    else if head[0] == image { head[0] = image.next }
+    if image.next != null { image.next.prev = image.prev }
+    image.next = null
+    image.prev = null
+}
+
+fn image_empty(all: *Images, slot: i64, width: i64, height: i64, depth: u8) -> *Image {
+    let image = heap_alloc_zeroed(sizeof(Image)) as *Image
+    if image == null { image_refuse(all); return null }
+    let account = account_of(all, slot)
+    account.uses += 1
+    image[0] = Image { all: all, account: account, refs: 1, width: width, height: height, depth: depth,
+        serial: 1, memory: 1 }
+    return image
+}
+
+// Pixels in main memory, all of one value.
+fn image_new(all: *Images, slot: i64, width: i64, height: i64, depth: u8, pixel: u32) -> *Image {
+    if width <= 0 || height <= 0 || width > DRAW_DIMENSION_LIMIT || height > DRAW_DIMENSION_LIMIT { return null }
+    let count = width * height
+    if count > DRAW_PIXEL_LIMIT { image_refuse(all); return null }
+    let bytes = count * 4
+    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return null }
+    let image = image_empty(all, slot, width, height, depth)
+    if image == null { return null }
+    if !image_charge(all, image.account, bytes, false) { image_drop(image); return null }
+    image.bytes = bytes
+    let pixels = heap_alloc_zeroed(bytes) as *u32
+    if pixels == null { image_refuse(all); image_drop(image); return null }
+    if pixel != 0 {
+        for i in 0..count { pixels[i] = pixel }
+    }
+    image.pixels = pixels
+    return image
+}
+
+fn image_same_storage(a: *const Image, b: *const Image) -> bool {
+    return a == b || (a.node != 0 && a.node == b.node && a.node_device == b.node_device)
+}
+
+// Another image of the same buffer, imported a second time.
+fn image_twin(image: *const Image) -> *Image {
+    var other = image.all.buffers
+    while other != null {
+        if other != image && image_same_storage(other, image) { return other }
+        other = other.next
+    }
+    return null
+}
+
+// An image in a graphics buffer. The image owns the buffer on success.
+fn image_of_buffer(all: *Images, slot: i64, buf: *DriBuffer, imported: bool) -> *Image {
+    let layout = &buf.layout
+    let image = image_empty(all, slot, layout.width as i64, layout.height as i64, layout.depth)
+    if image == null { return null }
+    image.imported = imported
+    if !image_bind(image, buf) { image_drop(image); return null }
+    return image
+}
+
+fn image_bind(image: *Image, buf: *DriBuffer) -> bool {
+    var device: u64
+    var node: u64
+    dma_identity(buf.fd, &device, &node)
+    let probe = Image { all: image.all, node_device: device, node: node }
+    var bytes = buf.bytes
+    if image_twin(&probe) != null { bytes = 0 }
+    if !image_charge(image.all, image.account, bytes, image.imported) { return false }
+    image.bytes += bytes
+    image.node_device = device
+    image.node = node
+    image.buffer = buf
+    image_link(&image.all.buffers, image)
+    return true
+}
+
+// Main memory becomes a buffer of the server that clients can open. The caller
+// has opened the image for writing and copied its pixels.
+fn image_promote(image: *Image, buf: *DriBuffer) -> bool {
+    let before = image.bytes
+    // Nothing is on the device now that image_open made it old.
+    image_drop_copies(image)
+    if !image_bind(image, buf) { return false }
+    image.bytes -= before
+    image.account.owned -= before
+    image.all.owned -= before
+    heap_free(image.pixels as *u8)
+    image.pixels = null
+    return true
+}
+
+fn image_hold(image: *Image) -> *Image {
+    if image != null { image.refs += 1 }
+    return image
+}
+
+fn image_drop(@consume image: *Image) {
+    if image == null { return }
+    image.refs -= 1
+    if image.refs != 0 { return }
+    let all = image.all
+    let account = image.account
+    packed_forget(image)
+    image_drop_copies(image)
+    if image.buffer != null {
+        image_unlink(&all.buffers, image)
+        // The bytes stay on the account of whoever else has the buffer.
+        let twin = image_twin(image)
+        if twin != null && image.bytes != 0 {
+            let bytes = image.bytes
+            image_discharge(image)
+            twin.bytes = bytes
+            if twin.imported { twin.account.imported += bytes; all.imported += bytes }
+            else { twin.account.owned += bytes; all.owned += bytes }
+        }
+        dri3_drop(image.buffer)
+    }
+    image_discharge(image)
+    if image.pixels != null { heap_free(image.pixels as *u8) }
+    heap_free(image as *u8)
+    account_leave(account)
+}
+
+// The contents are about to change or just did. Kept masks and all copies but
+// the one written to fall behind here, for every way to write there is.
+fn image_changed(image: *Image) {
+    if image.packed != null { packed_forget(image) }
+    image.serial += 1
+}
+
+// Main memory holds the newest contents afterwards. Without that the image
+// stays as it is and the answer is false.
+fn image_open(image: *Image, write: bool) -> bool {
+    let r = &image.all.renderer
+    if r.open != 0 { renderer_settle(r, image, write) }
+    if image.memory != image.serial && !renderer_fetch(r, image) { return false }
+    if write {
+        image_changed(image)
+        image.memory = image.serial
+    }
+    return true
+}
