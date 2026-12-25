@@ -11,7 +11,8 @@ import display.composite
 import gpu.dri3
 import graphics.transfer
 import graphics.stroke
-import graphics.packed
+import graphics.image
+import core.metrics
 import display.scanout
 
 fn depth_mask(depth: u8) -> u32 {
@@ -56,7 +57,8 @@ fn surface_pitch(d: *Surface) -> i64 {
 struct Pixmap {
     backing: *CompositeBacking, dma: *void,
     id: u32, owner: i64, refs: i64, surface: Surface,
-    packed: *PackedImage, packed_images: *PackedImages,
+    // surface.pixels is its main memory, or null while a buffer is closed.
+    image: *Image,
 }
 
 struct ClipRect { x: i16, y: i16, width: u16, height: u16 }
@@ -73,9 +75,8 @@ struct GraphicsContext {
 
 const DRAW_MAX_PIXMAPS = 65536
 const DRAW_MAX_GCS = 65536
-// The largest single drawable, and all of them together.
+// The largest single drawable. graphics/image.fsc limits all of them together.
 const DRAW_PIXEL_LIMIT = 134217728
-const DRAW_PIXEL_TOTAL = 4 * DRAW_PIXEL_LIMIT
 const DRAW_DIMENSION_LIMIT = 65535
 
 struct DrawState {
@@ -84,7 +85,6 @@ struct DrawState {
     // No entry at or past these is in use.
     pixmap_top: i64, gc_top: i64,
     pixmap_hints: IdHints, gc_hints: IdHints,
-    pixels_used: i64, packed: PackedImages,
 }
 
 fn draw_init(s: *Server) -> bool {
@@ -124,50 +124,50 @@ fn draw_has_id(s: *Server, id: u32) -> bool {
     return pixmap_lookup(s, id) != null || draw_gc(s, id) != null
 }
 
-fn draw_allocate(s: *Server, count: i64, pixel: u32) -> *u32 {
-    let state = s.draw as *DrawState
-    if count <= 0 || count > DRAW_PIXEL_LIMIT || state.pixels_used > DRAW_PIXEL_TOTAL - count { return null }
-    let pixels = heap_alloc_zeroed(count * 4) as *u32
-    if pixels == null { return null }
-    state.pixels_used += count
-    if pixel != 0 {
-        for i in 0..count { pixels[i] = pixel }
-    }
-    return pixels
-}
-
-fn draw_free_window(s: *Server, w: *Window) {
-    if w.pixels == null { return }
-    let state = s.draw as *DrawState
-    state.pixels_used -= (w.width as i64) * (w.height as i64)
-    heap_free(w.pixels as *u8)
+// The window takes over the image. Window.pixels is its main memory.
+fn draw_set_window(w: *Window, image: *Image) {
+    image_drop(w.image)
+    w.image = image
     w.pixels = null
+    if image != null { w.pixels = image.pixels }
 }
 
-fn draw_window_buffer(s: *Server, w: *Window, width: i64, height: i64) -> *u32 {
-    let pixels = draw_allocate(s, width * height, w.background & depth_mask(w.depth))
-    if pixels != null && (w.meta.parent_relative || w.meta.background_pixmap != null) {
+fn draw_free_window(s: *Server, w: *Window) { draw_set_window(w, null) }
+
+fn draw_window_buffer(s: *Server, w: *Window, width: i64, height: i64) -> *Image {
+    let image = image_new(&s.images, w.owner, width, height, w.depth, w.background & depth_mask(w.depth))
+    if image != null && (w.meta.parent_relative || w.meta.background_pixmap != null) {
         for y in 0..height {
             for x in 0..width {
-                pixels[y * width + x] = window_background(w, x, y)
+                image.pixels[y * width + x] = window_background(w, x, y)
             }
         }
     }
-    return pixels
+    return image
+}
+
+// A window without pixels shows its background until something needs them.
+fn draw_fill_window(s: *Server, w: *Window) -> bool {
+    if w.pixels == null { draw_set_window(w, draw_window_buffer(s, w, w.width as i64, w.height as i64)) }
+    return w.pixels != null
+}
+
+// Without this Window.pixels may be out of date.
+fn window_open(w: *Window, write: bool) -> bool {
+    return w.image == null || image_open(w.image, write)
 }
 
 fn draw_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64) -> bool {
     if w.pixels == null || (w.width == width && w.height == height) { return true }
-    var next: *u32
+    var next: *Image
     if !draw_prepare_resize(s, w, width, height, move_x, move_y, &next) { return false }
-    draw_free_window(s, w)
-    w.pixels = next
+    draw_set_window(w, next)
     return true
 }
 
 // Prepare storage separately so a hardware modeset can still fail without
 // invalidating the old drawable or generating ConfigureNotify.
-fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64, out: **u32) -> bool {
+fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: i64, move_y: i64, out: **Image) -> bool {
     out[0] = null
     if w.pixels == null { return true }
     let previous = w.meta.parent != null && !window_has_background(w) && window_viewable(w) &&
@@ -175,16 +175,15 @@ fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: 
     if !previous && w.meta.bit_gravity == 0 { return true }
     let old_stride = w.width as i64
     let new_stride = width as i64
-    var next: *u32
+    if !window_open(w, false) { return false }
+    var made: *Image
     if previous {
-        next = draw_allocate(s, width as i64 * height as i64, 0)
-        if next == null { return false }
+        made = image_new(&s.images, w.owner, width as i64, height as i64, w.depth, 0)
+        if made == null { return false }
         let x = w.x as i32 + w.border as i32 + move_x as i32
         let y = w.y as i32 + w.border as i32 + move_y as i32
-        if !scanout_previous(w, w, x, y, width, height, next) {
-            let state = s.draw as *DrawState
-            state.pixels_used -= width as i64 * height as i64
-            heap_free(next as *u8)
+        if !scanout_previous(w, w, x, y, width, height, made.pixels) {
+            image_drop(made)
             return false
         }
         if composite_manual(w) {
@@ -194,14 +193,14 @@ fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: 
             let sy2 = min_i64(w.height as i64, height as i64 + move_y)
             if sx2 > sx1 && sy2 > sy1 {
                 for oy in sy1..sy2 {
-                    mem_copy_bytes((next + (oy - move_y) * new_stride + sx1 - move_x) as *u8,
+                    mem_copy_bytes((made.pixels + (oy - move_y) * new_stride + sx1 - move_x) as *u8,
                         (w.pixels + oy * old_stride + sx1) as *u8, (sx2 - sx1) * 4)
                 }
             }
         }
     } else {
-        next = draw_window_buffer(s, w, new_stride, height as i64)
-        if next == null { return false }
+        made = draw_window_buffer(s, w, new_stride, height as i64)
+        if made == null { return false }
     }
     let dx = gravity_delta(w.meta.bit_gravity as i64, new_stride - old_stride, move_x, false)
     let dy = gravity_delta(w.meta.bit_gravity as i64, height as i64 - w.height as i64, move_y, true)
@@ -210,36 +209,38 @@ fn draw_prepare_resize(s: *Server, w: *Window, width: u16, height: u16, move_x: 
     let len = (min_i64(old_stride, new_stride - dx) - start) * 4
     if w.meta.bit_gravity != 0 && len > 0 && rows > max_i64(0, -dy) {
         for y in max_i64(0, -dy)..rows {
-            mem_copy_bytes((next + (y + dy) * new_stride + start + dx) as *u8,
+            mem_copy_bytes((made.pixels + (y + dy) * new_stride + start + dx) as *u8,
                 (w.pixels + y * old_stride + start) as *u8, len)
         }
     }
-    out[0] = next
+    out[0] = made
     return true
 }
 
-fn pixmap_access(pm: *Pixmap) -> bool {
-    if pm.dma != null { return dri3_access(pm) }
+// Makes surface.pixels of the pixmap good until the end of the request.
+fn pixmap_open(pm: *Pixmap, write: bool) -> bool {
+    if pm.image != null && !image_open(pm.image, write) { return false }
+    // Mapped for both, so that a write later in the request need not map again.
+    if pm.dma != null { return dri3_map(pm, false) }
     return pm.surface.pixels != null
 }
 
-fn draw_surface(s: *Server, id: u32, out: *Surface) -> u8 {
+// To draw into, or only to read from.
+fn draw_surface(s: *Server, id: u32, out: *Surface) -> u8 { return draw_open(s, id, out, true) }
+fn draw_source(s: *Server, id: u32, out: *Surface) -> u8 { return draw_open(s, id, out, false) }
+
+fn draw_open(s: *Server, id: u32, out: *Surface, write: bool) -> u8 {
     let w = find_window(s, id)
     if w != null {
         if w.input_only { return 8 }
-        if w.pixels == null {
-            w.pixels = draw_window_buffer(s, w, w.width as i64, w.height as i64)
-            if w.pixels == null { return 11 }
-        }
+        if !draw_fill_window(s, w) || !window_open(w, write) { return 11 }
         out[0] = Surface { width: w.width as i64, height: w.height as i64, depth: w.depth,
             pixels: w.pixels, visual: w.visual, window: w, server: s }
         return 0
     }
     let pm = pixmap_lookup(s, id)
     if pm == null { return 9 }
-    if !pixmap_access(pm) { return 11 }
-    // The caller may write.
-    packed_forget(pm)
+    if !pixmap_open(pm, write) { return 11 }
     out[0] = pm.surface
     return 0
 }
@@ -263,16 +264,9 @@ fn pixmap_drop(s: *Server, pm: *Pixmap) {
     if pm == null { return }
     pm.refs -= 1
     if pm.refs == 0 {
-        packed_forget(pm)
-        if pm.backing != null {
-            backing_drop(s, pm.backing)
-            pm[0] = Pixmap {}
-            return
-        }
-        let state = s.draw as *DrawState
-        state.pixels_used -= pm.surface.width * pm.surface.height
-        if pm.dma != null { dri3_release(pm) }
-        else { heap_free(pm.surface.pixels as *u8) }
+        if pm.backing != null { backing_drop(s, pm.backing) }
+        dri3_release(pm)
+        image_drop(pm.image)
         pm[0] = Pixmap {}
     }
 }
@@ -364,7 +358,7 @@ fn has_inferiors(w: *Window) -> bool {
 }
 
 fn draw_tile_sample(pm: *Pixmap, x: i64, y: i64) -> u32 {
-    if !pixmap_access(pm) { return 0 }
+    if !pixmap_open(pm, false) { return 0 }
     var u = x % pm.surface.width
     var v = y % pm.surface.height
     if u < 0 { u += pm.surface.width }
@@ -386,6 +380,7 @@ fn draw_window_pixel(w: *Window, x: i64, y: i64) -> u32 {
         let child = draw_child(at, u, v)
         if child == null {
             if at.pixels == null { return window_background(at, u, v) }
+            let _ = window_open(at, false)
             return at.pixels[v * at.width as i64 + u]
         }
         u -= child.x as i64 + child.border as i64
@@ -413,10 +408,7 @@ fn draw_pixel(d: *Surface, gc: *GraphicsContext, x: i64, y: i64, pixel: u32) {
             u -= child.x as i64 + child.border as i64
             v -= child.y as i64 + child.border as i64
             if !shape_clip(child, u, v) { return }
-            if child.pixels == null {
-                child.pixels = draw_window_buffer(d.server, child, child.width as i64, child.height as i64)
-                if child.pixels == null { return }
-            }
+            if !draw_fill_window(d.server, child) || !window_open(child, true) { return }
             target = child.pixels + v * child.width as i64 + u
             child = draw_child(child, u, v)
         }
@@ -462,27 +454,18 @@ fn pixmap_slot(s: *Server) -> *Pixmap {
     return null
 }
 
+// A new pixmap takes over the given image, or gets one of its own.
 fn draw_allocate_pixmap(s: *Server, c: *Client, id: u32, width: i64, height: i64,
-    depth: u8, pixels: *u32) -> *Pixmap {
-    return draw_allocate_storage(s, c, id, width, height, depth, pixels, pixels != null)
-}
-
-// An externally backed pixmap can be idle until its first access. Account
-// for its pixels without mapping an image the producer may still be drawing.
-fn draw_allocate_storage(s: *Server, c: *Client, id: u32, width: i64, height: i64,
-    depth: u8, pixels: *u32, external: bool) -> *Pixmap {
+    depth: u8, image: *Image) -> *Pixmap {
     if width <= 0 || height <= 0 || width > DRAW_DIMENSION_LIMIT || height > DRAW_DIMENSION_LIMIT ||
         !valid_new_id(s, c, id) { return null }
-    let state = s.draw as *DrawState
     let pm = pixmap_slot(s)
-    if pm == null || width * height > DRAW_PIXEL_LIMIT ||
-        width * height > DRAW_PIXEL_TOTAL - state.pixels_used { return null }
-    var storage = pixels
-    if !external {
-        storage = draw_allocate(s, width * height, 0)
-        if storage == null { return null }
-    } else { state.pixels_used += width * height }
-    pm.surface = Surface { width: width, height: height, depth: depth, pixels: storage }
+    if pm == null { return null }
+    var storage = image
+    if storage == null { storage = image_new(&s.images, c.slot, width, height, depth, 0) }
+    if storage == null { return null }
+    pm.image = storage
+    pm.surface = Surface { width: width, height: height, depth: depth, pixels: storage.pixels }
     pm.id = id
     pm.refs = 1
     pm.owner = c.slot
@@ -644,6 +627,7 @@ fn in_clip(gc: *GraphicsContext, x: i64, y: i64) -> bool {
     let b = y - draw_signed(gc.values[18])
     if gc.clip_mask != null {
         let d = &gc.clip_mask.surface
+        if !pixmap_open(gc.clip_mask, false) { return false }
         return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * surface_pitch(d) + a] != 0
     }
     for i in 0..gc.clip.count {
@@ -1056,7 +1040,7 @@ fn draw_copy_rows(engine: *Transfer, src: *Surface, dest: *Surface, valid: DrawB
 fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *GraphicsContext) {
     let id = read32(q, 4, c.big)
     var src: Surface
-    let err = draw_surface(s, id, &src)
+    let err = draw_source(s, id, &src)
     if err != 0 { send_error(c, q[0], err, id); return }
     var plane: u32
     if q[0] == 63 {
@@ -1085,6 +1069,7 @@ fn draw_copy(s: *Server, c: *Client, q: []const u8, dest: *Surface, gc: *Graphic
             if pm != null && pm.dma != null { engine = &(s.dri3 as *DriState).transfer }
         }
         draw_copy_rows(engine, &src, dest, area, dx, dy)
+        metrics_copied(&s.metrics, (area.right - area.left) * 4, area.bottom - area.top)
         if gc.values[16] != 0 { draw_copy_expose(c, q, target, valid) }
         return
     }
@@ -1258,7 +1243,7 @@ fn dispatch_draw(s: *Server, c: *Client, q: []const u8) {
         if w != null && !window_viewable(w) { send_error(c, op, 8, id); return }
     }
     var dest: Surface
-    let err = draw_surface(s, target, &dest)
+    let err = draw_open(s, target, &dest, op != 73)
     if err != 0 { send_error(c, op, err, target); return }
     if op == 61 { draw_clear(s, c, q, &dest); return }
     if op == 73 { draw_get_image(c, q, &dest); return }

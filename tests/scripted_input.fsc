@@ -1,0 +1,253 @@
+// Stands where libinput stands. Lines of text on a descriptor become libinput
+// events, and the server reads them through the function table it also uses for
+// the real library. No device is opened. Positions are fractions of the area,
+// as libinput computes them from the size of the device.
+import std.os
+import std.mem
+import std.io
+import backends.native.native_input
+
+const SCRIPT_DEVICES = 8
+const SCRIPT_BUFFER = 65536
+
+struct ScriptDevice { name: [64]u8, kind: u8, present: bool }
+
+struct ScriptEvent {
+    device: *ScriptDevice, kind: i32, slot: i32,
+    x: f64, y: f64, dx: f64, dy: f64,
+    code: u32, state: i32, fingers: i32, cancelled: i32,
+    scale: f64, angle: f64, axis: i32, value: f64,
+    pressure: f64, tilt_x: f64, tilt_y: f64, distance: f64, eraser: bool,
+}
+
+struct Script {
+    fd: i64, reply: i64, bytes: [SCRIPT_BUFFER]u8, len: i64, start: i64, ended: bool,
+    devices: [SCRIPT_DEVICES]ScriptDevice, event: ScriptEvent,
+}
+
+struct ScriptLine { text: []const u8, at: i64 }
+
+fn script_word(line: *ScriptLine) -> []const u8 {
+    while line.at < line.text.len && line.text[line.at] == 32 { line.at += 1 }
+    let from = line.at
+    while line.at < line.text.len && line.text[line.at] != 32 { line.at += 1 }
+    return line.text[from..line.at]
+}
+
+fn script_is(word: []const u8, name: *const u8) -> bool {
+    let n = str_len(name)
+    return word.len == n && mem_cmp_bytes(word.ptr, name, n) == 0
+}
+
+fn script_number(line: *ScriptLine) -> f64 {
+    let word = script_word(line)
+    var value: f64
+    var scale = 0.0
+    var negative = false
+    for ch in word {
+        if ch == 45 { negative = true }
+        else if ch == 46 { scale = 1.0 }
+        else {
+            value = value * 10.0 + (ch as i64 - 48) as f64
+            scale *= 10.0
+        }
+    }
+    if scale > 1.0 { value /= scale }
+    if negative { return -value }
+    return value
+}
+
+// Fill the event from one line. False when the line is not a libinput event.
+fn script_parse(q: *Script, text: []const u8) -> bool {
+    var line = ScriptLine { text: text }
+    let verb = script_word(&line)
+    if script_is(verb, "sync") {
+        let _ = os_write(q.reply, "ok\n", 3)
+        return false
+    }
+    let index = script_number(&line) as i64
+    if index < 0 || index >= SCRIPT_DEVICES { return false }
+    let e = &q.event
+    e[0] = ScriptEvent { device: &q.devices[index], scale: 1.0 }
+    if script_is(verb, "add") {
+        let kind = script_word(&line)
+        let d = e.device
+        d[0] = ScriptDevice { present: true }
+        if script_is(kind, "touch") { d.kind = 1 }
+        else if script_is(kind, "touchpad") { d.kind = 2 }
+        else if script_is(kind, "tablet") { d.kind = 3 }
+        var n: i64
+        line.at += 1
+        while line.at < text.len && n < 63 { d.name[n] = text[line.at]; n += 1; line.at += 1 }
+        e.kind = 1
+        return true
+    }
+    if script_is(verb, "remove") { e.kind = 2; return true }
+    if script_is(verb, "key") || script_is(verb, "button") {
+        e.kind = 300
+        if script_is(verb, "button") { e.kind = 402 }
+        e.code = script_number(&line) as u32
+        e.state = script_number(&line) as i32
+        return true
+    }
+    if script_is(verb, "rel") {
+        e.kind = 400
+        e.dx = script_number(&line)
+        e.dy = script_number(&line)
+        return true
+    }
+    if script_is(verb, "abs") {
+        e.kind = 401
+        e.x = script_number(&line)
+        e.y = script_number(&line)
+        return true
+    }
+    // One wheel detent is 120, finger scrolling counts in units of motion.
+    if script_is(verb, "wheel") || script_is(verb, "finger") {
+        e.kind = 404
+        if script_is(verb, "finger") { e.kind = 405 }
+        e.axis = script_number(&line) as i32
+        e.value = script_number(&line)
+        return true
+    }
+    if script_is(verb, "down") || script_is(verb, "move") {
+        e.kind = 500
+        if script_is(verb, "move") { e.kind = 502 }
+        e.slot = script_number(&line) as i32
+        e.x = script_number(&line)
+        e.y = script_number(&line)
+        return true
+    }
+    if script_is(verb, "up") || script_is(verb, "cancel") {
+        e.kind = 501
+        if script_is(verb, "cancel") { e.kind = 503 }
+        e.slot = script_number(&line) as i32
+        return true
+    }
+    if script_is(verb, "frame") { e.kind = 504; return true }
+    // swipe|pinch|hold DEVICE begin|update|end FINGERS ...
+    let swipe = script_is(verb, "swipe")
+    let pinch = script_is(verb, "pinch")
+    if swipe || pinch || script_is(verb, "hold") {
+        let stage = script_word(&line)
+        e.kind = 806
+        if swipe { e.kind = 800 }
+        if pinch { e.kind = 803 }
+        e.fingers = script_number(&line) as i32
+        if script_is(stage, "update") {
+            e.kind += 1
+            e.dx = script_number(&line)
+            e.dy = script_number(&line)
+            if pinch { e.scale = script_number(&line); e.angle = script_number(&line) }
+        } else if script_is(stage, "end") {
+            if swipe || pinch { e.kind += 2 } else { e.kind = 807 }
+            e.cancelled = script_number(&line) as i32
+            if pinch { e.scale = script_number(&line) }
+        }
+        return true
+    }
+    // pen|eraser DEVICE near|away|move|press|lift|button X Y PRESSURE TILTX TILTY DISTANCE [CODE STATE]
+    e.eraser = script_is(verb, "eraser")
+    if !e.eraser && !script_is(verb, "pen") { return false }
+    let stage = script_word(&line)
+    e.x = script_number(&line)
+    e.y = script_number(&line)
+    e.pressure = script_number(&line)
+    e.tilt_x = script_number(&line)
+    e.tilt_y = script_number(&line)
+    e.distance = script_number(&line)
+    e.code = script_number(&line) as u32
+    e.state = script_number(&line) as i32
+    if script_is(stage, "near") { e.kind = 601; e.state = 1 }
+    else if script_is(stage, "away") { e.kind = 601; e.state = 0 }
+    else if script_is(stage, "press") { e.kind = 602; e.state = 1 }
+    else if script_is(stage, "lift") { e.kind = 602; e.state = 0 }
+    else if script_is(stage, "button") { e.kind = 603 }
+    else { e.kind = 600 }
+    return true
+}
+
+fn script_event(p: *void) -> *ScriptEvent { return p as *ScriptEvent }
+fn script_dispatch(context: *void) -> i32 {
+    let q = context as *Script
+    if q.start > 0 {
+        mem_move_bytes(&q.bytes[0], &q.bytes[q.start], q.len - q.start)
+        q.len -= q.start
+        q.start = 0
+    }
+    if q.len == SCRIPT_BUFFER { return -7 }
+    let got = @syscall(0, q.fd, &q.bytes[q.len], SCRIPT_BUFFER - q.len)
+    if got > 0 { q.len += got }
+    return 0
+}
+fn script_next(context: *void) -> *void {
+    let q = context as *Script
+    loop {
+        var end = q.start
+        while end < q.len && q.bytes[end] != 10 { end += 1 }
+        if end == q.len { return null }
+        let from = q.start
+        q.start = end + 1
+        if script_parse(q, q.bytes[from..end]) { return &q.event as *void }
+    }
+}
+fn script_none(p: *void) {}
+fn script_gone(p: *void) -> *void { return null }
+fn script_same(p: *void) -> *void { return p }
+fn script_kind(p: *void) -> i32 { return script_event(p).kind }
+fn script_device(p: *void) -> *void { return script_event(p).device as *void }
+fn script_code(p: *void) -> u32 { return script_event(p).code }
+fn script_state(p: *void) -> i32 { return script_event(p).state }
+fn script_dx(p: *void) -> f64 { return script_event(p).dx }
+fn script_dy(p: *void) -> f64 { return script_event(p).dy }
+fn script_x(p: *void, size: u32) -> f64 { return script_event(p).x * size as f64 }
+fn script_y(p: *void, size: u32) -> f64 { return script_event(p).y * size as f64 }
+fn script_has_axis(p: *void, axis: i32) -> i32 { return (script_event(p).axis == axis) as i32 }
+fn script_value(p: *void, axis: i32) -> f64 { return script_event(p).value }
+
+fn script_name(p: *void) -> *const u8 { return &(p as *ScriptDevice).name[0] }
+fn script_vendor(p: *void) -> u32 { return 0x1234 }
+fn script_product(p: *void) -> u32 { return 0x5678 }
+fn script_capable(p: *void, cap: i32) -> i32 {
+    let kind = (p as *ScriptDevice).kind as i32
+    if cap == 2 { return (kind == 1) as i32 }
+    if cap == 3 { return (kind == 3) as i32 }
+    if cap == 5 { return (kind == 2) as i32 }
+    return 0
+}
+fn script_touches(p: *void) -> i32 { return 10 }
+fn script_slot(p: *void) -> i32 { return script_event(p).slot }
+
+fn script_fingers(p: *void) -> i32 { return script_event(p).fingers }
+fn script_cancelled(p: *void) -> i32 { return script_event(p).cancelled }
+fn script_scale(p: *void) -> f64 { return script_event(p).scale }
+fn script_angle(p: *void) -> f64 { return script_event(p).angle }
+
+fn script_eraser(p: *void) -> i32 { return 1 + script_event(p).eraser as i32 }
+// A tool without pressure is written with a negative one.
+fn script_has_pressure(p: *void) -> i32 { return (script_event(p).pressure >= 0.0) as i32 }
+fn script_pressure(p: *void) -> f64 { return script_event(p).pressure }
+fn script_distance(p: *void) -> f64 { return script_event(p).distance }
+fn script_tilt_x(p: *void) -> f64 { return script_event(p).tilt_x }
+fn script_tilt_y(p: *void) -> f64 { return script_event(p).tilt_y }
+
+fn script_api(api: *NativeAPI) {
+    api[0] = NativeAPI {
+        dispatch: script_dispatch, next: script_next, destroy: script_none, suspend: script_none, unref: script_gone,
+        kind: script_kind, device: script_device, keyboard: script_same, pointer: script_same,
+        key: script_code, button: script_code, key_state: script_state, button_state: script_state,
+        dx: script_dx, dy: script_dy, raw_dx: script_dx, raw_dy: script_dy,
+        absolute_x: script_x, absolute_y: script_y,
+        has_axis: script_has_axis, wheel: script_value, scroll: script_value,
+        devices: true, name: script_name, vendor: script_vendor, product: script_product,
+        capable: script_capable, touch_count: script_touches,
+        gesture: script_same, fingers: script_fingers, cancelled: script_cancelled,
+        gesture_dx: script_dx, gesture_dy: script_dy, gesture_raw_dx: script_dx, gesture_raw_dy: script_dy,
+        scale: script_scale, angle: script_angle,
+        tablet: script_same, tool: script_same, tool_type: script_eraser, has_pressure: script_has_pressure,
+        tablet_x: script_x, tablet_y: script_y, pressure: script_pressure, distance: script_distance,
+        tilt_x: script_tilt_x, tilt_y: script_tilt_y, near: script_state, tip: script_state,
+        tool_button: script_code, tool_button_state: script_state,
+        touch: script_same, touch_slot: script_slot, touch_x: script_x, touch_y: script_y,
+    }
+}

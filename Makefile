@@ -37,6 +37,12 @@ UNIT_NAMES += accessx_cases
 UNIT_NAMES += metrics_cases
 UNIT_NAMES += present_job_cases
 UNIT_NAMES += present_wait_cases
+UNIT_NAMES += image_cases
+UNIT_NAMES += renderer_cases
+UNIT_NAMES += touch_cases
+UNIT_NAMES += gesture_cases
+UNIT_NAMES += barrier_cases
+UNIT_NAMES += pen_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -46,6 +52,8 @@ build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
+build/test-image_cases build/test-renderer_cases: tests/picture_script.fsc
+build/test-renderer_cases: tests/fake_renderer.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
@@ -54,6 +62,9 @@ build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-replay_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-native_input_cases: tests/frozen_motion.fsc
+build/test-touch_cases build/test-gesture_cases build/test-barrier_cases build/test-pen_cases: tests/touch_kit.fsc
+build/test-devices_live: tests/input_rig.fsc
+build/test-input_server build/test-pen_cases: tests/scripted_input.fsc
 build/test-accessx_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_keys_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_pointer_live: tests/app_display.fsc tests/clipboard_live.fsc
@@ -166,6 +177,16 @@ two-outputs: $(BINARY) build/test-two_outputs_live
 accessx: $(BINARY) build/test-accessx_cases build/test-accessx_live
 	$(SOFTWARE_SESSION) timeout 45 build/test-accessx_cases
 	$(SOFTWARE_SESSION) timeout 45 build/test-accessx_live
+
+# Touchscreens, gestures and tablets, from scripted libinput events to the
+# libraries applications use. No input device is opened.
+.PHONY: input-devices
+INPUT_CLIENTS = xi gtk qt sdl
+input-devices: build/test-input_server build/test-devices_live
+	@set -e; for client in $(INPUT_CLIENTS); do echo "build/test-devices_live $$client"; \
+	    $(SOFTWARE_SESSION) timeout 60 build/test-devices_live $$client; done
+
+test-software: input-devices
 
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
@@ -348,7 +369,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/wheel_order.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
+build/vm/init: tests/vkms/init.fsc tests/vkms/touch_devices.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/wheel_order.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
@@ -402,6 +423,7 @@ ifeq ($(VKMS_SDL),1)
 	cp /usr/bin/xrandr $(VKMS_ROOT)/bin/
 	cp -L $(SDL_X11_LIBS) $(VKMS_ROOT)/usr/lib/
 endif
+	cp -r /usr/share/libwacom $(VKMS_ROOT)/usr/share/
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/input/misc/uinput.ko.zst > $(VKMS_ROOT)/uinput.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/vkms/vkms.ko.zst > $(VKMS_ROOT)/vkms.ko
 ifeq ($(VKMS_VGEM),1)
@@ -423,6 +445,7 @@ endif
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
 	grep -q ' control $(VM_WAY)' build/vm/console.log
 	grep -q '^Input passed for motion' build/vm/console.log
+	test "$$(grep -c '^Guest .* passed, events' build/vm/console.log)" -eq 4
 	grep -q '^Rechecked the original viewport and scanout after input' build/vm/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/vm/console.log
 	test "$$(grep -c '^Lopix display check passed' build/vm/console.log)" -eq 2
