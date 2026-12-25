@@ -1,0 +1,74 @@
+// A Present frame that the renderer copies into its window. The frame stays in
+// the queue while the job runs, and frames after it for the same window wait
+// behind it. The renderer reports a copy only when the device has finished
+// reading, so the image is given back no earlier than that.
+//
+// Order of the end: the window has the new contents, damage is published, then
+// the client gets its image back and hears that the frame is done.
+import core.metrics
+import core.model
+import core.windows
+import display.present
+import display.present_job
+import display.present_wait
+import gpu.dri3
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.renderer
+
+const FLIGHT_NONE: u8 = 0
+const FLIGHT_SENT: u8 = 1
+// The window has the frame and everybody was told of the damage.
+const FLIGHT_LANDED: u8 = 2
+
+// Give the frame to the renderer. RENDER_NO means that the processor copies it.
+fn present_send(s: *Server, job: *PresentJob) -> i64 {
+    let r = &s.images.renderer
+    if !r.on || r.lost || r.tired || job.pixmap == null || job.plain { return RENDER_NO }
+    let image = job.pixmap.image
+    let w = find_window(s, job.target.window)
+    if image == null || w == null || w.input_only { return RENDER_NO }
+    // Pixels that are only in main memory are quicker to copy there.
+    if image.buffer == null && image.memory == image.serial && !r.eager { return RENDER_NO }
+    var region: PxRegion
+    pixman_region32_init(&region)
+    defer pixman_region32_fini(&region)
+    if pixman_region32_union(&region, &region, &job.update) == 0 || !shape_intersect(w, &region) || !draw_fill_window(s, w) { return RENDER_NO }
+    let copy = RenderAsk { kind: RENDER_COPY, slot: job.slot, source: image, target: w.image, region: &region,
+        dx: job.x as i64, dy: job.y as i64, drawable: w.id, done: present_landed, data: job as *void }
+    let sent = renderer_submit(s, &copy)
+    if sent == RENDER_SENT { job.flight = FLIGHT_SENT }
+    return sent
+}
+
+// Called once for each frame that was sent. `shown` is false when the window
+// is gone or has other contents since a change of its size.
+fn present_landed(s: *Server, done: *RenderJob, shown: bool) {
+    let job = done.data as *PresentJob
+    job.flight = FLIGHT_NONE
+    if !shown {
+        // Main memory could not do it either. The usual way tries again and
+        // tells the client in the end.
+        if !done.ok { job.plain = true }
+        return
+    }
+    job.flight = FLIGHT_LANDED
+    s.frames += 1
+    let dma = done.source.buffer != null
+    if dma { s.dma_frames += 1 }
+    if !done.redone { metrics_gpu_copy(&s.metrics); return }
+    metrics_source_read(&s.metrics, dma)
+    for i in 0..done.command.count {
+        let box = done.command.boxes[i]
+        metrics_rows(&s.metrics, (box.x2 as i64 - box.x1 as i64) * 4, box.y2 as i64 - box.y1 as i64)
+    }
+}
+
+fn present_landed_end(s: *Server, @consume job: *PresentJob) {
+    present_release(job)
+    present_signal(s, job)
+    present_finish(s, job, 0)
+    present_free(s, job)
+}

@@ -9,11 +9,14 @@ import core.windows
 import backends.native.native_display
 import display.composite
 import display.present
+import display.present_device
+import display.scanout
 import fake_renderer
 import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.render
+import graphics.render_gate
 import graphics.renderer
 import picture_script
 import backends.nested.nested
@@ -98,7 +101,7 @@ fn in_turn() {
         device_copy(s, 0, a, e, Spot { w: 8, h: 8 }, 0, 0, &h) == RENDER_SENT, "two readers")
     f.manual = true
     f.allowed = 1
-    test_expect(!renderer_poll(s) && s.images.renderer.open == 1, "one of two results")
+    test_expect(renderer_poll(s) && s.images.renderer.open == 1, "one of two results")
     f.allowed = 1
     test_expect(renderer_poll(s) && pixel(s, c, e, 0, 0) == 0xff00ff && pixel(s, c, d, 0, 0) == 0xff00ff, "both copies")
 
@@ -117,11 +120,14 @@ fn in_turn() {
     queue(other, 14, 0, [a as i64][..])
     test_expect(run(s, c) == BATCH_IDLE && c.out_len == 0 && c.start == 0, "GetImage waits")
     test_expect(run(s, other) == BATCH_IDLE && other.out_len == 32 && other.output[0] == 1, "GetGeometry of another client does not")
+    let _ = renderer_poll(s)
     test_expect(renderer_deadline(s) > os_clock_ns(), "the loop looks after the job")
     f.allowed = 1
     test_expect(renderer_poll(s) && renderer_deadline(s) == -1, "the loop goes on at once")
-    let _ = run(s, c)
-    test_expect(c.out_len == 36 && read32(c.output[0..36], 32, false) == 0x123456 && f.blocked == 1, "then the pixels come")
+    test_expect(run(s, c) == BATCH_IDLE && c.out_len == 0, "it waits again, for the way back")
+    f.allowed = 1
+    test_expect(renderer_poll(s) && run(s, c) == BATCH_IDLE && c.out_len == 36 &&
+        read32(c.output[0..36], 32, false) == 0x123456 && f.blocked == 0, "then the pixels come, and nothing held up the loop")
     c.input = null
     c.in_cap = 0
     c.in_len = 0
@@ -368,6 +374,7 @@ fn event_loop() {
     let later: [4]i64 = [0, 0, 0, 300000000]
     f.ready_ns = os_clock_ns() + 25000000
     s.images.renderer.fd = wake
+    f.wake = wake
     c.out_len = 0
     c.fd = pair[0] as i64
     c.watched = 1
@@ -386,7 +393,7 @@ fn event_loop() {
     var native: NativeDisplay
     test_expect(service(s, ep, -1, -1, &host, &native, 1024) == 0, "the loop ends")
     var back: [64]u8
-    test_expect(os_read(pair[1] as i64, &back[0], 64) == 36 && read32(back[..], 32, false) == 0xabcdef && f.blocked == 1, "the answer came without another wake")
+    test_expect(os_read(pair[1] as i64, &back[0], 64) == 36 && read32(back[..], 32, false) == 0xabcdef && f.blocked == 0, "the answer came without another wake")
     stop(s, &f)
 }
 
@@ -410,12 +417,257 @@ fn presented() {
     var until = os_clock_ns() + 60000000
     while os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(2) }
     test_expect(state.count == 1 && image.serial == serial && f.blocked == 0, "the frame waits without holding up the loop")
-    f.allowed = 1
+    f.manual = false
     until = os_clock_ns() + 1000000000
     while state.count != 0 && os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(2) }
     test_expect(state.count == 0 && pixel(s, c, w, 3, 3) == 0x778899, "then it is shown")
     stop(s, &f)
 }
+
+fn passes(s: *Server, c: *Client, op: u8, data: u8, words: []const i64) -> bool {
+    var q: [80]u8
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i] as u32, false) }
+    return !renderer_blocks(s, c, op, data, q[..4 + words.len * 4])
+}
+
+// What goes on beside a job and what waits for it.
+fn independent() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let base = c.base as i64
+    let gc = base + GC as i64
+    for i in 1..4 { pixmap(s, c, c.base + i as u32, 8, 8) }
+    let w = c.base + 5
+    window(s, c, w, 8, 8)
+    f.manual = true
+    test_expect(device_copy(s, 0, c.base + 1, c.base + 2, Spot { w: 8, h: 8 }, 0, 0, null) == RENDER_SENT, "a copy from one to two")
+    test_expect(passes(s, c, 73, 2, [base + 1, 0, wide(8, 8), -1][..]) && passes(s, c, 73, 2, [base + 3, 0, wide(8, 8), -1][..]), "the source and others can be read")
+    test_expect(passes(s, c, 70, 0, [base + 3, gc, 0, wide(8, 8)][..]) && passes(s, c, 62, 0, [base + 1, base + 3, gc, 0, 0, wide(8, 8)][..]), "and others drawn to")
+    test_expect(passes(s, c, 53, 24, [base + 9, ROOT as i64, wide(8, 8)][..]) && passes(s, c, 56, 0, [gc, 4, 1][..]), "pixmaps and contexts are free")
+    test_expect(!passes(s, c, 70, 0, [base + 1, gc, 0, wide(8, 8)][..]), "drawing to the source waits")
+    test_expect(!passes(s, c, 73, 2, [base + 2, 0, wide(8, 8), -1][..]) && !passes(s, c, 62, 0, [base + 2, base + 3, gc, 0, 0, wide(8, 8)][..]), "so does reading the target")
+    test_expect(!passes(s, c, 8, 0, [w as i64][..]) && !passes(s, c, 73, 2, [ROOT as i64, 0, wide(8, 8), -1][..]), "and what can touch anything")
+    // The request that waits comes before new jobs, for a while.
+    test_expect(device_fill(s, 0, c.base + 2, Spot { w: 8, h: 8 }, 1, null) == RENDER_WAIT &&
+        device_fill(s, 0, c.base + 3, Spot { w: 8, h: 8 }, 1, null) == RENDER_WAIT, "new jobs step back")
+    fake_finish(s, &f)
+    test_expect(passes(s, c, 8, 0, [w as i64][..]), "MapWindow goes on")
+    test_expect(device_fill(s, 0, c.base + 3, Spot { w: 8, h: 8 }, 1, null) == RENDER_SENT, "then others may")
+    test_expect(device_fill(s, 0, c.base + 2, Spot { w: 8, h: 8 }, 1, null) == RENDER_WAIT, "but not on the image somebody still wants")
+    image_named(s, c.base + 2).asked_ns -= RENDER_YIELD_NS
+    test_expect(device_fill(s, 0, c.base + 2, Spot { w: 8, h: 8 }, 1, null) == RENDER_SENT, "until the time is up")
+    fake_finish(s, &f)
+    test_expect(f.blocked == 0 && pixel(s, c, c.base + 2, 0, 0) == 1, "the last contents")
+    stop(s, &f)
+}
+
+// The picture on the screen is painted without waiting for the device.
+fn painted() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let w = c.base + 1
+    window(s, c, w, 64, 48)
+    fill(s, c, w, 0x111111, 0, wide(64, 48))
+    test_expect(!renderer_paint_waits(s), "nothing to wait for")
+    test_expect(device_fill(s, 0, w, Spot { w: 64, h: 48 }, 0x222222, null) == RENDER_SENT && renderer_poll(s), "a newer picture")
+    f.manual = true
+    test_expect(renderer_paint_waits(s) && f.count == 1 && renderer_paint_waits(s) && f.count == 1, "asked for once")
+    test_expect(renderer_deadline(s) <= s.images.renderer.paint_ns + PAINT_PATIENCE_NS, "the loop comes back in time")
+    s.images.renderer.paint_ns -= PAINT_PATIENCE_NS
+    test_expect(!renderer_paint_waits(s), "not for ever")
+    let out = heap_alloc(64 * 48 * 4) as *u32
+    if out == null { test_expect(false, "screen"); return }
+    defer heap_free(out as *u8)
+    scanout_render(s, out, 64, null, false, 0, 0, 64, 48)
+    test_expect(out[0] == 0x111111 && out[64 * 48 - 1] == 0x111111 && f.blocked == 0, "the last complete picture")
+    // Another frame while the first is on its way back.
+    test_expect(device_fill(s, 0, w, Spot { w: 32, h: 48 }, 0x333333, null) == RENDER_SENT, "a frame more")
+    s.repaint = false
+    f.allowed = 1
+    test_expect(renderer_poll(s) && s.repaint && !s.images.peek, "it is painted again")
+    scanout_render(s, out, 64, null, false, 0, 0, 64, 48)
+    test_expect(out[0] == 0x222222 && out[63] == 0x222222, "with what has come")
+    f.allowed = 1
+    test_expect(renderer_poll(s) && !renderer_paint_waits(s) && f.count == 1, "the second is asked for")
+    f.allowed = 1
+    test_expect(renderer_poll(s) && !renderer_paint_waits(s), "all is there")
+    scanout_render(s, out, 64, null, false, 0, 0, 64, 48)
+    test_expect(out[0] == 0x333333 && out[63] == 0x222222 && f.blocked == 0, "and shows")
+    f.manual = false
+    test_expect(pixel(s, c, w, 0, 0) == 0x333333 && s.images.owned > 0, "the pixels moved with their window")
+    stop(s, &f)
+}
+
+fn frame(s: *Server, c: *Client, w: u32, pm: u32, serial: i64) {
+    ask(s, c, PRESENT_OPCODE, 1, [w as i64, pm as i64, serial, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])
+}
+
+fn turn(s: *Server) { let _ = renderer_poll(s); let _ = present_tick(s) }
+
+// Turns until no frame is left, or a second has gone.
+fn turns(s: *Server) -> bool {
+    let state = s.present as *PresentState
+    let until = os_clock_ns() + 1000000000
+    while state.count != 0 && os_clock_ns() < until { turn(s); os_sleep_ms(1) }
+    return state.count == 0
+}
+
+// Turns until the renderer has a frame.
+fn takes_off(s: *Server, f: *Fake) -> bool {
+    let until = os_clock_ns() + 1000000000
+    while f.count == 0 && os_clock_ns() < until { turn(s); os_sleep_ms(1) }
+    return f.count == 1
+}
+
+// How many events of this kind the client got, and where the last one is.
+fn events(c: *Client, kind: u8, at: *i64) -> i64 {
+    var n: i64
+    var i: i64
+    while i + 32 <= c.out_len {
+        let b = c.output[i..c.out_len]
+        var size: i64 = 32
+        if b[0] == 35 {
+            size += read32(b, 4, false) as i64 * 4
+            if b[1] == PRESENT_OPCODE && read16(b, 8, false) == kind as u16 { n += 1; at[0] = i }
+        } else if b[0] == DAMAGE_NOTIFY && kind == DAMAGE_NOTIFY { n += 1; at[0] = i }
+        i += size
+    }
+    return n
+}
+
+// Frames that the renderer copies into their window.
+fn flights() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    s.images.renderer.eager = true
+    s.metrics.on = true
+    let c = &s.clients[0]
+    let a = c.base + 1
+    let w = c.base + 2
+    var at: i64
+    var damage_at: i64
+    pixmap(s, c, a, 8, 8)
+    window(s, c, w, 8, 8)
+    fill(s, c, w, 1, 0, wide(8, 8))
+    fill(s, c, a, 0x101010, 0, wide(8, 8))
+    ask(s, c, PRESENT_OPCODE, 3, [(c.base + 40) as i64, w as i64, 6][..])
+    ask(s, c, DAMAGE_OPCODE, 0, [1, 1][..])
+    ask(s, c, DAMAGE_OPCODE, 1, [(c.base + 41) as i64, w as i64, 0][..])
+    f.manual = true
+    frame(s, c, w, a, 1)
+    c.out_len = 0
+    test_expect(takes_off(s, &f), "the frame goes to the device")
+    let state = s.present as *PresentState
+    for i in 0..5 { turn(s) }
+    test_expect(c.out_len == 0 && state.count == 1 && s.frames == 0, "nobody hears of it while it runs")
+    // A second frame waits behind it.
+    frame(s, c, w, a, 2)
+    os_sleep_ms(30)
+    turn(s)
+    test_expect(state.count == 2 && f.count == 1 && c.out_len == 0, "the next one stays behind")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(events(c, DAMAGE_NOTIFY, &damage_at) == 1 && events(c, 2, &at) == 0, "damage first")
+    let _ = present_tick(s)
+    test_expect(events(c, 2, &at) == 1 && at > damage_at && events(c, 1, &at) == 1 && s.frames == 1, "then the image is free and the frame done")
+    test_expect(s.metrics.present_gpu_copies == 1 && s.metrics.present_cpu_bytes == 0 && s.images.renderer.saved_bytes == 0, "without the processor")
+    f.manual = false
+    test_expect(turns(s) && s.frames == 2 && pixel(s, c, w, 7, 7) == 0x101010, "both are shown")
+
+    // The device fails. The frame is shown all the same.
+    fill(s, c, a, 0x202020, 0, wide(8, 8))
+    f.fails = 1
+    c.out_len = 0
+    frame(s, c, w, a, 3)
+    c.out_len = 0
+    test_expect(turns(s) && events(c, 1, &at) == 1 && events(c, 2, &at) == 1 && pixel(s, c, w, 0, 0) == 0x202020 &&
+        s.metrics.present_cpu_bytes == 256, "a frame that the device refuses")
+
+    // The window goes while a frame is on its way.
+    let bytes = s.images.owned
+    let other = person(s, 1)
+    pixmap(s, other, other.base + 1, 8, 8)
+    window(s, other, other.base + 2, 8, 8)
+    f.manual = true
+    frame(s, other, other.base + 2, other.base + 1, 1)
+    test_expect(takes_off(s, &f), "a frame of another client")
+    server_disconnect(s, 1)
+    turn(s)
+    test_expect(state.count == 1 && s.images.owned > bytes, "its image stays")
+    f.allowed = 1
+    turn(s)
+    test_expect(state.count == 0 && s.images.owned == bytes, "until the device is done")
+
+    // The window gets another size meanwhile. The frame goes into the new one.
+    fill(s, c, a, 0x303030, 0, wide(8, 8))
+    frame(s, c, w, a, 4)
+    test_expect(takes_off(s, &f), "a frame")
+    ask(s, c, 12, 0, [w as i64, 12, 12, 12][..])
+    f.manual = false
+    test_expect(turns(s) && pixel(s, c, w, 3, 3) == 0x303030 && find_window(s, w).width == 12, "it is in the window of the new size")
+
+    // Silence during a frame.
+    fill(s, c, a, 0x404040, 0, wide(8, 8))
+    f.silent = true
+    frame(s, c, w, a, 5)
+    test_expect(takes_off(s, &f), "a last frame")
+    for i in 0..RENDER_JOBS { s.images.renderer.jobs[i].sent_ns -= RENDER_WAIT_NS }
+    c.out_len = 0
+    test_expect(turns(s) && s.images.renderer.lost && events(c, 1, &at) == 1 && pixel(s, c, w, 3, 3) == 0x404040, "the processor shows it")
+    frame(s, c, w, a, 6)
+    test_expect(turns(s) && f.count == 1, "and all after it")
+    stop(s, &f)
+}
+
+// A compositor reads the window through its backing. It hears of the damage
+// when the backing has the pixels, and the loop does not wait for them.
+fn composited() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    let c = &s.clients[0]
+    let w = c.base + 1
+    let name = c.base + 2
+    window(s, c, w, 8, 8)
+    fill(s, c, w, 0x111111, 0, wide(8, 8))
+    ask(s, c, COMPOSITE_OPCODE, 1, [w as i64, 1][..])
+    ask(s, c, COMPOSITE_OPCODE, 6, [w as i64, name as i64][..])
+    ask(s, c, DAMAGE_OPCODE, 0, [1, 1][..])
+    ask(s, c, DAMAGE_OPCODE, 1, [(c.base + 41) as i64, w as i64, 0][..])
+    f.manual = true
+    test_expect(device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x222222, null) == RENDER_SENT, "a frame")
+    c.out_len = 0
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(c.out_len == 0 && f.count == 1 && renderer_busy(s) && renderer_deadline(s) > os_clock_ns(), "its contents are on the way")
+    test_expect(!passes(s, c, 73, 2, [name as i64, 0, wide(1, 1), -1][..]), "the name waits too")
+    test_expect(device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x333333, null) == RENDER_WAIT, "no newer ones before that")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(c.out_len == 32 && c.output[0] == DAMAGE_NOTIFY && !renderer_busy(s) && f.blocked == 0, "then the damage")
+    test_expect(pixel(s, c, name, 3, 3) == 0x222222 && f.blocked == 0, "and the pixels")
+    f.manual = false
+    // Failures in a row end the work of the device, and nothing is lost.
+    f.fails = 100
+    var sent: i64
+    for i in 0..20 {
+        for k in 0..3 { let _ = renderer_poll(s) }
+        s.images.renderer.asked_ns = 0
+        w_unasked(s, w)
+        if device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x400000 + i as u32, null) == RENDER_SENT { sent += 1 }
+    }
+    fake_finish(s, &f)
+    test_expect(sent == RENDER_FAILURES && s.images.renderer.tired && !s.images.renderer.lost &&
+        pixel(s, c, name, 3, 3) == 0x400000 + RENDER_FAILURES as u32 - 1, "a renderer that always fails")
+    stop(s, &f)
+}
+
+fn w_unasked(s: *Server, id: u32) { image_named(s, id).asked_ns = 0 }
 
 // The same drawing on two servers. One of them gives part of it to the device,
 // which fails now and then. Whatever is read has to be the same.
@@ -426,7 +678,7 @@ fn roll(d: *Dice, sides: i64) -> i64 {
     return (d.state >> 33) as i64 % sides
 }
 
-struct Pair { with: *Server, without: *Server, f: Fake, dice: Dice, jobs: i64, differ: i64, name: u32 }
+struct Pair { with: *Server, without: *Server, f: Fake, dice: Dice, jobs: i64, differ: i64, name: u32, held: i64, beside: i64 }
 
 fn both(p: *Pair, op: u8, data: u8, words: []const i64) {
     ask(p.without, &p.without.clients[0], op, data, words)
@@ -434,10 +686,21 @@ fn both(p: *Pair, op: u8, data: u8, words: []const i64) {
 }
 
 fn asked(p: *Pair, op: u8, data: u8, words: []const i64) {
-    // Requests for pixels wait until all jobs are done and heard of.
-    if renderer_blocks(p.with, op) { p.f.manual = false; let _ = renderer_poll(p.with) }
+    let c = &p.with.clients[0]
+    var q: [80]u8
+    let len = 4 + words.len * 4
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i] as u32, false) }
+    var tries: i64
+    while renderer_blocks(p.with, c, op, data, q[..len]) && tries < 1000 {
+        tries += 1
+        p.held += 1
+        p.f.manual = false
+        let _ = renderer_poll(p.with)
+    }
+    if tries == 1000 { p.differ += 1 }
+    if renderer_busy(p.with) { p.beside += 1 }
     fake_spoil(p.with)
-    ask(p.with, &p.with.clients[0], op, data, words)
+    ask(p.with, c, op, data, words)
 }
 
 fn same(p: *Pair, id: u32, width: i64, height: i64) {
@@ -560,8 +823,7 @@ fn compared(seed: i64) {
         step(p)
         if p.differ != 0 { break }
     }
-    p.f.manual = false
-    let _ = renderer_poll(p.with)
+    fake_finish(p.with, &p.f)
     let base = p.with.clients[0].base
     same(p, base + 1, 16, 12)
     same(p, base + 2, 16, 12)
@@ -569,6 +831,7 @@ fn compared(seed: i64) {
     test_expect(p.differ == 0, "the device changes nothing that is read")
     test_expect(p.with.images.renderer.open_peak > 2, "several jobs at once")
     test_expect(p.jobs > 700 && !p.with.images.renderer.lost, "and it did a good part of the work")
+    test_expect(p.held > 100 && p.beside > 100, "some requests waited, others went on beside the jobs")
     server_free(p.without)
     stop(p.with, &p.f)
 }
@@ -581,6 +844,10 @@ fn main() -> i64 {
     shared_buffers()
     event_loop()
     presented()
+    independent()
+    painted()
+    flights()
+    composited()
     for seed in 1..9 { compared(seed) }
     return test_finish()
 }
