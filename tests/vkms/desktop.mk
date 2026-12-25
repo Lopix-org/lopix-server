@@ -1,0 +1,39 @@
+# What a frame of the desktop costs up to the monitor, with the unchanged window
+# manager and compositor in the virgl guest, once with each renderer:
+#   make -j2 virgl-desktop LOPIX_WM=PATH LOPIX_COMPOSITE=PATH
+.PHONY: virgl-desktop virgl-desktop-gles virgl-desktop-cpu
+LOPIX_WM ?= ../lopix-desktop/build/lopix-wm
+virgl-desktop: virgl-desktop-gles virgl-desktop-cpu
+virgl-desktop-gles virgl-desktop-cpu: private VM_USR = --ro-bind /usr /usr
+ifneq ($(VKMS_TOOLS),)
+virgl-desktop-gles virgl-desktop-cpu: private VM_USR = --overlay-src /usr --overlay-src "$(VKMS_TOOLS)/usr" --ro-overlay /usr
+endif
+virgl-desktop-gles virgl-desktop-cpu: private VM_DIR = build/$@
+virgl-desktop-gles virgl-desktop-cpu: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(GLES_LIBS) "$(LOPIX_WM)" "$(LOPIX_COMPOSITE)" build/test-paint_cost /usr/bin/glxgears
+virgl-desktop-gles virgl-desktop-cpu: $(VM_SERVER) $(VM_CHECK) build/virgl-desktop/init build/test-paint_cost build/test-virtual_monitor
+	@test -x "$(LOPIX_WM)" -a -x "$(LOPIX_COMPOSITE)" || { echo "virgl-desktop needs LOPIX_WM= and LOPIX_COMPOSITE="; exit 2; }
+	mkdir -p $(VM_DIR) && cp build/virgl-desktop/init $(VM_DIR)/init
+	$(VM_BASE)
+	mkdir -p $(VKMS_ROOT)/usr/lib/dri $(VKMS_ROOT)/usr/lib/gbm $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d $(VKMS_ROOT)/usr/share/X11
+	cp -L /usr/lib/gbm/dri_gbm.so $(VKMS_ROOT)/usr/lib/gbm/
+	cp -L /usr/lib/dri/virtio_gpu_dri.so $(VKMS_ROOT)/usr/lib/dri/
+	cp -L /usr/lib/libGLX_mesa.so.0 /usr/lib/libEGL_mesa.so.0 $(GLES_LIBS) $(VKMS_ROOT)/usr/lib/
+	cp /usr/share/glvnd/egl_vendor.d/50_mesa.json $(VKMS_ROOT)/usr/share/glvnd/egl_vendor.d/
+	cp -rL /usr/share/X11/xkb /usr/share/X11/locale $(VKMS_ROOT)/usr/share/X11/
+	cp "$(LOPIX_WM)" $(VKMS_ROOT)/bin/lopix-wm
+	cp "$(LOPIX_COMPOSITE)" $(VKMS_ROOT)/bin/lopix-composite
+	cp /usr/bin/glxgears $(VKMS_ROOT)/bin/
+	cp build/test-paint_cost $(VKMS_ROOT)/bin/paint-cost
+	echo "v2 backdrop=basic shadow=18 shadow_alpha=115 fade_ms=0 move_ms=0 blur=10 reduced_motion=0" > $(VKMS_ROOT)/profile
+	$(if $(filter %-cpu,$@),touch $(VKMS_ROOT)/cpu)
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/virtio/virtio_dma_buf.ko.zst > $(VKMS_ROOT)/virtio_dma_buf.ko
+	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.zst > $(VKMS_ROOT)/virtio-gpu.ko
+	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
+	$(VIRGL_RUN) /usr/bin/timeout -k 2 60 $(VM_QEMU) -smp 2 -m $(VIRGL_RAM) \
+	  -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768 > $(VM_DIR)/console.log 2>&1 || { tail -n 35 $(VM_DIR)/console.log; exit 1; }
+	grep '^Guest desktop\|^Guest scene' $(VM_DIR)/console.log
+	grep -q '^LOPIX_DESKTOP_PASS' $(VM_DIR)/console.log
+
+build/virgl-desktop/init: tests/vkms/desktop_guest.fsc tests/vkms/virtio.fsc tests/vkms/boot.fsc tests/process_stats.fsc tests/dri3_live.fsc tests/vkms/desktop.mk Makefile $(FLAGS_USED)
+	mkdir -p $(@D)
+	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@

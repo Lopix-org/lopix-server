@@ -1012,6 +1012,7 @@ check-installed: build/test-live build/test-wire_client build/test-layout_live b
 include tests/vkms/xhost.mk
 
 include tests/vkms/live.mk
+include tests/vkms/desktop.mk
 
 # VKMS_POWER=1 checks DPMS on both virtual outputs in place of the layouts.
 VKMS_POWER ?= 0
