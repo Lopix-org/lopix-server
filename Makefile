@@ -96,7 +96,7 @@ test-power-kms: build/test-power_kms build/drm-stand-in.so
 
 # Late, lost, refused and doubled page flips through the same stand-in.
 .PHONY: test-flip-script
-build/test-flip_cases: tests/beside_cases.fsc tests/flip_script.fsc tests/drm_stand_state.fsc
+build/test-flip_cases: tests/beside_cases.fsc tests/state_cases.fsc tests/flip_script.fsc tests/drm_stand_state.fsc
 test-flip-script: build/test-flip_cases build/drm-stand-in.so
 	@echo "build/test-flip_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-flip_cases
 
