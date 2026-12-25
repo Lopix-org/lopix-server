@@ -12,6 +12,7 @@ import std.os
 import std.io
 import std.math
 import core.model
+import core.windows
 import core.metrics
 import core.properties
 import core.syncproto
@@ -25,10 +26,15 @@ import gpu.dri3
 import gpu.gbm
 import input.xi
 import backends.native.flip
+import backends.native.atomic
 import backends.native.kms
 import backends.native.plates
 import backends.native.pointer
+import backends.native.vrr
+import display.coverage
 import display.scene_part
+import display.modes as rr
+import graphics.pixman
 
 // Give the image back when no newer frame comes.
 const DIRECT_IDLE_NS: i64 = 250000000
@@ -60,15 +66,30 @@ struct DirectState {
     ops: DirectOps,
 }
 
+fn direct_size(buf: *DriBuffer, w: *Window) -> bool {
+    let l = &buf.layout
+    return buf.fd >= 0 && !buf.failed && l.depth == 24 && l.width == w.width as u32 && l.height == w.height as u32
+}
+
+// A tiled buffer, which games on a real card draw into. The plane has to name
+// the layout. The way out reads it through the driver.
+fn direct_tiled(k: *Kms, buf: *DriBuffer, w: *Window) -> bool {
+    let l = &buf.layout
+    if !direct_size(buf, w) || buf.bo == null || k.way.plane == null || l.count < 1 || l.count > 4 ||
+       l.modifier == DRM_MOD_LINEAR || l.modifier == DRM_MOD_INVALID { return false }
+    for m in k.way.plane.layouts[..k.way.plane.layout_count] { if m == l.modifier { return true } }
+    return false
+}
+
 fn direct_layout(buf: *DriBuffer, w: *Window) -> bool {
     let l = &buf.layout
-    return buf.fd >= 0 && buf.mapping != null && !buf.failed &&
-        l.depth == 24 && l.width == w.width as u32 && l.height == w.height as u32 &&
+    return direct_size(buf, w) && buf.mapping != null &&
         l.count == 1 && l.modifier == DRM_MOD_LINEAR && l.offsets[0] == 0 &&
         dri3_fits(l, buf.bytes) && l.strides[0] as i64 * l.height as i64 <= buf.bytes
 }
 
-// Whether this window alone makes up the whole picture.
+// Whether this window alone makes up the whole picture, without a change of its
+// colors or its size.
 fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
     if !s.direct_enabled || s.output_count > 1 || k == null || k.index != 0 || k.transformed ||
        kms_others_active(k) || k.fd < 0 || k.disabled || k.dark ||
@@ -77,21 +98,13 @@ fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
        (scanout_cursor_shown(s) && !pointer_fits(k, s, os_clock_ns())) || w == null { return false }
     // A logical viewport may be smaller than a fullscreen root drawable.
     if k.options.current < 0 || k.options.entries[k.options.current].scale != 0 { return false }
-    let root = &s.windows[0]
-    if !root.mapped || root.shape != null || root.composite != null || root.meta.saver != null ||
-       w.meta.parent != root || w.parent != ROOT || !w.mapped || w.input_only ||
-       w.border != 0 || w.x != 0 || w.y != 0 || w.depth != 24 || w.visual != VISUAL ||
-       w.shape != null || w.composite != null || w.width != root.width || w.height != root.height ||
+    var x: i64
+    var y: i64
+    window_origin(w, &x, &y)
+    if x != 0 || y != 0 || w.input_only || w.depth != 24 || w.visual != VISUAL ||
        w.width != k.mode.width || w.height != k.mode.height { return false }
-    let comp = s.composite as *CompositeState
-    if comp == null || comp.damage_count != 0 || comp.backing_count != 0 { return false }
-    let cm = atom_intern(s, "_NET_WM_CM_S0"[..], true)
-    if cm != 0 && property_state(s).names[cm].owner_window != 0 { return false }
-    for i in 1..s.window_top {
-        let other = &s.windows[i]
-        if other != w && other.id != 0 && other.mapped { return false }
-    }
-    return true
+    let area = PxBox { x2: k.mode.width as i32, y2: k.mode.height as i32 }
+    return window_alone(s, w, &area)
 }
 
 // Keep a read-only DMA sync interval open for the possible exit snapshot.
@@ -106,16 +119,18 @@ fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
     // PRIME imports can return an existing handle. Never close our dumb BOs.
     if handles[0] == k.screens[0].handle || handles[0] == k.screens[1].handle { return 0 }
     defer drmCloseBufferHandle(fd, handles[0])
+    for i in 1..l.count { handles[i] = handles[0] }
+    for i in 0..l.count { mods[i] = l.modifier }
     if drmModeAddFB2WithModifiers(fd, l.width, l.height, DRM_XRGB8888, &handles[0],
         &l.strides[0], &l.offsets[0], &mods[0], &id, 2) != 0 { return 0 }
-    if !dma_sync(buf.fd, false, true) { drmModeRmFB(fd, id); return 0 }
+    if buf.mapping != null && !dma_sync(buf.fd, false, true) { drmModeRmFB(fd, id); return 0 }
     return id
 }
 
 // Closing the device has removed its framebuffers already.
 fn direct_release(k: *Kms, buf: *DriBuffer, id: u32) {
     if k.fd >= 0 && drmModeRmFB(k.fd as i32, id) != 0 { io_eprintln("Could not remove direct framebuffer") }
-    if !dma_sync(buf.fd, true, true) { buf.failed = true }
+    if buf.mapping != null && !dma_sync(buf.fd, true, true) { buf.failed = true }
 }
 
 fn direct_flip(k: *Kms, id: u32) -> i64 {
@@ -139,6 +154,19 @@ fn direct_shares(d: *DirectState, job: *PresentJob) -> bool {
     return false
 }
 
+// The image shares its release timeline with a frame that the display holds. A
+// signal for the later one would release the earlier one too.
+fn direct_ahead(d: *DirectState, job: *PresentJob) -> bool {
+    if job.release == null { return false }
+    let held: [2]*PresentJob = [d.front.job, d.next.job]
+    for other in held { if other != null && other.release == job.release { return true } }
+    return false
+}
+
+// Whether a frame that is copied, and so given back at once, has to wait until
+// the display holds no image any more.
+fn direct_must_leave(s: *Server, job: *PresentJob) -> bool { return direct_ahead(&(s.present as *PresentState).direct, job) }
+
 // Copy a held image into its window. The window may have changed since.
 fn direct_save(s: *Server, job: *PresentJob) {
     if job.steps.cancelled { return }
@@ -149,11 +177,17 @@ fn direct_save(s: *Server, job: *PresentJob) {
     let width = min_i64(dst.width, buf.layout.width as i64)
     let height = min_i64(dst.height, buf.layout.height as i64)
     let stride = surface_pitch(&dst)
+    var from = buf.mapping
+    var pitch = buf.layout.strides[0] as i64
+    if from == null {
+        if !dri3_map(job.pixmap, true) { io_eprintln("Could not read a direct image"); return }
+        from = job.pixmap.surface.pixels as *u8
+        pitch = surface_pitch(&job.pixmap.surface) * 4
+    }
     metrics_source_read(&s.metrics, true)
     metrics_rows(&s.metrics, width * 4, height)
-    for y in 0..height {
-        mem_copy_bytes((dst.pixels + y * stride) as *u8, buf.mapping + y * buf.layout.strides[0] as i64, width * 4)
-    }
+    for y in 0..height { mem_copy_bytes((dst.pixels + y * stride) as *u8, from + y * pitch, width * 4) }
+    if buf.mapping == null { dri3_end(buf) }
     damage_region(s, w.id, &job.update)
 }
 
@@ -190,6 +224,8 @@ fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
         s.direct_frames += 1
         present_finish(s, d.front.job, 1)
         if d.leaving { direct_save(s, d.front.job); s.repaint = true }
+        // A compositor and recorders hear of the frame, though nothing is copied.
+        else if !d.front.job.steps.cancelled { damage_region(s, d.front.job.target.window, &d.front.job.update) }
     }
     if own {
         if d.front.job != null { present_free(s, direct_give_back(s, k, &d.front)) }
@@ -273,26 +309,50 @@ fn direct_tick(s: *Server, now: i64) -> i64 {
     var frame = &d.next
     if frame.job == null { frame = &d.front }
     let idle = d.next.job == null && now >= d.expires
-    if idle || scene_dirty(s) || k.scene_dirty || k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty && !pointer_fits(k, s, now)) ||
+    if idle || k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty && !pointer_fits(k, s, now)) ||
        frame.job.steps.cancelled || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
         direct_leave(s)
         return -1
     }
+    // Something changed under the window. Requests that touch the window itself
+    // have ended direct scanout before.
+    if scene_dirty(s) || k.scene_dirty { direct_covers(s, k) }
     if d.next.job != null { return -1 }
     return (d.expires - now + 999999) / 1000000
 }
 
+// The monitor shows none of the server's own pictures now. Each of them is
+// painted anew when it is needed.
+fn direct_covers(s: *Server, k: *Kms) {
+    plates_spoil(k)
+    for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
+    s.repaint = false
+    s.scene.count = 0
+    k.scene_dirty = false
+}
+
 fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
     let pm = job.pixmap
-    if job.crtc != CRTC_ID || !job.whole || job.release != null || pm.dma == null || pm.backing != null ||
+    if job.crtc != CRTC_ID || !job.whole || pm.dma == null || pm.backing != null ||
        job.x != 0 || job.y != 0 { return false }
     let w = find_window(s, job.target.window)
     if !direct_scene(s, k, w) || w.owner != job.slot || pm.owner != job.slot ||
        pm.surface.width != w.width as i64 || pm.surface.height != w.height as i64 ||
-       pm.surface.depth != 24 || !direct_layout(pm.dma as *DriBuffer, w) { return false }
+       pm.surface.depth != 24 { return false }
+    let buf = pm.dma as *DriBuffer
+    if !direct_layout(buf, w) && !direct_tiled(k, buf, w) { return false }
+    // Frames that need not wait are copied unless the driver can keep up.
+    if job.hurry && !(job.tear && vrr_tears(k)) { return false }
     if w.pixels == null && (w.meta.parent_relative || w.meta.background_pixmap != null) { return false }
     // The way out needs the backing, so allocate it now.
     return draw_fill_window(s, w)
+}
+
+// Whether the display will take this job now or when it is ready for it.
+fn direct_takes(s: *Server, job: *PresentJob, now: i64) -> bool {
+    let d = &(s.present as *PresentState).direct
+    let k = s.native_ctx as *Kms
+    return k != null && !k.flip.gone && now >= d.barred && !flip_wants_mode(k, now) && !direct_shares(d, job) && direct_suits(s, k, job)
 }
 
 // Hand the image of a job to the display. DIRECT_NO asks for a copy, and
@@ -310,10 +370,20 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     let buf = job.pixmap.dma as *DriBuffer
     let id = d.ops.acquire(k, buf)
     if id == 0 { return DIRECT_NO }
+    vrr_decide(s, k, find_window(s, job.target.window))
+    // Only from one image of the client to the next. Everything else in the same
+    // flip has to wait for the end of the picture.
+    k.vrr.tear = job.hurry && job.tear && d.front.job != null && !d.leaving && !vrr_turns(k)
     var error: i64 = -1
     k.pointer.bare = pointer_fits(k, s, now)
     if !pointer_aim(k, s, k.pointer.bare) { k.pointer.bare = false }
-    else if kms_next_tag(k) { error = d.ops.flip(k, id) }
+    else {
+        // The pointer cannot move in the middle of a picture either.
+        if !pointer_same(&k.pointer.next, &k.pointer.shown) { k.vrr.tear = false }
+        if kms_next_tag(k) { error = d.ops.flip(k, id) }
+    }
+    if error != 0 && k.vrr.tear && atomic_refusal(error) { k.vrr.tears = TEAR_NO }
+    k.vrr.tear = false
     if error != 0 {
         pointer_refused(k, error)
         if flip_no_device(error) { k.flip.gone = true }
@@ -322,7 +392,6 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     }
     // It covers all that is still on its way to a plate.
     plates_stop(k)
-    plates_spoil(k)
     k.pending = true
     k.direct_wait = true
     k.pointer.drawn = false
@@ -330,11 +399,8 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     d.next = DirectFrame { job: job, id: id }
     // This image covers all that changed before it.
     d.leaving = false
-    for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
+    direct_covers(s, k)
     if k.cursor != null { k.cursor.native_dirty = false }
-    s.repaint = false
-    s.scene.count = 0
-    k.scene_dirty = false
     k.cursor_dirty = false
     return DIRECT_TAKEN
 }

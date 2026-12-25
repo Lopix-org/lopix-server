@@ -1,6 +1,7 @@
 // What the server does with display events that are late, lost, refused or
 // doubled.  Run it only with the
 // libdrm stand-in: make test-flip-script.
+import std.math
 import std.dynlib
 import std.fmt
 import std.io
@@ -9,6 +10,12 @@ import std.testing
 import backends.native.direct
 import backends.native.kms
 import core.model
+import core.properties
+import core.windows
+import display.output_vrr
+import backends.native.vrr
+import core.slots
+import graphics.regions
 import display.present
 import display.present_job
 import display.monitors
@@ -409,6 +416,338 @@ fn ordinary() {
     finish("ordinary, nothing works", "refused:own refused:own refused:own refused:own refused:own mode-refused mode:off")
 }
 
+// Three frames within one refresh. Only the newest is shown.
+fn replaced() {
+    if !begin(false) { return }
+    steady(1, 0)
+    submit(2, 1)
+    submit(3, 2)
+    run(REFRESH + 1)
+    test_expect(stage.results[2] == 1 && stage.s.metrics.present_skip == 1, "the older frame is skipped")
+    run(REFRESH)
+    test_expect(stage.showing[0] == FB_IMAGE + 2 && stage.s.metrics.present_cpu_bytes == 0, "the newest is on the screen, one refresh after it came")
+    finish("two frames for one refresh", "show:A flip:A idle:B skip:B show:C free:A idle:A flip:C")
+
+    if !begin(false) { return }
+    steady(1, 0)
+    submit(2, 1)
+    submit_with(3, 2, 2)
+    run(100)
+    finish("then one that has to be copied", "show:A flip:A show:B free:A idle:A flip:B idle:C copy:C show:own free:B idle:B")
+
+    if !begin(false) { return }
+    steady(1, 0)
+    submit(2, 0)
+    submit(3, 1)
+    run(200)
+    test_expect(stage.results[2] == 1 && stage.results[3] == 1, "both are answered")
+    finish("the image that is still shown, then a newer one", "show:A flip:A show:own free:A idle:A idle:A skip:A show:B flip:B")
+}
+
+fn give_property(value: i64) {
+    let s = stage.s
+    var q: [28]u8
+    q[0] = 18
+    q[2] = 7
+    if value < 0 { q[0] = 19; q[2] = 3 }
+    write32(q[..], 4, stage.window.id, false)
+    write32(q[..], 8, atom_intern(s, "_VARIABLE_REFRESH"[0..17], false), false)
+    write32(q[..], 12, 6, false)
+    q[16] = 32
+    write32(q[..], 20, 1, false)
+    write32(q[..], 24, value as u32, false)
+    dispatch_request(s, stage.app, q[..(q[2] as i64 * 4)])
+    catch_up()
+}
+
+// Another client's window under the game, or above it.
+fn other_window(above: bool) -> *Window {
+    let s = stage.s
+    let w = &s.windows[2]
+    s.window_top = 3
+    w[0] = Window { id: stage.other.base + 1, owner: 1, parent: ROOT, mapped: true, width: 4, height: 2, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    var place: *Window
+    if above { place = s.windows[0].meta.top }
+    win_insert(&s.windows[0], w, place)
+    return w
+}
+
+// The other client fills its window and asks for the pixels of the screen.
+fn draw_other() {
+    var q: [16]u8
+    q[0] = 61
+    q[3] = 4
+    write32(q[..], 4, stage.other.base + 1, true)
+    dispatch_request(stage.s, stage.other, q[..])
+    catch_up()
+}
+
+fn covered() {
+    if !begin(false) { return }
+    other_window(false)
+    steady(1, 0)
+    draw_other()
+    test_expect(stage.s.repaint, "something changed")
+    run(REFRESH)
+    test_expect(holding() && !(stage.s.present as *PresentState).direct.leaving && !stage.s.repaint, "but under the game")
+    frame(2, 1)
+    run(REFRESH)
+    finish("a window under the game draws", "show:A flip:A show:B free:A idle:A flip:B")
+
+    if !begin(false) { return }
+    steady(1, 0)
+    other_window(true)
+    run(REFRESH * 2)
+    test_expect(!holding() && stage.showing[0] < FB_IMAGE, "the server's picture has both")
+    finish("a window above the game", "show:A flip:A show:own free:A idle:A")
+}
+
+fn tearing() {
+    by_tear = true
+    if !begin(false) { return }
+    steady(1, 0)
+    submit_with(2, 1, 1)
+    run(1)
+    test_expect(stage.results[2] == 1 && stage.showing[0] == FB_IMAGE + 1, "at once")
+    finish("a frame that may tear", "show:A flip:A tear:B free:A idle:A flip:B")
+    if !begin(false) { return }
+    steady(1, 0)
+    stage.io.no_tear = true
+    submit_with(2, 1, 1)
+    run(REFRESH + 1)
+    frame(3, 2)
+    test_expect(window_shows(1) && !vrr_tears(&stage.n.heads.list[0]), "copied, and not tried again")
+    run(REFRESH)
+    finish("the driver takes no such flip", "show:A flip:A free:B idle:B copy:B show:own free:A idle:A show:C flip:C")
+    by_tear = false
+    if !begin(false) { return }
+    steady(1, 0)
+    submit_with(2, 1, 1)
+    run(REFRESH + 1)
+    finish("a card that cannot", "show:A flip:A idle:B copy:B show:own free:A idle:A")
+}
+
+fn screen_vrr() -> u64 { return stage.io.values[fake.S_CRTC + 2] }
+
+fn begin_game(word: i64) -> bool {
+    if !begin(false) { return false }
+    if word != -1 { give_property(word) }
+    steady(1, 0)
+    return true
+}
+
+// A frame that comes `late` ms after a refresh. The time until it is shown.
+fn late_frame(nth: i64, i: i64, late: i64) -> i64 {
+    run(REFRESH + late)
+    let at = stage.now
+    submit(nth, i)
+    run(REFRESH * 2 + 2)
+    test_expect(stage.showing[0] == FB_IMAGE + i as u32, "shown")
+    return (stage.seen - at) / MS
+}
+
+// The same for every ms of a refresh, with and without variable refresh.
+fn delays() {
+    var sum: [2]i64
+    var most: [2]i64
+    for way in 0..2 {
+        for late in 1..REFRESH {
+            if !begin_game(way) { return }
+            let took = late_frame(2, 1, late)
+            sum[way] += took
+            most[way] = max_i64(most[way], took)
+            close_stage()
+        }
+        if way == 0 { io_print("  from Present to the screen, fixed: average ") } else { io_print(", variable: ") }
+        io_print_i64(sum[way] * 10 / (REFRESH - 1))
+        io_print(" tenths of a ms, most ")
+        io_print_i64(most[way])
+    }
+    io_println(" ms")
+    test_expect(most[1] <= 1 && sum[1] < sum[0], "a late frame does not wait for the next refresh")
+}
+
+fn variable() {
+    by_vrr = 2
+    if !begin_game(1) { return }
+    let k = &stage.n.heads.list[0]
+    test_expect(k.vrr.on && screen_vrr() == 1 && k.clock.variable, "on with the first frame")
+    let waited = late_frame(2, 1, 7)
+    test_expect(waited <= 1, "a late frame is shown as soon as it is there")
+    submit(3, 2)
+    submit(4, 0)
+    run(REFRESH)
+    give_property(0)
+    run(REFRESH)
+    submit(5, 1)
+    run(REFRESH * 3)
+    test_expect(!k.vrr.on && screen_vrr() == 0 && !k.clock.variable, "off when the program says so")
+    finish("a game that asks for it", "variable show:A flip:A show:B free:A idle:A flip:B idle:C skip:C show:A free:B idle:B flip:A fixed show:B free:A idle:A flip:B")
+
+    // The same without the property, at a fixed refresh.
+    if !begin_game(-1) { return }
+    let fixed = late_frame(2, 1, 7)
+    test_expect(fixed > waited && screen_vrr() == 0 && stage.io.vrr_asked == 0, "today's way")
+    stage.s.outputs[0].vrr.choice = VRR_ALWAYS
+    frame(3, 2)
+    test_expect(screen_vrr() == 1, "unless the switch of the output says always")
+    give_property(0)
+    run(REFRESH * 2)
+    frame(4, 0)
+    test_expect(screen_vrr() == 0, "but not against the program")
+    close_stage()
+    delays()
+    if !begin_game(1) { return }
+    stage.s.outputs[0].vrr.choice = VRR_NEVER
+    frame(2, 1)
+    test_expect(screen_vrr() == 0, "and never")
+    close_stage()
+
+    // Ways out. The first picture of the server switches it off.
+    if !begin_game(1) { return }
+    other_window(true)
+    run(REFRESH * 2)
+    test_expect(screen_vrr() == 0, "off")
+    finish("a notification above the game", "variable show:A flip:A fixed show:own free:A idle:A")
+    if !begin_game(1) { return }
+    new_mode()
+    test_expect(screen_vrr() == 0 && !stage.n.heads.list[0].vrr.on && !stage.n.heads.list[0].clock.variable, "a mode change switches it off")
+    frame(2, 1)
+    test_expect(screen_vrr() == 1, "and the next frame on again")
+    no_power()
+    test_expect(screen_vrr() == 0, "the same for a dark monitor")
+    frame(3, 2)
+    test_expect(screen_vrr() == 1, "and after it")
+    end_seat()
+    test_expect(screen_vrr() == 0, "the card goes back as it was")
+    close_stage()
+
+    // A driver that refuses, a monitor that cannot, a second monitor.
+    if !begin(false) { return }
+    give_property(1)
+    stage.io.no_vrr = true
+    steady(1, 0)
+    frame(2, 1)
+    run(REFRESH)
+    test_expect(stage.io.vrr_asked == 1 && !stage.n.heads.list[0].clock.variable, "asked once")
+    finish("refused by the driver", "show:A flip:A show:B free:A idle:A flip:B")
+    by_vrr = 1
+    if !begin_game(1) { return }
+    test_expect(stage.io.vrr_asked == 0 && holding(), "a monitor that cannot")
+    close_stage()
+    by_vrr = 2
+    if !begin(true) { return }
+    give_property(1)
+    steady(1, 0)
+    run(REFRESH)
+    test_expect(stage.io.vrr_asked == 0 && stage.results[1] == 1, "a second monitor is on")
+    close_stage()
+    composed()
+    by_vrr = 0
+}
+
+// The server copies the frames, because direct scanout is off.
+fn composed() {
+    if !begin(false) { return }
+    let k = &stage.n.heads.list[0]
+    stage.s.direct_enabled = false
+    give_property(1)
+    steady(1, 0)
+    run(REFRESH + 7)
+    test_expect(k.vrr.on && screen_vrr() == 1, "on without direct scanout")
+    let at = stage.now
+    submit(2, 1)
+    run(1)
+    test_expect(own_shows(1) && stage.seen - at <= MS, "copied and shown at once")
+    submit(3, 2)
+    submit(4, 0)
+    run(4)
+    test_expect(stage.results[3] == 1 && stage.results[4] == 0, "one frame for each picture")
+    run(REFRESH * 3)
+    test_expect(own_shows(0) && stage.results[4] == 1, "the last one too")
+    // The server paints the pointer in the next picture, or a little later.
+    // A frame every 18 ms, a move every ms.
+    run(REFRESH * 2)
+    var most: i64
+    for i in 0..6 {
+        let sent = stage.now
+        submit(5 + i, i % 2 + 1)
+        for ms in 0..18 { k.cursor_dirty = true; run(1); if ms == 1 { most = max_i64(most, sent - stage.seen) } }
+    }
+    test_expect(most <= 0, "a moving pointer does not hold the frames up")
+    k.cursor_dirty = true
+    run(25)
+    test_expect(!k.cursor_dirty, "but it is painted")
+    let _ = other_window(true)
+    stage.s.repaint = true
+    run(REFRESH * 2)
+    test_expect(screen_vrr() == 0, "off with a second window")
+    close_stage()
+}
+
+// The pointer on its plane over the client's own images.
+fn begin_pointer() -> bool {
+    if !begin(false) { return false }
+    let _ = slot_put(&(stage.s.regions as *RegionState).hidden, 0, 0)
+    stage.s.pointer_x = 2
+    return true
+}
+fn pointer_place() -> u64 { return stage.io.values[fake.S_PLANE + 32 + 6] }
+
+fn pointing() {
+    by_pointer = true
+    by_vrr = 2
+    if !begin_pointer() { return }
+    give_property(1)
+    steady(1, 0)
+    let k = &stage.n.heads.list[0]
+    test_expect(holding() && k.vrr.on && k.pointer.shown.fb != 0, "shown directly, with a pointer and variable refresh")
+    // A frame every 18 ms, a move every ms.
+    run(REFRESH)
+    let before = stage.s.metrics.pointer_commits
+    var most: i64
+    for i in 0..6 {
+        let sent = stage.now
+        stage.s.pointer_x = (3 + i % 2) as i16
+        submit(2 + i, i % 2 + 1)
+        for ms in 0..18 { stage.s.pointer_x = (2 + (i + ms) % 3) as i16; run(1); if ms == 1 { most = max_i64(most, sent - stage.seen) } }
+    }
+    test_expect(most <= 0, "a moving pointer does not hold the frames up")
+    test_expect(stage.s.metrics.pointer_commits == before, "the frames take it along")
+    stage.s.pointer_x = 6
+    run(40)
+    test_expect(stage.s.metrics.pointer_commits == before + 1 && k.pointer.shown.x == pointer_place() as i64 && holding(), "without a frame it goes alone")
+    close_stage()
+
+    by_vrr = 0
+    by_tear = true
+    if !begin_pointer() { return }
+    steady(1, 0)
+    submit_with(2, 1, 1)
+    run(1)
+    stage.s.pointer_x = 4
+    submit_with(3, 2, 1)
+    run(REFRESH + 1)
+    submit_with(4, 0, 1)
+    run(1)
+    test_expect(holding() && stage.n.heads.list[0].vrr.tears == TEAR_YES, "a move is no reason to stop tearing")
+    finish("a frame that may tear moves the pointer", "pointer show:A flip:A tear:B free:A idle:A flip:B show:C free:B idle:B flip:C tear:A free:C idle:C flip:A")
+
+    // The plane is refused, and variable refresh is not to blame.
+    by_tear = false
+    by_vrr = 2
+    if !begin_pointer() { return }
+    give_property(1)
+    stage.io.pointer_error = -22
+    steady(1, 0)
+    run(100)
+    test_expect(stage.n.heads.list[0].pointer.refusals == 1 && !stage.n.heads.list[0].vrr.refused && stage.results[1] == 1, "only the pointer is off its plane")
+    close_stage()
+    by_vrr = 0
+    by_pointer = false
+}
+
 // The three rules must be able to fail, or the checks above prove nothing.
 fn pretend_flip(k: *Kms, id: u32) -> i64 { k.flip.image_shown = true; return 0 }
 
@@ -464,6 +803,10 @@ fn main() -> i64 {
         key()
         ordinary()
         control()
+        replaced()
+        covered()
+        tearing()
+        if by_atomic { variable(); pointing() }
     }
     return test_finish()
 }

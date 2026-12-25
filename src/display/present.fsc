@@ -16,12 +16,15 @@ import display.composite
 import gpu.dri3
 import gpu.gbm
 import backends.native.direct
+import backends.native.direct_apart
 import gpu.timeline
 import display.frameclock
 import display.present_device
 import display.present_job
 import std.math
 import display.present_wait
+import display.present_skip
+import backends.native.vrr
 import graphics.transfer
 import graphics.pixman
 import graphics.renderer
@@ -44,6 +47,10 @@ struct PresentJob {
     // Where the frame is when the renderer copies it, and whether only the
     // processor may do that.
     flight: u8, plain: bool,
+    // For the next refresh, whichever that is, and for one of a row of refreshes.
+    soon: bool, grid: bool,
+    // At once, and whether the picture may change in the middle for that.
+    hurry: bool, tear: bool,
 }
 struct PresentState {
     direct: DirectState,
@@ -377,8 +384,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     if pixmap {
         options = read32(q, offset - 8, c.big)
         var known: u32 = 15
-        // AsyncMayTear is recognized in 1.4. This backend does
-        // not advertise that capability, so it cannot grant that hint.
+        // AsyncMayTear came with 1.4.
         if dri3_explicit_sync(s) { known = 31 }
         if (options & ~known) != 0 { send_error(c, PRESENT_OPCODE, 2, options); return }
         serial = read32(q, 12, c.big)
@@ -391,6 +397,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     if pixmap { crtc = read32(q, 28, c.big) }
     if crtc == 0 { crtc = present_default_crtc(s, w) }
     else if !present_available(s, crtc) { send_error(c, PRESENT_OPCODE, ERR_CRTC, crtc); return }
+    let hurry = (options & 17) != 0
     let clock = present_clock(s, crtc)
     let stamp = frame_sample(clock, os_clock_ns() as u64 / 1000)
     var now = stamp.msc
@@ -401,8 +408,8 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     job.crtc = crtc
     job.target = PresentNotice { window: window, serial: serial }
     job.ust_target = (options & 4) != 0
-    job.due = present_due(now, target, divisor, remainder, (options & 1) != 0)
-    if job.ust_target && job.due == stamp.ust && (options & 1) != 0 {
+    job.due = present_due(now, target, divisor, remainder, hurry)
+    if job.ust_target && job.due == stamp.ust && hurry {
         job.ust_target = false
         job.due = stamp.msc
     }
@@ -414,8 +421,13 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
         }
     } else { pixman_region32_init(&job.update) }
     job.estimated_ust = present_deadline(clock, job, stamp)
+    job.hurry = hurry && target <= now
+    job.grid = divisor != 0 && target <= now
+    job.soon = divisor == 0 && target <= now && !hurry
     if pixmap {
-        job.whole = !synced && options == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
+        // Without the capability the older option allows it.
+        job.tear = (options & 16) != 0 || !vrr_offers_tearing(s, crtc) || !dri3_explicit_sync(s)
+        job.whole = (options & 6) == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
     }
     // The display still shows this image. Start to free it, the job waits.
     if pixmap && direct_shares(&state.direct, job) { direct_leave(s) }
@@ -574,8 +586,12 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         job.estimated_ust = deadline
         var wait: i64 = WAIT_SLEEP
         job.waiting.holds = false
-        if deadline > now.ust {
+        if deadline > now.ust && !vrr_early(s, job, clock) {
             wait = present_wait_deadline_ns(deadline, now.ust, now_ns)
+        } else if present_outdated(s, i, now, now_ns) {
+            present_pass_over(s, job)
+            progressed = true
+            continue
         } else if holding && present_behind(state, job, n) {
             job.waiting.holds = true
         } else if !present_waits(s, job, now_ns, &wait) {
@@ -583,8 +599,12 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             if direct == DIRECT_TAKEN { progressed = true; continue }
             // The event of the flip under way, or its time limit, wakes the loop.
             if direct == DIRECT_WAIT { job.waiting.holds = true }
-            else {
-                if job.pixmap != null { direct_leave(s) }
+            else if job.pixmap != null && direct_must_leave(s, job) {
+                // The order of the images would get lost in their timeline.
+                direct_leave(s)
+                job.waiting.holds = true
+            } else {
+                if job.pixmap != null && direct_touches(s, job.target.window) { direct_leave(s) }
                 let sent = present_send(s, job)
                 if sent != RENDER_NO {
                     job.waiting.holds = true
@@ -642,7 +662,12 @@ fn handle_present(s: *Server, c: *Client, q: []const u8) -> bool {
             if !present_available(s, target) { send_error(c, PRESENT_OPCODE, ERR_CRTC, target); return true }
         } else if find_window(s, target) == null { send_error(c, PRESENT_OPCODE, 3, target); return true }
         var caps: u32 = 3 // asynchronous copies and SYNC fences
-        if dri3_explicit_sync(s) { caps |= 16 }
+        if dri3_explicit_sync(s) {
+            caps |= 16
+            var crtc = target
+            if crtc_number(target) < 0 { crtc = present_default_crtc(s, find_window(s, target)) }
+            if vrr_offers_tearing(s, crtc) { caps |= 8 }
+        }
         write32(b[..], 8, caps, c.big)
     }
     send_bytes(c, b[..])

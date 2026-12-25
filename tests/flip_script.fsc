@@ -28,6 +28,7 @@ import core.model
 import core.properties
 import core.syncproto
 import core.windows
+import display.output_vrr
 import display.dpms
 import display.frameclock
 import display.modes as rr
@@ -74,10 +75,19 @@ struct Stage {
     log: StrBuf, breaks: i64, lit_freed: i64,
     // The window is gone: its fences still open, but nobody gets events.
     silent: bool, own: [4]*u32,
+    // Variable refresh as the display has it, and when it last took a flip and
+    // last showed a picture.
+    vrr: u64, sent: i64, seen: i64,
 }
 var stage: Stage
 // The next stages control the display by atomic commits.
 var by_atomic: bool
+// And the monitor can wait for frames (1 cannot, 2 can), or flips may tear.
+var by_vrr: u64
+var by_tear: bool
+// And the pointer has a plane.
+var by_pointer: bool
+var memory: i64
 
 fn note(word: *const u8, fb: u32) {
     if stage.log.len > 0 { strbuf_push_byte(&stage.log, 32) }
@@ -134,7 +144,7 @@ fn event_bytes(e: []u8, head: i64, tag: u64, ns: i64) {
 }
 fn answer(head: i64, tag: u64) {
     var e: [32]u8
-    event_bytes(e[..], head, tag, os_clock_ns())
+    event_bytes(e[..], head, tag, stage.now)
     stage.sequence += 1
     write32(e[..], 24, stage.sequence, false)
     test_expect(os_write(stage.write_fd, &e[0], 32) == 32, "script writes an event")
@@ -149,7 +159,7 @@ fn play() {
     for i in 0..stage.answer_count {
         let a = stage.answers[i]
         if a.at > stage.now { stage.answers[n] = a; n += 1; continue }
-        if a.live { shown(a.head, a.fb) }
+        if a.live { shown(a.head, a.fb); stage.seen = stage.now }
         if a.kind == FLIP_LOST || stage.shut > 0 { continue }
         if a.kind == FLIP_GONE { os_close(stage.write_fd); stage.write_fd = -1; continue }
         if a.kind == FLIP_FOREIGN { answer(a.head, a.tag + 0x700000000) }
@@ -166,12 +176,39 @@ fn on_flip(crtc: u32, fb: u32, tag: u64) -> i32 {
     if stage.cue < stage.cue_count { cue = stage.cues[stage.cue]; stage.cue += 1 }
     if cue.kind == FLIP_REFUSED { note("refused:", fb); return -(cue.ms as i32) }
     if stage.next[head] != 0 { note("busy:", fb); return -16 }
-    note("show:", fb)
+    if by_atomic && stage.io.flip_vrr != stage.vrr {
+        stage.vrr = stage.io.flip_vrr
+        if stage.vrr != 0 { note("variable", 0) } else { note("fixed", 0) }
+    }
+    if stage.io.flip_tears { note("tear:", fb) } else { note("show:", fb) }
+    stage.sent = stage.now
     stage.next[head] = fb
     if cue.kind == FLIP_STUCK { return 0 }
     var wait = REFRESH
     if cue.kind == FLIP_LATE { wait = cue.ms }
+    else if stage.io.flip_tears { wait = 0 }
+    else if stage.vrr != 0 {
+        // As soon as the last picture was there for a refresh.
+        wait = 0
+        if stage.seen + REFRESH * MS > stage.now { wait = (stage.seen - stage.now) / MS + REFRESH }
+    }
+    else if by_vrr != 0 && stage.seen != 0 {
+        // At the next refresh of a monitor that never waits.
+        wait = REFRESH - ((stage.now - stage.seen) / MS) % REFRESH
+    }
     stage.answers[stage.answer_count] = Answer { at: stage.now + wait * MS, kind: cue.kind, head: head, fb: fb, tag: tag, live: true }
+    stage.answer_count += 1
+    return 0
+}
+
+// The pointer alone, at the next refresh. The picture stays, but the way is taken.
+fn on_pointer(crtc: u32, tag: u64) -> i32 {
+    let head = crtc as i64 - 1
+    if stage.next[head] != 0 { note("busy", 0); return -16 }
+    note("pointer", 0)
+    stage.sent = stage.now
+    stage.next[head] = stage.showing[head]
+    stage.answers[stage.answer_count] = Answer { at: stage.now + REFRESH * MS, head: head, fb: stage.showing[head], tag: tag, live: true }
     stage.answer_count += 1
     return 0
 }
@@ -289,6 +326,12 @@ fn open_stage(io: *fake.StandIn, dual: bool) -> bool {
     }
     io[0] = fake.StandIn {}
     io.mode = (&k.mode as *fake.StandMode)[0]
+    io.vrr = by_vrr
+    io.tears = by_tear
+    io.pointers = by_pointer
+    io.on_pointer = on_pointer
+    if by_pointer && memory == 0 { memory = @syscall(319, "buffers", 1); @syscall(77, memory, 1 << 22) }
+    io.map_fd = memory
     if by_atomic && !take_card(io, dual) { return false }
     io.on_flip = on_flip
     io.on_set = on_set
@@ -299,6 +342,8 @@ fn open_stage(io: *fake.StandIn, dual: bool) -> bool {
     s.native_select = kms_select
     s.dri3 = &stage.dri as *void
     s.direct_enabled = true
+    // As display/monitors.fsc does when it sets an output up.
+    for i in 0..2 { s.outputs[i].vrr.choice = VRR_ASKED }
     s.metrics.on = true
     let _ = slot_put(&(s.regions as *RegionState).hidden, 0, 1)
     let c = stage.app
@@ -416,6 +461,8 @@ fn submit_with(nth: i64, i: i64, options: u32) {
     q[0] = PRESENT_OPCODE
     // The queue stamps requests with the real clock, which must not be ahead.
     if stage.now < os_clock_ns() { stage.now = os_clock_ns() }
+    // It is behind, and a count never goes back. So this is what they get.
+    let _ = frame_sample(&s.outputs[0].clock, stage.now as u64 / 1000)
     q[1] = 1
     q[2] = 18
     write32(q[..], 4, stage.window.id, false)

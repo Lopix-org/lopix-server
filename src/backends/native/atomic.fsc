@@ -10,16 +10,19 @@
 // Page flips carry one framebuffer, do not block and are not tested first.
 // Their events come the same way as those of the old calls.
 //
-// The cursor plane goes along with both, see pointer.fsc. Overlay planes and
-// variable refresh get their properties in card.fsc and one more line in
-// atomic_show.
+// The cursor plane goes along with both, see pointer.fsc. Overlay planes get
+// their properties in card.fsc and one more line in atomic_show. Variable
+// refresh goes on and off with a page flip, see vrr.fsc. Every other commit
+// that sets an output switches it off.
 import std.mem
 import core.model
 import backends.native.card
 import backends.native.hdr as hc
 import backends.native.kms
 import backends.native.pointer
+import backends.native.vrr
 
+const ATOMIC_ASYNC: u32 = 2
 const ATOMIC_TEST: u32 = 0x100
 const ATOMIC_NONBLOCK: u32 = 0x200
 const ATOMIC_MODESET: u32 = 0x400
@@ -124,6 +127,7 @@ fn atomic_hide(c: *AtomicChange, connector: *CardObject, crtc: *CardObject) {
     if crtc == null { return }
     atomic_put(c, crtc, CRTC_ACTIVE, 0)
     atomic_put(c, crtc, CRTC_MODE, 0)
+    if crtc.prop[CRTC_VRR].wrote { atomic_put(c, crtc, CRTC_VRR, 0) }
     atomic_clear_planes(c, crtc.id, null, null)
 }
 
@@ -201,6 +205,7 @@ fn atomic_set(list: []const AtomicSet, test_only: bool) -> i64 {
         atomic_show(&c, want.k, modes[i], want.fb, want.mode, test_only)
     }
     let error = atomic_apply(&c, test_only)
+    if error == 0 && !test_only { for want in list { vrr_reset(want.k) } }
     // The kernel keeps a mode for as long as an output uses it.
     for i in 0..list.len { if modes[i] != 0 { hc.drmModeDestroyPropertyBlob(c.card.fd, modes[i]) } }
     if test_only { return error }
@@ -221,9 +226,25 @@ fn atomic_flip(k: *Kms, fb: u32, fence: i64) -> i64 {
     var c = AtomicChange { card: k.card, limit: 16, items: &items[0] }
     atomic_put(&c, k.way.plane, PLANE_FB, fb as u64)
     if fence > 0 { atomic_put(&c, k.way.plane, PLANE_FENCE, fence as u64) }
-    pointer_put(&c, k, false)
-    let error = atomic_go(&c, k.tag)
-    if error == 0 { pointer_accepted(k, fb) }
+    // The kernel takes nothing but a new buffer in the middle of a picture.
+    let turn = !k.vrr.tear && vrr_turns(k)
+    if turn { atomic_put(&c, k.way.crtc, CRTC_VRR, k.vrr.want as u64) }
+    var flags: u32
+    if k.vrr.tear { flags = ATOMIC_ASYNC } else { pointer_put(&c, k, false) }
+    let error = atomic_go(&c, flags, k.tag)
+    if error == 0 {
+        if turn { vrr_turned(k) }
+        pointer_accepted(k, fb)
+        return 0
+    }
+    // The picture is worth more than its timing.
+    if turn && k.vrr.want && atomic_refusal(error) {
+        vrr_refused(k)
+        let again = atomic_flip(k, fb, fence)
+        // Then it was the pointer, which the caller takes off its plane.
+        if atomic_refusal(again) && k.pointer.next.fb != 0 { k.vrr.refused = false }
+        return again
+    }
     return error
 }
 
@@ -232,13 +253,13 @@ fn atomic_pointer(k: *Kms) -> i64 {
     var items: [16]AtomicItem
     var c = AtomicChange { card: k.card, limit: 16, items: &items[0] }
     pointer_put(&c, k, false)
-    return atomic_go(&c, k.tag)
+    return atomic_go(&c, 0, k.tag)
 }
 
 // Without waiting, and with an event when it is on the screen.
-fn atomic_go(c: *AtomicChange, tag: u64) -> i64 {
+fn atomic_go(c: *AtomicChange, flags: u32, tag: u64) -> i64 {
     if c.broken { return ATOMIC_INVALID }
-    let error = atomic_send(c, ATOMIC_NONBLOCK | ATOMIC_EVENT, tag)
+    let error = atomic_send(c, ATOMIC_NONBLOCK | ATOMIC_EVENT | flags, tag)
     if error == 0 { atomic_accepted(c); return 0 }
     if !atomic_unchanged(c) { return ATOMIC_UNSURE }
     return error
