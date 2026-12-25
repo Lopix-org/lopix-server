@@ -17,6 +17,8 @@ import gpu.gbm
 import backends.native.direct
 import gpu.timeline
 import display.frameclock
+import display.present_job
+import display.present_wait
 import graphics.transfer
 import graphics.pixman
 import graphics.regions
@@ -35,10 +37,10 @@ struct PresentJob {
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
-    x: i32, y: i32, update: PxRegion, whole: bool,
+    x: i32, y: i32, update: PxRegion, whole: bool, steps: PresentSteps, waiting: PresentWait,
 }
 struct PresentState {
-    direct: DirectFrame,
+    direct: DirectState,
     listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
     // No listener at or past this is in use.
     top: i64,
@@ -175,20 +177,21 @@ fn present_fence_gone(s: *Server, id: u32) {
         if job.wait == id { job.wait = 0 }
         if job.idle == id { job.idle = 0 }
     }
+    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
+    for i in 0..2 { if held[i] != null && held[i].idle == id { held[i].idle = 0 } }
 }
 
-fn present_drop(s: *Server, @consume job: *PresentJob) {
-    pixman_region32_fini(&job.update)
-    if !s.direct_failed && job.idle != 0 { sync_trigger_fence(s, job.idle) }
-    pixmap_drop(s, job.pixmap)
-    if job.release != null {
-        // Both completed copies and cancelled jobs have now relinquished
-        // the image. Cancellation needs no wait because it never reads it.
-        if !s.direct_failed { timeline_signal(job.release, job.release_point) }
-        timeline_drop(job.acquire)
-        timeline_drop(job.release)
+// True when the job was cancelled, because its client or its window is gone.
+fn present_unlink(job: *PresentJob, slot: i64, window: u32) -> bool {
+    if job.slot == slot || job.target.window == window {
+        present_cancel(job)
+        job.slot = -1
+        job.target.window = 0
+        job.count = 0
+        return true
     }
-    heap_free(job as *u8)
+    for j in 0..job.count { if job.extra[j].window == window { job.extra[j].window = 0 } }
+    return false
 }
 
 fn present_forget(s: *Server, slot: i64, window: u32) {
@@ -206,20 +209,25 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
     var n: i64
     for i in 0..state.count {
         let job = state.queue[i]
-        if job.slot == slot || job.target.window == window { present_drop(s, job); continue }
-        for j in 0..job.count {
-            if job.extra[j].window == window { job.extra[j].window = 0 }
-        }
+        // The display may still read this very image for an earlier frame.
+        // Then the job keeps it until present_poll_ns finds it free.
+        if present_unlink(job, slot, window) && !direct_shares(&state.direct, job) { present_discard(s, job); continue }
         state.queue[n] = job
         n += 1
     }
     state.count = n
+    let held: [2]*PresentJob = [state.direct.front.job, state.direct.next.job]
+    for i in 0..2 { if held[i] != null { present_unlink(held[i], slot, window) } }
 }
 
 fn present_destroy(s: *Server) {
     let state = s.present as *PresentState
     if state == null { return }
-    for i in 0..state.count { present_drop(s, state.queue[i]) }
+    for i in 0..state.count { present_discard(s, state.queue[i]) }
+    // Sessions end after the display let go of these, see reset_session and
+    // release_output. Never signal them here.
+    if state.direct.front.job != null { present_free(s, state.direct.front.job) }
+    if state.direct.next.job != null { present_free(s, state.direct.next.job) }
     table_free(state as *u8, sizeof(PresentState))
     s.present = null
 }
@@ -387,16 +395,8 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     if pixmap {
         job.whole = !synced && options == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
     }
-    // Never allow a queued cancellation or a second presentation of the
-    // same storage to issue Idle while its previous scanout is active.
-    let held = state.direct.job
-    if held != null && pixmap {
-        if state.count != 0 || !job.whole || job.pixmap.dma == null ||
-           (job.idle != 0 && job.idle == held.idle) || job.pixmap == held.pixmap ||
-           dma_same_storage((job.pixmap.dma as *DriBuffer).fd, (held.pixmap.dma as *DriBuffer).fd) {
-            direct_leave(s)
-        }
-    }
+    // The display still shows this image. Start to free it, the job waits.
+    if pixmap && direct_shares(&state.direct, job) { direct_leave(s) }
     state.queue[state.count] = job
     state.count += 1
     metrics_queued(&s.metrics, pixmap, state.count)
@@ -404,7 +404,12 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
 
 fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
     var dst: Surface
-    if !shape_intersect(w, &job.update) || draw_surface(s, w.id, &dst) != 0 { return false }
+    // The job keeps its own region, so that a second try starts from it.
+    var update: PxRegion
+    pixman_region32_init(&update)
+    defer pixman_region32_fini(&update)
+    if pixman_region32_union(&update, &update, &job.update) == 0 || !shape_intersect(w, &update) ||
+       draw_surface(s, w.id, &dst) != 0 { return false }
     let src = &job.pixmap.surface
     // A read-only GBM transfer cannot queue a staging-buffer writeback
     // after the CPU copy and before the release timeline is signaled.
@@ -428,7 +433,7 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
         pixels = snapshot as *u32
     }
     var count: i32
-    let boxes = pixman_region32_rectangles(&job.update, &count)
+    let boxes = pixman_region32_rectangles(&update, &count)
     if pixels != dst.pixels {
         let stride = surface_pitch(&dst)
         var engine: *Transfer
@@ -448,34 +453,33 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
     if count > 0 {
         s.frames += 1
         if job.pixmap.dma != null { s.dma_frames += 1 }
-        damage_region(s, w.id, &job.update)
+        damage_region(s, w.id, &update)
         if composite_window_needs_repaint(w) { s.repaint = true }
     }
     return true
 }
 
 
-fn present_idle(s: *Server, job: *PresentJob) {
-    if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
-    if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
-}
-
-fn present_complete(s: *Server, job: *PresentJob) {
+// Copy the image, give it back and tell the result. False when the copy failed
+// and is worth another try at `until`: then nothing has happened yet.
+fn present_complete(s: *Server, job: *PresentJob, now_ns: i64, until: *i64) -> bool {
     let w = find_window(s, job.target.window)
-    if w == null { return }
     var mode: u8
+    if w == null { present_cancel(job) }
     if job.pixmap != null {
-        if !present_copy(s, w, job) { mode = 2; metrics_copy_failed(&s.metrics) }
-        present_idle(s, job)
+        if w != null && !present_copy(s, w, job) {
+            if present_retry(job, now_ns, until) { return false }
+            // The protocol has no word for a frame that could not be shown.
+            // Copy and Flip would be untrue and silence stops the client, so
+            // Skip it is: the frame was not shown, the next one may be.
+            mode = 2
+            metrics_copy_failed(&s.metrics)
+        }
+        present_release(job)
+        present_signal(s, job)
     }
-    present_notify(s, job, mode)
-}
-
-fn present_notify(s: *Server, job: *PresentJob, mode: u8) {
-    if job.pixmap != null { metrics_finished(&s.metrics, mode) }
-    var stamp = frame_completion(present_clock(s, job.crtc), os_clock_ns() as u64 / 1000, job.pixmap != null && mode != 1)
-    present_event(s, 1, &job.target, null, job, &stamp, mode)
-    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
+    present_finish(s, job, mode)
+    return true
 }
 
 fn present_deadline(clock: *FrameClock, job: *PresentJob, now: FrameSample) -> u64 {
@@ -484,11 +488,6 @@ fn present_deadline(clock: *FrameClock, job: *PresentJob, now: FrameSample) -> u
     if job.ust_target { return frame_at_or_after(clock, job.due) }
     if job.due <= now.msc { return now.ust }
     return frame_ust(clock, job.due)
-}
-
-fn present_poll_deadline(now_ns: i64) -> i64 {
-    if now_ns > 0x7fffffffffffffff - 2000000 { return 0x7fffffffffffffff }
-    return now_ns + 2000000
 }
 
 // Convert a pending Present UST target to an absolute monotonic nanosecond
@@ -508,13 +507,23 @@ fn present_wait_deadline_ns(deadline: u64, now_us: u64, now_ns: i64) -> i64 {
 // deadline, or -1 when no jobs remain. Zero asks the caller to poll again.
 fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     let state = s.present as *PresentState
-    if state == null || state.count == 0 { return -1 }
+    if state == null { return -1 }
+    direct_advance(s, now_ns)
+    if state.count == 0 { return -1 }
     var timeout: i64 = -1
     var n: i64
     var progressed: bool
+    var holding: bool
     let now_us = (now_ns / 1000) as u64
     for i in 0..state.count {
         let job = state.queue[i]
+        if job.steps.cancelled {
+            if !direct_shares(&state.direct, job) { present_discard(s, job); progressed = true; continue }
+            direct_leave(s)
+            state.queue[n] = job
+            n += 1
+            continue
+        }
         // Never compare MSC across outputs. On removal keep the last
         // predicted time even if the backend already reset the old clock.
         var crtc = job.crtc
@@ -536,22 +545,23 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         }
         let deadline = present_deadline(clock, job, now)
         job.estimated_ust = deadline
-        var wait: i64 = -1
+        var wait: i64 = WAIT_SLEEP
+        job.waiting.holds = false
         if deadline > now.ust {
             wait = present_wait_deadline_ns(deadline, now.ust, now_ns)
-        } else if job.acquire != null && !timeline_ready(job.acquire, job.acquire_point) {
-            wait = present_poll_deadline(now_ns)
-        } else if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
-            if sync_fence_shared(s, job.wait) { wait = present_poll_deadline(now_ns) }
-        } else {
-            if s.direct_failed || !direct_try(s, job) {
+        } else if holding && present_behind(state, job, n) {
+            job.waiting.holds = true
+        } else if !present_waits(s, job, now_ns, &wait) {
+            let direct = direct_try(s, job, now_ns)
+            if direct == DIRECT_TAKEN { progressed = true; continue }
+            // The event of the flip under way, or its time limit, wakes the loop.
+            if direct == DIRECT_WAIT { job.waiting.holds = true }
+            else {
                 if job.pixmap != null { direct_leave(s) }
-                if !s.direct_failed { present_complete(s, job) }
-                present_drop(s, job)
+                if present_complete(s, job, now_ns, &wait) { present_free(s, job); progressed = true; continue }
             }
-            progressed = true
-            continue
         }
+        if job.waiting.holds { holding = true }
         state.queue[n] = job
         n += 1
         if wait >= 0 && (timeout < 0 || wait < timeout) { timeout = wait }
@@ -561,9 +571,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     return timeout
 }
 
-// Existing millisecond API for tests and callers. Ordinary fences wake
-// through dispatch. External shared-memory fences and DRM timelines use a
-// short poll interval.
+// The same in milliseconds, for tests.
 fn present_tick(s: *Server) -> i64 {
     let now = os_clock_ns()
     let deadline = present_poll_ns(s, now)

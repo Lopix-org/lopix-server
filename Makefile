@@ -3,6 +3,9 @@ FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
 COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
+# Other flags than last time build everything again.
+FLAGS_USED := build/flags
+$(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
 MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 SOURCES := $(shell find src -type f -name '*.fsc')
 BINARY := build/lopix-server
@@ -13,7 +16,7 @@ all: $(BINARY)
 build:
 	mkdir -p build
 
-$(BINARY): $(SOURCES) VERSION Makefile | build
+$(BINARY): $(SOURCES) VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 check:
@@ -32,6 +35,8 @@ UNIT_NAMES += output_color_cases
 UNIT_NAMES += dpms_cases
 UNIT_NAMES += accessx_cases
 UNIT_NAMES += metrics_cases
+UNIT_NAMES += present_job_cases
+UNIT_NAMES += present_wait_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -60,7 +65,7 @@ build/test-modes_live: tests/app_display.fsc tests/clipboard_live.fsc tests/vidm
 build/test-fullscreen_live: tests/fullscreen_wm.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/app_display.fsc
 MODE_CLIENTS = build/test-modes_live build/test-fullscreen_live
 
-build/test-%: tests/%.fsc $(SOURCES) VERSION Makefile | build
+build/test-%: tests/%.fsc $(SOURCES) VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 RENDER_NODE ?=
@@ -68,7 +73,7 @@ RENDER_ARG = $(if $(RENDER_NODE),--render-node "$(RENDER_NODE)")
 
 # DPMS through the KMS code with a stand-in for libdrm and no DRM device.
 .PHONY: test-power-kms
-build/drm-stand-in.so: tests/drm_stand_in.fsc tests/drm_stand_state.fsc Makefile | build
+build/drm-stand-in.so: tests/drm_stand_in.fsc tests/drm_stand_state.fsc Makefile $(FLAGS_USED) | build
 	$(COMPILE) --shared $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 build/test-power_kms: tests/drm_stand_state.fsc
 test-power-kms: build/test-power_kms build/drm-stand-in.so
@@ -112,7 +117,7 @@ LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
 PAINT_BLUR ?= 10
 PAINT_CASES ?= "1920 1080 1" "3840 2160 2"
 .PHONY: paint-cost
-build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | build
+build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile $(FLAGS_USED) | build
 	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
 	patch -s -d build/probe/src -p1 < tests/paint_probe.patch
 	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) src/main.fsc -o ../lopix-server-probe
@@ -337,10 +342,10 @@ build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
 build/test-virgl_live: tests/glx_live.fsc tests/egl_live.fsc tests/vulkan_live.fsc
 build/test-virtual_monitor build/test-native_game_live: tests/volley.fsc
-build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile | build
+build/lopix-display-check: tests/display_check.fsc tests/display_hardware.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
-build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile | build
+build/virgl/init build/vm/init: tests/vkms/boot.fsc tests/vkms/timing.fsc tests/vkms/color.fsc tests/present_live.fsc tests/vkms/display_probe.fsc tests/guest_devices.fsc Makefile $(FLAGS_USED) | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $(if $(filter build/virgl/init,$@),tests/vkms/virgl.fsc,tests/vkms/init.fsc) -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
@@ -944,7 +949,7 @@ endif
 	tail -n 35 $(VM_DIR)/console.log
 	grep -q '^LOPIX_DUAL_PASS' $(VM_DIR)/console.log
 
-build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile
+build/dual/init: tests/vkms/dual.fsc tests/vkms/boot.fsc tests/vkms/timing.fsc tests/present_live.fsc tests/vkms/modeswitch.fsc tests/vkms/link.fsc tests/vkms/crc.fsc tests/vkms/color.fsc tests/process_stats.fsc Makefile $(FLAGS_USED)
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@
 
@@ -960,6 +965,6 @@ native-color: $(VM_SERVER) build/native-color/init
 	grep -q 'HDR10 requires compatible SDR state' $(VM_DIR)/console.log
 	grep -q '^LOPIX_NATIVE_COLOR_PASS' $(VM_DIR)/console.log
 
-build/native-color/init: tests/vkms/native_color.fsc $(wildcard tests/vkms/*.fsc) tests/present_live.fsc tests/dri3_live.fsc Makefile
+build/native-color/init: tests/vkms/native_color.fsc $(wildcard tests/vkms/*.fsc) tests/present_live.fsc tests/dri3_live.fsc Makefile $(FLAGS_USED)
 	mkdir -p $(@D)
 	$(COMPILE) -I tests/vkms --mem-warnings-as-errors $< -o $@
