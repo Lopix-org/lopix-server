@@ -1,0 +1,173 @@
+// The picture of one output, put together by the renderer in a buffer that the
+// monitor shows. display/scanout.fsc does the same in main memory, and the two
+// have to agree in every pixel.
+//
+// The windows are copied straight into the buffer, only where it lacks
+// something, and the pointer is laid over them. Color tables and a scaled view
+// need images in between, because they work on the finished picture.
+import std.math
+import std.mem
+import core.model
+import display.monitors
+import display.scanout
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.renderer
+import graphics.stream
+
+const SCREEN_WORKS = 3
+
+// One buffer of an output, and what it lacks of the picture in places of the
+// root window.
+struct ScreenBuffer { image: *Image, missing: PxRegion, pointer: ScanRect }
+
+struct ScreenView {
+    // The part of the root window that is shown.
+    x: i64, y: i64, width: i64, height: i64,
+    gamma: *OutputGamma,
+    // Three tables of 256 words that come last, or null.
+    gains: *const u32,
+}
+
+// Images between the windows and the buffer, as large as the last use needed.
+struct ScreenWorks { list: [SCREEN_WORKS]*Image }
+
+fn screen_works_free(works: *ScreenWorks) {
+    for i in 0..SCREEN_WORKS { image_drop(works.list[i]); works.list[i] = null }
+}
+
+fn screen_work(s: *Server, works: *ScreenWorks, i: i64, width: i64, height: i64) -> *Image {
+    let old = works.list[i]
+    if old != null && old.width == width && old.height == height { return old }
+    works.list[i] = null
+    image_drop(old)
+    let made = image_new(&s.images, -1, width, height, 24, 0)
+    if made == null { return null }
+    made.derived = true
+    made.screen = true
+    works.list[i] = made
+    return made
+}
+
+fn screen_rect(region: *PxRegion, r: ScanRect) -> bool {
+    if r.width <= 0 || r.height <= 0 { return true }
+    return pixman_region32_union_rect(region, region, r.x as i32, r.y as i32, r.width as u32, r.height as u32) != 0
+}
+
+// What has to be painted in this buffer now, in places of the root window. When
+// the pointer is in there, all of it is.
+fn screen_region(s: *Server, v: *const ScreenView, to: *const ScreenBuffer, pointer: ScanRect, out: *PxRegion) -> bool {
+    if pixman_region32_copy(out, &to.missing) == 0 { return false }
+    var area = PxBox { x1: pointer.x as i32, y1: pointer.y as i32, x2: (pointer.x + pointer.width) as i32, y2: (pointer.y + pointer.height) as i32 }
+    if pointer.width > 0 && pixman_region32_contains_rectangle(out, &area) != 0 && !screen_rect(out, pointer) { return false }
+    return pixman_region32_intersect_rect(out, out, v.x as i32, v.y as i32, v.width as u32, v.height as u32) != 0
+}
+
+// Bytes that the device has painted, or -1 when it cannot do this picture. The
+// region is in the root window and holds all of the pointer or nothing.
+fn screen_paint(s: *Server, v: *const ScreenView, works: *ScreenWorks, target: *Image, region: *const PxRegion, pointer: ScanRect, time_ms: u32) -> i64 {
+    let r = &s.images.renderer
+    stream_begin(r)
+    s.images.peek = true
+    defer s.images.peek = false
+    var part: PxRegion
+    pixman_region32_init(&part)
+    defer pixman_region32_fini(&part)
+    if pixman_region32_copy(&part, region) == 0 { return -1 }
+    pixman_region32_translate(&part, -v.x as i32, -v.y as i32)
+    let scaled = v.width != target.width || v.height != target.height
+    var steps: i64
+    if v.gamma.active || (v.gains != null && !scaled) { steps += 1 }
+    if scaled { steps += 1; if v.gains != null { steps += 1 } }
+    var at = target
+    if steps != 0 { at = screen_work(s, works, 0, v.width, v.height) }
+    if at == null || !screen_scene(s, v, at, region, &part, pointer, time_ms) { return -1 }
+    var bytes = stream_bytes(&part)
+    if steps == 0 { return bytes }
+
+    var done: i64
+    if v.gamma.active || (v.gains != null && !scaled) {
+        done += 1
+        var to = target
+        if done != steps { to = screen_work(s, works, done, v.width, v.height) }
+        var table: [256]u32
+        for i in 0..256 {
+            var word = i as u32 * 0x010101
+            if v.gamma.active { word = v.gamma.red[i] | v.gamma.green[i] | v.gamma.blue[i] }
+            if v.gains != null && !scaled { word = screen_gain(v.gains, word) }
+            table[i] = word
+        }
+        if to == null || !stream_table(r, to, at, &part, &table[0]) { return -1 }
+        bytes += stream_bytes(&part)
+        at = to
+    }
+    if scaled {
+        done += 1
+        var to = target
+        if done != steps { to = screen_work(s, works, done, target.width, target.height) }
+        if to == null || !screen_spread(&part, v.width, v.height, target.width, target.height) { return -1 }
+        if !stream_scale(r, to, at, &part, screen_step(v.width, target.width), screen_step(v.height, target.height)) { return -1 }
+        bytes += stream_bytes(&part)
+        at = to
+        if done != steps {
+            var table: [256]u32
+            for i in 0..256 { table[i] = screen_gain(v.gains, i as u32 * 0x010101) }
+            if !stream_table(r, target, at, &part, &table[0]) { return -1 }
+            bytes += stream_bytes(&part)
+        }
+    }
+    return bytes
+}
+
+fn screen_step(from: i64, to: i64) -> i32 { return ((from * 65536 + to / 2) / to) as i32 }
+
+fn screen_gain(gains: *const u32, word: u32) -> u32 {
+    return gains[(word >> 16) & 255] | gains[256 + ((word >> 8) & 255) as i64] | gains[512 + (word & 255) as i64]
+}
+
+// The pixels of the larger picture that take something from the region.
+fn screen_spread(region: *PxRegion, width: i64, height: i64, wide: i64, high: i64) -> bool {
+    var out: PxRegion
+    pixman_region32_init(&out)
+    defer pixman_region32_fini(&out)
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        let x1 = max_i64(0, (b.x1 as i64 - 1) * wide / width - 2)
+        let y1 = max_i64(0, (b.y1 as i64 - 1) * high / height - 2)
+        let x2 = min_i64(wide, (b.x2 as i64 + 1) * wide / width + 3)
+        let y2 = min_i64(high, (b.y2 as i64 + 1) * high / height + 3)
+        if !screen_rect(&out, ScanRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }) { return false }
+    }
+    return pixman_region32_copy(region, &out) != 0
+}
+
+// The windows and the pointer. `part` is the region in the view.
+fn screen_scene(s: *Server, v: *const ScreenView, to: *Image, region: *const PxRegion, part: *const PxRegion, pointer: ScanRect, time_ms: u32) -> bool {
+    let r = &s.images.renderer
+    let root = &s.windows[0]
+    if s.saver.active && root.meta.saver == null { return stream_fill(r, to, part, 0) }
+    var output = ScanOutput { onto: to, x: v.x as i32, y: v.y as i32, width: v.width as u32, height: v.height as u32, clip: region }
+    if !scanout_tree(root, &output) || output.failed { return false }
+    if pointer.width <= 0 { return true }
+    var box = PxBox { x1: (pointer.x - v.x) as i32, y1: (pointer.y - v.y) as i32,
+        x2: (pointer.x - v.x + pointer.width) as i32, y2: (pointer.y - v.y + pointer.height) as i32 }
+    if pixman_region32_contains_rectangle(part, &box) == 0 { return true }
+    let bytes = pointer.width * pointer.height * 4
+    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
+    let pixels = heap_alloc(bytes) as *u32
+    if pixels == null { return false }
+    let shape = scanout_cursor_box(s, time_ms)
+    for y in 0..pointer.height {
+        for x in 0..pointer.width {
+            var pixel = regions_cursor_pixel(shape.frame, pointer.x + x - shape.x, pointer.y + y - shape.y)
+            // Main memory leaves these alone, whatever color they have.
+            if pixel >> 24 == 0 { pixel = 0 }
+            pixels[y * pointer.width + x] = pixel
+        }
+    }
+    return stream_over(r, to, box, pixels)
+}

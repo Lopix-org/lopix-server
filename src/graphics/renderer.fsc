@@ -31,11 +31,13 @@ import core.model
 import core.windows
 import display.composite
 import display.composite_device
+import display.scene_part
 import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.pixman
 import graphics.render_gate
+import graphics.show
 import graphics.stream
 import graphics.transfer
 
@@ -63,6 +65,10 @@ const RENDER_COPY: u8 = 2
 const RENDER_SAVE: u8 = 3
 // One step of a request, described by `draw`.
 const RENDER_DRAW: u8 = 4
+// The end of a picture for a monitor, and a try of such a buffer. See
+// graphics/show.fsc.
+const RENDER_SHOW: u8 = 5
+const RENDER_PROVE: u8 = 6
 
 // What renderer_submit did.
 const RENDER_SENT = 0
@@ -97,11 +103,14 @@ struct RenderCommand {
     // The device leaves out all commands of an epoch in which one of the stream
     // has failed.
     epoch: u64, draw: *RenderDraw,
+    // Whoever takes a RENDER_SHOW can wait for a fence.
+    fenced: bool,
 }
 // `lost` tells why the device cannot be used any more.
 // `draws` stands for the stream: all of it up to this one is done, or this one is
-// the first that failed. `skipped` is a job of an epoch that failed.
-struct RenderResult { id: u64, ok: bool, lost: *const u8, draws: bool, skipped: bool }
+// the first that failed. `skipped` is a job of an epoch that failed. `fence` is a
+// descriptor for the taker, or 0.
+struct RenderResult { id: u64, ok: bool, lost: *const u8, draws: bool, skipped: bool, fence: i64 }
 
 struct RendererOps {
     // Commands run in this order. The command stays in place until its result.
@@ -168,6 +177,8 @@ struct Renderer {
     // Jobs that others have not heard of yet, also when they are done.
     pending: i64, clock: u64, copies: u64,
     jobs: [RENDER_PLACES]RenderJob,
+    // One for each output.
+    shows: [MAX_OUTPUTS]RenderShow,
     // A result was taken or published since the last look.
     moved: bool,
     failures: i64,
@@ -177,8 +188,8 @@ struct Renderer {
     paint_ns: i64,
     // It was painted without them, so it is not up to date.
     owed: bool,
-    // Windows were told that the device is gone.
-    told: bool,
+    // Windows were told that the device is gone, which was then.
+    told: bool, lost_ns: i64,
     // It draws requests in their order.
     draws: bool, stream: Stream,
     open_peak: i64, waits: i64, stale: i64, saved_bytes: i64, loaded_bytes: i64, copied_bytes: i64,
@@ -403,6 +414,7 @@ fn renderer_take(all: *Images, result: *const RenderResult) {
         if result.ok { stream_done(r, result.id) } else { stream_failed(all, result.id) }
         return
     }
+    if show_take(r, result) { return }
     var job: *RenderJob
     for i in 0..RENDER_PLACES {
         let j = &r.jobs[i]
@@ -509,6 +521,7 @@ fn renderer_saved(r: *Renderer, job: *RenderJob, ok: bool) {
         job.command.save = old
     } else { mem_copy_bytes(image.pixels as *u8, job.command.save as *u8, job.save_bytes) }
     image.memory = job.serial
+    image.saved_ns = job.sent_ns
     if image.parts != null {
         let p = image.parts
         parts_none(&p.behind)
@@ -572,7 +585,9 @@ fn renderer_lose(all: *Images, why: *const u8) {
     let r = &all.renderer
     if r.lost { return }
     r.lost = true
+    r.lost_ns = os_clock_ns()
     r.moved = true
+    show_lost(r)
     stream_lost(all)
     io_eprint("The renderer stopped working: ")
     io_eprint(why)
@@ -583,6 +598,7 @@ fn renderer_lose(all: *Images, why: *const u8) {
             image_changed(image)
             image.memory = image.serial
             image.lost = true
+            image.old = true
         }
         parts_free(image)
         image.device = 0
@@ -731,7 +747,7 @@ fn renderer_publish(s: *Server, job: *RenderJob) {
     if !named { r.stale += 1 }
     else if job.ok {
         damage_region(s, job.drawable, &job.region)
-        if drawable_needs_repaint(s, job.drawable) { s.repaint = true }
+        if drawable_needs_repaint(s, job.drawable) && !scene_region(s, w, &job.region) { s.repaint = true }
     }
     if job.done != null { job.done(s, job, named && job.ok) }
     job.state = JOB_FREE
@@ -802,8 +818,9 @@ fn renderer_poll(s: *Server) -> bool {
 
 fn renderer_oldest(r: *Renderer) -> i64 {
     var oldest: i64
-    if r.open == 0 && r.stream.first == null { return 0 }
     if r.stream.first != null { oldest = r.stream.first.sent_ns }
+    oldest = show_oldest(r, oldest)
+    if r.open == 0 && oldest == 0 { return 0 }
     for i in 0..RENDER_PLACES {
         let job = &r.jobs[i]
         if job.state == JOB_SENT && (oldest == 0 || job.sent_ns < oldest) { oldest = job.sent_ns }
@@ -822,6 +839,7 @@ fn renderer_deadline(s: *Server) -> i64 {
     }
     // Also for what another part of the loop has taken since the last poll.
     if r.moved { return 0 }
+    if r.lost && r.paint_ns != 0 && os_clock_ns() < r.lost_ns + PAINT_LOST_NS { return r.lost_ns + PAINT_LOST_NS }
     let oldest = renderer_oldest(r)
     if oldest == 0 { return stream_deadline(r) }
     // The screen waits for a shorter time than others.
@@ -866,7 +884,7 @@ fn renderer_close(s: *Server) {
     while image != null { image_drop_copies(image); image = image.next }
     // What a renderer still holds after that is never freed.
     let ended = r.ops.close(r.ctx)
-    if ended { stream_end(r) }
+    if ended { stream_end(r); show_close(r) }
     for i in 0..RENDER_PLACES {
         if r.jobs[i].held && ended { r.jobs[i].held = false; renderer_free(&r.jobs[i]) }
     }

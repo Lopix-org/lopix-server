@@ -1,0 +1,410 @@
+// Plates: the buffers in which the renderer paints an output. The monitor shows
+// them as they are, so no pixel passes main memory.
+//
+// Each output has two, and paints one while the monitor shows the other. A plate
+// knows what it lacks of the picture, so only that is painted. The steps go to
+// the renderer, a show behind them (graphics/show.fsc), and when it is heard of
+// the plate goes out with a page flip like any other buffer. Only one of these is
+// under way at a time, so there is never more in the queue than when the
+// processor paints.
+//
+// The buffers of the processor in Kms.screens stay. It paints the first picture
+// of every mode, and every picture that the renderer cannot do: with a color
+// profile or HDR, before the plates are proven, and after anything went wrong.
+// Then the monitor shows its last picture until the processor has the next.
+//
+//   PLATES_NONE     not tried for this mode
+//   PLATES_PROVING  the renderer looks whether the colors come out right
+//   PLATES_READY    in use
+//   PLATES_OFF      no layout works here
+import std.io
+import std.math
+import std.mem
+import std.os
+import core.metrics
+import core.model
+import backends.native.atomic
+import backends.native.card
+import backends.native.direct
+import backends.native.flip
+import backends.native.kms
+import display.modes as rr
+import display.scanout
+import display.scanout_device
+import gpu.dri3
+import gpu.gbm
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.show
+import graphics.stream
+
+const PLATES_NONE: u8 = 0
+const PLATES_PROVING: u8 = 1
+const PLATES_READY: u8 = 2
+const PLATES_OFF: u8 = 3
+
+// Layouts to try: those that the plane names, plain rows, and what the driver
+// takes for right without naming it.
+const PLATE_LAYOUTS = 3
+// After a lost or failed picture the processor paints for so long.
+const PLATES_REST_NS: i64 = 2000000000
+
+struct Plate { fb: u32, to: ScreenBuffer }
+
+struct Plates {
+    state: u8, layout: i64, width: u16, height: u16,
+    list: [2]Plate, works: ScreenWorks,
+    // Which one the monitor shows and which one is painted or in a flip, from 1
+    // on. Zero is none.
+    shown: i64, next: i64, flying: bool,
+    pointer: ScanRect,
+    until_ns: i64, told: bool,
+    // Makes a buffer of a layout. Null is the graphics card.
+    make: fn(*Server, *Kms, i64) -> *DriBuffer,
+}
+
+extern "libdrm.so.2" fn drmModeAddFB2WithModifiers(fd: i32, width: u32, height: u32,
+    format: u32, handles: *u32, pitches: *u32, offsets: *u32, mods: *u64, id: *u32, flags: u32) -> i32
+extern "libdrm.so.2" fn drmPrimeFDToHandle(fd: i32, dma: i32, handle: *u32) -> i32
+extern "libdrm.so.2" fn drmCloseBufferHandle(fd: i32, handle: u32) -> i32
+
+fn plate_fb(k: *Kms) -> u32 {
+    if k.plates.shown == 0 { return 0 }
+    return k.plates.list[k.plates.shown - 1].fb
+}
+
+// Every plate lacks everything.
+fn plates_spoil(k: *Kms) {
+    if k.plates.state != PLATES_READY { return }
+    for i in 0..2 { plate_spoil(k, &k.plates.list[i]) }
+}
+
+fn plate_spoil(k: *Kms, p: *Plate) {
+    pixman_region32_fini(&p.to.missing)
+    pixman_region32_init_rect(&p.to.missing, 0, 0, 65535, 65535)
+}
+
+// New damage, for the plate that is shown as well. It is painted next time.
+fn plates_damage(k: *Kms, s: *Server, cursor: bool) {
+    let all = &k.plates
+    if all.state != PLATES_READY { return }
+    if s.repaint { plates_spoil(k); return }
+    for i in 0..2 {
+        let p = &all.list[i]
+        for b in 0..s.scene.count {
+            let box = s.scene.boxes[b]
+            if !screen_rect(&p.to.missing, ScanRect { x: box.x1 as i64, y: box.y1 as i64, width: box.x2 as i64 - box.x1 as i64,
+                height: box.y2 as i64 - box.y1 as i64 }) { plate_spoil(k, p) }
+        }
+        // Where the pointer was in this plate, and in the images between.
+        if cursor && (!screen_rect(&p.to.missing, p.to.pointer) || !screen_rect(&p.to.missing, all.pointer)) { plate_spoil(k, p) }
+    }
+}
+
+// The picture that is on its way to a plate is not wanted any more.
+fn plates_stop(k: *Kms) {
+    let all = &k.plates
+    if all.next == 0 || all.flying { return }
+    show_end(&all.list[all.next - 1].to.image.all.renderer, k.index)
+    plate_spoil(k, &all.list[all.next - 1])
+    all.next = 0
+    k.scene_dirty = true
+}
+
+fn plates_free(k: *Kms) {
+    let all = &k.plates
+    var images: *Images
+    for i in 0..2 {
+        let p = &all.list[i]
+        if p.to.image == null { continue }
+        images = p.to.image.all
+        if p.fb != 0 { drmModeRmFB(k.fd as i32, p.fb) }
+        pixman_region32_fini(&p.to.missing)
+        let image = p.to.image
+        p[0] = Plate {}
+        image_drop(image)
+    }
+    screen_works_free(&all.works)
+    if images != null && (all.state == PLATES_PROVING || all.next != 0) { show_end(&images.renderer, k.index) }
+    all[0] = Plates { make: all.make, told: all.told, until_ns: all.until_ns }
+}
+
+fn plates_rest(k: *Kms, now: i64) {
+    k.plates.until_ns = now + PLATES_REST_NS
+    k.scene_dirty = true
+    plates_spoil(k)
+}
+
+fn plates_off(k: *Kms, why: *const u8) {
+    plates_free(k)
+    k.plates.state = PLATES_OFF
+    k.plates.width = k.mode.width
+    k.plates.height = k.mode.height
+    k.scene_dirty = true
+    if k.plates.told { return }
+    k.plates.told = true
+    let number: [3]u8 = [(48 + (k.index + 1) / 10) as u8, (48 + (k.index + 1) % 10) as u8, 0]
+    io_eprint("The processor paints output ")
+    io_eprint(&number[(k.index < 9) as i64])
+    io_eprint(": ")
+    io_eprintln(why)
+}
+
+// Clients draw on another graphics card than the one with the monitors.
+fn plate_same_card(state: *DriState, k: *Kms) -> bool {
+    let name = drmGetRenderDeviceNameFromFd(k.fd as i32)
+    if name == null { return false }
+    defer drmFree(name as *void)
+    return str_equal(name, &state.path[0])
+}
+
+// A buffer of the graphics card for this output.
+fn plate_make(s: *Server, k: *Kms, layout: i64) -> *DriBuffer {
+    let state = s.dri3 as *DriState
+    if state == null || state.device == null || !plate_same_card(state, k) { return null }
+    let r = &s.images.renderer
+    var probe = DriBuffer { fd: -1, layout: DriLayout { width: k.mode.width as u32, height: k.mode.height as u32, depth: 24, count: 1, modifier: DRM_MOD_INVALID } }
+    let l = &probe.layout
+    var bo: *void
+    if layout == 2 { bo = gbm_bo_create(state.device, l.width, l.height, DRM_XRGB8888, GBM_SCANOUT | GBM_RENDERING) }
+    else {
+        var mods: [CARD_LAYOUTS]u64
+        var n: i64
+        if k.way.plane == null { return null }
+        for m in k.way.plane.layouts[..k.way.plane.layout_count] {
+            if layout == 1 && m != DRM_MOD_LINEAR { continue }
+            l.modifier = m
+            if r.ops.accepts(r.ctx, &probe) { mods[n] = m; n += 1 }
+        }
+        if n == 0 { return null }
+        bo = gbm_bo_create_with_modifiers2(state.device, l.width, l.height, DRM_XRGB8888, &mods[0], n as u32, GBM_SCANOUT | GBM_RENDERING)
+        if bo != null { l.modifier = gbm_bo_get_modifier(bo) }
+    }
+    if bo == null { return null }
+    let fd = gbm_bo_get_fd(bo) as i64
+    if fd < 0 { gbm_bo_destroy(bo); return null }
+    l.count = 1
+    if l.modifier != DRM_MOD_INVALID { l.count = gbm_bo_get_plane_count(bo) as i64 }
+    var good = l.count >= 1 && l.count <= 4
+    if good {
+        for i in 0..l.count {
+            l.strides[i] = gbm_bo_get_stride_for_plane(bo, i as i32)
+            l.offsets[i] = gbm_bo_get_offset(bo, i as i32)
+            // The renderer takes all parts from one descriptor.
+            let part = gbm_bo_get_fd_for_plane(bo, i as i32) as i64
+            good = good && part >= 0 && dma_same_storage(part, fd)
+            if part >= 0 { os_close(part) }
+        }
+    }
+    let bytes = dma_size(fd)
+    var buf: *DriBuffer
+    if good && dri3_fits(l, bytes) { buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer }
+    if buf == null { os_close(fd); gbm_bo_destroy(bo); return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bo: bo, bytes: bytes, layout: l[0] }
+    return buf
+}
+
+fn plate_open(s: *Server, k: *Kms, p: *Plate, layout: i64) -> bool {
+    var make = k.plates.make
+    if make == null { make = plate_make }
+    let buf = make(s, k, layout)
+    if buf == null { return false }
+    buf.screen = true
+    let image = image_of_buffer(&s.images, -1, buf, false)
+    if image == null { dri3_drop(buf); return false }
+    image.derived = true
+    image.screen = true
+    p[0] = Plate { to: ScreenBuffer { image: image } }
+    pixman_region32_init_rect(&p.to.missing, 0, 0, 65535, 65535)
+    let l = &buf.layout
+    let fd = k.fd as i32
+    var handle: u32
+    if drmPrimeFDToHandle(fd, buf.fd as i32, &handle) != 0 { return false }
+    // The framebuffer keeps the buffer.
+    defer drmCloseBufferHandle(fd, handle)
+    var handles: [4]u32
+    var mods: [4]u64
+    for i in 0..l.count { handles[i] = handle; mods[i] = l.modifier }
+    var flags: u32 = 2 // with modifiers
+    if l.modifier == DRM_MOD_INVALID { flags = 0; mods[0] = 0 }
+    if drmModeAddFB2WithModifiers(fd, l.width, l.height, DRM_XRGB8888, &handles[0], &l.strides[0], &l.offsets[0], &mods[0], &p.fb, flags) != 0 {
+        p.fb = 0
+        return false
+    }
+    return true
+}
+
+// The next layout that the kernel takes for this output. Its colors are still to
+// be proven.
+fn plates_open(s: *Server, k: *Kms, first: i64) {
+    let all = &k.plates
+    plates_free(k)
+    for layout in first..PLATE_LAYOUTS {
+        var good = plate_open(s, k, &all.list[0], layout) && plate_open(s, k, &all.list[1], layout)
+        if good && kms_atomic(k) {
+            let want: [1]AtomicSet = [AtomicSet { k: k, fb: all.list[0].fb, mode: &k.mode }]
+            good = atomic_set(want[..], true) == 0
+        }
+        if good && show_send(&s.images.renderer, k.index, all.list[0].to.image, true, false) {
+            all.state = PLATES_PROVING
+            all.layout = layout
+            all.width = k.mode.width
+            all.height = k.mode.height
+            return
+        }
+        plates_free(k)
+    }
+    plates_off(k, "the graphics card has no buffers that this monitor can show")
+}
+
+// Why the processor has to paint this output now, for the counters. Zero when
+// the plates are ready.
+fn plates_wait(s: *Server, k: *Kms, now: i64) -> u8 {
+    let r = &s.images.renderer
+    let all = &k.plates
+    if !r.on || !r.draws { return SCREEN_CPU }
+    if r.lost || r.tired || now < all.until_ns { return SCREEN_FAILED }
+    if r.resting { return SCREEN_START }
+    if k.color.hdr || k.color.profile != null { return SCREEN_COLOR }
+    if all.width != k.mode.width || all.height != k.mode.height { plates_free(k) }
+    if all.state == PLATES_NONE { plates_open(s, k, 0) }
+    if all.state == PLATES_PROVING {
+        let show = &r.shows[k.index]
+        if show.state == SHOW_SENT { return SCREEN_START }
+        let good = show.state == SHOW_DONE && show.ok
+        show_end(r, k.index)
+        // Nothing is free here that the proof used, so the place may be taken.
+        if good { all.state = PLATES_READY; plates_spoil(k) }
+        else { plates_open(s, k, all.layout + 1) }
+    }
+    if all.state == PLATES_READY { return 0 }
+    if all.state == PLATES_PROVING { return SCREEN_START }
+    return SCREEN_BUFFERS
+}
+
+const PLATES_DONE = 0
+// The processor paints, if there is something to paint.
+const PLATES_CPU = 1
+const PLATES_ERROR = 2
+
+// Paint and show what is new, as far as the output is ready for it.
+fn plates_present(k: *Kms, s: *Server, now: i64) -> i64 {
+    let all = &k.plates
+    if k.pending || !k.active || k.disabled || k.dark { return PLATES_DONE }
+    if all.next != 0 { return plates_show(k, s, now) }
+    if !k.scene_dirty && !k.cursor_dirty { return PLATES_DONE }
+    let why = plates_wait(s, k, now)
+    s.metrics.screen_why = why
+    if why != 0 { return PLATES_CPU }
+    // No events come, so frames are shown by mode changes for a while.
+    if flip_wants_mode(k, now) { s.metrics.screen_why = SCREEN_FAILED; return PLATES_CPU }
+    let done = plates_paint(k, s)
+    if done >= 0 { return PLATES_DONE }
+    if done == -2 { return PLATES_ERROR }
+    s.metrics.screen_why = SCREEN_FAILED
+    plates_rest(k, now)
+    return PLATES_CPU
+}
+
+fn plates_paint(k: *Kms, s: *Server) -> i64 {
+    let all = &k.plates
+    let list = &s.outputs[k.index].monitor.list
+    let root = &s.windows[0]
+    var v = ScreenView { x: list.x as i64, y: list.y as i64, width: k.mode.width as i64, height: k.mode.height as i64,
+        gamma: &s.outputs[k.index].monitor.correction }
+    let scaled = rr.mode_active(&k.options)
+    if scaled != null && scaled.scale != 0 { v.width = scaled.width as i64; v.height = scaled.height as i64 }
+    if k.transformed { v.gains = &k.color.rgb[0] }
+    if v.x + v.width > root.width as i64 || v.y + v.height > root.height as i64 { return -2 }
+    var at: i64 = 1
+    if all.shown == 1 { at = 2 }
+    let p = &all.list[at - 1]
+    let time = now_ms()
+    let pointer = scanout_cursor_rect(s, time, v.x, v.y, v.width, v.height)
+    // The latest place counts, and the old one is in `missing` when it is another.
+    let moved = pointer.x != p.to.pointer.x || pointer.y != p.to.pointer.y || pointer.width != p.to.pointer.width || pointer.height != p.to.pointer.height
+    var region: PxRegion
+    pixman_region32_init(&region)
+    defer pixman_region32_fini(&region)
+    if (moved || k.cursor_dirty) && (!screen_rect(&p.to.missing, pointer) || !screen_rect(&p.to.missing, p.to.pointer)) { return -1 }
+    if !screen_region(s, &v, &p.to, pointer, &region) { return -1 }
+    // The change is on another output, or under a window.
+    if region.extents.x1 == region.extents.x2 { plates_painted(k); return 0 }
+    let bytes = screen_paint(s, &v, &all.works, p.to.image, &region, pointer, time)
+    let fenced = kms_atomic(k) && k.way.plane.prop[PLANE_FENCE].id != 0
+    if bytes < 0 || !show_send(&s.images.renderer, k.index, p.to.image, false, fenced) { return -1 }
+    pixman_region32_fini(&p.to.missing)
+    pixman_region32_init(&p.to.missing)
+    p.to.pointer = pointer
+    all.pointer = pointer
+    all.next = at
+    metrics_screen_gpu(&s.metrics, bytes)
+    plates_painted(k)
+    return bytes
+}
+
+// What comes from here on is for the next picture.
+fn plates_painted(k: *Kms) {
+    k.scene_dirty = false
+    k.cursor_dirty = false
+}
+
+// The picture is with the renderer, or done and still to be shown.
+fn plates_show(k: *Kms, s: *Server, now: i64) -> i64 {
+    let all = &k.plates
+    let r = &s.images.renderer
+    let show = &r.shows[k.index]
+    if show.state == SHOW_SENT { return PLATES_DONE }
+    if show.state != SHOW_DONE || !show.ok {
+        s.metrics.screen_why = SCREEN_FAILED
+        plates_stop(k)
+        plates_rest(k, now)
+        return PLATES_CPU
+    }
+    if !kms_next_tag(k) { return PLATES_ERROR }
+    let error = kms_flip(k, all.list[all.next - 1].fb, show.fence)
+    if error == 0 {
+        show_end(r, k.index)
+        all.flying = true
+        k.flip.refused = 0
+        k.pending = true
+        k.sent_ns = now
+        for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
+        return PLATES_DONE
+    }
+    if flip_no_device(error) { k.flip.gone = true; return PLATES_DONE }
+    k.flip.refused += 1
+    if flip_passing(error) && k.flip.refused <= FLIP_RETRIES {
+        k.flip.retry_ns = now + (FLIP_RETRY_NS << (k.flip.refused - 1))
+        return PLATES_DONE
+    }
+    // The picture on the screen stays until the processor has painted the next.
+    k.flip.refused = 0
+    s.metrics.screen_why = SCREEN_FAILED
+    plates_stop(k)
+    if flip_passing(error) { plates_rest(k, now) }
+    else if all.shown == 0 && all.layout + 1 < PLATE_LAYOUTS { plates_open(s, k, all.layout + 1); k.scene_dirty = true }
+    else if all.shown == 0 { plates_off(k, "the display refuses the buffers of the renderer") }
+    else { plates_rest(k, now) }
+    return PLATES_CPU
+}
+
+// The flip of a plate is done, or lost and most likely done.
+fn plates_landed(k: *Kms) {
+    k.plates.shown = k.plates.next
+    k.plates.next = 0
+    k.plates.flying = false
+}
+
+// A mode change shows this buffer now, whatever was before.
+fn plates_replaced(k: *Kms, fb: u32) {
+    let all = &k.plates
+    // A picture from before must not come after this one.
+    plates_stop(k)
+    all.next = 0
+    all.flying = false
+    plates_spoil(k)
+    all.shown = 0
+    for i in 0..2 { if fb != 0 && all.list[i].fb == fb { all.shown = i + 1 } }
+}

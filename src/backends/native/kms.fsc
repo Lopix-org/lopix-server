@@ -18,6 +18,9 @@ import display.output_color
 import backends.native.hdr as hc
 import backends.native.direct
 import backends.native.flip
+import backends.native.plates
+import core.metrics
+import display.scene_part
 import backends.native.card
 import backends.native.atomic
 
@@ -93,6 +96,8 @@ struct Kms {
     // `maybe` was in a change with an unclear answer. The display may read it.
     screens: [2]ScanBuffer, maybe: [2]ScanBuffer, front: i64, active: bool, pending: bool, sent_ns: i64,
     staging: *u32, capacity: i64,
+    // What the renderer paints for this output.
+    plates: Plates,
     // The port was probed, or a commit failed: compare the monitor and light it.
     look: bool,
     poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor,
@@ -641,9 +646,9 @@ fn kms_set(list: []const AtomicSet) -> i64 {
 }
 
 // Ask for a page flip with an event.
-fn kms_flip(k: *Kms, fb: u32) -> i64 {
+fn kms_flip(k: *Kms, fb: u32, fence: i64) -> i64 {
     if !kms_atomic(k) { return drmModePageFlip(k.fd as i32, k.crtc, fb, 1, k.tag as *void) as i64 }
-    let error = atomic_flip(k, fb)
+    let error = atomic_flip(k, fb, fence)
     if error != ATOMIC_UNSURE { return error }
     // It may be on its way to the screen, so it counts as sent until the
     // device is closed.
@@ -727,10 +732,12 @@ fn kms_retire(k: *Kms, restore: bool) {
     hc.hdr_drop(&k.hdr)
     color_free(&k.color)
     for i in 0..2 { kms_free_buffer(k, &k.screens[i]); kms_free_buffer(k, &k.maybe[i]) }
+    plates_free(k)
     if k.staging != null { heap_free(k.staging as *u8) }
     if k.way.connector != null { k.way.connector.held = false }
     let next = Kms { fd: k.fd, card: k.card, all: k.all, index: k.index, clock: k.clock,
         cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag,
+        plates: Plates { make: k.plates.make, told: k.plates.told },
         flip: FlipState { gone: k.flip.gone, image_shown: k.flip.image_shown, own_shown: k.flip.own_shown } }
     k[0] = next
 }
@@ -762,6 +769,7 @@ fn kms_prepare_head(k: *Kms, s: *Server, width: u16, height: u16, old: *rr.Displ
 
 fn kms_first_picture(k: *Kms, s: *Server) -> bool {
     if k.disabled { return true }
+    renderer_paint_now(s)
     let view = rr.mode_active(&k.options)
     if view != null && view.scale != 0 {
         return scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode)
@@ -772,6 +780,8 @@ fn kms_first_picture(k: *Kms, s: *Server) -> bool {
 
 fn kms_wanted(k: *Kms) -> AtomicSet {
     if k.disabled { return AtomicSet { k: k } }
+    let plate = plate_fb(k)
+    if plate != 0 { return AtomicSet { k: k, fb: plate, mode: &k.mode } }
     return AtomicSet { k: k, fb: k.screens[k.front].id, mode: &k.mode }
 }
 
@@ -862,6 +872,7 @@ fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
     let view = rr.mode_active(&k.options)
     let root = &s.windows[0]
     if drmIsMaster(k.fd as i32) != 1 || !kms_connected(k) { return false }
+    renderer_paint_now(s)
     if view != null && view.scale != 0 {
         return list.x as u32 + view.width as u32 <= root.width as u32 &&
             list.y as u32 + view.height as u32 <= root.height as u32 &&
@@ -1093,6 +1104,8 @@ fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     } else {
         scanout_render_output(s, buf.pixels, stride, k.staging, true, x, y, m.width, m.height, time, true, kms_gamma(s, buf))
     }
+    metrics_screen_frame(&s.metrics)
+    metrics_screen_cpu(&s.metrics, m.width as i64, m.height as i64)
     kms_record_scene(s, buf, x, y, m.width, m.height, time)
 }
 
@@ -1104,6 +1117,7 @@ fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, 
     let bottom = min_i64(rect.y + rect.height, y as i64 + m.height as i64)
     if right <= left || bottom <= top { return }
     let stride = buf.pitch as i64 / 4
+    metrics_screen_cpu(&s.metrics, right - left, bottom - top)
     let dst = buf.pixels + (top - y as i64) * stride + (left - x as i64)
     scanout_render_output(s, dst, stride, null, true, left as u16, top as u16,
         (right - left) as u16, (bottom - top) as u16, time_ms, true, kms_gamma(s, buf))
@@ -1117,6 +1131,7 @@ fn kms_paint_cursor(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
     let old_empty = old.width <= 0 || old.height <= 0
     let next_empty = next.width <= 0 || next.height <= 0
     let same = old.x == next.x && old.y == next.y && old.width == next.width && old.height == next.height
+    metrics_screen_frame(&s.metrics)
     if !old_empty { kms_paint_cursor_rect(k, s, buf, x, y, m, old, time) }
     if !same && !next_empty { kms_paint_cursor_rect(k, s, buf, x, y, m, next, time) }
     buf.painted = next
@@ -1145,11 +1160,15 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
     let cursor = k.cursor != null && k.cursor.native_dirty
     for i in 0..kms_count(k) {
         let o = kms_at(k, i)
-        o.scene_dirty = o.scene_dirty || s.repaint
+        o.scene_dirty = o.scene_dirty || scene_dirty(s)
+        plates_damage(o, s, cursor)
         o.cursor_dirty = o.cursor_dirty || cursor
     }
     s.repaint = false
+    s.scene.count = 0
     if k.cursor != null { k.cursor.native_dirty = false }
+    s.scene.on = false
+    for i in 0..kms_count(k) { s.scene.on = s.scene.on || kms_at(k, i).plates.state == PLATES_READY }
 }
 
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
@@ -1259,6 +1278,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
         back = &pair[0]
     }
     var ready = true
+    renderer_paint_now(s)
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
     else { kms_paint(k, s, back, x, y, m) }
     if !ready || !kms_switch_on(k, back.id, m) {
@@ -1295,13 +1315,17 @@ fn kms_next_tag(k: *Kms) -> bool {
 // Show new damage, if the output is ready for it. False when it cannot be shown.
 fn kms_present(k: *Kms, s: *Server, now: i64) -> bool {
     if k.flip.gone || now < k.flip.retry_ns { return true }
+    if s.images.renderer.on {
+        let done = plates_present(k, s, now)
+        if done != PLATES_CPU { return done == PLATES_DONE }
+    }
     let action = kms_prepare_present(k, s)
     if action == KMS_PRESENT_ERROR { return false }
     if action == KMS_PRESENT_IDLE { return true }
     let next = &k.screens[1 - k.front]
     if flip_wants_mode(k, now) { return flip_set_frame(k, s, next.id, now) }
     if !kms_next_tag(k) { return false }
-    let error = kms_flip(k, next.id)
+    let error = kms_flip(k, next.id, 0)
     if error != 0 { return flip_refused(k, s, next.id, error, now) }
     k.flip.refused = 0
     kms_commit_present(k, s)

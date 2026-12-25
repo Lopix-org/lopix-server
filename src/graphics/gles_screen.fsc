@@ -1,0 +1,157 @@
+// Buffers that a monitor shows, in OpenGL ES.
+//
+// Such a buffer has blue, green, red and a spare byte. It is taken for one with
+// red first, which has the same bytes in the order that all images of the
+// renderer have. So every step of the stream draws into it like into any other
+// image, and nothing changes places. gles_prove_screen makes sure that a reader
+// who takes the buffer for what it is sees the right colors, in this very layout.
+import std.dynlib
+import std.mem
+import std.os
+import std.sync
+import gpu.dri3
+import graphics.gles
+import graphics.gles_calls
+import graphics.gles_probe
+import graphics.gles_stream
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+
+// Fences that the kernel knows, when the driver has them.
+struct GlesFences {
+    make: extern fn(*void, u32, *const i32) -> *void,
+    take: extern fn(*void, *void) -> i32,
+    free: extern fn(*void, *void) -> u32,
+}
+
+fn gles_fences(g: *Gles) {
+    if !gles_has(g.gl.egl_string(g.display, 0x3055), "EGL_ANDROID_native_fence_sync") { return }
+    let egl = dynlib_open_pinned("libEGL.so.1", DYNLIB_NOW | DYNLIB_LOCAL)
+    if egl == null { return }
+    let found = dynlib_sym(egl, "eglGetProcAddress")
+    if found == null { return }
+    let resolve = found as extern fn(*const u8) -> *void
+    let make = resolve("eglCreateSyncKHR")
+    let take = resolve("eglDupNativeFenceFDANDROID")
+    let free = resolve("eglDestroySyncKHR")
+    if make == null || take == null || free == null { return }
+    g.fences = GlesFences { make: make as extern fn(*void, u32, *const i32) -> *void,
+        take: take as extern fn(*void, *void) -> i32, free: free as extern fn(*void, *void) -> u32 }
+}
+
+// A descriptor that is ready when all that was drawn so far is done, or 0.
+fn gles_fence(g: *Gles) -> i64 {
+    if g.fences.make == null { return 0 }
+    let sync = g.fences.make(g.display, 0x3144, null) // EGL_SYNC_NATIVE_FENCE_ANDROID
+    if sync == null { return 0 }
+    // The fence is in the kernel only when the commands before it are.
+    g.gl.flush()
+    let fd = g.fences.take(g.display, sync) as i64
+    let _ = g.fences.free(g.display, sync)
+    if fd <= 0 { return 0 }
+    return fd
+}
+
+fn gles_show(g: *Gles, c: *const RenderCommand, skipped: bool) {
+    var result = RenderResult { id: c.id, skipped: skipped }
+    if !skipped && g.lost == null && c.kind == RENDER_PROVE { result.ok = gles_prove_screen(g, c.output.buffer) }
+    else if !skipped && g.lost == null {
+        if c.fenced { result.fence = gles_fence(g) }
+        result.ok = result.fence != 0
+        if !result.ok {
+            result.ok = gles_finish(g)
+            if !result.ok && g.lost == null { g.lost = "it does not finish its work" }
+        }
+    }
+    result.lost = g.lost
+    mutex_lock(&g.lock)
+    g.results[(g.result_head + g.result_count) % GLES_RESULTS] = result
+    g.result_count += 1
+    mutex_unlock(&g.lock)
+    gles_wake(g.fd)
+}
+
+const GLES_TABLE = "#version 300 es\nprecision highp float; precision highp int; uniform highp sampler2D source, table; out vec4 color; void main() { ivec3 p = ivec3(texelFetch(source, ivec2(gl_FragCoord.xy), 0).rgb * 255.0 + 0.5); color = vec4(texelFetch(table, ivec2(p.r, 0), 0).r, texelFetch(table, ivec2(p.g, 0), 0).g, texelFetch(table, ivec2(p.b, 0), 0).b, 1.0); }\n"
+
+fn gles_table(g: *Gles, d: *const RenderDraw, output: *GlesImage) -> bool {
+    let gl = &g.gl
+    if g.table == 0 {
+        let text: *const u8 = GLES_TABLE
+        g.table = gles_link(g, &text, null, 1)
+        if g.table == 0 { return false }
+        gl.program_use(g.table)
+        gl.uniform_one(gl.uniform_find(g.table, "source"), 0)
+        gl.uniform_one(gl.uniform_find(g.table, "table"), 1)
+    }
+    let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+    let source = gles_texture(g, &from)
+    if source == null { return false }
+    gl.unit(0x84c1)
+    let table = gles_scratch(g, SCRATCH_MASK, 256, 1)
+    if table != null {
+        gl.pixel_store(0x0cf2, 0)
+        gl.texture_load(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, d.mask.pixels as *const void)
+    }
+    gl.unit(0x84c0)
+    if table == null || gl.error() != 0 { return false }
+    gl.texture(GL_TEXTURE_2D, source.texture)
+    gl.program_use(g.table)
+    gl.frame(GL_FRAME_DRAW, output.frame)
+    gl.viewport(0, 0, d.copy.width as i32, d.copy.height as i32)
+    gles_draw_boxes(g, d.boxes, d.count)
+    return true
+}
+
+// Known colors in the corners and the middle, drawn in the way of the stream and
+// read by one who takes the buffer for what it is. Nothing else may be drawn
+// into the buffer before this.
+fn gles_prove_screen(g: *Gles, buf: *DriBuffer) -> bool {
+    let width = buf.layout.width as i32
+    let height = buf.layout.height as i32
+    if width < PROOF_W as i32 || height < PROOF_H as i32 { return false }
+    let p = heap_alloc_zeroed(sizeof(Proof)) as *Proof
+    if p == null { return false }
+    defer heap_free(p as *u8)
+    let copies: [4]*DeviceCopy = [&p.a, &p.b, &p.c, &p.d]
+    for copy in copies { copy[0] = DeviceCopy { width: PROOF_W, height: PROOF_H, depth: 32 } }
+    p.c = DeviceCopy { width: width as i64, height: height as i64, depth: 24 }
+    p.d = p.c
+    defer { for copy in copies { gles_drop(g, copy) } }
+    for y in 0..PROOF_H { for x in 0..PROOF_W { p.from[y * 64 + x] = proof_pixel(x, y) } }
+    var plain = DriBuffer { fd: buf.fd, layout: buf.layout }
+    plain.layout.depth = 32
+    let pattern = RenderInput { copy: &p.a, load: &p.from[0], pitch: 64 }
+    let drawn = RenderInput { copy: &p.c, buffer: buf }
+    let from = gles_texture(g, &pattern)
+    let to = gles_texture(g, &drawn)
+    if from == null || to == null || to.frame == 0 { proof_errors(g); return false }
+    g.gl.disable(GL_SCISSOR)
+    let places: [5][2]i32 = [[0, 0], [width - PROOF_W as i32, 0], [0, height - PROOF_H as i32],
+        [width - PROOF_W as i32, height - PROOF_H as i32], [(width - PROOF_W as i32) / 2, (height - PROOF_H as i32) / 2]]
+    for at in places { gles_blit(g, from.frame, to.frame, proof_box(at[0], at[1]), at[0], at[1]) }
+    let whole = PxBox { x2: PROOF_W as i32, y2: PROOF_H as i32 }
+    var same = gles_finish(g)
+    for i in 0..5 {
+        // One that a later one covers in part cannot be judged.
+        var covered: bool
+        for k in i + 1..5 { covered = covered || proof_meets(places[i], places[k]) }
+        if covered || !same { continue }
+        let copy = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.d, buffer: &plain }, output: RenderInput { copy: &p.b },
+            boxes: &whole, count: 1, dx: -places[i][0] as i64, dy: -places[i][1] as i64 }
+        same = gles_run(g, &copy) && proof_save(g, p, &p.b)
+        for k in 0..PROOF_W * PROOF_H { if same && ((p.back[k] ^ proof_pixel(k % PROOF_W, k / PROOF_W)) & 0xffffff) != 0 { same = false } }
+    }
+    proof_errors(g)
+    return same
+}
+
+fn proof_box(x: i32, y: i32) -> PxBox { return PxBox { x1: x, y1: y, x2: x + PROOF_W as i32, y2: y + PROOF_H as i32 } }
+
+fn proof_meets(a: [2]i32, b: [2]i32) -> bool {
+    return a[0] < b[0] + PROOF_W as i32 && b[0] < a[0] + PROOF_W as i32 && a[1] < b[1] + PROOF_H as i32 && b[1] < a[1] + PROOF_H as i32
+}
+
+// Errors of a layout that does not work are no concern of what comes next.
+fn proof_errors(g: *Gles) { for i in 0..16 { if g.gl.error() == 0 { break } } }
