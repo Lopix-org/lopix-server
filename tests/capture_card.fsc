@@ -1,0 +1,259 @@
+// LOPIX- with the renderer and a monitor: the scene and the game of
+// tests/plate_cases.fsc on the libdrm stand-in, OpenGL ES in software, and files in
+// main memory for the graphics buffers. make test-capture.
+import std.io
+import std.mem
+import std.os
+import std.testing
+import backends.native.direct as scanned
+import backends.native.kms
+import capture_kit
+import card_stage
+import core.model
+import core.windows
+import display.capture
+import display.capture_paint
+import display.capture_watch
+import display.monitors
+import display.present
+import display.present_job
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.image
+import graphics.renderer
+import picture_script
+import plate_cases as plates
+
+// The first ways that give no buffers, and those whose buffers no driver can use.
+var no_way: i64
+var bad_way: i64 = -1
+
+// A file knows nothing of dma_sync, so the way for the processor is left to the guest.
+fn memory_buffer(s: *Server, st: *Capture, way: i64) -> *DriBuffer {
+    if way < no_way { return null }
+    let stride = (st.width * 4 + 255) & ~255
+    let fd = @syscall(319, "capture", 1)
+    if fd < 0 || @syscall(77, fd, stride * st.height) != 0 { return null }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    buf[0] = DriBuffer { state: &plates.memory, fd: fd, bytes: stride * st.height,
+        layout: DriLayout { width: st.width as u32, height: st.height as u32, depth: 24, modifier: DRM_MOD_LINEAR, count: 1 } }
+    buf.layout.strides[0] = stride as u32
+    if way == bad_way { buf.layout.modifier = 0x00ffffffffffff77 }
+    return buf
+}
+
+fn turn() {
+    plates.game_turn()
+    let _ = capture_tick(server)
+}
+
+fn wait(t: *Taken) -> bool {
+    let before = t.seen.frames
+    let until = os_clock_ns() + 3000000000
+    while os_clock_ns() < until {
+        turn()
+        taken_read(server, t)
+        if t.seen.frames != before { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+fn settle(t: *Taken) -> bool {
+    let until = os_clock_ns() + 5000000000
+    var calm: i64
+    while os_clock_ns() < until {
+        turn()
+        let quiet = capture_calm(server)
+        let before = t.seen.frames
+        taken_read(server, t)
+        taken_release_all(server, t)
+        if t.seen.stale { t.seen.stale = false; let _ = taken_buffers(server, t); continue }
+        if t.seen.frames != before || !quiet { calm = 0; os_sleep_ms(1); continue }
+        calm += 1
+        if calm == 3 { return true }
+    }
+    return false
+}
+
+fn open(t: *Taken, w: Want) -> bool {
+    let s = server
+    let c = person(s, 5)
+    capture_make = memory_buffer
+    // Only for the question whether there is a card at all.
+    s.dri3 = &plates.memory as *void
+    want_create(s, c, c.base + 1, w)
+    s.dri3 = null
+    t[0] = Taken { id: c.base + 1, slot: 5 }
+    return !c.request_error && taken_buffers(s, t)
+}
+
+fn close(t: *Taken) {
+    taken_forget(t)
+    server_disconnect(server, 5)
+    test_expect(server.capture == null, "nothing is left of the stream")
+}
+
+fn stream() -> *Capture { return (server.capture as *CaptureState).list[0] }
+
+fn pictures(what: *const u8, w: Want, seed: i64) {
+    let s = server
+    var t: Taken
+    if !open(&t, w) { test_expect(false, what); return }
+    test_expect(settle(&t) && t.seen.frames > 0, "a first picture")
+    var d = plates.Dice { state: seed as u64 }
+    let gpu = s.metrics.capture_gpu_bytes
+    for step in 0..150 {
+        plates.act(&d)
+        turn()
+        if plates.roll(&d, 4) != 0 { continue }
+        if !settle(&t) || differs_from_screen(s, &t, w.x, w.y, w.pointer == CAPTURE_POINTER_DRAWN) != 0 {
+            io_eprint(what); io_eprint(", seed and step "); io_print_i64(seed); io_print(" "); io_print_i64(step); io_println("")
+            test_expect(false, what)
+            break
+        }
+    }
+    test_expect(s.metrics.capture_gpu_bytes > gpu, "by the renderer")
+    close(&t)
+}
+
+fn renderer_streams() {
+    if !plates.start(1, true) { test_expect(false, "a server"); return }
+    plates.furnish()
+    let part = Want { kind: CAPTURE_AREA, count: 2, source: ROOT, x: 15, y: 7, width: 120, height: 80, pointer: CAPTURE_POINTER_DRAWN }
+    for seed in 1..4 { pictures("shared memory", part, seed) }
+    var card = part
+    card.storage = CAPTURE_DMABUF
+    pictures("graphics memory", card, 11)
+    no_way = 2
+    pictures("graphics memory with red and blue turned", card, 12)
+    no_way = 0
+    bad_way = 0
+    var t: Taken
+    test_expect(open(&t, card) && settle(&t) && t.generation == 2 && t.seen.generation == 2 && t.modifier == DRM_MOD_LINEAR, "buffers that cannot be used are replaced by others")
+    test_expect(differs_from_screen(server, &t, 15, 7, true) == 0, "with the right picture")
+    close(&t)
+    bad_way = -1
+
+    // A window that is under others.
+    let s = server
+    let a = &s.clients[0]
+    fill(s, a, a.base + 10, 0x123456, 0, plates.wide(70, 50))
+    ask(s, a, 12, 0, [(a.base + 13) as i64, 1 | 2 | 64, 20, 10, 0][..])
+    for storage in 0..2 {
+        test_expect(open(&t, Want { kind: CAPTURE_WINDOW, count: 2, source: a.base + 10, storage: storage as u8 }) && settle(&t) && taken_color(&t, 3, 3) == 0x123456, "a covered window")
+        fill(s, a, a.base + 10, 0x345678 + storage, plates.wide(2, 2), plates.wide(20, 9))
+        test_expect(wait(&t) && taken_color(&t, 3, 3) == (0x345678 + storage) as u32 && t.seen.rects[0].x == 2, "and what is drawn in it")
+        close(&t)
+        fill(s, a, a.base + 10, 0x123456, 0, plates.wide(70, 50))
+    }
+
+    // The renderer goes and comes back.
+    let rec = &s.images.recovery
+    rec.rest_ns = 1000000
+    for storage in 0..2 {
+        card.storage = storage as u8
+        test_expect(open(&t, card) && settle(&t), "a stream")
+        var d = plates.Dice { state: 5 }
+        for i in 0..5 { plates.act(&d) }
+        turn()
+        let restarts = rec.restarts
+        renderer_lose(&s.images, "a test wants it so")
+        for i in 0..10 { plates.act(&d); turn() }
+        test_expect(settle(&t), "goes on without the renderer")
+        plates.redraw(3)
+        test_expect(settle(&t) && differs_from_screen(s, &t, 15, 7, true) == 0, "with the picture of the screen")
+        test_expect(plates.recovered(restarts), "the renderer is back")
+        for i in 0..10 { plates.act(&d); turn() }
+        test_expect(settle(&t) && differs_from_screen(s, &t, 15, 7, true) == 0, "and so is the stream")
+        close(&t)
+    }
+}
+
+fn state() -> *scanned.DirectState { return &(server.present as *PresentState).direct[0] }
+
+// Frames of a game that the monitor shows by itself.
+fn game_streams() {
+    pointer_planes = true
+    if !plates.start(1, true) || !plates.game_start() { test_expect(false, "a full-screen program"); return }
+    let s = server
+    for i in 0..6 { let _ = plates.game_frame(i % 3) }
+    test_expect(plates.held(), "the monitor shows its images")
+    var t: Taken
+    let copies = s.metrics.present_copy
+    for storage in 0..2 {
+        for pointer in 0..3 {
+            let full = Want { kind: CAPTURE_OUTPUT, count: 3, source: OUTPUT_ID, storage: storage as u8, pointer: pointer as u8 }
+            if !open(&t, full) { test_expect(false, "a stream of the output"); return }
+            for i in 0..6 {
+                test_expect(plates.game_frame(i % 3), "a frame")
+                var good = false
+                for k in 0..4 {
+                    good = wait(&t) && taken_color(&t, 100, 80) == plates.game_color(i % 3)
+                    taken_release_all(s, &t)
+                    if good { break }
+                }
+                test_expect(good, "is in the stream")
+                test_expect((t.seen.flags & CAPTURE_DIRECT) != 0 && (t.seen.flags & CAPTURE_COPIED) == 0, "which says how it was shown")
+            }
+            test_expect(plates.held() && s.metrics.present_copy == copies, "and the monitor still shows the images of the game")
+            let over = taken_color(&t, 61, 42)
+            test_expect((over != plates.game_color(2)) == (pointer == 2), "the pointer is there when it was asked for")
+            close(&t)
+        }
+        let w = find_window(s, s.clients[1].base + 1)
+        test_expect(open(&t, Want { kind: CAPTURE_WINDOW, count: 2, source: w.id, storage: storage as u8 }) && wait(&t) &&
+            taken_color(&t, 5, 5) == plates.game_color(2) && plates.held(), "the same for its window")
+        close(&t)
+    }
+
+    // The game takes an image back while the renderer reads it.
+    let full = Want { kind: CAPTURE_OUTPUT, count: 2, source: OUTPUT_ID, storage: CAPTURE_DMABUF }
+    test_expect(open(&t, full) && settle(&t), "a stream")
+    test_expect(plates.game_frame(1), "a frame")
+    let until = os_clock_ns() + 3000000000
+    while stream().work.from == null && os_clock_ns() < until { let _ = capture_tick(s); taken_read(s, &t); taken_release_all(s, &t) }
+    let painted = s.metrics.capture_gpu_bytes
+    capture_returned(s, state().front.job.pixmap)
+    test_expect(stream().work.torn && wait(&t) && s.metrics.capture_gpu_bytes > painted && taken_color(&t, 100, 80) == plates.game_color(1), "the picture is made again")
+    close(&t)
+
+    // Images that nobody can read.
+    let c = &s.clients[1]
+    var kept: [3]*u8
+    for i in 0..3 {
+        let buf = pixmap_lookup(s, c.base + 10 + i as u32).dma as *DriBuffer
+        kept[i] = buf.mapping
+    }
+    test_expect(plates.game_frame(0) && plates.held(), "a frame")
+    let front = state().front.job.pixmap.dma as *DriBuffer
+    let pixels = front.pixels
+    let mapping = front.mapping
+    front.mapping = null
+    front.pixels = null
+    front.failed = true
+    var shared = full
+    shared.storage = CAPTURE_SHARED
+    test_expect(open(&t, shared) && wait(&t), "a stream comes nevertheless")
+    front.failed = false
+    front.mapping = mapping
+    front.pixels = pixels
+    test_expect((t.seen.flags & CAPTURE_COPIED) != 0, "and says that the game is copied for it")
+    for i in 0..4 { let _ = plates.game_frame(i % 3); let _ = settle(&t) }
+    test_expect(!plates.held() && (t.seen.flags & CAPTURE_COPIED) != 0 && taken_color(&t, 100, 80) == plates.game_color(0), "for as long as it is there")
+    close(&t)
+    for i in 0..400 { let _ = plates.game_frame(i % 3); if plates.held() { break } }
+    test_expect(plates.held(), "then the monitor shows the images of the game again")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 || !stage_open() { return 1 }
+    plates.memory.ready.ep = -1
+    card_wide = plates.WIDE as u16
+    card_high = plates.HIGH as u16
+    if argv[1][0] == 49 { renderer_streams() } else { game_streams(); if server != null && server.clients[1].base != 0 { plates.game_end() } }
+    release()
+    return test_finish()
+}
