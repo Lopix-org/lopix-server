@@ -39,6 +39,7 @@ build/test-live: tests/damage_live.fsc
 build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
+build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
@@ -90,7 +91,12 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) \
 	$(SOFTWARE_FIXTURES) --chdir /work --
 
-.PHONY: test-software applications-software virtual-modes two-outputs accessx
+.PHONY: test-software applications-software virtual-modes two-outputs accessx present-metrics
+# One known frame from an independent client against --metrics-v1.
+present-metrics: $(BINARY) build/test-present_metrics
+	@echo "build/test-present_metrics"; $(SOFTWARE_SESSION) timeout 45 build/test-present_metrics
+
+test-software: present-metrics
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live

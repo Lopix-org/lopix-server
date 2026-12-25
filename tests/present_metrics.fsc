@@ -1,0 +1,222 @@
+// One known frame, seen from outside. A client presents it, a second
+// connection looks at the pixels and events, and the report the server
+// prints at the end must account for exactly that. No server code here.
+import std.env
+import std.fmt
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import metrics_report
+import present_live as xp
+
+// The frame has an extra target. libXpresent 1.0.0 sends 74 of the 80 bytes it
+// announces for that and then waits for ever, on Xvfb too, so XCB sends it.
+struct Extra { window: u32, serial: u32 }
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
+extern "libxcb-present.so.0" fn xcb_present_pixmap(c: *void, window: u32, pixmap: u32, serial: u32, valid: u32, update: u32,
+    x: i16, y: i16, crtc: u32, wait: u32, idle: u32, options: u32, msc: u64, divisor: u64, remainder: u64,
+    count: u32, extra: *Extra) -> u32
+
+// What one session showed. The control session must fail the first four,
+// or the checks could not see a wrong frame.
+const SEEN_HELD: u32 = 1     // not released and not finished while its fence was closed
+const SEEN_PIXELS: u32 = 2   // the six pixels and nothing around them
+const SEEN_EVENTS: u32 = 4   // released once, then finished once per target, for both clients
+const SEEN_COUNTS: u32 = 8   // the exact report
+const SEEN_REUSE: u32 = 16   // drawing into the released image leaves the window alone
+const SEEN_OTHER: u32 = 32   // the second connection finished work while the frame waited
+const SEEN_ALL: u32 = 63
+
+const BACK: u64 = 0x203040
+const SERIAL: u32 = 901
+const EXTRA_SERIAL: u32 = 902
+const MSC_SERIAL: u32 = 903
+
+fn color(x: i32, y: i32) -> u64 { return 0x910000 + (y * 3 + x) as u64 * 0x1101 }
+
+// Window 6x5 at 10,11 on the screen, image 3x2 at 2,1 in the window.
+fn pixels_right(d: *void, drawable: u64, left: i32, top: i32, drawn: bool) -> bool {
+    let shot = xp.XGetImage(d, drawable, left, top, 6, 5, 0xffffffff, 2)
+    if shot == null { return false }
+    defer xp.XDestroyImage(shot)
+    for y in 0..5 {
+        for x in 0..6 {
+            var want = BACK
+            if drawn && x >= 2 && x < 5 && y >= 1 && y < 3 { want = color(x as i32 - 2, y as i32 - 1) }
+            if (xp.XGetPixel(shot, x as i32, y as i32) & 0xffffff) != want { return false }
+        }
+    }
+    return true
+}
+
+// The events of one connection in the order they came, one letter each:
+// i released, c finished as a copy, e extra target finished, m NotifyMSC,
+// ? anything unexpected.
+struct Log { text: [32]u8, len: i64 }
+
+fn listen(d: *void, log: *Log, window: u64, pixmap: u64, fence: u64) {
+    var raw: [24]u64
+    while xp.XPending(d) > 0 {
+        xp.XNextEvent(d, &raw[0])
+        let cookie = &raw[0] as *xp.Cookie
+        if cookie.kind != 35 || xp.XGetEventData(d, cookie) == 0 { continue }
+        let n = cookie.data as *xp.Notice
+        var letter: u8 = 63
+        if n.window == window {
+            // libXpresent stores pixmap and fence where a completion has UST and MSC.
+            if cookie.event == 2 && n.serial == SERIAL && n.ust == pixmap && n.msc == fence { letter = 105 }
+            if cookie.event == 1 && n.ust > 0 && n.mode == 0 {
+                if n.source == 0 && n.serial == SERIAL { letter = 99 }
+                if n.source == 0 && n.serial == EXTRA_SERIAL { letter = 101 }
+                if n.source == 1 && n.serial == MSC_SERIAL { letter = 109 }
+            }
+        }
+        if log.len < 31 { log.text[log.len] = letter; log.len += 1 }
+        xp.XFreeEventData(d, cookie)
+    }
+}
+
+fn await_text(d: *void, log: *Log, text: *const u8, window: u64, pixmap: u64, fence: u64, tries: i64) -> bool {
+    for i in 0..tries {
+        listen(d, log, window, pixmap, fence)
+        if log.len >= str_len(text) { break }
+        os_sleep_ms(2)
+    }
+    return str_equal(&log.text[0], text)
+}
+
+fn frame(display: *const u8, control: bool) -> u32 {
+    let app = xp.XOpenDisplay(display)
+    let eye = xp.XOpenDisplay(display)
+    test_expect(app != null && eye != null, "two connections")
+    if app == null || eye == null { return 0 }
+    defer xp.XCloseDisplay(app)
+    defer xp.XCloseDisplay(eye)
+    var seen: u32
+    var tries: i64 = 2500
+    if control { tries = 50 }
+    let root = xp.XDefaultRootWindow(app)
+    let w = xp.XCreateSimpleWindow(app, root, 10, 11, 6, 5, 0, 0, BACK)
+    xp.XMapWindow(app, w)
+    let gc = xp.XDefaultGC(app, 0)
+    let pm = xp.XCreatePixmap(app, w, 3, 2, 24)
+    for i in 0..6 {
+        xp.XSetForeground(app, gc, color((i % 3) as i32, (i / 3) as i32))
+        xp.XFillRectangle(app, pm, gc, (i % 3) as i32, (i / 3) as i32, 1, 1)
+    }
+    // The control frame is one pixel off and does not wait.
+    let wait = xp.XSyncCreateFence(app, root, control as i32)
+    let idle = xp.XSyncCreateFence(app, root, 0)
+    xp.XPresentSelectInput(app, w, 6)
+    xp.XSync(app, 0)
+    xp.XPresentSelectInput(eye, w, 6)
+    xp.XSync(eye, 0)
+    test_expect(pixels_right(eye, w, 0, 0, false) && !pixels_right(eye, w, 0, 0, true), "a plain window before the frame")
+
+    var extra = Extra { window: w as u32, serial: EXTRA_SERIAL }
+    xcb_present_pixmap(XGetXCBConnection(app), w as u32, pm as u32, SERIAL, 0, 0, 2 + control as i16, 1, 0,
+        wait as u32, idle as u32, 1, 0, 0, 0, 1, &extra)
+    xp.XSync(app, 0)
+    var a: Log
+    var b: Log
+    if control { os_sleep_ms(50) }
+    xp.XPresentNotifyMSC(eye, w, MSC_SERIAL, 0, 0, 0)
+    xp.XSync(eye, 0)
+    if await_text(eye, &b, "m", w, pm, idle, tries) { seen |= SEEN_OTHER }
+    listen(app, &a, w, pm, idle)
+    var fired: i32 = 1
+    xp.XSyncQueryFence(app, idle, &fired)
+    if fired == 0 && str_equal(&a.text[0], "m") && pixels_right(eye, w, 0, 0, false) { seen |= SEEN_HELD }
+
+    xp.XSyncTriggerFence(app, wait)
+    xp.XSync(app, 0)
+    let first = await_text(app, &a, "mice", w, pm, idle, tries)
+    if await_text(eye, &b, "mice", w, pm, idle, tries) && first { seen |= SEEN_EVENTS }
+    xp.XSyncQueryFence(app, idle, &fired)
+    test_expect(fired != 0, "the release fence opens in the end")
+    if pixels_right(eye, w, 0, 0, true) && pixels_right(eye, root, 10, 11, true) { seen |= SEEN_PIXELS }
+
+    xp.XSetForeground(app, gc, 0xffffff)
+    xp.XFillRectangle(app, pm, gc, 0, 0, 3, 2)
+    xp.XSync(app, 0)
+    if pixels_right(eye, w, 0, 0, true) { seen |= SEEN_REUSE }
+    if control {
+        xp.XPresentPixmap(app, w, pm, SERIAL, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, null, 0)
+        xp.XSync(app, 0)
+        os_sleep_ms(50)
+    }
+    // No late second release or completion.
+    os_sleep_ms(40)
+    listen(app, &a, w, pm, idle)
+    listen(eye, &b, w, pm, idle)
+    if a.len != 4 || b.len != 4 { seen &= ~SEEN_EVENTS }
+    return seen
+}
+
+const STATS = "Present DMA frames 0 total frames 1 KMS flips 0 seat pauses 0 output losses 0\n"
+const REPORT = "LOPIX_METRICS_V1 present_accepted=1 msc_accepted=1 present_queue_peak=2 present_copy=1 present_flip=0 present_skip=0 present_copy_failed=0 present_cpu_bytes=24 present_snapshot_bytes=0 present_dma_reads=0 overflow=0\n"
+
+// Runs a server with these options, lets it show the frame and compares
+// everything it printed after its first line, byte for byte.
+fn session(first: *const u8, second: *const u8, expected: *const u8, control: bool) -> u32 {
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, 15000 + @syscall(39) % 30000)
+    let display = strbuf_cstr(&name)
+    let auth = "build/present-metrics-auth"
+    let args: [12]*const u8 = ["build/lopix-server", display, "--headless", "--software",
+        "--width", "64", "--height", "48", "--auth-out", auth, first, second]
+    var n: i64 = 12
+    while args[n - 1] == null { n -= 1 }
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let server = proc_spawn(args[..n], &opts)
+    test_expect(server != null, "start a private server")
+    if server == null { return 0 }
+    var byte: u8
+    for i in 0..256 { if proc_read_stdout(server, &byte, 1) != 1 || byte == 10 { break } }
+    var seen: u32
+    if byte == 10 {
+        let _ = env_set("XAUTHORITY", auth)
+        seen = frame(display, control)
+    }
+    @syscall(62, proc_pid(server), 15)
+    var text: [2048]u8
+    var len: i64
+    while len < 2047 {
+        let got = proc_read_stdout(server, &text[len], 2047 - len)
+        if got <= 0 { break }
+        len += got
+    }
+    var status: ProcStatus
+    test_expect(proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0 && !fs_exists(auth), "clean end")
+    if str_equal(&text[0], expected) { seen |= SEEN_COUNTS }
+    else if !control { io_eprint("unexpected output: "); io_eprintln(&text[0]) }
+    if control {
+        var r: MetricsLine
+        test_expect(len > 1 && metrics_parse(&r, &text[0], len - 1) && metrics_value(&r, "present_accepted") == 2 &&
+            metrics_value(&r, "present_copy") == 2 && metrics_value(&r, "present_cpu_bytes") == 48 &&
+            metrics_value(&r, "present_flip") == 0 && metrics_value(&r, "overflow") == 0, "the report follows the other frame")
+    }
+    return seen
+}
+
+fn main() -> i64 {
+    test_expect(session("--metrics-v1", null, REPORT, false) == SEEN_ALL, "one frame, accounted for")
+    let wrong = session("--metrics-v1", null, REPORT, true)
+    test_expect((wrong & (SEEN_HELD | SEEN_PIXELS | SEEN_EVENTS | SEEN_COUNTS)) == 0,
+        "a wrong frame fails the pixel, hold, event and counter checks")
+    var both: StrBuf
+    strbuf_init(&both, 512)
+    defer strbuf_free(&both)
+    strbuf_push_cstr(&both, STATS)
+    strbuf_push_cstr(&both, REPORT)
+    test_expect(session("--metrics-v1", "--stats", strbuf_cstr(&both), false) == SEEN_ALL, "--stats first, then the new line")
+    test_expect(session("--stats", null, STATS, false) == SEEN_ALL, "--stats alone prints what it always did")
+    test_expect(session(null, null, "", false) == SEEN_ALL, "no option, no report")
+    return test_finish()
+}
