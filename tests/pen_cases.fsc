@@ -1,0 +1,251 @@
+// Pens and erasers, from libinput's events to clients. Two clients with
+// opposite byte orders run every case, then swap them.
+import touch_kit
+import scripted_input
+import std.testing
+import std.mem
+import core.model
+import core.properties
+import core.windows
+import backends.native.native_input
+import input.devices
+import input.input
+import input.xi
+import protocol.wire
+
+const POINTER_BITS = 0x70u32
+const PEN = 6u16
+const ERASER = 7u16
+const PEN_EVENT = 136
+
+var script: Script
+var native: NativeInput
+
+fn feed(line: *const u8) {
+    if script_parse(&script, line[0..str_len(line)]) { native_event(&native, &script.event as *void) }
+}
+
+struct Stage { s: *Server, a: *Client, b: *Client, wa: *Window, wb: *Window }
+
+fn stage(big: bool) -> Stage {
+    let s = server_new(640, 480)
+    if s == null { return Stage {} }
+    let a = kit_client(s, 0, big, 4)
+    let b = kit_client(s, 1, !big, 4)
+    let wa = kit_window(s, b, 1, ROOT, 100, 100, 200)
+    let wb = kit_window(s, b, 2, wa.id, 20, 20, 100)
+    script = Script {}
+    native = NativeInput { server: s }
+    script_api(&native.api)
+    return Stage { s: s, a: a, b: b, wa: wa, wb: wb }
+}
+
+// The nth axis of a pen event. The button mask before it has 32 bytes.
+fn axis(c: *Client, off: i64, n: i64) -> f64 {
+    return kit_fp32(c, off + 80 + kit_u16(c, off + 48) as i64 * 4 + 4 + n * 8)
+}
+
+fn info_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    let a = t.a
+    feed("add 0 tablet Slate Pen")
+    let pen = device_find(s, PEN)
+    let eraser = device_find(s, ERASER)
+    test_expect(pen != null && eraser != null && str_equal(&pen.name[0], "Slate Pen") &&
+        str_equal(&eraser.name[0], "Slate Eraser"), "a tablet brings two tools")
+    var q: [8]u8
+    write16(q[..], 4, ERASER, a.big)
+    kit_send(s, a, q[..], 48)
+    let labels: [6]*const u8 = ["Abs X", "Abs Y", "Abs Pressure", "Abs Tilt X", "Abs Tilt Y", "Abs Distance"]
+    let classes = 32 + 12 + 12
+    test_expect(kit_u16(a, 38) == 7 && kit_u16(a, classes) == 1 && kit_u16(a, classes + 2) == 11 &&
+        kit_u16(a, classes + 6) == 8, "eight buttons and six axes")
+    for i in 0..6 {
+        let at = classes + 44 + i * 44
+        var low = 0.0
+        var high = 65535.0
+        if i == 3 || i == 4 { low = -64.0; high = 64.0 }
+        test_expect(kit_u16(a, at) == 2 && kit_u16(a, at + 4) == ERASER && kit_u16(a, at + 6) == i as u16 &&
+            kit_u32(a, at + 8) == atom_intern(s, labels[i][0..str_len(labels[i])], true) &&
+            kit_fp32(a, at + 12) == low && kit_fp32(a, at + 20) == high && a.output[at + 40] == 1, labels[i])
+    }
+    test_expect(a.out_len == classes + 44 + 6 * 44, "and nothing else")
+    feed("remove 0")
+    test_expect(device_find(s, PEN) == null && device_find(s, ERASER) == null, "both go with the tablet")
+}
+
+fn event_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    let a = t.a
+    let b = t.b
+    feed("add 0 tablet Slate")
+    feed("add 1 mouse Mouse")
+    kit_select(s, b, t.wa.id, 1, POINTER_BITS | 2)
+    kit_select(s, b, ROOT, 1, 2)
+    b.out_len = 0
+    feed("pen 0 near 0.25 0.375 0 10 -20 0.5")
+    test_expect(kit_u16(b, 8) == 1 && kit_u16(b, 16) == 7 && kit_u16(b, 18) == PEN && b.output[20] == 1,
+        "the master takes over the axes")
+    var at = kit_event(b, 1)
+    test_expect(kit_u16(b, at + 8) == 6 && kit_u16(b, at + 10) == 2 && kit_u16(b, at + 52) == PEN &&
+        kit_fp16(b, at + 32) == 160.0 && kit_fp16(b, at + 36) == 180.0 && kit_fp16(b, at + 40) == 60.0,
+        "the pen moves the pointer")
+    test_expect(kit_event_bytes(b, at) == PEN_EVENT - 4 + kit_u16(b, at + 48) as i64 * 4 &&
+        b.output[at + 80 + kit_u16(b, at + 48) as i64 * 4] == 0x3f, "with six axes")
+    test_expect(axis(b, at, 0) == 16383.75 && axis(b, at, 1) == 24575.625 && axis(b, at, 2) == 0.0 &&
+        axis(b, at, 3) == 10.0 && axis(b, at, 4) == -20.0 && axis(b, at, 5) == 32767.5, "position, tilt and distance")
+    test_expect(s.pointer_x == 160 && s.pointer_y == 180 && s.input_state == 0, "and no button")
+    b.out_len = 0
+    feed("pen 0 press 0.25 0.375 0.5 10 -20 0")
+    at = kit_event(b, 1)
+    test_expect(kit_u16(b, at + 8) == 4 && kit_u32(b, at + 16) == 1 && axis(b, at, 2) == 32767.5, "the press has its pressure")
+    kit_got(b, "6.2 4.2", "the tip is button 1")
+    feed("pen 0 move 0.25 0.375 0.75 10 -20 0")
+    test_expect(axis(b, 0, 2) == 49151.25, "pressure alone is an event")
+    b.out_len = 0
+    feed("pen 0 move 0.25 0.375 0.75 10 -20 0")
+    kit_got(b, "", "a repeated state is none")
+    feed("pen 0 button 0.25 0.375 0.75 10 -20 0 331 1")
+    test_expect(kit_u32(b, 16) == 2 && axis(b, 0, 2) == 49151.25, "the first side button is button 2")
+    b.out_len = 0
+    feed("pen 0 button 0.25 0.375 0.75 10 -20 0 331 0")
+    feed("pen 0 button 0.25 0.375 0.75 10 -20 0 332 1")
+    test_expect(kit_u32(b, kit_event(b, 1) + 16) == 3, "the second one button 3")
+    kit_got(b, "5.2 4.2", "press and release")
+    feed("pen 0 away 0.25 0.375 0 0 0 0")
+    test_expect(axis(b, 0, 2) == 0.0 && axis(b, 0, 5) == 65535.0 && kit_u32(b, kit_event(b, 1) + 16) == 1 &&
+        kit_u32(b, kit_event(b, 2) + 16) == 3, "out of reach without pressure")
+    kit_got(b, "6.2 5.2 5.2", "everything is let go")
+    test_expect(s.input_state == 0, "no button stays")
+
+    // The eraser, a tool without pressure and values out of range.
+    feed("eraser 0 near 0.25 0.375 0 90 -90 2")
+    test_expect(kit_u16(b, 8) == 1 && kit_u16(b, 18) == ERASER, "the eraser is another device")
+    at = kit_event(b, 1)
+    test_expect(axis(b, at, 3) == 64.0 && axis(b, at, 4) == -64.0 && axis(b, at, 5) == 65535.0, "the axes keep their range")
+    b.out_len = 0
+    feed("eraser 0 press 0.25 0.375 -1 0 0 0")
+    test_expect(axis(b, 0, 2) == 65535.0, "a tool without pressure draws with all of it")
+    b.out_len = 0
+    feed("pen 0 near 0.3 0.375 0 0 0 0.5")
+    kit_got(b, "6.2 5.2 6.2", "another tool ends the first one")
+
+    // Mice and pens share the buttons of the pointer.
+    feed("button 1 272 1")
+    test_expect(kit_u16(b, 8) == 1 && kit_u16(b, 18) == 4, "the mouse takes over")
+    b.out_len = 0
+    feed("pen 0 press 0.3 0.375 0.5 0 0 0")
+    feed("button 1 272 0")
+    kit_got(b, "6.2", "one press of button 1")
+    feed("pen 0 lift 0.3 0.375 0 0 0 0")
+    kit_got(b, "6.2 5.2", "until both are up")
+
+    // The slave and raw events.
+    kit_select(s, b, t.wa.id, 1, 0)
+    kit_select(s, a, ROOT, PEN, POINTER_BITS | 0x38000)
+    a.out_len = 0
+    feed("pen 0 press 0.3 0.375 0.5 1 2 0")
+    test_expect(kit_u16(a, 8) == 17 && kit_u16(a, 10) == PEN && kit_u16(a, 20) == PEN && kit_u32(a, 4) == 25 &&
+        a.output[32] == 0x3f && kit_fp32(a, 36 + 16) == 32767.5 && kit_fp32(a, 36 + 48) == kit_fp32(a, 36) &&
+        kit_fp32(a, 36 + 48 + 32) == 2.0, "raw motion with all axes")
+    var kinds: [4]u16
+    for i in 0..4 { kinds[i] = kit_u16(a, kit_event(a, i) + 8) }
+    test_expect(kinds[0] == 17 && kinds[1] == 6 && kinds[2] == 15 && kinds[3] == 4, "raw goes before each event")
+    a.out_len = 0
+    feed("remove 0")
+    test_expect(s.input_state == 0 && s.devices.source == 0, "a lost tablet lets go")
+    feed("rel 1 1 1")
+    test_expect(s.pointer_x == 193, "the mouse goes on")
+}
+
+fn grab_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    let a = t.a
+    let b = t.b
+    feed("add 0 tablet Slate")
+    kit_grab(s, a, ROOT, 0, 1, 0, POINTER_BITS)
+    kit_select(s, b, t.wb.id, 1, POINTER_BITS)
+    feed("pen 0 near 0.25 0.375 0 0 0 0.5")
+    a.out_len = 0
+    b.out_len = 0
+    feed("pen 0 press 0.25 0.375 0.5 3 4 0")
+    kit_got(a, "4.2", "a synchronous grab gets the press")
+    b.out_len = 0
+    feed("pen 0 move 0.26 0.375 0.75 3 4 0")
+    feed("pen 0 move 0.27 0.375 0.25 3 4 0")
+    kit_got(b, "", "the stroke waits")
+    kit_allow(s, a, 2, 0, 0)
+    let first = kit_event(b, 1)
+    let second = kit_event(b, 2)
+    test_expect(kit_u16(b, 8) == 4 && axis(b, 0, 2) == 32767.5 && axis(b, 0, 3) == 3.0, "the replayed press has its axes")
+    test_expect(first > 0 && second > 0 && axis(b, first, 2) == 49151.25 && axis(b, second, 2) == 16383.75,
+        "and so has every point after it")
+    kit_got(b, "4.2 6.2 6.2", "the whole stroke")
+    feed("pen 0 lift 0.27 0.375 0 3 4 0")
+    kit_got(b, "6.2 5.2", "ends in the window")
+
+    // Unplugged while the stroke waits.
+    feed("pen 0 press 0.25 0.375 0.5 3 4 0")
+    feed("pen 0 move 0.26 0.375 0.75 3 4 0")
+    a.out_len = 0
+    b.out_len = 0
+    feed("remove 0")
+    kit_allow(s, a, 2, 0, 0)
+    test_expect(b.out_len > 0 && kit_u16(b, 8) == 4 && kit_u16(b, 52) == 4, "the common pointer finishes it")
+    kit_got(b, "4.2 6.2 5.2", "with every event")
+    test_expect(s.input_state == 0 && s.pointer_grab < 0 && s.devices.source == 0, "nothing stays behind")
+}
+
+fn matrix(s: *Server, c: *Client, id: u16, a: u32, b: u32) {
+    var q: [56]u8
+    write16(q[..], 4, id, c.big)
+    q[7] = 32
+    write32(q[..], 8, device_matrix_atom(s), c.big)
+    write32(q[..], 12, atom_intern(s, "FLOAT"[..], false), c.big)
+    write32(q[..], 16, 9, c.big)
+    let values: [9]u32 = [a, 0, b, 0, 0x3f800000, 0, 0, 0, 0x3f800000]
+    for i in 0..9 { write32(q[..], 20 + i * 4, values[i], c.big) }
+    kit_send(s, c, q[..], 57)
+}
+
+fn mapping_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    feed("add 0 tablet Slate")
+    feed("pen 0 near 1 1 0 0 0 0.5")
+    test_expect(s.pointer_x == 639 && s.pointer_y == 479, "a tablet covers the root")
+    feed("pen 0 move 0 0 0 0 0 0.5")
+    test_expect(s.pointer_x == 0 && s.pointer_y == 0, "from corner to corner")
+    // The right half for the pen, the left one for the eraser.
+    matrix(s, t.a, PEN, 0x3f000000, 0x3f000000)
+    matrix(s, t.a, ERASER, 0x3f000000, 0)
+    test_expect(t.a.out_len == 0, "both tools have the matrix")
+    feed("pen 0 move 0.5 0.5 0 0 0 0.5")
+    test_expect(s.pointer_x == 480 && s.pointer_y == 240, "one monitor for the pen")
+    feed("eraser 0 near 0.5 0.5 0 0 0 0.5")
+    test_expect(s.pointer_x == 160 && s.pointer_y == 240, "another one for the eraser")
+    kit_select(s, t.b, ROOT, 1, POINTER_BITS)
+    feed("eraser 0 move 0.75 0.5 0 0 0 0.5")
+    test_expect(axis(t.b, 0, 0) == 240.0 * 65535.0 / 640.0, "the axis is the place on the root")
+}
+
+fn main() -> i64 {
+    for big in [false, true] {
+        info_cases(big)
+        event_cases(big)
+        grab_cases(big)
+        mapping_cases(big)
+    }
+    return test_finish()
+}
