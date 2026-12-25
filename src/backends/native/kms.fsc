@@ -9,6 +9,7 @@ import protocol.wire
 import backends.native.seat
 import core.model
 import display.scanout
+import graphics.pixman
 import graphics.render_gate
 import display.monitors as mon
 import display.frameclock
@@ -210,13 +211,42 @@ fn kms_others_known(k: *Kms) -> bool {
     return false
 }
 
-fn kms_others_active(k: *Kms) -> bool {
-    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && o.active { return true } }
+fn kms_others_lit(k: *Kms) -> bool {
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && kms_lit(o) { return true } }
     return false
 }
 
-fn kms_others_lit(k: *Kms) -> bool {
-    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && kms_lit(o) { return true } }
+// The part of the screen that an output shows.
+fn kms_area(s: *Server, k: *Kms) -> PxBox {
+    let list = &s.outputs[k.index].monitor.list
+    var w = k.mode.width as i32
+    var h = k.mode.height as i32
+    let view = rr.mode_active(&k.options)
+    if view != null && view.scale != 0 { w = view.width as i32; h = view.height as i32 }
+    let x = list.x as i32
+    let y = list.y as i32
+    return PxBox { x1: x, y1: y, x2: x + w, y2: y + h }
+}
+
+// No other output shows a part of what this one shows, as with mirrored monitors.
+fn kms_unshared(s: *Server, k: *Kms) -> bool {
+    if kms_count(k) == 1 { return true }
+    let area = kms_area(s, k)
+    for i in 0..kms_count(k) {
+        let o = kms_at(k, i)
+        if o == k || !kms_lit(o) { continue }
+        let other = kms_area(s, o)
+        if boxes_meet(&area, &other) { return false }
+    }
+    return true
+}
+
+// Whether something changed in the picture of an output since the last look.
+fn kms_damaged(s: *Server, k: *Kms) -> bool {
+    if s.repaint { return true }
+    if s.scene.count == 0 { return false }
+    let area = kms_area(s, k)
+    for box in s.scene.boxes[..s.scene.count] { if boxes_meet(&area, &box) { return true } }
     return false
 }
 
@@ -1167,18 +1197,28 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
 
 // Distribute damage before any head can acknowledge it. A blocked
 // head retains both kinds of work until its own flip is accepted.
+// Each head hears only of what it shows, and one that shows a client's image of
+// nothing but the pointer.
 fn kms_latch_damage(k: *Kms, s: *Server) {
     let cursor = k.cursor != null && k.cursor.native_dirty
+    var lit: i64
     for i in 0..kms_count(k) {
         let o = kms_at(k, i)
-        o.scene_dirty = o.scene_dirty || scene_dirty(s)
-        let drawn = pointer_latch(o, s, cursor)
+        lit += kms_lit(o) as i64
+        var drawn = pointer_latch(o, s, cursor)
+        if direct_hides(s, o) {
+            o.scene_dirty = false
+            o.cursor_dirty = o.cursor_dirty || (drawn && pointer_spot(o, s).here)
+            continue
+        }
+        o.scene_dirty = o.scene_dirty || kms_damaged(s, o)
         plates_damage(o, s, drawn)
         o.cursor_dirty = o.cursor_dirty || drawn
     }
     s.repaint = false
     s.scene.count = 0
     if k.cursor != null { k.cursor.native_dirty = false }
+    s.scene.heads = lit > 1
     s.scene.on = false
     for i in 0..kms_count(k) { s.scene.on = s.scene.on || kms_at(k, i).plates.state == PLATES_READY }
 }
@@ -1232,7 +1272,7 @@ fn kms_select(s: *Server, output: i64, slot: i64, x: u16, y: u16) -> bool {
 
 // Show a buffer on an output. One without a CRTC gets one first, and the
 // outputs that have to make room move in the same commit.
-fn kms_switch_on(k: *Kms, fb: u32, m: *Mode) -> bool {
+fn kms_switch_on(k: *Kms, s: *Server, fb: u32, m: *Mode) -> bool {
     if k.crtc != 0 || k.all == null { return k.crtc != 0 && flip_set(k, fb, m) }
     var old: [MAX_OUTPUTS]KmsRoute
     for i in 0..MAX_OUTPUTS { old[i] = kms_route_of(&k.all.list[i]) }
@@ -1242,7 +1282,11 @@ fn kms_switch_on(k: *Kms, fb: u32, m: *Mode) -> bool {
     var n: i64 = 1
     for i in 0..k.all.count {
         let o = &k.all.list[i]
-        if o != k && kms_lit(o) && o.crtc != old[i].crtc { list[n] = kms_wanted(o); n += 1 }
+        if o == k || !kms_lit(o) || o.crtc == old[i].crtc { continue }
+        // Its own picture is from before the client's image that it shows.
+        if direct_held(direct_on(s, o)) { kms_repaint_front(o, s) }
+        list[n] = kms_wanted(o)
+        n += 1
     }
     if !flip_set_all(list[..n]) {
         if !k.flip.gone { for i in 0..MAX_OUTPUTS { kms_route_put(&k.all.list[i], old[i]) } }
@@ -1294,7 +1338,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     renderer_paint_now(s)
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
     else { kms_paint(k, s, back, x, y, m) }
-    if !ready || !kms_switch_on(k, back.id, m) {
+    if !ready || !kms_switch_on(k, s, back.id, m) {
         if resize && k.flip.gone { k.maybe = pair }
         else if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }
         else { kms_buffer_invalidate(back) }

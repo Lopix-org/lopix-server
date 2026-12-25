@@ -1,6 +1,7 @@
-// Single-head, whole-window scanout. The display reads a client's image itself.
+// Whole-window scanout. The display reads a client's image itself. Each output has
+// a state of its own, so one can show a game while the others show the desktop.
 //
-// At most two images are held: `front` is on the screen, `next` is in a flip
+// An output holds at most two images: `front` is on the screen, `next` is in a flip
 // that the display has accepted. Nobody waits for that flip. Its event makes
 // `next` the front, and only then does the old front go back to its client.
 //
@@ -71,11 +72,31 @@ struct DirectState {
     // The event of `next` was lost. The window has its pixels.
     lost: bool,
     expires: i64, barred: i64, losses: i64, good: i64,
-    // The last look at the time, the begin of this stay, and how many short ones
-    // came one after the other.
-    now: i64, since: i64, short: i64,
+    // The begin of this stay, and how many short ones came one after the other.
+    since: i64, short: i64,
     ops: DirectOps,
     kind: DirectKind,
+}
+
+const DIRECT_ALL: u32 = 0xffffffff
+// `front` and `next` of all outputs.
+const DIRECT_JOBS = MAX_OUTPUTS * 2
+
+fn direct_on(s: *Server, k: *Kms) -> *DirectState { return &(s.present as *PresentState).direct[k.index] }
+
+// The images that all displays hold, one after the other. Most are null.
+fn direct_job(state: *PresentState, i: i64) -> *PresentJob {
+    let d = &state.direct[i / 2]
+    if i % 2 == 0 { return d.front.job }
+    return d.next.job
+}
+
+// The output that a frame is for, or null.
+fn direct_head(s: *Server, job: *PresentJob) -> *Kms {
+    let owner = s.native_ctx as *Kms
+    let n = crtc_number(job.crtc)
+    if owner == null || n < 0 || n >= kms_count(owner) { return null }
+    return kms_at(owner, n)
 }
 
 // Whether images may go to the monitor, as the options and the hardware have it. Not
@@ -132,7 +153,7 @@ fn direct_refuse(d: *DirectState, job: *PresentJob, now: i64) {
 // needs.
 fn direct_prove(s: *Server, k: *Kms, job: *PresentJob, id: u32) -> bool {
     let buf = job.pixmap.dma as *DriBuffer
-    let kind = &(s.present as *PresentState).direct.kind
+    let kind = &direct_on(s, k).kind
     if buf.mapping != null || !kms_atomic(k) || (kind.good && direct_same_layout(&kind.layout, &buf.layout)) { return true }
     if !plate_same_card(buf.state, k) || atomic_try(k, id) != 0 || !dri3_map(job.pixmap, true) { return false }
     dri3_end(buf)
@@ -147,22 +168,21 @@ fn direct_layout(buf: *DriBuffer, w: *Window) -> bool {
         dri3_fits(l, buf.bytes) && l.strides[0] as i64 * l.height as i64 <= buf.bytes
 }
 
-// Whether this window alone makes up the whole picture, without a change of its
-// colors or its size.
+// Whether this window alone makes up the whole picture of an output, without a
+// change of its colors or its size. No other output may show a part of it: that
+// one is painted from the window, which does not have the pixels.
 fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
-    if !s.direct_enabled || s.output_count > 1 || k == null || k.index != 0 || k.transformed ||
-       kms_others_active(k) || k.fd < 0 || k.disabled || k.dark ||
-       !k.active || k.unplugged || s.nested || s.saver.active ||
-       s.outputs[0].monitor.correction.active || s.outputs[0].monitor.list.x != 0 || s.outputs[0].monitor.list.y != 0 ||
-       (scanout_cursor_shown(s) && !pointer_fits(k, s, os_clock_ns())) || w == null { return false }
+    if !s.direct_enabled || !kms_lit(k) || k.transformed || k.unplugged || s.nested || s.saver.active ||
+       s.outputs[k.index].monitor.correction.active || !kms_unshared(s, k) || w == null ||
+       (pointer_spot(k, s).here && !pointer_fits(k, s, os_clock_ns())) { return false }
     // A logical viewport may be smaller than a fullscreen root drawable.
     if k.options.current < 0 || k.options.entries[k.options.current].scale != 0 { return false }
     var x: i64
     var y: i64
     window_origin(w, &x, &y)
-    if x != 0 || y != 0 || w.input_only || w.depth != 24 || w.visual != VISUAL ||
+    let area = kms_area(s, k)
+    if x != area.x1 as i64 || y != area.y1 as i64 || w.input_only || w.depth != 24 || w.visual != VISUAL ||
        w.width != k.mode.width || w.height != k.mode.height { return false }
-    let area = PxBox { x2: k.mode.width as i32, y2: k.mode.height as i32 }
     return window_alone(s, w, &area)
 }
 
@@ -176,7 +196,7 @@ fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
     let l = &buf.layout
     if drmPrimeFDToHandle(fd, buf.fd as i32, &handles[0]) != 0 { return 0 }
     // PRIME imports can return an existing handle. Never close our dumb BOs.
-    if handles[0] == k.screens[0].handle || handles[0] == k.screens[1].handle { return 0 }
+    for i in 0..kms_count(k) { for own in kms_at(k, i).screens { if handles[0] == own.handle { return 0 } } }
     defer drmCloseBufferHandle(fd, handles[0])
     for i in 1..l.count { handles[i] = handles[0] }
     // With modifiers, unless nobody named one or the driver has none at all.
@@ -203,31 +223,34 @@ fn direct_held(d: *DirectState) -> bool { return d.front.job != null || d.next.j
 
 // The display may still read the storage of this job, or an image that shares
 // its idle fence. Such a job must not signal and must not be flipped.
-fn direct_shares(d: *DirectState, job: *PresentJob) -> bool {
-    if job.pixmap == null { return false }
-    let held: [2]*PresentJob = [d.front.job, d.next.job]
-    for i in 0..2 {
-        let other = held[i]
+fn direct_shares(state: *PresentState, job: *PresentJob) -> bool { return direct_sharers(state, job) != 0 }
+
+// The outputs that do so, one bit each.
+fn direct_sharers(state: *PresentState, job: *PresentJob) -> u32 {
+    if job.pixmap == null { return 0 }
+    var found: u32
+    for i in 0..DIRECT_JOBS {
+        let other = direct_job(state, i)
         if other == null { continue }
-        if other.pixmap == job.pixmap || (job.idle != 0 && job.idle == other.idle) { return true }
-        if job.pixmap.dma != null && other.pixmap.dma != null &&
-           dma_same_storage((job.pixmap.dma as *DriBuffer).fd, (other.pixmap.dma as *DriBuffer).fd) { return true }
+        if other.pixmap == job.pixmap || (job.idle != 0 && job.idle == other.idle) ||
+           (job.pixmap.dma != null && other.pixmap.dma != null &&
+            dma_same_storage((job.pixmap.dma as *DriBuffer).fd, (other.pixmap.dma as *DriBuffer).fd)) { found |= 1u32 << (i / 2) }
     }
-    return false
+    return found
 }
 
-// The image shares its release timeline with a frame that the display holds. A
-// signal for the later one would release the earlier one too.
-fn direct_ahead(d: *DirectState, job: *PresentJob) -> bool {
-    if job.release == null { return false }
-    let held: [2]*PresentJob = [d.front.job, d.next.job]
-    for other in held { if other != null && other.release == job.release { return true } }
-    return false
+// The outputs that hold a frame with the same release timeline. A signal for this
+// one, which is later, would release the earlier one too. So when it is copied, and
+// given back at once, it has to wait until they hold no image any more.
+fn direct_ahead(state: *PresentState, job: *PresentJob) -> u32 {
+    if job.release == null { return 0 }
+    var found: u32
+    for i in 0..DIRECT_JOBS {
+        let other = direct_job(state, i)
+        if other != null && other.release == job.release { found |= 1u32 << (i / 2) }
+    }
+    return found
 }
-
-// Whether a frame that is copied, and so given back at once, has to wait until
-// the display holds no image any more.
-fn direct_must_leave(s: *Server, job: *PresentJob) -> bool { return direct_ahead(&(s.present as *PresentState).direct, job) }
 
 // Copy a held image into its window. The window may have changed since.
 fn direct_save(s: *Server, job: *PresentJob) {
@@ -259,11 +282,19 @@ fn direct_save(s: *Server, job: *PresentJob) {
     damage_region(s, w.id, &job.update)
 }
 
+// The same on the way out. What it changes is on this output, unless the window has
+// moved since.
+fn direct_save_late(s: *Server, k: *Kms, job: *PresentJob) {
+    direct_save(s, job)
+    k.scene_dirty = true
+    if kms_count(k) > 1 { s.repaint = true }
+}
+
 fn direct_give_back(s: *Server, k: *Kms, frame: *DirectFrame) -> *PresentJob {
     let job = frame.job
     let id = frame.id
     frame[0] = DirectFrame {}
-    (s.present as *PresentState).direct.ops.release(k, job.pixmap.dma as *DriBuffer, id)
+    direct_on(s, k).ops.release(k, job.pixmap.dma as *DriBuffer, id)
     present_release(job)
     present_signal(s, job)
     return job
@@ -272,13 +303,12 @@ fn direct_give_back(s: *Server, k: *Kms, frame: *DirectFrame) -> *PresentJob {
 // Take the news of an output: which picture is on the screen now. True when a
 // frame changed its state. Jobs that waited for it can go on.
 fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
-    let state = s.present as *PresentState
     let image = k.flip.image_shown
     let own = k.flip.own_shown
     k.flip.image_shown = false
     k.flip.own_shown = false
-    if state == null { return false }
-    let d = &state.direct
+    if s.present == null { return false }
+    let d = direct_on(s, k)
     if !direct_held(d) { return own }
     if image && d.next.job != null {
         if d.front.job != null { present_free(s, direct_give_back(s, k, &d.front)) }
@@ -291,7 +321,7 @@ fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
         s.dma_frames += 1
         s.direct_frames += 1
         present_finish(s, d.front.job, 1)
-        if d.leaving { direct_save(s, d.front.job); s.repaint = true }
+        if d.leaving { direct_save_late(s, k, d.front.job) }
         // A compositor and recorders hear of the frame, though nothing is copied.
         else if !d.front.job.steps.cancelled { damage_region(s, d.front.job.target.window, &d.front.job.update) }
     }
@@ -299,7 +329,7 @@ fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
         if d.front.job != null { present_free(s, direct_give_back(s, k, &d.front)) }
         if d.next.job != null {
             // Lost, or replaced by a mode change before it was shown.
-            if !d.lost { direct_save(s, d.next.job); s.repaint = true }
+            if !d.lost { direct_save_late(s, k, d.next.job) }
             let job = direct_give_back(s, k, &d.next)
             s.frames += 1
             s.dma_frames += 1
@@ -312,27 +342,46 @@ fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
     return image || own
 }
 
+// Whether any output holds an image.
 fn direct_busy(s: *Server) -> bool {
     let state = s.present as *PresentState
-    return state != null && direct_held(&state.direct)
+    if state == null { return false }
+    for i in 0..s.output_count { if direct_held(&state.direct[i]) { return true } }
+    return false
+}
+
+// Whether an output shows an image and goes on doing so. What changes in the
+// server's own picture is not seen there.
+fn direct_hides(s: *Server, k: *Kms) -> bool {
+    if s.present == null { return false }
+    let d = direct_on(s, k)
+    return direct_held(d) && !d.leaving
 }
 
 fn direct_advance(s: *Server, now: i64) -> bool {
-    let k = s.native_ctx as *Kms
-    if k == null || (!k.flip.image_shown && !k.flip.own_shown) { return false }
-    return direct_settle(s, k, now)
+    let owner = s.native_ctx as *Kms
+    if owner == null { return false }
+    var news: bool
+    for i in 0..kms_count(owner) {
+        let k = kms_at(owner, i)
+        if (k.flip.image_shown || k.flip.own_shown) && direct_settle(s, k, now) { news = true }
+    }
+    return news
 }
 
-// The device is closed, so the display holds nothing any more.
-fn direct_end(s: *Server, k: *Kms, now: i64) {
-    k.flip.own_shown = true
-    direct_settle(s, k, now)
+// The device is closed, so the displays hold nothing any more.
+fn direct_end(s: *Server, owner: *Kms, now: i64) {
+    for i in 0..kms_count(owner) {
+        let k = kms_at(owner, i)
+        k.flip.own_shown = true
+        direct_settle(s, k, now)
+    }
 }
 
 // The event did not come. The image may be on the screen or not, so it stays
 // held until the server's own picture has certainly replaced it.
-fn direct_lost(s: *Server, now: i64) {
-    let d = &(s.present as *PresentState).direct
+fn direct_lost(s: *Server, k: *Kms, now: i64) {
+    let d = direct_on(s, k)
     if d.next.job == null { return }
     direct_save(s, d.next.job)
     d.lost = true
@@ -342,30 +391,39 @@ fn direct_lost(s: *Server, now: i64) {
     d.losses += 1
 }
 
-// Back to the server's own picture, without waiting for it.
-fn direct_leave(s: *Server) {
+// Back to the server's own picture on all outputs, without waiting for it.
+fn direct_leave(s: *Server) { direct_leave_on(s, DIRECT_ALL) }
+
+// The same for some outputs, one bit each.
+fn direct_leave_on(s: *Server, which: u32) {
     let state = s.present as *PresentState
-    if state == null { return }
-    let d = &state.direct
-    if d.leaving || !direct_held(d) { return }
-    d.leaving = true
-    if d.front.job != null { direct_save(s, d.front.job) }
-    s.repaint = true
+    if state == null || which == 0 { return }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if (which & (1u32 << i)) == 0 || d.leaving || !direct_held(d) { continue }
+        d.leaving = true
+        if d.front.job != null { direct_save(s, d.front.job) }
+        // The others have nothing new to show.
+        let owner = s.native_ctx as *Kms
+        if owner != null && i < kms_count(owner) { kms_at(owner, i).scene_dirty = true } else { s.repaint = true }
+    }
 }
 
 // The same, because of something that others did. When that comes again and again, as
 // from a recorder that reads the screen, every change would cost a refresh, so the
 // frames are copied for a while.
-fn direct_disturbed(s: *Server) {
+fn direct_disturbed(s: *Server, which: u32) {
     let state = s.present as *PresentState
-    if state == null { return }
-    let d = &state.direct
-    if d.leaving || !direct_held(d) { return }
-    if d.now - d.since < DIRECT_SHORT_NS {
-        if d.short > 0 { d.barred = max_i64(d.barred, d.now + (DIRECT_SHORT_NS << min_i64(d.short - 1, 3))) }
-        d.short += 1
-    } else { d.short = 0 }
-    direct_leave(s)
+    if state == null || which == 0 { return }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if (which & (1u32 << i)) == 0 || d.leaving || !direct_held(d) { continue }
+        if state.now - d.since < DIRECT_SHORT_NS {
+            if d.short > 0 { d.barred = max_i64(d.barred, state.now + (DIRECT_SHORT_NS << min_i64(d.short - 1, 3))) }
+            d.short += 1
+        } else { d.short = 0 }
+    }
+    direct_leave_on(s, which)
 }
 
 // Requests that neither read nor change windows, images or the picture. All
@@ -384,41 +442,46 @@ fn direct_ignores(op: u8) -> bool {
 
 // In milliseconds, -1 when nothing is due.
 fn direct_tick(s: *Server, now: i64) -> i64 {
-    let state = s.present as *PresentState
-    let k = s.native_ctx as *Kms
-    if state == null || k == null { return -1 }
-    let d = &state.direct
+    let owner = s.native_ctx as *Kms
+    if s.present == null || owner == null { return -1 }
+    var delay: i64 = -1
+    for i in 0..kms_count(owner) {
+        let wait = direct_tick_on(s, kms_at(owner, i), now)
+        if wait >= 0 && (delay < 0 || wait < delay) { delay = wait }
+    }
+    return delay
+}
+
+fn direct_tick_on(s: *Server, k: *Kms, now: i64) -> i64 {
+    let d = direct_on(s, k)
     if d.leaving || !direct_held(d) { return -1 }
+    let bit = 1u32 << k.index
     var frame = &d.next
     if frame.job == null { frame = &d.front }
     let idle = d.next.job == null && now >= d.expires
     // Nobody disturbed it when its program only stopped or closed the window.
-    if idle || frame.job.steps.cancelled { direct_leave(s); return -1 }
-    if k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty && !pointer_fits(k, s, now)) ||
-       !direct_scene(s, k, find_window(s, frame.job.target.window)) {
-        direct_disturbed(s)
+    if idle || frame.job.steps.cancelled { direct_leave_on(s, bit); return -1 }
+    if k.cursor_dirty || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
+        direct_disturbed(s, bit)
         return -1
     }
-    // Something changed under the window. Requests that touch the window itself
-    // have ended direct scanout before.
-    if scene_dirty(s) || k.scene_dirty { direct_covers(s, k) }
     if d.next.job != null { return -1 }
     return (d.expires - now + 999999) / 1000000
 }
 
 // The monitor shows none of the server's own pictures now. Each of them is
-// painted anew when it is needed.
-fn direct_covers(s: *Server, k: *Kms) {
+// painted anew when it is needed. Changes from here on are not even noted for this
+// output, see kms_latch_damage.
+fn direct_covers(k: *Kms) {
     plates_spoil(k)
     for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
-    s.repaint = false
-    s.scene.count = 0
     k.scene_dirty = false
+    k.cursor_dirty = false
 }
 
 fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
     let pm = job.pixmap
-    if job.crtc != CRTC_ID || !job.whole || pm.dma == null || pm.backing != null ||
+    if !job.whole || pm.dma == null || pm.backing != null ||
        job.x != 0 || job.y != 0 { return false }
     let w = find_window(s, job.target.window)
     if !direct_scene(s, k, w) || w.owner != job.slot || pm.owner != job.slot ||
@@ -435,9 +498,10 @@ fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
 
 // Whether the display will take this job now or when it is ready for it.
 fn direct_takes(s: *Server, job: *PresentJob, now: i64) -> bool {
-    let d = &(s.present as *PresentState).direct
-    let k = s.native_ctx as *Kms
-    return k != null && !k.flip.gone && now >= d.barred && !flip_wants_mode(k, now) && !direct_shares(d, job) &&
+    let k = direct_head(s, job)
+    if k == null { return false }
+    let d = direct_on(s, k)
+    return !k.flip.gone && now >= d.barred && !flip_wants_mode(k, now) && !direct_shares(s.present as *PresentState, job) &&
         direct_suits(s, k, job) && !direct_refused(d, job, now)
 }
 
@@ -469,12 +533,18 @@ fn direct_start_ns(s: *Server, job: *PresentJob, clock: *FrameClock, deadline: u
 // DIRECT_WAIT says that a flip under way has to end first.
 fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     if !s.direct_enabled || job.pixmap == null { return DIRECT_NO }
-    let d = &(s.present as *PresentState).direct
-    let k = s.native_ctx as *Kms
-    // One image of a window after the other.
-    if d.next.job != null && d.next.job.target.window == job.target.window { return DIRECT_WAIT }
-    if direct_shares(d, job) { direct_leave(s); return DIRECT_WAIT }
-    if k == null || k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) || direct_refused(d, job, now) { return DIRECT_NO }
+    let state = s.present as *PresentState
+    // One image of a window after the other, also when it went to another output.
+    for i in 0..s.output_count {
+        let other = state.direct[i].next.job
+        if other != null && other.target.window == job.target.window { return DIRECT_WAIT }
+    }
+    let sharers = direct_sharers(state, job)
+    if sharers != 0 { direct_leave_on(s, sharers); return DIRECT_WAIT }
+    let k = direct_head(s, job)
+    if k == null { return DIRECT_NO }
+    let d = direct_on(s, k)
+    if k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) || direct_refused(d, job, now) { return DIRECT_NO }
     if k.pending || d.next.job != null { return DIRECT_WAIT }
     if d.ops.flip == null { d.ops = DirectOps { acquire: direct_acquire, flip: direct_flip, release: direct_release } }
     let buf = job.pixmap.dma as *DriBuffer
@@ -514,8 +584,6 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     d.next = DirectFrame { job: job, id: id }
     // This image covers all that changed before it.
     d.leaving = false
-    direct_covers(s, k)
-    if k.cursor != null { k.cursor.native_dirty = false }
-    k.cursor_dirty = false
+    direct_covers(k)
     return DIRECT_TAKEN
 }
