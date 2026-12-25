@@ -55,7 +55,7 @@ build/test-modes_live: tests/app_display.fsc tests/clipboard_live.fsc tests/vidm
 build/test-fullscreen_live: tests/fullscreen_wm.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/app_display.fsc
 MODE_CLIENTS = build/test-modes_live build/test-fullscreen_live
 
-build/test-%: tests/%.fsc $(SOURCES) Makefile | build
+build/test-%: tests/%.fsc $(SOURCES) VERSION Makefile | build
 	$(COMPILE) --mem-warnings-as-errors $< -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 RENDER_NODE ?=
