@@ -1,0 +1,214 @@
+// A server on the libdrm stand-in, which keeps the state of the card as a
+// kernel does, so a test can compare all of it.
+import std.dynlib
+import std.io
+import std.mem
+import std.os
+import std.testing
+import backends.native.kms
+import backends.native.native_display
+import backends.native.seat
+import core.model
+import drm_stand_state as fake
+
+const CONSOLE: u32 = 7          // the framebuffer of the console
+const OLD_CURSOR: u32 = 8       // and of a cursor that was left on
+const SECOND: i64 = 1000000000
+
+var drm: *fake.StandIn
+var before: [fake.STAND_VALUES]u64
+var before_data: [fake.STAND_VALUES]u64       // what the blobs had in them
+var server: *Server
+var native: NativeDisplay
+var queue: i64
+var pipe_end: i64 = -1
+
+fn blob(first: u8, length: u32, owned: bool) -> u64 {
+    drm.last_blob += 1
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        if b.id != 0 { continue }
+        b[0] = fake.StandBlob { id: 1000 + drm.last_blob, length: length, owned: owned }
+        for j in 0..(length as i64) { b.data[j] = first }
+        return b.id as u64
+    }
+    return 0
+}
+fn data(at: i64) -> u64 {
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        if b.id == 0 || b.id as u64 != drm.values[at] { continue }
+        var sum: u64 = 17
+        for j in 0..(b.length as i64) { sum = sum * 31 + b.data[j] as u64 }
+        return sum
+    }
+    return 0
+}
+// EDID, HDR metadata, mode and color tables.
+fn is_blob(at: i64) -> bool {
+    let slot = at % 16
+    if at < fake.S_CRTC { return slot == 3 || slot == 5 }
+    return at < fake.S_PLANE && (slot == 1 || (slot >= 3 && slot <= 5))
+}
+
+fn edid(hdr: bool) -> u64 {
+    let id = blob(0, 256, true)
+    var d: *u8
+    for i in 0..fake.STAND_BLOBS { if drm.blobs[i].id as u64 == id { d = &drm.blobs[i].data[0] } }
+    if !hdr || d == null { return id }
+    for i in 1..7 { d[i] = 255 }
+    d[18] = 1; d[19] = 4; d[20] = 0xb0; d[126] = 1
+    d[128] = 2; d[129] = 3; d[130] = 12
+    d[132] = 0xe3; d[133] = 5; d[134] = 128
+    d[136] = 0xe3; d[137] = 6; d[138] = 4; d[139] = 1
+    for part in 0..2 {
+        var sum: i64
+        for i in 0..127 { sum += d[part * 128 + i] as i64 }
+        d[part * 128 + 127] = (256 - (sum & 255)) as u8
+    }
+    return id
+}
+
+fn open_pipe(handle: *void, path: *const u8, fd: *i32) -> i32 {
+    var ends: [2]i32
+    if @syscall(293, &ends[0], 0x80800) != 0 { return -1 }
+    if pipe_end >= 0 { os_close(pipe_end) }
+    pipe_end = ends[1] as i64
+    fd[0] = ends[0]
+    return 1
+}
+fn shut(handle: *void, id: i32) -> i32 { return 0 }
+
+fn a_mode(w: u16, h: u16) -> fake.StandMode {
+    var m = Mode { clock: 25175, width: w, h_start: w + 1, h_end: w + 2, h_total: 800,
+        height: h, v_start: h + 1, v_end: h + 2, v_total: 525 }
+    if w == 8 { m.kind = 8 }
+    return (&m as *fake.StandMode)[0]
+}
+
+// How many monitors `prepare` connects. They have CRTCs of the same number.
+var wired: i64 = 2
+var third_color: bool
+
+// Monitors that show a console. `dirty` is what a program that changed
+// color, rotation and the cursor may leave.
+fn prepare(atomic: bool, dirty: bool, hdr: bool) {
+    let memory = drm.map_fd
+    drm[0] = fake.StandIn { map_fd: memory }
+    drm.outputs = wired
+    fake.stand_card(drm, atomic)
+    drm.mode = a_mode(8, 4)
+    drm.mode2 = a_mode(4, 2)
+    drm.fbs_known[0] = CONSOLE
+    drm.fbs_known[1] = OLD_CURSOR
+    let v = &drm.values[0]
+    for i in 0..wired {
+        drm.links[i] = fake.StandConnector { id: i as u32 + 1, kind: 15, number: i as u32 + 1, connection: 1, count: 2 }
+        v[i * 16] = i as u64 + 1
+        v[i * 16 + 2] = 8
+        v[i * 16 + 5] = edid(hdr && i == 0)
+        let mode = blob(0, 68, false)
+        for j in 0..fake.STAND_BLOBS { if drm.blobs[j].id as u64 == mode { mem_copy_bytes(&drm.blobs[j].data[0], &drm.mode.data[0], 68) } }
+        v[fake.S_CRTC + i * 16] = 1
+        v[fake.S_CRTC + i * 16 + 1] = mode
+        let at = fake.stand_primary(i)
+        v[at] = i as u64 + 1
+        v[at + 1] = CONSOLE as u64
+        v[at + 4] = (8 * 65536) as u64
+        v[at + 5] = (4 * 65536) as u64
+        v[at + 8] = 8
+        v[at + 9] = 4
+    }
+    if dirty {
+        v[1] = 9
+        v[3] = blob(3, 32, false)
+        v[fake.S_CRTC + 2] = 1
+        for slot in 3..6 { v[fake.S_CRTC + slot] = blob(slot as u8, 64, false) }
+        v[fake.S_PLANE + 10] = 4
+        v[fake.S_PLANE + 11] = 0x7fff
+        let cursor = fake.S_PLANE + 32
+        v[cursor] = 1
+        v[cursor + 1] = OLD_CURSOR as u64
+        v[cursor + 4] = (2 * 65536) as u64
+        v[cursor + 5] = (2 * 65536) as u64
+        v[cursor + 6] = 3
+        v[cursor + 8] = 2
+        v[cursor + 9] = 2
+    }
+    before = drm.values
+    for at in 0..fake.STAND_VALUES { before_data[at] = data(at) }
+}
+
+fn acquire(old: bool, color: *const u8) -> bool {
+    server = server_new(8, 4)
+    if server == null { return false }
+    let s = server
+    s.native_path = "/dev/dri/card0"
+    s.old_kms = old
+    s.outputs[0].color = color
+    if third_color { s.outputs[2].color = "90,90,90" }
+    mem_set_bytes(&native as *u8, 0, sizeof(NativeDisplay))
+    let n = &native
+    queue = @syscall(291, 0x80000)
+    n.session = Seat { fd: -1, enabled: true, handle: s as *void, get_device: open_pipe, put_device: shut }
+    native_heads(s, n)
+    n.devices.fd = -1
+    return acquire_output(s, n, queue)
+}
+
+fn release() {
+    release_output(server, &native)
+    server_free(server)
+    os_close(queue)
+}
+
+// What a CRTC shows, 0 for nothing.
+fn shows(head: i64) -> u32 {
+    if drm.values[fake.S_CRTC + head * 16] == 0 { return 0 }
+    return drm.values[fake.stand_primary(head) + 1] as u32
+}
+fn ours(k: *Kms, head: i64) -> bool { return shows(head) != 0 && shows(head) == k.screens[k.front].id }
+
+// The card is as the last program left it. Only the numbers of blobs differ.
+fn as_before() -> bool {
+    var same = true
+    for at in 0..fake.STAND_VALUES {
+        let equal = (is_blob(at) && data(at) == before_data[at]) || (!is_blob(at) && drm.values[at] == before[at])
+        if !equal { same = false; io_print("  differs at "); io_print_i64(at); io_println("") }
+    }
+    return same
+}
+fn no_blobs_left() -> bool {
+    for i in 0..fake.STAND_BLOBS {
+        let b = &drm.blobs[i]
+        // The EDIDs belong to the kernel.
+        var kernel: bool
+        for j in 0..fake.STAND_OUTPUTS { kernel = kernel || b.id as u64 == drm.values[j * 16 + 5] }
+        if b.id != 0 && b.owned && !kernel { return false }
+    }
+    return drm.bad_blob == 0
+}
+fn clean(what: *const u8) {
+    test_expect(as_before() && no_blobs_left() && drm.shown_removed == 0, what)
+}
+
+// Take the server to its next turn, some time from now.
+fn turn(later: i64) { output_tick(server, &native, os_clock_ns() + later) }
+
+// Find the stand-in and prove that it is preloaded.
+fn stage_open() -> bool {
+    let lib = dynlib_open("build/drm-stand-in.so", 2)
+    if lib == null { io_eprintln("no libdrm stand-in"); return false }
+    // The stand-in stays, since it was there before.
+    defer dynlib_close(lib)
+    let find = dynlib_sym(lib, "stand_in_state") as extern fn() -> *fake.StandIn
+    drm = find()
+    // Prove the preload before the KMS code can reach the real library.
+    drm.no_master = true
+    let absent = drmIsMaster(-1)
+    drm.no_master = false
+    if absent != 0 || drmIsMaster(-1) != 1 { io_eprintln("libdrm stand-in is not preloaded"); return false }
+    drm.map_fd = @syscall(319, "buffers", 0)
+    if drm.map_fd < 0 || @syscall(77, drm.map_fd, 4096) != 0 { return false }
+    return true
+}

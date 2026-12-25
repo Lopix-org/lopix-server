@@ -1,0 +1,344 @@
+// Three monitors on one card: start, refusal, too few CRTCs, a cable that comes
+// and goes, lost events, the seat away and power. The libdrm stand-in keeps the
+// state of the card. Run it only with that stand-in: make test-heads.
+import std.mem
+import std.os
+import std.testing
+import protocol.wire
+import backends.native.kms
+import backends.native.native_display
+import card_stage
+import core.model
+import core.properties
+import core.slots
+import display.modes
+import display.monitors
+import drm_stand_state as fake
+
+fn head(i: i64) -> *Kms { return &native.heads.list[i] }
+fn state(i: i64) -> *MonState { return &server.outputs[i].monitor }
+
+// The CRTC of an output shows its picture, or the next one that is on the way.
+fn lit(i: i64) -> bool {
+    let k = head(i)
+    if k.crtc == 0 { return false }
+    return ours(k, k.crtc as i64 - 1) || (k.pending && shows(k.crtc as i64 - 1) == k.screens[1 - k.front].id)
+}
+fn off(i: i64) -> bool { return state(i).panel.connection == CONNECTED && state(i).list.current < 0 && head(i).disabled }
+
+// As a client would do it, with a mode of the output's list.
+var client: *Client
+fn ask(crtc: i64, mode: u32, x: u16, y: u16) -> u8 {
+    var q: [32]u8
+    q[0] = 130
+    q[1] = 21
+    let st = state(crtc)
+    write32(q[..], 4, crtc_id(server, st), false)
+    write32(q[..], 12, st.config_timestamp, false)
+    write16(q[..], 16, x, false)
+    write16(q[..], 18, y, false)
+    write32(q[..], 20, mode, false)
+    write16(q[..], 24, 1, false)
+    write32(q[..], 28, output_id(server, st), false)
+    var n: i64 = 32
+    if mode == 0 { n = 28 }
+    write16(q[..], 2, (n / 4) as u16, false)
+    client.out_len = 0
+    if !handle_monitor(server, client, q[..n]) || client.out_len < 32 { return 255 }
+    // The reply comes after the events, and starts with 1.
+    for at in 0..client.out_len by 32 { if client.output[at] == 1 { return client.output[at + 1] } }
+    return 255
+}
+fn on(i: i64, x: u16) -> u8 { return ask(i, state(i).list.entries[0].id, x, 0) }
+
+fn start(old: bool) -> bool {
+    if !acquire(old, null) { return false }
+    client = client_open(server, 0)
+    client.active = true
+    return true
+}
+
+fn all_at_once() {
+    for old in 0..2 {
+        prepare(true, false, false)
+        test_expect(start(old == 1) && server.output_count == 3, "three outputs")
+        test_expect(lit(0) && lit(1) && lit(2) && server.windows[0].width == 24 && server.windows[0].height == 4, "side by side")
+        for i in 0..3 {
+            test_expect(state(i).list.x as i64 == i * 8 && state(i).list.y == 0 && server.outputs[i].clock.active, "place and clock")
+            test_expect(state(i).list.entries[0].id == kms_first_mode(i) || i == 0, "modes in a range of its own")
+            test_expect(find_out_prop(state(i), atom_intern(server, "EDID"[0..4], true)) != null && server.outputs[i].edid_length == 256, "EDID")
+        }
+        test_expect(state(0).list.entries[0].id == 0x106, "the first mode has its old number")
+        test_expect(str_equal(output_name(server, state(2)), "Lopix-2") && output_id(server, state(2)) == 0x109 && crtc_id(server, state(2)) == 0x10a, "names and numbers")
+        if old == 0 { test_expect(drm.sets == 1 && drm.old_calls == 0, "in one commit") }
+        // Off and on again together.
+        let sets = drm.sets
+        test_expect(kms_power(server, false) && shows(0) == 0 && shows(1) == 0 && shows(2) == 0, "all dark")
+        test_expect(kms_power(server, true) && lit(0) && lit(1) && lit(2), "all lit")
+        if old == 0 { test_expect(drm.sets == sets + 2, "with one commit each") }
+        release()
+        if old == 0 { clean("given back as it was") }
+        else { test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE && shows(2) == CONSOLE && no_blobs_left(), "the console is back") }
+    }
+}
+
+// Not enough bandwidth for the third.
+fn refusal() {
+    prepare(true, false, false)
+    drm.most = 2
+    test_expect(start(false) && native.card.atomic && server.output_count == 3, "atomic control stays")
+    test_expect(lit(0) && lit(1) && off(2) && server.windows[0].width == 16, "two pictures, and the third is connected but off")
+    let sets = drm.sets
+    test_expect(on(2, 0) == 3 && lit(0) && lit(1) && shows(2) == 0 && drm.sets == sets && off(2), "RandR says that it failed, nothing changes")
+    test_expect(ask(0, 0, 0, 0) == 0 && on(2, 0) == 0 && lit(1) && lit(2) && shows(0) == 0, "with another one off it works")
+    test_expect(on(0, 0) == 3 && off(0), "and now the first is refused")
+    drm.most = 0
+    release()
+    clean("given back as it was")
+
+    // The old calls find out one by one.
+    prepare(true, false, false)
+    for i in 0..3 { dark(i) }
+    drm.most = 2
+    test_expect(start(true) && server.output_count == 3 && lit(0) && lit(1) && off(2), "two pictures with the old calls")
+    test_expect(on(2, 0) == 3 && ask(1, 0, 0, 0) == 0 && on(2, 0) == 0 && lit(0) && lit(2), "one at a time")
+    release()
+}
+
+// Nobody has used this output before the server.
+fn dark(i: i64) {
+    let v = &drm.values[0]
+    v[i * 16] = 0
+    v[fake.S_CRTC + i * 16] = 0
+    v[fake.S_CRTC + i * 16 + 1] = 0
+    v[fake.stand_primary(i)] = 0
+    v[fake.stand_primary(i) + 1] = 0
+    before = drm.values
+    for at in 0..fake.STAND_VALUES { before_data[at] = data(at) }
+}
+
+// Three monitors and two CRTCs.
+fn few_crtcs() {
+    for old in 0..2 {
+        prepare(true, false, false)
+        dark(2)
+        drm.crtcs = 2
+        for i in 0..3 { drm.routes[i] = 3 }
+        test_expect(start(old == 1) && server.output_count == 3 && lit(0) && lit(1) && off(2) && head(2).crtc == 0, "the third has no CRTC")
+        test_expect(on(2, 0) == 3 && lit(0) && lit(1), "refused while both are in use")
+        test_expect(ask(0, 0, 0, 0) == 0 && on(2, 0) == 0 && head(2).crtc == 1 && lit(2) && lit(1) && head(0).crtc == 0, "it takes the CRTC of one that is off")
+        test_expect(on(0, 0) == 3 && off(0), "which has none now")
+        test_expect(kms_power(server, false) && kms_power(server, true) && lit(1) && lit(2) && off(0), "power")
+        test_expect(ask(1, 0, 0, 0) == 0 && on(0, 0) == 0 && lit(0) && lit(2) && head(0).crtc == 2, "and then takes another")
+        release()
+        test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE && drm.values[0] == 1 && drm.values[16] == 2 && drm.values[32] == 0 && drm.shown_removed == 0 && no_blobs_left(),
+            "each monitor has its first CRTC back")
+        if old == 0 { clean("and all else") }
+    }
+}
+
+// The third monitor works only with the CRTC that the first one uses.
+fn moves() {
+    prepare(true, false, false)
+    for i in 0..3 { dark(i) }
+    drm.routes[0] = 5
+    drm.routes[2] = 1
+    test_expect(start(false) && lit(0) && lit(1) && lit(2) && head(0).crtc == 3 && head(2).crtc == 1 && drm.sets == 1, "the start finds a way for all")
+    release()
+    clean("given back as it was")
+
+    for old in 0..2 {
+        prepare(true, false, false)
+        for i in 0..3 { dark(i) }
+        drm.routes[0] = 5
+        drm.routes[2] = 1
+        drm.links[2].connection = 2
+        test_expect(start(old == 1) && server.output_count == 2 && head(0).crtc == 1, "without the third")
+        drm.links[2].connection = 1
+        turn(2 * SECOND)
+        test_expect(server.output_count == 3 && off(2) && head(2).crtc == 0, "plugged in")
+        let sets = drm.sets
+        let second = head(1).flips
+        if old == 1 {
+            test_expect(on(2, 0) == 3 && head(0).crtc == 1 && lit(0) && lit(1), "the old calls cannot move a picture")
+            test_expect(ask(0, 0, 0, 0) == 0 && on(2, 0) == 0 && on(0, 0) == 0 && lit(0) && lit(1) && lit(2) && head(0).crtc == 3, "but one that is off")
+        } else {
+            drm.fail_at = drm.commits + 2
+            drm.fail = -22
+            test_expect(on(2, 0) == 3 && head(0).crtc == 1 && head(2).crtc == 0 && lit(0) && lit(1) && server.outputs[0].clock.active, "a refused move changes nothing")
+            drm.fail_at = 0
+            test_expect(on(2, 0) == 0 && lit(0) && lit(1) && lit(2) && head(0).crtc == 3 && drm.sets == sets + 1, "the first moves in the same commit")
+            test_expect(server.outputs[0].clock.active && server.outputs[2].clock.active && head(1).flips == second, "with a new clock")
+            server.repaint = true
+            turn(0)
+            test_expect(head(0).pending && head(1).pending && head(2).pending && drm.flips == 4, "all go on")
+        }
+        release()
+        clean("given back as it was")
+    }
+}
+
+// One event of the kernel for the flip of an output.
+fn event(i: i64) {
+    var b: [32]u8
+    let k = head(i)
+    write32(b[..], 0, 2, false)
+    write32(b[..], 4, 32, false)
+    write32(b[..], 8, k.tag as u32, false)
+    write32(b[..], 12, (k.tag >> 32) as u32, false)
+    write32(b[..], 24, 5, false)
+    write32(b[..], 28, k.crtc, false)
+    test_expect(os_write(pipe_end, &b[0], 32) == 32, "event")
+    output_event(server, &native, 1, os_clock_ns())
+}
+
+fn lost_events() {
+    for old in 0..2 {
+        prepare(true, false, false)
+        test_expect(start(old == 1), "acquired")
+        let s = server
+        s.repaint = true
+        turn(0)
+        test_expect(head(0).pending && head(1).pending && head(2).pending, "three flips under way")
+        for round in 1..4 {
+            event(0)
+            event(2)
+            test_expect(!head(0).pending && !head(2).pending && head(1).pending && head(0).flips == round && head(2).flips == round, "one waits alone")
+            s.repaint = true
+            turn(0)
+        }
+        test_expect(head(1).scene_dirty && head(1).flips == 0 && !head(0).scene_dirty, "it has the new picture still to come")
+        let tag = head(1).tag
+        turn(SECOND / 4)
+        test_expect(head(1).flip.lost == 1 && head(1).pending && head(1).tag > tag, "after 200 ms it goes on")
+        test_expect(head(0).active && head(1).active && head(2).active && s.output_count == 3, "all stay on")
+        release()
+    }
+}
+
+fn cables() {
+    for old in 0..2 {
+        prepare(true, false, false)
+        drm.links[2].connection = 2
+        test_expect(start(old == 1) && server.output_count == 2 && lit(0) && lit(1), "two monitors")
+        let s = server
+        let _ = slot_put(&s.windows[0].randr_masks, client.slot, 0x7f)
+        turn(2 * SECOND)
+        test_expect(s.output_count == 2, "nothing new")
+        for i in 0..3 { drm.probes[i] = 0 }
+        client.out_len = 0
+        drm.links[2].connection = 1
+        turn(4 * SECOND)
+        test_expect(s.output_count == 3 && off(2) && client.out_len > 0 && lit(0) && lit(1), "the third comes, off, with events")
+        test_expect(drm.probes[0] == 0 && drm.probes[1] == 0, "the others are not asked for it")
+        test_expect(on(2, 8) == 0 && lit(2) && s.windows[0].width == 16, "and can be switched on")
+        // Pull each in turn. The others keep their picture and their clock.
+        for i in 0..3 {
+            drm.links[i].connection = 2
+            client.out_len = 0
+            turn((i * 4 + 6) * SECOND)
+            test_expect(state(i).panel.connection == DISCONNECTED && state(i).list.current < 0 && !head(i).active && client.out_len > 0, "pulled")
+            test_expect(s.outputs[i].edid_length == 0 && find_out_prop(state(i), atom_intern(s, "EDID"[0..4], true)) == null, "without EDID")
+            drm.links[i].connection = 1
+            turn((i * 4 + 8) * SECOND)
+            test_expect(off(i) && s.output_count == 3 && s.outputs[i].edid_length == 256, "back in the same place, off")
+            test_expect(on(i, 0) == 0 && lit(i), "on again")
+        }
+        // All at once, and one that comes back.
+        for i in 0..3 { drm.links[i].connection = 2 }
+        turn(30 * SECOND)
+        for i in 0..3 { test_expect(state(i).panel.connection == DISCONNECTED && !head(i).active, "all gone") }
+        drm.links[1].connection = 1
+        turn(32 * SECOND)
+        test_expect(head(1).fd >= 0 && on(1, 0) == 0 && lit(1), "one is enough")
+        release()
+        test_expect(drm.shown_removed == 0 && no_blobs_left(), "nothing is left")
+    }
+}
+
+// Sleep and the switch to another console take the card away.
+fn seat_away() {
+    for old in 0..2 {
+        prepare(true, false, false)
+        test_expect(start(old == 1), "acquired")
+        let s = server
+        test_expect(ask(0, state(0).list.entries[1].id, 2, 1) == 0 && ask(1, 0, 0, 0) == 0, "a layout")
+        release_output(s, &native)
+        test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE && shows(2) == CONSOLE, "the console")
+        for i in 0..3 { test_expect(state(i).panel.connection == CONNECTED && !s.outputs[i].clock.active, "RandR keeps the outputs") }
+        test_expect(on(1, 0) == 3, "no change without the card")
+        test_expect(acquire_output(s, &native, queue) && s.output_count == 3, "back")
+        test_expect(lit(0) && off(1) && lit(2) && state(0).list.current == 1 && state(0).list.x == 2 && state(0).list.y == 1 && head(0).mode.width == 4 && state(2).list.x == 16, "the same layout")
+        release_output(s, &native)
+        drm.links[2].connection = 2
+        test_expect(acquire_output(s, &native, queue) && lit(0) && off(1) && state(2).panel.connection == DISCONNECTED && s.output_count == 3, "one was pulled meanwhile")
+        release()
+    }
+}
+
+// Each commit fails once, and each has an unclear answer once.
+fn failures() {
+    for error in [-22, -16, -5] {
+        var at: i64 = 1
+        while at < 40 {
+            prepare(true, true, false)
+            drm.fail_at = at
+            drm.fail = error as i32
+            drm.late = error == -5
+            let taken = start(false)
+            if taken && native.card.atomic {
+                test_expect((shows(0) == CONSOLE) == (shows(1) == CONSOLE) && (shows(1) == CONSOLE) == (shows(2) == CONSOLE), "taken together or not at all")
+                kms_power(server, false)
+                test_expect((shows(0) == 0) == (shows(2) == 0) && (shows(0) == 0) == (shows(1) == 0), "dark together or not at all")
+                kms_power(server, true)
+                on(1, 0)
+            }
+            test_expect(drm.shown_removed == 0, "nothing is freed that is on the screen")
+            if taken { release() } else { release_output(server, &native); server_free(server); os_close(queue) }
+            let restored = shows(0) == CONSOLE && shows(1) == CONSOLE && shows(2) == CONSOLE
+            test_expect((restored || (shows(0) == 0 && shows(1) == 0 && shows(2) == 0)) && drm.shown_removed == 0 && no_blobs_left(), "the old picture or none")
+            if drm.commits < at { break }
+            at += 1
+        }
+        test_expect(at > 8 && at < 40, "every commit had its turn")
+    }
+}
+
+// The numbers of modes start again after very many monitors, and never meet.
+fn mode_numbers() {
+    var k: Kms
+    var old: DisplayModes
+    k.index = 31
+    test_expect(kms_first_mode(31) + 0x2000 <= ID_MASK + 1, "the last output fits")
+    k.options.next_id = kms_first_mode(31) + 0x1fff
+    k.options.entries[0].id = kms_first_mode(31)
+    old.entries[3].id = kms_first_mode(31) + 1
+    test_expect(kms_mode_id(&k, &old) == kms_first_mode(31) + 0x1fff && kms_mode_id(&k, &old) == kms_first_mode(31) + 2, "used numbers are left out")
+}
+
+fn color_for_all() {
+    prepare(true, false, false)
+    drm.links[2].connection = 2
+    third_color = true
+    test_expect(!acquire(false, null), "a color for a monitor that is not there ends the start")
+    third_color = false
+    server_free(server)
+    os_close(queue)
+    test_expect(shows(0) == CONSOLE && shows(1) == CONSOLE, "nothing was changed")
+}
+
+fn main() -> i64 {
+    if !stage_open() { return 1 }
+    wired = 3
+    all_at_once()
+    refusal()
+    few_crtcs()
+    moves()
+    lost_events()
+    cables()
+    seat_away()
+    failures()
+    mode_numbers()
+    color_for_all()
+    return test_finish()
+}
