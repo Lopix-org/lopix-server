@@ -1,0 +1,139 @@
+// XC-MISC: resource IDs for a client that has used up its range once.
+// One pass over the tables notes the IDs that are in use. A client gets a
+// long free range at once, so it asks rarely.
+import std.mem
+import core.model
+import protocol.wire
+import graphics.draw
+import graphics.render
+import graphics.regions
+import graphics.shm
+import core.syncproto
+import display.composite
+import display.present
+import gpu.glx
+import gpu.dri3
+
+const ID_COUNT: i64 = 1i64 << ID_BITS
+// A search starts behind the range that was handed out last and never gives
+// more than half of all IDs. An ID that the client took a moment ago, and
+// has not used yet, is then not offered a second time.
+const FREE_RANGE_MOST: i64 = ID_COUNT / 2
+const FREE_RANGE_GOOD: i64 = 4096
+const FREE_LIST_MOST: i64 = 256
+
+fn id_mark(used: *u64, base: u32, id: u32) {
+    if (id & ~ID_MASK) != base { return }
+    let n = (id & ID_MASK) as i64
+    used[n >> 6] |= 1u64 << (n & 63)
+}
+
+fn id_used(used: *u64, n: i64) -> bool { return (used[n >> 6] & (1u64 << (n & 63))) != 0 }
+
+fn ids_mark_all(s: *Server, base: u32, used: *u64) {
+    id_mark(used, base, base)
+    for i in 0..s.window_top { id_mark(used, base, s.windows[i].id) }
+    for i in 0..s.item_top { id_mark(used, base, s.items[i].id) }
+    if s.draw != null {
+        let state = s.draw as *DrawState
+        for i in 0..state.pixmap_top { id_mark(used, base, state.pixmaps[i].id) }
+        for i in 0..state.gc_top { id_mark(used, base, state.gcs[i].id) }
+    }
+    if s.render != null {
+        let state = s.render as *RenderState
+        for i in 0..state.picture_top { id_mark(used, base, state.pictures[i].id) }
+        for i in 0..state.name_top { id_mark(used, base, state.names[i].id) }
+    }
+    if s.regions != null {
+        let state = s.regions as *RegionState
+        for i in 0..state.region_top { id_mark(used, base, state.regions[i].id) }
+        for i in 0..state.barrier_count { id_mark(used, base, state.barriers[i].id) }
+    }
+    if s.shm != null {
+        let state = s.shm as *ShmState
+        for i in 0..state.top { id_mark(used, base, state.segments[i].id) }
+    }
+    if s.sync_state != null {
+        let state = s.sync_state as *SyncState
+        for i in 0..state.counter_top { id_mark(used, base, state.counters[i].id) }
+        for i in 0..state.alarm_top { id_mark(used, base, state.alarms[i].id) }
+    }
+    if s.composite != null {
+        let state = s.composite as *CompositeState
+        for i in 0..state.damage_top { id_mark(used, base, state.damages[i].id) }
+    }
+    if s.present != null {
+        let state = s.present as *PresentState
+        for i in 0..state.top { id_mark(used, base, state.listeners[i].id) }
+    }
+    if s.glx != null {
+        let state = s.glx as *GlxState
+        for i in 0..state.top { id_mark(used, base, state.objects[i].id) }
+    }
+    if s.dri3 != null {
+        let table = &(s.dri3 as *DriState).timelines
+        for i in 0..table.top { id_mark(used, base, table.objects[i].id) }
+    }
+}
+
+// The first long free range at or after 'from', or else the longest one.
+// Returns its length and never wraps inside a range.
+fn free_range(used: *u64, from: i64, first: *i64) -> i64 {
+    var best: i64
+    var begin = from
+    var end = ID_COUNT
+    for pass in 0..2 {
+        var at = begin
+        while at < end {
+            if id_used(used, at) { at += 1; continue }
+            let start = at
+            while at < end && at - start < FREE_RANGE_MOST && !id_used(used, at) { at += 1 }
+            if at - start > best { best = at - start; first[0] = start }
+            if best >= FREE_RANGE_GOOD { return best }
+        }
+        begin = 1
+        end = from
+    }
+    return best
+}
+
+fn free_ids_request(s: *Server, c: *Client, q: []const u8) {
+    let list = q[1] == 2
+    if (!list && q.len != 4) || (list && q.len != 8) {
+        send_error(c, 136, 16, 0)
+        return
+    }
+    let used = heap_alloc_zeroed(ID_COUNT / 8) as *u64
+    if used == null { send_error(c, 136, 11, 0); return }
+    defer heap_free(used as *u8)
+    ids_mark_all(s, c.base, used)
+    if c.next_xid == 0 || c.next_xid > ID_MASK { c.next_xid = 1 }
+    var b: [32 + FREE_LIST_MOST * 4]u8
+    if !list {
+        var first: i64
+        let n = free_range(used, c.next_xid as i64, &first)
+        reply_header(c, b[..], 0, 0)
+        if n > 0 {
+            write32(b[..], 8, c.base | first as u32, c.big)
+            write32(b[..], 12, n as u32, c.big)
+            c.next_xid = (first + n) as u32
+        }
+        send_bytes(c, b[..32])
+        return
+    }
+    var limit = read32(q, 4, c.big) as i64
+    if limit > FREE_LIST_MOST { limit = FREE_LIST_MOST }
+    var n: i64
+    for turn in 1..ID_COUNT {
+        if n == limit { break }
+        if !id_used(used, c.next_xid as i64) {
+            write32(b[..], 32 + n * 4, c.base | c.next_xid, c.big)
+            n += 1
+        }
+        c.next_xid += 1
+        if c.next_xid > ID_MASK { c.next_xid = 1 }
+    }
+    reply_header(c, b[..], 0, n * 4)
+    write32(b[..], 8, n as u32, c.big)
+    send_bytes(c, b[..32 + n * 4])
+}

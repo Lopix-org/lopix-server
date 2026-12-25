@@ -38,6 +38,8 @@ build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc t
 build/test-live: tests/damage_live.fsc
 build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
+build/test-live: tests/crowd_live.fsc
+build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc

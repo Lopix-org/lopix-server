@@ -1,5 +1,7 @@
 // Core input state is owned by the dispatch thread. Device backends feed
 // events through the same delivery functions as the XTEST extension.
+import input.grabs
+import core.slots
 import std.mem
 import std.math
 import std.os
@@ -16,7 +18,6 @@ import graphics.regions
 import graphics.colors
 
 const INPUT_BUTTONS = 12
-const INPUT_PASSIVE_LIMIT = 1024
 const INPUT_KEYSYMS = 255
 const INPUT_HELD_LIMIT = 4096
 const INPUT_HELD_RESERVE = 256 + INPUT_BUTTONS
@@ -43,10 +44,6 @@ struct DeviceGrab {
     passive: bool, trigger: u8, implicit: bool,
     thaw_pointer: bool, thaw_keyboard: bool,
     replay: GrabReplay,
-}
-
-struct PassiveGrab {
-    owner: i64, key: bool, detail: u8, modifiers: u16, grab: DeviceGrab,
 }
 
 struct DeviceEvent {
@@ -78,12 +75,12 @@ struct HeldKeyboard {
 
 struct InputState {
     accessx: AccessX, sticky: u8,
-    starts: [MAX_CLIENTS]StartSet, click: StartPending,
+    starts: [MAX_CLIENTS]*StartSet, click: StartPending,
     silent_down: [256]bool,
     lease_down: [256]bool,
     profile: LayoutProfile,
     keyboard: DeviceGrab, pointer: DeviceGrab,
-    passive: [INPUT_PASSIVE_LIMIT]PassiveGrab,
+    passive: GrabTable,
     pending: [MAX_CLIENTS]DeviceEvent,
     held: [INPUT_HELD_CAPACITY]DeviceEvent, held_count: i64, draining: bool,
     held_x: i64, held_y: i64, held_keys: [32]u8, held_buttons: [INPUT_BUTTONS]bool,
@@ -138,11 +135,6 @@ fn input_clear_grab(s: *Server, g: *DeviceGrab) {
     g[0] = DeviceGrab {}
 }
 
-fn input_clear_passive(s: *Server, pg: *PassiveGrab) {
-    cursor_drop(s, pg.grab.cursor)
-    pg[0] = PassiveGrab {}
-}
-
 fn guarded_discard(state: *InputState) {
     if state.keyboard.deadline_ns != 0 {
         if state.keyboard.guarded { state.silent_down[state.keyboard.trigger] = true }
@@ -168,14 +160,13 @@ fn input_disconnect(s: *Server, slot: i64) {
     if s.input == null { return }
     let state = s.input as *InputState
     accessx_disconnect(state, slot)
-    state.starts[slot] = StartSet {}
+    if state.starts[slot] != null { heap_free(state.starts[slot] as *u8) }
+    state.starts[slot] = null
     if state.click.panel != null && state.click.panel.owner == slot { start_cancel(s) }
     if s.keyboard_grab == slot { guarded_discard(state) }
     if s.pointer_grab == slot || s.pointer_grab < 0 { input_clear_grab(s, &state.pointer); s.pointer_grab = -1 }
     if s.keyboard_grab == slot || s.keyboard_grab < 0 { input_clear_grab(s, &state.keyboard); s.keyboard_grab = -1 }
-    for i in 0..INPUT_PASSIVE_LIMIT {
-        if state.passive[i].owner == slot { input_clear_passive(s, &state.passive[i]) }
-    }
+    grabs_forget_client(s, &state.passive, slot)
     state.pending[slot] = DeviceEvent {}
     input_forget_owner_steps(state, slot)
     input_prune_steps(s, state)
@@ -184,11 +175,18 @@ fn input_disconnect(s: *Server, slot: i64) {
 
 fn input_destroy(s: *Server) {
     // Client teardown leaves the root and server-owned windows in place.
-    for i in 0..MAX_WINDOWS {
+    for i in 0..s.window_top {
         cursor_drop(s, s.windows[i].meta.cursor)
         s.windows[i].meta.cursor = 0
     }
-    if s.input != null { heap_free(s.input as *u8); s.input = null }
+    if s.input == null { return }
+    let state = s.input as *InputState
+    grabs_destroy(s, &state.passive)
+    for i in 0..MAX_CLIENTS {
+        if state.starts[i] != null { heap_free(state.starts[i] as *u8) }
+    }
+    heap_free(s.input as *u8)
+    s.input = null
 }
 
 // Initial headless layout. Linux physical key number plus eight gives the
@@ -271,8 +269,9 @@ fn input_mapping_notify(s: *Server, request: u8, first: u8, count: u8) {
     event[4] = request
     event[5] = first
     event[6] = count
-    for i in 0..MAX_CLIENTS {
-        if s.clients[i].active { send_event(&s.clients[i], event[..]) }
+    for i in 0..s.live_count {
+        let c = &s.clients[s.live[i] as i64]
+        if c.active { send_event(c, event[..]) }
     }
 }
 
@@ -595,17 +594,23 @@ fn input_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u
     if kind == 8 { mask = 32 }
     xi_notify(s, w, kind, detail, mode, child, t)
     let state = s.input as *InputState
-    for i in 0..MAX_CLIENTS {
+    // A pointer grab leaves only its owner, with or without a selection here.
+    let grabbed = kind <= 8 && s.pointer_grab >= 0
+    var count = w.masks.count as i64
+    if grabbed { count = 1 }
+    for k in 0..count {
+        var i = s.pointer_grab
+        if !grabbed { i = w.masks.items[k].slot as i64 }
         let c = &s.clients[i]
         if !c.active { continue }
-        var selected = (w.masks[i] & mask) != 0
-        if kind <= 8 && s.pointer_grab >= 0 {
-            if s.pointer_grab != i { continue }
+        let events = slot_get(&w.masks, i)
+        var selected = (events & mask) != 0
+        if grabbed {
             let g = &state.pointer
             selected = (g.owner_events && selected) || (g.window == w && (g.mask as u32 & mask) != 0)
         }
         if selected { input_packet(s, c, w, child, kind, detail, mode, t) }
-        if (kind == 7 || kind == 9) && (w.masks[i] & 0x4000) != 0 {
+        if (kind == 7 || kind == 9) && (events & 0x4000) != 0 {
             var event: [32]u8
             event[0] = 11
             mem_copy_bytes(&event[1], &s.keys[1], 31)
@@ -614,22 +619,42 @@ fn input_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u
     }
 }
 
-// Visit virtual ancestors with a fixed upper bound, including for deep trees.
+// Visit virtual ancestors, also in deep trees.
 fn input_path(s: *Server, src: *Window, stop: *Window, kind: u8, detail: u8, mode: u8, entering: bool, t: u32) {
-    var path: [MAX_WINDOWS]*Window
+    if !entering {
+        var child: u32
+        var at = src
+        while at != null && at != stop {
+            input_notify(s, at, kind, detail, mode, child, t)
+            child = at.id
+            at = at.meta.parent
+        }
+        return
+    }
     var count: i64
     var at = src
-    while at != null && at != stop {
-        path[count] = at
-        count += 1
-        at = at.meta.parent
-    }
-    for i in 0..count {
-        var index = i
-        if entering { index = count - 1 - i }
+    while at != null && at != stop { count += 1; at = at.meta.parent }
+    if count > 32 { input_path_deep(s, src, count, kind, detail, mode, t); return }
+    var path: [32]*Window
+    input_enter(s, src, &path[0], count, kind, detail, mode, t)
+}
+
+fn input_path_deep(s: *Server, src: *Window, count: i64, kind: u8, detail: u8, mode: u8, t: u32) {
+    if count > MAX_WINDOWS { return }
+    let path = heap_alloc(count * sizeof(*Window)) as **Window
+    if path == null { return }
+    input_enter(s, src, path, count, kind, detail, mode, t)
+    heap_free(path as *u8)
+}
+
+// Enter from the outermost window to the innermost one, src.
+fn input_enter(s: *Server, src: *Window, path: **Window, count: i64, kind: u8, detail: u8, mode: u8, t: u32) {
+    var at = src
+    for i in 0..count { path[i] = at; at = at.meta.parent }
+    for i in 0..count rev {
         var child: u32
-        if index > 0 { child = path[index - 1].id }
-        input_notify(s, path[index], kind, detail, mode, child, t)
+        if i > 0 { child = path[i - 1].id }
+        input_notify(s, path[i], kind, detail, mode, child, t)
     }
 }
 
@@ -789,11 +814,7 @@ fn input_unmapped(s: *Server, w: *Window) {
 
 fn input_forget_window(s: *Server, w: *Window) {
     if s.input == null { return }
-    let state = s.input as *InputState
-    for i in 0..INPUT_PASSIVE_LIMIT {
-        let entry = &state.passive[i]
-        if entry.grab.window == w || entry.grab.confine == w { input_clear_passive(s, entry) }
-    }
+    grabs_forget_window(s, &(s.input as *InputState).passive, w)
 }
 
 fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32) {
@@ -852,25 +873,19 @@ fn input_source_event(s: *Server, key: bool, kind: u8, detail: u8, time: u32,
 
 fn input_activate_passive(s: *Server, src: *Window, key: bool, detail: u8, t: u32) {
     let state = s.input as *InputState
+    if state.passive.count == 0 { return }
     var candidate: *PassiveGrab
     var at = src
     while at != null {
         if state.replay != null && input_contains(at, state.replay) { break }
-        for i in 0..INPUT_PASSIVE_LIMIT {
-            let pg = &state.passive[i]
-            if pg.grab.window != at || pg.key != key { continue }
-            if pg.detail != 0 && pg.detail != detail { continue }
-            if pg.modifiers != 0x8000 && pg.modifiers != (s.input_state & 255) { continue }
-            if pg.grab.confine != null && !window_viewable(pg.grab.confine) { continue }
-            candidate = pg
-            break
-        }
+        let found = grab_match(&state.passive, at, key, detail, s.input_state & 255)
+        if found != null { candidate = found }
         at = at.meta.parent
     }
     if candidate != null {
-        var g = candidate.grab
+        var g = grab_device(candidate)
         g.trigger = detail
-        input_start_grab(s, key, candidate.owner, &g, t)
+        input_start_grab(s, key, candidate.owner as i64, &g, t)
     }
 }
 
@@ -930,11 +945,11 @@ fn input_step_capture(s: *Server, state: *InputState, key: bool, owner: i64) {
     }
 }
 
-fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) -> u64 {
+fn input_deliver(s: *Server, kind: u8, detail: u8, t: u32) -> SlotSet {
     return input_deliver_event(s, kind, detail, t, null)
 }
 
-fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> u64 {
+fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> SlotSet {
     let state = s.input as *InputState
     // A pre-click down belongs to ordinary routing, including its logical
     // repeat pairs. Neither a release nor a repeat activates a passive grab.
@@ -948,7 +963,7 @@ fn input_deliver_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceE
     return input_route_event(s, kind, detail, t, event)
 }
 
-fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> u64 {
+fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEvent) -> SlotSet {
     let key = kind == 2 || kind == 3
     let state = s.input as *InputState
     let current = pointer_window(s)
@@ -988,7 +1003,7 @@ fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEve
     state.activation_delivery = activated
     let xi_sent = xi_deliver(s, src, p, kind, detail, t, event)
     // A master pointer match ends propagation, including core grab fallback.
-    if !key && xi_sent != 0 {
+    if !key && xi_sent.some {
         state.activation_delivery = false
         return xi_sent
     }
@@ -1000,19 +1015,21 @@ fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEve
     if owner >= 0 && !g.owner_events { at = null }
     while at != null && mask != 0 {
         var matched = false
-        for i in 0..MAX_CLIENTS {
-            if (xi_sent & (1u64 << i)) != 0 { continue }
-            if (at.masks[i] & mask) == 0 || !s.clients[i].active { continue }
+        for k in 0..at.masks.count as i64 {
+            let selection = at.masks.items[k]
+            let i = selection.slot as i64
+            if set_has(&xi_sent, i) { continue }
+            if (selection.mask & mask) == 0 || !s.clients[i].active { continue }
             if owner >= 0 && i != owner { continue }
             if kind == 4 && owner < 0 {
                 var implicit = DeviceGrab {
-                    window: at, mask: at.masks[i] as u16, implicit: true,
-                    owner_events: (at.masks[i] & 0x1000000) != 0,
+                    window: at, mask: selection.mask as u16, implicit: true,
+                    owner_events: (selection.mask & 0x1000000) != 0,
                 }
                 input_start_grab(s, false, i, &implicit, t)
             }
             input_packet(s, &s.clients[i], at, input_child(at, p), kind, detail, 0, t)
-            sent |= 1u64 << i
+            set_add(&sent, i)
             matched = true
         }
         if matched {
@@ -1025,7 +1042,7 @@ fn input_route_event(s: *Server, kind: u8, detail: u8, t: u32, event: *DeviceEve
     }
     if owner >= 0 && !g.xi && (activated || key || (g.mask as u32 & input_event_mask(s, kind)) != 0) {
         input_packet(s, &s.clients[owner], g.window, input_child(g.window, p), kind, detail, 0, t)
-        sent |= 1u64 << owner
+        set_add(&sent, owner)
     }
     state.activation_delivery = false
     return sent
@@ -1286,7 +1303,7 @@ fn input_step_snapshot(state: *InputState) -> StepSnapshot {
     }
 }
 
-fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64,
+fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: *const SlotSet,
                       before_pointer: i64, before_keyboard: i64, snap: StepSnapshot) {
     var owner: i64 = -1
     if key {
@@ -1296,8 +1313,7 @@ fn input_step_trigger(s: *Server, state: *InputState, key: bool, recipients: u64
         if !snap.pointer { return }
         owner = snap.pointer_owner
     }
-    if owner < 0 || owner >= MAX_CLIENTS { return }
-    if (recipients & (1u64 << owner)) == 0 { return }
+    if owner < 0 || !set_has(recipients, owner) { return }
     if snap.both {
         let released_pointer = before_pointer == owner && s.pointer_grab != owner
         let released_keyboard = before_keyboard == owner && s.keyboard_grab != owner
@@ -1673,10 +1689,11 @@ fn input_repeat_key_at(s: *Server, code: u8, time: u32) {
     let before_pointer = s.pointer_grab
     let before_keyboard = s.keyboard_grab
     state.repeating = true
-    let release_sent = input_deliver(s, 3, code, time)
+    var release_sent = input_deliver(s, 3, code, time)
     let press_sent = input_deliver(s, 2, code, time)
+    set_merge(&release_sent, &press_sent)
     state.repeating = false
-    input_step_trigger(s, state, true, release_sent | press_sent,
+    input_step_trigger(s, state, true, &release_sent,
         before_pointer, before_keyboard, snap)
 }
 
@@ -1748,7 +1765,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         // owns its matching release, even if it arrives after the drain.
         if kind == 2 && event.discard_press { state.silent_down[code] = true }
         if state.keyboard.leased && kind == 2 { state.lease_down[code] = true }
-        var sent: u64
+        var sent: SlotSet
         if !state.silent_down[code] { sent = input_deliver_event(s, kind, code, time, event) }
         else if !event.source_sent { input_source_event(s, true, kind, code, time, event, false) }
         if kind == 3 { state.silent_down[code] = false; state.lease_down[code] = false }
@@ -1757,7 +1774,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         let sticky = (state.control.accessx & ACCESSX_STICKY) != 0 && (!state.draining || event.sticky)
         xkb_key_transition(s, code, kind, sticky)
         if kind == 3 && state.keyboard.passive && state.keyboard.trigger == code { input_stop_grab(s, true, time) }
-        input_step_trigger(s, state, true, sent, before_pointer, before_keyboard, snap)
+        input_step_trigger(s, state, true, &sent, before_pointer, before_keyboard, snap)
         state.current_replay_valid = false
         if state.held_count > 0 { input_drain(s) }
     } else {
@@ -1771,7 +1788,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         }
         xi_raw(s, event, 0, 0, time, false)
         xi_legacy_scroll(s, event, time, false)
-        var sent: u64
+        var sent: SlotSet
         if logical != 0 {
             state.current_replay = input_capture_replay(s, state, kind, logical, time, event)
             state.current_replay_valid = true
@@ -1789,7 +1806,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
         if kind == 5 && (state.pointer.passive || state.pointer.implicit) {
             if !input_any_button_down(state) { input_stop_grab(s, false, time) }
         }
-        input_step_trigger(s, state, false, sent, before_pointer, before_keyboard, snap)
+        input_step_trigger(s, state, false, &sent, before_pointer, before_keyboard, snap)
         state.current_replay_valid = false
         if state.held_count > 0 { input_drain(s) }
     }
@@ -1882,12 +1899,6 @@ fn input_warp(s: *Server, c: *Client, q: []const u8) {
     if !input_inject(s, &event) { send_error(c, 41, 11, 0) }
 }
 
-fn input_matches_grab(pg: *PassiveGrab, w: *Window, key: bool, detail: u8, mods: u16) -> bool {
-    return pg.grab.window == w && pg.key == key &&
-        (pg.detail == detail || pg.detail == 0 || detail == 0) &&
-        (pg.modifiers == mods || pg.modifiers == 0x8000 || mods == 0x8000)
-}
-
 fn input_passive_request(s: *Server, c: *Client, q: []const u8, g: *DeviceGrab, key: bool, remove: bool) {
     var detail = q[1]
     var mods = read16(q, 8, c.big)
@@ -1901,29 +1912,9 @@ fn input_passive_request(s: *Server, c: *Client, q: []const u8, g: *DeviceGrab, 
 }
 
 fn input_update_passive(s: *Server, c: *Client, g: *DeviceGrab, key: bool, remove: bool, detail: u8, mods: u16) -> u8 {
-    let state = s.input as *InputState
-    var free: *PassiveGrab
-    for i in 0..INPUT_PASSIVE_LIMIT {
-        let pg = &state.passive[i]
-        if pg.grab.window == null {
-            if free == null { free = pg }
-            continue
-        }
-        if !input_matches_grab(pg, g.window, key, detail, mods) { continue }
-        if remove {
-            if pg.owner == c.slot { input_clear_passive(s, pg) }
-            continue
-        }
-        if pg.owner != c.slot { return 10 }
-        if pg.detail == detail && pg.modifiers == mods { free = pg }
-    }
-    if remove { return 0 }
-    if free == null { return 11 }
-    g.passive = true
-    let cursor = cursor_assign(s, free.grab.cursor, g.cursor)
-    free[0] = PassiveGrab { owner: c.slot, key: key, detail: detail, modifiers: mods, grab: g[0] }
-    free.grab.cursor = cursor
-    return 0
+    let table = &(s.input as *InputState).passive
+    if remove { grabs_release(s, table, c.slot, g.window, key, detail, mods); return 0 }
+    return grab_add(s, table, c.slot, g, key, detail, mods)
 }
 
 fn input_grab_request(s: *Server, c: *Client, q: []const u8) {
@@ -2365,8 +2356,10 @@ fn start_invalidate(s: *Server, w: *Window, remove: bool) {
     let state = s.input as *InputState
     if input_contains(w, state.pointer.window) { state.pointer.start_box = 0 }
     if remove {
-        for slot in 0..MAX_CLIENTS {
-            let set = &state.starts[slot]
+        for k in 0..s.live_count {
+            if s.live[k] as i64 >= MAX_CLIENTS { break }
+            let set = state.starts[s.live[k] as i64]
+            if set == null { continue }
             for i in 0..set.count {
                 if input_contains(w, set.boxes[i].panel) { set.boxes[i].panel = null }
             }
@@ -2375,9 +2368,18 @@ fn start_invalidate(s: *Server, w: *Window, remove: bool) {
     if input_contains(w, state.click.panel) { start_cancel(s); input_drain(s) }
 }
 
+// Most clients never get a click and need no record.
+fn start_of(state: *InputState, slot: i64) -> *StartSet {
+    if state.starts[slot] == null {
+        state.starts[slot] = heap_alloc_zeroed(sizeof(StartSet)) as *StartSet
+    }
+    return state.starts[slot]
+}
+
 fn start_packet(s: *Server, c: *Client, w: *Window, kind: u8, time: u32) {
     let state = s.input as *InputState
-    let set = &state.starts[c.slot]
+    let set = start_of(state, c.slot)
+    if set == null { return }
     if kind == 5 {
         // Bind identifies a release by window AND time. Remember A across
         // A-B-A, even if Set changed or A's first click was outside Start.
@@ -2452,7 +2454,8 @@ fn start_keep_panel(old: *StartSet, next: *StartSet, panel: *Window, pressed: i6
 fn start_set(s: *Server, c: *Client, q: []const u8) -> bool {
     if (q.len - 4) % 12 != 0 || q.len > 4 + 12 * START_LIMIT { return false }
     let state = s.input as *InputState
-    let set = &state.starts[c.slot]
+    let set = start_of(state, c.slot)
+    if set == null { return false }
     var next = StartSet { count: (q.len - 4) / 12, releases: set.releases }
     for i in 0..next.count {
         let pos = 4 + i * 12

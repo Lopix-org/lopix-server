@@ -1,0 +1,230 @@
+// Passive grabs of keys and buttons. The table grows with the grabs in it.
+// A press looks at the grabs of one window, key and detail, however many
+// other grabs exist.
+import std.math
+import std.mem
+import core.model
+import core.windows
+import input.input
+import graphics.colors
+
+// One client may hold this many. It is room for a window manager that grabs
+// buttons with every lock key on thousands of windows, and bounds a broken
+// client to about 7 MB.
+const GRABS_PER_CLIENT = 65536
+const GRAB_ANY_MODIFIER: u16 = 0x8000
+
+struct PassiveGrab {
+    next: *PassiveGrab,
+    window: *Window, confine: *Window,
+    // Older grabs win where one client's own grabs overlap.
+    order: u64,
+    cursor: u32, xi_mask: u32, owner: u32,
+    modifiers: u16, mask: u16, detail: u8,
+    key: bool, xi: bool, owner_events: bool,
+    sync_pointer: bool, sync_keyboard: bool, guarded: bool,
+}
+
+// Chains only grow longer from here on.
+const GRAB_CHAINS: i64 = 1 << 24
+
+struct GrabTable {
+    // A power of two of chains.
+    chains: **PassiveGrab, size: i64,
+    count: i64, order: u64,
+    owned: [MAX_CLIENTS]u32,
+}
+
+fn grab_chain(t: *GrabTable, w: *Window, key: bool, detail: u8) -> **PassiveGrab {
+    var hash = (w as u64 >> 4) * 0x9e3779b97f4a7c15u64
+    hash = (hash ^ (detail as u64 << 1) ^ key as u64) * 0x9e3779b97f4a7c15u64
+    return t.chains + ((hash >> 32) as i64 & (t.size - 1))
+}
+
+fn grab_grow(t: *GrabTable) -> bool {
+    if t.count < t.size { return true }
+    let old = t.chains
+    let size = t.size
+    let next = max_i64(64, size * 2)
+    if next < 1 || next > GRAB_CHAINS { return old != null }
+    let chains = heap_alloc_zeroed(next * sizeof(*PassiveGrab)) as **PassiveGrab
+    // Longer chains are slower, never wrong.
+    if chains == null { return old != null }
+    t.chains = chains
+    t.size = next
+    for i in 0..size {
+        var g = old[i]
+        while g != null {
+            let after = g.next
+            let chain = grab_chain(t, g.window, g.key, g.detail)
+            g.next = chain[0]
+            chain[0] = g
+            g = after
+        }
+    }
+    if old != null { heap_free(old as *u8) }
+    return true
+}
+
+fn grab_drop(s: *Server, t: *GrabTable, link: **PassiveGrab) {
+    let g = link[0]
+    link[0] = g.next
+    cursor_drop(s, g.cursor)
+    g.window.meta.grabs -= 1
+    if g.confine != null { g.confine.meta.grabs -= 1 }
+    t.owned[g.owner as i64] -= 1
+    t.count -= 1
+    heap_free(g as *u8)
+}
+
+fn grab_modifiers_meet(a: u16, b: u16) -> bool {
+    return a == b || a == GRAB_ANY_MODIFIER || b == GRAB_ANY_MODIFIER
+}
+
+fn grab_device(g: *PassiveGrab) -> DeviceGrab {
+    return DeviceGrab {
+        window: g.window, confine: g.confine, cursor: g.cursor, mask: g.mask,
+        xi: g.xi, xi_mask: g.xi_mask, owner_events: g.owner_events,
+        sync_pointer: g.sync_pointer, sync_keyboard: g.sync_keyboard,
+        guarded: g.guarded, passive: true,
+    }
+}
+
+// The grab that this press on this window activates.
+fn grab_match(t: *GrabTable, w: *Window, key: bool, detail: u8, mods: u16) -> *PassiveGrab {
+    var best: *PassiveGrab
+    if t.count == 0 || w.meta.grabs == 0 { return best }
+    for any in 0..2 {
+        var wanted = detail
+        if any == 1 { wanted = 0 }
+        var g = grab_chain(t, w, key, wanted)[0]
+        while g != null {
+            if g.window == w && g.key == key && g.detail == wanted &&
+               (g.modifiers == GRAB_ANY_MODIFIER || g.modifiers == mods) &&
+               (g.confine == null || window_viewable(g.confine)) &&
+               (best == null || g.order < best.order) { best = g }
+            g = g.next
+        }
+        if detail == 0 { break }
+    }
+    return best
+}
+
+// Does another client hold a grab that overlaps this one?
+fn grab_taken(t: *GrabTable, slot: i64, w: *Window, key: bool, detail: u8, mods: u16) -> bool {
+    var g = grab_chain(t, w, key, detail)[0]
+    while g != null {
+        if g.window == w && g.key == key && g.detail == detail && g.owner as i64 != slot &&
+           grab_modifiers_meet(g.modifiers, mods) { return true }
+        g = g.next
+    }
+    return false
+}
+
+// Returns an X error code, or zero.
+fn grab_add(s: *Server, t: *GrabTable, slot: i64, g: *DeviceGrab, key: bool, detail: u8, mods: u16) -> u8 {
+    let w = g.window
+    if !grab_grow(t) { return 11 }
+    if w.meta.grabs != 0 {
+        if detail != 0 {
+            if grab_taken(t, slot, w, key, detail, mods) || grab_taken(t, slot, w, key, 0, mods) { return 10 }
+        } else {
+            for i in 0..256 { if grab_taken(t, slot, w, key, i as u8, mods) { return 10 } }
+        }
+    }
+    let chain = grab_chain(t, w, key, detail)
+    var node = chain[0]
+    while node != null && !(node.window == w && node.key == key && node.detail == detail &&
+          node.modifiers == mods) { node = node.next }
+    if node == null {
+        if t.owned[slot] >= GRABS_PER_CLIENT { return 11 }
+        node = heap_alloc_zeroed(sizeof(PassiveGrab)) as *PassiveGrab
+        if node == null { return 11 }
+        t.order += 1
+        node.order = t.order
+        node.next = chain[0]
+        chain[0] = node
+        t.count += 1
+        t.owned[slot] += 1
+        w.meta.grabs += 1
+    } else if node.confine != null { node.confine.meta.grabs -= 1 }
+    if g.confine != null { g.confine.meta.grabs += 1 }
+    node.window = w
+    node.confine = g.confine
+    node.cursor = cursor_assign(s, node.cursor, g.cursor)
+    node.xi_mask = g.xi_mask
+    node.owner = slot as u32
+    node.modifiers = mods
+    node.mask = g.mask
+    node.detail = detail
+    node.key = key
+    node.xi = g.xi
+    node.owner_events = g.owner_events
+    node.sync_pointer = g.sync_pointer
+    node.sync_keyboard = g.sync_keyboard
+    node.guarded = g.guarded
+    return 0
+}
+
+fn grabs_release_detail(s: *Server, t: *GrabTable, slot: i64, w: *Window, key: bool, detail: u8, mods: u16) {
+    var link = grab_chain(t, w, key, detail)
+    while link[0] != null {
+        let g = link[0]
+        if g.window == w && g.key == key && g.detail == detail && g.owner as i64 == slot &&
+           grab_modifiers_meet(g.modifiers, mods) { grab_drop(s, t, link) }
+        else { link = &g.next }
+    }
+}
+
+fn grabs_release(s: *Server, t: *GrabTable, slot: i64, w: *Window, key: bool, detail: u8, mods: u16) {
+    if t.owned[slot] == 0 || w.meta.grabs == 0 { return }
+    if detail == 0 {
+        for i in 0..256 { grabs_release_detail(s, t, slot, w, key, i as u8, mods) }
+        return
+    }
+    grabs_release_detail(s, t, slot, w, key, detail, mods)
+    grabs_release_detail(s, t, slot, w, key, 0, mods)
+}
+
+fn grabs_forget_client(s: *Server, t: *GrabTable, slot: i64) {
+    if t.owned[slot] == 0 { return }
+    for i in 0..t.size {
+        var link = t.chains + i
+        while link[0] != null {
+            if link[0].owner as i64 == slot { grab_drop(s, t, link) } else { link = &link[0].next }
+        }
+        if t.owned[slot] == 0 { return }
+    }
+}
+
+fn grabs_forget_window(s: *Server, t: *GrabTable, w: *Window) {
+    // Ask for this window's own keys and buttons before reading a large table.
+    if t.size > 512 {
+        for detail in 0..256 {
+            for key in 0..2 {
+                if w.meta.grabs == 0 { return }
+                var link = grab_chain(t, w, key == 1, detail as u8)
+                while link[0] != null {
+                    if link[0].window == w { grab_drop(s, t, link) } else { link = &link[0].next }
+                }
+            }
+        }
+    }
+    if w.meta.grabs == 0 { return }
+    for i in 0..t.size {
+        var link = t.chains + i
+        while link[0] != null {
+            if link[0].window == w || link[0].confine == w { grab_drop(s, t, link) } else { link = &link[0].next }
+        }
+        if w.meta.grabs == 0 { return }
+    }
+}
+
+fn grabs_destroy(s: *Server, t: *GrabTable) {
+    for i in 0..t.size {
+        while t.chains[i] != null { grab_drop(s, t, t.chains + i) }
+    }
+    if t.chains != null { heap_free(t.chains as *u8) }
+    t.chains = null
+    t.size = 0
+}

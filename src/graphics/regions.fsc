@@ -1,6 +1,7 @@
 // SHAPE and XFIXES use a shared representation of canonical YX-banded
 // rectangles. Explicit shapes live in window-local coordinates so resizing
 // changes the effective region without mutating the application's shape.
+import core.slots
 import std.mem
 import std.math
 import core.model
@@ -25,11 +26,11 @@ const BAD_BARRIER: u8 = 149
 const BARRIER_LIMIT = 1024
 const REGION_LIMIT = 4096
 const REGION_RECTS = 65536
-const REGION_WATCHES = 4096
+const REGION_WATCHES = 32768
 
 struct WindowShape {
     parts: [3]*PxRegion,
-    subscribers: u64,
+    subscribers: SlotMasks,
 }
 struct NamedRegion {
     id: u32, owner: i64, data: PxRegion,
@@ -43,20 +44,22 @@ struct PointerBarrier {
     position: i64, low: i64, high: i64,
 }
 struct RegionState {
-    regions: [4096]NamedRegion,
-    watches: [4096]RegionWatch,
+    regions: [REGION_LIMIT]NamedRegion,
+    watches: [REGION_WATCHES]RegionWatch,
+    // No entry at or past these is in use.
+    region_top: i64, watch_top: i64,
     cursor_subscribers: i64,
     serial: u32,
     displayed: u32,
-    hide_count: [MAX_CLIENTS]u32,
-    hidden: u64,
+    // Clients that hide the cursor, and how many times each.
+    hidden: SlotMasks,
     barriers: [BARRIER_LIMIT]PointerBarrier,
     barrier_count: i64,
 }
 
 fn regions_init(s: *Server) -> bool {
     if s.regions != null { return true }
-    let state = heap_alloc_zeroed(sizeof(RegionState)) as *RegionState
+    let state = table_alloc(sizeof(RegionState)) as *RegionState
     if state == null { return false }
     state.serial = 1
     state.displayed = 1
@@ -67,9 +70,14 @@ fn regions_init(s: *Server) -> bool {
 fn region_find(s: *Server, id: u32) -> *NamedRegion {
     if s.regions == null { return null }
     let state = s.regions as *RegionState
-    for i in 0..REGION_LIMIT {
+    for i in 0..state.region_top {
         let r = &state.regions[i]
         if r.id == id { return r }
+    }
+    // Looking for ID zero finds an unused entry.
+    if id == 0 && state.region_top < REGION_LIMIT {
+        state.region_top += 1
+        return &state.regions[state.region_top - 1]
     }
     return null
 }
@@ -102,6 +110,7 @@ fn shape_clear(w: *Window) {
     if shape == null { return }
     for i in 0..3 { picture_free_clip(shape.parts[i]) }
     w.shape = null
+    slot_free(&shape.subscribers)
     heap_free(shape as *u8)
 }
 
@@ -114,7 +123,7 @@ fn regions_free_window(s: *Server, w: *Window) {
     shape_clear(w)
     let state = s.regions as *RegionState
     if state == null { return }
-    for i in 0..REGION_WATCHES {
+    for i in 0..state.watch_top {
         let watch = &state.watches[i]
         if watch.window == w.id { watch_clear(state, watch) }
     }
@@ -124,10 +133,9 @@ fn regions_disconnect(s: *Server, slot: i64) {
     let state = s.regions as *RegionState
     if state == null { return }
     // Hides are connection state even for clients retaining named resources.
-    if state.hide_count[slot] != 0 {
-        state.hide_count[slot] = 0
-        state.hidden &= ~(1u64 << slot)
-        if state.hidden == 0 { s.repaint = true }
+    if slot_get(&state.hidden, slot) != 0 {
+        let _ = slot_put(&state.hidden, slot, 0)
+        if state.hidden.count == 0 { s.repaint = true }
     }
     if !s.clients[slot].retained {
         var index = state.barrier_count
@@ -136,30 +144,33 @@ fn regions_disconnect(s: *Server, slot: i64) {
             if state.barriers[index].owner == slot { barrier_drop(state, index) }
         }
     }
-    for i in 0..REGION_LIMIT {
+    for i in 0..state.region_top {
         let r = &state.regions[i]
         if !s.clients[slot].retained && r.id != 0 && r.owner == slot { region_drop(r) }
     }
-    for i in 0..REGION_WATCHES {
+    for i in 0..state.watch_top {
         let watch = &state.watches[i]
         if watch.slot == slot { watch_clear(state, watch) }
     }
-    for i in 0..MAX_WINDOWS {
+    while state.region_top > 0 && state.regions[state.region_top - 1].id == 0 { state.region_top -= 1 }
+    while state.watch_top > 0 && state.watches[state.watch_top - 1].window == 0 { state.watch_top -= 1 }
+    for i in 0..s.window_top {
         let shape = s.windows[i].shape as *WindowShape
-        if shape != null { shape.subscribers &= ~(1u64 << slot) }
+        if shape != null { let _ = slot_put(&shape.subscribers, slot, 0) }
     }
 }
 
 fn regions_destroy(s: *Server) {
     let state = s.regions as *RegionState
     if state == null { return }
-    for i in 0..MAX_WINDOWS { shape_clear(&s.windows[i]) }
-    for i in 0..REGION_LIMIT {
+    for i in 0..s.window_top { shape_clear(&s.windows[i]) }
+    for i in 0..state.region_top {
         let r = &state.regions[i]
         if r.id != 0 { region_drop(r) }
     }
+    slot_free(&state.hidden)
     s.regions = null
-    heap_free(state as *u8)
+    table_free(state as *u8, sizeof(RegionState))
 }
 
 fn shape_ensure(w: *Window) -> *WindowShape {
@@ -325,12 +336,11 @@ fn shape_snapshot(w: *Window, kind: u8) -> *PxRegion {
 fn shape_notify(s: *Server, w: *Window, kind: u8) {
     if kind < 2 { composite_window_changed(s, w, false) }
     let shape = w.shape as *WindowShape
-    if shape == null || shape.subscribers == 0 { return }
+    if shape == null || shape.subscribers.count == 0 { return }
     let now = now_ms()
     let box = shape_bounds(w, kind)
-    for i in 0..MAX_CLIENTS {
-        if (shape.subscribers & (1u64 << i)) == 0 { continue }
-        let c = &s.clients[i]
+    for i in 0..shape.subscribers.count as i64 {
+        let c = &s.clients[shape.subscribers.items[i].slot as i64]
         if !c.active { continue }
         var e: [32]u8
         e[0] = SHAPE_EVENT
@@ -450,7 +460,6 @@ fn shape_request(s: *Server, c: *Client, q: []const u8) {
     let id = read32(q, off, c.big)
     let w = find_window(s, id)
     if w == null { send_error(c, SHAPE_OPCODE, 3, id); return }
-    let bit = 1u64 << c.slot
     match minor {
         1, 2, 3, 4 => { shape_change(s, c, w, q) }
         5 => {
@@ -466,11 +475,11 @@ fn shape_request(s: *Server, c: *Client, q: []const u8) {
             if q[8] > 1 { send_error(c, SHAPE_OPCODE, 2, q[8] as u32); return }
             let shape = shape_ensure(w)
             if shape == null { send_error(c, SHAPE_OPCODE, 11, 0); return }
-            if q[8] == 1 { shape.subscribers |= bit } else { shape.subscribers &= ~bit }
+            if !slot_put(&shape.subscribers, c.slot, q[8] as u32) { send_error(c, SHAPE_OPCODE, 11, 0) }
         }
         7 => {
             let shape = w.shape as *WindowShape
-            if shape != null && (shape.subscribers & bit) != 0 { reply[1] = 1 }
+            if shape != null && slot_get(&shape.subscribers, c.slot) != 0 { reply[1] = 1 }
             send_bytes(c, reply[..])
         }
         8 => {
@@ -488,7 +497,7 @@ fn shape_request(s: *Server, c: *Client, q: []const u8) {
 fn region_watch(s: *Server, c: *Client, window: u32, atom: u32, mask: u32) {
     let state = s.regions as *RegionState
     var free: *RegionWatch
-    for i in 0..REGION_WATCHES {
+    for i in 0..state.watch_top {
         let watch = &state.watches[i]
         if watch.window == 0 {
             if free == null { free = watch }
@@ -499,6 +508,10 @@ fn region_watch(s: *Server, c: *Client, window: u32, atom: u32, mask: u32) {
         }
     }
     if mask == 0 { return }
+    if free == null && state.watch_top < REGION_WATCHES {
+        free = &state.watches[state.watch_top]
+        state.watch_top += 1
+    }
     if free == null { send_error(c, FIXES_OPCODE, 11, 0); return }
     free[0] = RegionWatch { window: window, slot: c.slot, atom: atom, mask: mask }
     if atom == 0 {
@@ -511,7 +524,7 @@ fn regions_selection_changed(s: *Server, atom: u32, owner: u32, changed: u32, ca
     let state = s.regions as *RegionState
     if state == null { return }
     let now = now_ms()
-    for i in 0..REGION_WATCHES {
+    for i in 0..state.watch_top {
         let watch = &state.watches[i]
         if watch.window == 0 || watch.atom != atom || (watch.mask & (1u32 << cause)) == 0 { continue }
         let c = &s.clients[watch.slot]
@@ -552,7 +565,7 @@ fn regions_cursor_changed(s: *Server) {
     state.displayed = serial
     let it = active_cursor_item(s)
     let now = now_ms()
-    for i in 0..REGION_WATCHES {
+    for i in 0..state.watch_top {
         let watch = &state.watches[i]
         if watch.window == 0 || watch.atom != 0 { continue }
         let c = &s.clients[watch.slot]
@@ -579,15 +592,13 @@ fn fixes_watch(s: *Server, c: *Client, q: []const u8) {
         for i in 4..7 {
             if q[i] > 1 { send_error(c, FIXES_OPCODE, 2, q[i] as u32); return }
         }
-        let bit = 1u64 << c.slot
-        w.meta.saved &= ~bit
-        w.meta.saved_root &= ~bit
-        w.meta.saved_unmap &= ~bit
+        var saved: u32
         if q[4] == 0 {
-            w.meta.saved |= bit
-            if q[5] == 1 { w.meta.saved_root |= bit }
-            if q[6] == 1 { w.meta.saved_unmap |= bit }
+            saved = SAVED
+            if q[5] == 1 { saved |= SAVED_ROOT }
+            if q[6] == 1 { saved |= SAVED_UNMAP }
         }
+        if !slot_put(&w.meta.saved, c.slot, saved) { send_error(c, FIXES_OPCODE, 11, 0) }
         return
     }
     var atom: u32
@@ -952,7 +963,7 @@ fn fixes_cursor(s: *Server, c: *Client, q: []const u8) {
         return
     }
     if atom == 0 { return }
-    for i in 0..4096 {
+    for i in 0..s.item_top {
         let other = &s.items[i]
         if other.id != 0 && other.kind == 93 && other.cursor_name == atom {
             if !replace_cursor(it, other) { send_error(c, FIXES_OPCODE, 11, 0); return }
@@ -994,25 +1005,25 @@ fn fixes_expand(s: *Server, c: *Client, q: []const u8) {
 
 fn regions_cursor_visible(s: *Server) -> bool {
     let state = s.regions as *RegionState
-    return state == null || state.hidden == 0
+    return state == null || state.hidden.count == 0
 }
 
 fn fixes_visibility(s: *Server, c: *Client, q: []const u8) {
     let id = read32(q, 4, c.big)
     if find_window(s, id) == null { send_error(c, FIXES_OPCODE, 3, id); return }
     let state = s.regions as *RegionState
-    let was_visible = state.hidden == 0
-    let bit = 1u64 << c.slot
+    let was_visible = state.hidden.count == 0
+    let hides = slot_get(&state.hidden, c.slot)
     if q[1] == 29 {
-        if state.hide_count[c.slot] == 0xffffffff { send_error(c, FIXES_OPCODE, 11, 0); return }
-        state.hide_count[c.slot] += 1
-        state.hidden |= bit
+        if hides == 0xffffffff || !slot_put(&state.hidden, c.slot, hides + 1) {
+            send_error(c, FIXES_OPCODE, 11, 0)
+            return
+        }
     } else {
-        if state.hide_count[c.slot] == 0 { send_error(c, FIXES_OPCODE, 8, 0); return }
-        state.hide_count[c.slot] -= 1
-        if state.hide_count[c.slot] == 0 { state.hidden &= ~bit }
+        if hides == 0 { send_error(c, FIXES_OPCODE, 8, 0); return }
+        let _ = slot_put(&state.hidden, c.slot, hides - 1)
     }
-    if was_visible != (state.hidden == 0) { s.repaint = true }
+    if was_visible != (state.hidden.count == 0) { s.repaint = true }
 }
 
 fn fixes_barrier(s: *Server, c: *Client, q: []const u8) {
