@@ -125,15 +125,17 @@ test-plates: build/test-plate_cases build/drm-stand-in.so
 .PHONY: test-capture
 build/test-capture_card: tests/capture_kit.fsc tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
 test-capture: build/test-capture_card build/drm-stand-in.so
-	@echo "build/test-capture_card"; for part in 1 2; do \
-	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-capture_card $$part || exit 1; done
+	@echo "build/test-capture_card"; list=; for part in 1 2; do \
+	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-capture_card $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
 # The same from outside, by the client file that other programs copy.
 build/test-capture_live: client/capture.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
 .PHONY: capture-live capture-measure
 capture-live: $(BINARY) build/test-capture_live
-	@set -e; for renderer in cpu gles; do echo "build/test-capture_live $$renderer"; \
-	    $(SOFTWARE_SESSION) timeout 60 build/test-capture_live check $$renderer; done
+	@echo "build/test-capture_live"; list=; for renderer in cpu gles; do \
+	    $(SOFTWARE_SESSION) timeout 60 build/test-capture_live check $$renderer & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
 test-software: capture-live
 
