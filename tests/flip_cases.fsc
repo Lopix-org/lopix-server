@@ -8,6 +8,7 @@ import std.io
 import std.mem
 import std.testing
 import backends.native.direct
+import backends.native.away
 import backends.native.kms
 import core.model
 import core.properties
@@ -29,6 +30,7 @@ import graphics.pixman
 import backends.native.flip
 import backends.native.native_display
 import gpu.dri3
+import gpu.gbm
 import std.os
 import drm_stand_state as fake
 import flip_script
@@ -487,6 +489,137 @@ fn each_refresh() {
     by_vrr = 0
 }
 
+// Images that the processor cannot map, on a card with the name of the render device.
+fn begin_unmapped(name: *u8) -> bool {
+    if !begin(false) { return false }
+    let path = "/dev/dri/renderD128"
+    mem_copy_bytes(&stage.dri.path[0], path, str_len(path) + 1)
+    stage.dri.metrics = &stage.s.metrics
+    stage.io.render_name = name
+    for i in 0..IMAGES {
+        let buf = &stage.buffers[i]
+        buf.bo = buf.mapping as *void
+        buf.state = &stage.dri
+        buf.mapping = null
+        buf.pixels = null
+        stage.images[i].surface.pixels = null
+    }
+    return true
+}
+
+fn end_unmapped() {
+    run(1000)
+    test_expect(stage.io.reads == 0 && stage.breaks == 0 && stage.lit_freed == 0, "every image read to its end")
+    for i in 0..IMAGES {
+        stage.buffers[i].mapping = stage.buffers[i].bo as *u8
+        stage.images[i].surface.pixels = stage.buffers[i].bo as *u32
+    }
+    close_stage()
+}
+
+fn unmapped() {
+    let same = "/dev/dri/renderD128" as *u8
+    let io = card
+    if !begin_unmapped(same) { return }
+    for i in 0..4 { steady(1 + i, i % IMAGES) }
+    test_expect(holding() && io.tries == 1 && stage.s.metrics.present_flip == 4, "direct, and the kernel was asked once")
+    test_expect(look() >= 0 && stage.window.pixels[0] == 0x111100, "the driver reads it on the way out")
+    end_unmapped()
+
+    // The plane does not take it.
+    if !begin_unmapped(same) { return }
+    io.try_error = -22
+    for i in 0..4 { steady(1 + i, i % IMAGES) }
+    test_expect(!holding() && io.tries == 1 && stage.s.metrics.present_copy == 4, "refused, copied, and not asked each time")
+    io.try_error = 0
+    run(2000)
+    steady(5, 1)
+    test_expect(holding() && io.tries == 2, "asked again later")
+    end_unmapped()
+
+    // Nobody could read it on the way out.
+    if !begin_unmapped(same) { return }
+    io.unread = 1
+    steady(1, 0)
+    test_expect(!holding() && io.tries == 1 && io.unread == 0 && stage.s.metrics.present_copy == 1, "unreadable, so not direct")
+    end_unmapped()
+
+    // It is in the memory of another card.
+    if !begin_unmapped("/dev/dri/renderD129" as *u8) { return }
+    steady(1, 0)
+    test_expect(!holding() && io.tries == 0 && stage.s.metrics.present_copy == 1, "an image of another card")
+    end_unmapped()
+
+    // Rows without a name, and rows for a plane that names no layouts at all.
+    if !begin_unmapped(same) { return }
+    let k = &stage.n.heads.list[0]
+    let buf = &stage.buffers[0]
+    let count = k.way.plane.layout_count
+    for i in 0..3 {
+        k.way.plane.layout_count = (i > 0) as i64
+        buf.layout.modifier = DRM_MOD_LINEAR
+        if i == 2 { buf.layout.modifier = DRM_MOD_INVALID }
+        let id = direct_acquire(k, buf)
+        test_expect(id != 0 && io.fb_flags == (i == 1) as u32 * 2 && io.handles == 0, "a layout is named only to a plane that has some")
+        direct_release(k, buf, id)
+    }
+    k.way.plane.layout_count = count
+    buf.layout.modifier = DRM_MOD_LINEAR
+    end_unmapped()
+}
+
+// By default it needs atomic control and a render device on the same card.
+fn by_default() {
+    if !begin_unmapped("/dev/dri/renderD128" as *u8) { return }
+    let s = stage.s
+    let k = &stage.n.heads.list[0]
+    let device = stage.dri.device
+    stage.dri.device = card as *void
+    s.direct_wish = DIRECT_AUTO
+    s.atomic_kms = true
+    direct_choose(s, k)
+    test_expect(s.direct_enabled, "on by default")
+    s.atomic_kms = false
+    direct_choose(s, k)
+    test_expect(!s.direct_enabled, "not with the old calls")
+    s.direct_wish = DIRECT_ALWAYS
+    direct_choose(s, k)
+    test_expect(s.direct_enabled, "unless asked for")
+    s.atomic_kms = true
+    s.direct_wish = DIRECT_REFUSE
+    direct_choose(s, k)
+    test_expect(!s.direct_enabled, "never when refused")
+    s.direct_wish = DIRECT_AUTO
+    card.render_name = "/dev/dri/renderD129" as *u8
+    direct_choose(s, k)
+    test_expect(!s.direct_enabled, "not for another card")
+    card.render_name = null
+    direct_choose(s, k)
+    test_expect(!s.direct_enabled, "not without a render device")
+    s.dri3 = null
+    direct_choose(s, k)
+    test_expect(!s.direct_enabled, "not with --software")
+    s.dri3 = &stage.dri as *void
+    s.direct_wish = DIRECT_ALWAYS
+    s.direct_enabled = true
+    stage.dri.device = device
+    end_unmapped()
+}
+
+// After sleep the driver may have lost the image, so the server's own picture
+// comes back and the next kind of image is proven again.
+fn woken() {
+    if !begin_unmapped("/dev/dri/renderD128" as *u8) { return }
+    steady(1, 0)
+    steady(2, 1)
+    away_woke(stage.s, &stage.n, stage.now)
+    run(REFRESH * 2)
+    test_expect(!holding() && stage.window.pixels[0] == 0x222200, "the own picture after sleep")
+    steady(3, 2)
+    test_expect(holding() && card.tries == 2, "and proven again")
+    end_unmapped()
+}
+
 // Another program reads the screen after every second frame, as a recorder does.
 // Each time the server's own picture comes back, which costs the game a refresh. So
 // the frames are copied for a while instead.
@@ -875,7 +1008,7 @@ fn main() -> i64 {
         recorder()
         covered()
         tearing()
-        if by_atomic { variable(); pointing() }
+        if by_atomic { variable(); pointing(); unmapped(); by_default(); woken() }
     }
     return test_finish()
 }
