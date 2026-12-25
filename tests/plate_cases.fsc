@@ -9,6 +9,7 @@ import std.mem
 import std.os
 import std.sync
 import std.testing
+import backends.native.direct
 import backends.native.flip
 import backends.native.kms
 import backends.native.native_display
@@ -18,6 +19,8 @@ import backends.native.away
 import backends.native.ports
 import card_stage
 import core.metrics
+import core.properties
+import core.slots
 import core.model
 import core.windows
 import display.composite
@@ -25,6 +28,7 @@ import display.dpms
 import display.frameclock
 import display.modes as rr
 import display.monitors
+import display.present
 import display.scanout
 import drm_stand_state as fake
 import gpu.dri3
@@ -32,6 +36,7 @@ import gpu.gbm
 import graphics.draw
 import graphics.gles
 import graphics.image
+import graphics.regions
 import graphics.recover
 import graphics.render
 import graphics.render_gate
@@ -757,6 +762,197 @@ fn long(atomic: bool) {
     release()
 }
 
+// ---- A full-screen program with its own images and variable refresh ----
+
+// Files in main memory know nothing of the calls that hand a DMA-BUF over.
+fn game_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
+    let mapping = buf.mapping
+    buf.mapping = null
+    let id = direct_acquire(k, buf)
+    buf.mapping = mapping
+    return id
+}
+fn game_release(k: *Kms, buf: *DriBuffer, id: u32) {
+    let mapping = buf.mapping
+    buf.mapping = null
+    direct_release(k, buf, id)
+    buf.mapping = mapping
+}
+
+fn vrr_value() -> u64 { return drm.values[fake.S_CRTC + 2] }
+
+fn game_start() -> bool {
+    let s = server
+    let _ = person(s, 1)
+    let c = &s.clients[1]
+    let b = c.base as i64
+    let _ = slot_put(&(s.regions as *RegionState).hidden, 0, 1)
+    s.direct_enabled = true
+    ask(s, c, 1, 24, [b + 1, ROOT as i64, 0, wide(WIDE, HIGH), 0, VISUAL as i64, 0x802, 0x010203, 0x8000][..])
+    let atom = atom_intern(s, "_VARIABLE_REFRESH"[0..17], false)
+    ask(s, c, 18, 0, [b + 1, atom as i64, 6, 32, 1, 1][..])
+    ask(s, c, 8, 0, [b + 1][..])
+    for i in 0..3 {
+        let pm = draw_allocate_pixmap(s, c, c.base + 10 + i as u32, WIDE, HIGH, 24, null)
+        let buf = memory_plate(s, head(0), 0)
+        if buf == null { return false }
+        if pm == null { dri3_drop(buf); return false }
+        let p = @syscall(9, 0, buf.bytes, 3, 1, buf.fd, 0)
+        if p <= 0 { dri3_drop(buf); return false }
+        buf.mapping = p as *u8
+        // As if it was open already.
+        buf.pixels = p as *u32
+        buf.pitch = buf.layout.strides[0] as i64 / 4
+        for y in 0..HIGH { for x in 0..WIDE { buf.pixels[y * buf.pitch + x] = game_color(i); pm.surface.pixels[y * WIDE + x] = game_color(i) } }
+        pm.dma = buf as *void
+    }
+    (s.present as *PresentState).direct.ops = DirectOps { acquire: game_acquire, flip: direct_flip, release: game_release }
+    return true
+}
+fn game_color(i: i64) -> u32 { return (i as u32 + 1) * 0x223311 }
+
+fn game_end() {
+    let s = server
+    for i in 0..3 {
+        let pm = pixmap_lookup(s, s.clients[1].base + 10 + i as u32)
+        let buf = pm.dma as *DriBuffer
+        pm.dma = null
+        let _ = @syscall(11, buf.mapping, buf.bytes)
+        buf.mapping = null
+        buf.pixels = null
+        dri3_drop(buf)
+    }
+    server_disconnect(s, 1)
+}
+
+fn game_turn() { let _ = present_poll_ns(server, os_clock_ns()); go() }
+
+// One frame, until it is on the monitor.
+fn game_frame(i: i64) -> bool {
+    let s = server
+    let c = &s.clients[1]
+    let b = c.base as i64
+    let before = s.frames
+    ask(s, c, PRESENT_OPCODE, 1, [b + 1, b + 10 + i, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])
+    let until = os_clock_ns() + 3 * SECOND
+    while s.frames == before && os_clock_ns() < until { game_turn(); os_sleep_ms(1) }
+    return s.frames != before
+}
+
+fn held() -> bool {
+    let d = &(server.present as *PresentState).direct
+    return d.front.job != null && !d.leaving && shows(0) == d.front.id
+}
+
+// After some frames the monitor shows the images of the program.
+fn game_runs(what: *const u8) {
+    var good = true
+    for i in 0..6 { good = game_frame(i % 3) && good; if i >= 2 && held() && vrr_value() == 1 { break } }
+    test_expect(good && held() && vrr_value() == 1 && server.outputs[0].clock.variable, what)
+}
+
+fn window_color() -> u32 {
+    let w = find_window(server, server.clients[1].base + 1)
+    if w == null || !window_open(w, false) { return 0 }
+    return w.pixels[50 * WIDE + 80] & 0xffffff
+}
+
+fn game_rest() -> bool {
+    for i in 0..5 { game_turn(); os_sleep_ms(1) }
+    direct_leave(server)
+    let until = os_clock_ns() + 3 * SECOND
+    while (busy() || direct_busy(server)) && os_clock_ns() < until { game_turn(); os_sleep_ms(1) }
+    return !busy() && !direct_busy(server)
+}
+
+fn game() {
+    refresh = 2
+    if !start(1, true) || !game_start() { test_expect(false, "a full-screen program"); return }
+    let s = server
+    let rec = &s.images.recovery
+    rec.rest_ns = 1000000
+    game_runs("its own images, and the monitor waits for them")
+
+    // Another VT, without the control and with it.
+    for way in 0..2 {
+        test_expect(game_frame(1) && held(), "one more")
+        drm.regain = way == 1
+        leave()
+        test_expect(vrr_value() == (way == 0) as u64 && !direct_busy(s) && window_color() == game_color(1), "the window has the last frame, and no image is held")
+        test_expect(back() && vrr_value() == 0 && !s.outputs[0].clock.variable, "back at the fixed refresh")
+        game_runs("and it goes on after another VT")
+    }
+
+    // The renderer is not needed for this, but for what comes after it.
+    let restarts = rec.restarts
+    lose()
+    let w = &s.clients[0]
+    context(s, w)
+    fill(s, w, ROOT, 0x445566, 0, wide(9, 9))
+    pixmap(s, w, w.base + 1, 64, 48)
+    for i in 0..9 { ask(s, w, 62, 0, [ROOT as i64, (w.base + 1) as i64, (w.base + GC) as i64, 0, 0, wide(20, 20)][..]); fill(s, w, w.base + 1, 0x111111 * i, 0, wide(9, 9)) }
+    if !s.images.renderer.lost { renderer_lose(&s.images, "a test wants it so") }
+    game_runs("during a loss")
+    test_expect(recovered(restarts), "the renderer is back")
+    game_runs("and after it")
+
+    // Sleep.
+    away_woke(s, &native, os_clock_ns())
+    test_expect(s.outputs[0].clock.variable == head(0).vrr.on, "the clock knows that the monitor waits")
+    game_runs("after sleep")
+
+    // An image that nobody can read any more, as after a reset of the card.
+    let c = &s.clients[1]
+    test_expect(game_frame(2) && held(), "one more")
+    let pm = pixmap_lookup(s, c.base + 12)
+    let buf = pm.dma as *DriBuffer
+    let mapping = buf.mapping
+    let pixels = buf.pixels
+    buf.mapping = null
+    buf.pixels = null
+    buf.failed = true
+    c.out_len = 0
+    direct_leave(s)
+    var asked: bool
+    for at in 0..c.out_len by 32 { asked = asked || (c.output[at] & 127) == 12 }
+    test_expect(asked, "its program is asked to draw again")
+    buf.failed = false
+    buf.mapping = mapping
+    buf.pixels = pixels
+    game_runs("and it goes on")
+
+    // Again and again.
+    var first: Census
+    var last: Census
+    for i in 0..60 {
+        let _ = game_frame(i % 3)
+        let _ = game_frame((i + 1) % 3)
+        if i % 2 == 0 { drm.regain = i % 4 == 0; leave(); test_expect(back(), "back") }
+        if i % 5 == 0 { away_woke(s, &native, os_clock_ns()) }
+        if i % 6 == 0 {
+            let before = rec.restarts
+            rec.losses = 0
+            renderer_lose(&s.images, "a test wants it so")
+            let _ = game_frame(i % 3)
+            test_expect(recovered(before), "the renderer is back")
+        }
+        if i % 10 == 9 {
+            game_runs("in a long game")
+            test_expect(game_rest(), "it rests")
+            let here = census()
+            if i < 30 { most(&first, &here) } else { most(&last, &here) }
+        }
+    }
+    told(&first)
+    told(&last)
+    test_expect(last.files <= first.files + 1 && last.threads <= first.threads && last.pages - first.pages < 512, "no descriptor, thread or memory stays")
+    test_expect(last.handles == 0 && drm.bad_handle == 0 && last.dumb <= first.dumb && last.frames <= first.frames && last.blobs <= first.blobs, "nothing on the card stays")
+    game_end()
+    release()
+    test_expect(vrr_value() == 0 && no_blobs_left() && drm.dumb == 0, "the card goes back at the fixed refresh")
+    refresh = 0
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc != 2 || !stage_open() { return 1 }
     memory.ready.ep = -1
@@ -769,6 +965,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         53 => { comes_and_goes(true); comes_and_goes(false) }
         54 => { long(true) }
         55 => { long(false) }
+        56 => { game() }
         _ => { failures() }
     }
     return test_finish()

@@ -42,6 +42,8 @@ fn drmModeSetCrtc(fd: i32, crtc: u32, fb: u32, x: u32, y: u32, connectors: *u32,
 @export
 fn drmModePageFlip(fd: i32, crtc: u32, fb: u32, flags: u32, tag: *void) -> i32 {
     if state.whole { state.old_calls += 1 }
+    state.flip_tears = (flags & 2) != 0
+    if state.flip_tears && (!state.tears || state.no_tear) { return -22 }
     if state.on_flip != null { return state.on_flip(crtc, fb, tag as u64) }
     if state.whole {
         if state.values[S_CRTC + (crtc as i64 - 1) * 16] == 0 { return -16 }
@@ -71,9 +73,13 @@ fn drmModeGetConnectorCurrent(fd: i32, id: u32) -> *StandConnector {
         c.encoder_count = 1
         c.encoders = &numbers[at]
         edid_value[at] = state.values[at * 16 + 5]
-        c.property_count = 1
-        c.properties = &edid_id
-        c.values = &edid_value[at]
+        link_ids[0] = edid_id
+        link_ids[1] = 106
+        link_values[0] = edid_value[at]
+        link_values[1] = (state.vrr == 2) as u64
+        c.property_count = 1 + (state.vrr != 0) as i32
+        c.properties = &link_ids[0]
+        c.values = &link_values[0]
     }
     if state.lazy {
         let told = &state.told[id - 1]
@@ -86,6 +92,12 @@ fn drmModeGetConnectorCurrent(fd: i32, id: u32) -> *StandConnector {
 }
 @export
 fn drmModeFreeConnector(c: *StandConnector) {}
+@export
+fn drmGetCap(fd: i32, capability: u64, value: *u64) -> i32 {
+    value[0] = 0
+    if state.tears && (capability == 7 || (capability == 0x15 && state.atomic)) { value[0] = 1 }
+    return 0
+}
 // Without `whole` there is no second acquisition. The VKMS guest covers it.
 @export
 fn drmModeGetResources(fd: i32) -> *Resources {
@@ -142,6 +154,8 @@ struct Ask { count: i64, object: [640]u32, id: [640]u32, value: [640]u64 }
 
 var edid_id: u32 = 105
 var edid_value: [STAND_OUTPUTS]u64
+var link_ids: [2]u32
+var link_values: [2]u64
 var real_fd: i64 = -1
 struct EnumValue { value: u64, name: [32]u8 }
 var spaces: [2]EnumValue
@@ -245,7 +259,7 @@ fn drmSetClientCap(fd: i32, cap: u64, value: u64) -> i32 {
 
 fn stand_name(id: u32) -> *const u8 {
     let slot = (id % 100) as i64
-    let a = ["CRTC_ID", "Colorspace", "max bpc", "HDR_OUTPUT_METADATA", "link-status", "EDID"]
+    let a = ["CRTC_ID", "Colorspace", "max bpc", "HDR_OUTPUT_METADATA", "link-status", "EDID", "vrr_capable"]
     let b = ["ACTIVE", "MODE_ID", "VRR_ENABLED", "GAMMA_LUT", "DEGAMMA_LUT", "CTM"]
     let c = ["CRTC_ID", "FB_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
         "rotation", "alpha", "type", "zpos", "IN_FENCE_FD", "IN_FORMATS"]
@@ -267,8 +281,8 @@ fn place(object: u32, id: u32) -> i64 {
 fn drmModeObjectGetProperties(fd: i32, object: u32, kind: u32) -> *Values {
     if !state.whole { return null }
     var first: u32 = 100
-    var n: i64 = 6
-    if kind == 0xcccccccc { first = 200 }
+    var n: i64 = 6 + (state.vrr != 0) as i64
+    if kind == 0xcccccccc { first = 200; n = 6 }
     if kind == 0xeeeeeeee { first = 300; n = 16 }
     var count: i64
     for i in 0..n {
@@ -276,6 +290,7 @@ fn drmModeObjectGetProperties(fd: i32, object: u32, kind: u32) -> *Values {
         if id == state.missing { continue }
         value_ids[count] = id
         value_data[count] = state.values[place(object, id)]
+        if id == 106 { value_data[count] = (state.vrr == 2) as u64 }
         // The kernel keeps no fence.
         if id == 314 { value_data[count] = 0xffffffffffffffff }
         count += 1
@@ -290,7 +305,7 @@ fn drmModeGetProperty(fd: i32, id: u32) -> *Property {
     property = Property { id: id }
     let name = stand_name(id)
     mem_copy_bytes(&property.name[0], name, str_len(name))
-    if str_equal(name, "type") || str_equal(name, "IN_FORMATS") || str_equal(name, "EDID") { property.flags = 4 }
+    if str_equal(name, "type") || str_equal(name, "IN_FORMATS") || str_equal(name, "EDID") || str_equal(name, "vrr_capable") { property.flags = 4 }
     if is_blob(id) { property.flags |= 16 }
     if id == 101 {
         spaces[1].value = 9
@@ -424,6 +439,7 @@ fn drmModeAtomicCommit(fd: i32, r: *Ask, flags: u32, tag: *void) -> i32 {
     state.commits += 1
     if state.fail_at == state.commits && !state.late { return state.fail }
     if state.never { return -22 }
+    if (flags & 2) != 0 && (!state.tears || state.no_tear || r.count != 1) { return -22 }
     var next = state.values
     for i in 0..r.count {
         let at = place(r.object[i], r.id[i])
@@ -434,6 +450,10 @@ fn drmModeAtomicCommit(fd: i32, r: *Ask, flags: u32, tag: *void) -> i32 {
             continue
         }
         next[at] = r.value[i]
+        if r.id[i] == 202 && r.value[i] != 0 {
+            state.vrr_asked += 1
+            if state.no_vrr { return -22 }
+        }
     }
     let rc = allowed(&next[0], flags)
     if rc != 0 { return rc }
@@ -447,6 +467,8 @@ fn drmModeAtomicCommit(fd: i32, r: *Ask, flags: u32, tag: *void) -> i32 {
         if !named { continue }
         let fb = next[stand_primary(i) + 1] as u32
         var answer: i32
+        state.flip_vrr = next[S_CRTC + i * 16 + 2]
+        state.flip_tears = (flags & 2) != 0
         if (flags & 0x400) == 0 && state.on_flip != null { answer = state.on_flip(i as u32 + 1, fb, tag as u64) }
         else if state.on_set != null { answer = state.on_set(i as u32 + 1, fb) }
         if answer != 0 { return answer }
