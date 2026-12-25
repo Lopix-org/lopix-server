@@ -1,0 +1,411 @@
+// Drawing into windows with others in them, over them and around them, against
+// the slow and simple way: for each pixel ask which window it is in and whether
+// each clip lets it through. The windows, their shapes and the requests are
+// random, and the same ones in every run.
+import std.testing
+import std.mem
+import std.math
+import core.model
+import core.windows
+import display.composite
+import graphics.draw
+import graphics.pixman
+import graphics.regions
+import graphics.render
+import graphics.visible
+import protocol.wire
+import picture_script
+
+const WINDOWS = 14
+const MAP: u32 = 50
+const PLAIN: u32 = 60
+const SHOT: u32 = 61
+const TILE: u32 = 62
+const DOTS: u32 = 63
+const MASK: u32 = 64
+const PLAIN_GC: u32 = 91
+const PICTURE: u32 = 92
+const PLAIN_PICTURE: u32 = 93
+
+var seed: u64 = 1
+fn dice(n: i64) -> i64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    return ((seed >> 33) % n as u64) as i64
+}
+fn between(low: i64, high: i64) -> i64 { return low + dice(high - low + 1) }
+fn pair(a: i64, b: i64) -> i64 { return (a & 65535) | (b & 65535) << 16 }
+
+struct Kept { window: *Window, pixels: *u32 }
+struct Scene { s: *Server, c: *Client, kept: [WINDOWS + 1]Kept }
+
+fn some_window(t: *Scene) -> *Window {
+    if dice(4) == 0 { return &t.s.windows[0] }
+    let w = find_window(t.s, t.c.base + 1 + dice(WINDOWS) as u32)
+    if w == null { return &t.s.windows[0] }
+    return w
+}
+
+fn change_windows(t: *Scene) {
+    let s = t.s
+    let c = t.c
+    let id = c.base + 1 + dice(WINDOWS) as u32
+    let w = find_window(s, id)
+    let size = pair(between(1, 40), between(1, 30))
+    let place = pair(between(-8, 50), between(-8, 36))
+    if w == null {
+        var depth: u8 = 24
+        var visual = VISUAL
+        var colors = COLORMAP
+        if dice(5) == 0 { depth = 32; visual = ARGB_VISUAL; colors = c.base + MAP }
+        ask(s, c, 1, depth, [id as i64, some_window(t).id as i64, place, size, dice(4) | 1 << 16, visual as i64,
+            2 | 8 | 0x2000, dice(1 << 30), dice(1 << 30), colors as i64][..])
+        if dice(5) != 0 { ask(s, c, 8, 0, [id as i64][..]) }
+        return
+    }
+    let name = id as i64
+    match dice(12) {
+        0 => { ask(s, c, 4, 0, [name][..]) }
+        1 => { ask(s, c, 10, 0, [name][..]) }
+        2, 3 => { ask(s, c, 8, 0, [name][..]) }
+        4 => { ask(s, c, 12, 0, [name, 3, between(-8, 50), between(-8, 36)][..]) }
+        5 => { ask(s, c, 12, 0, [name, 31, between(-8, 50), between(-8, 36), between(1, 40), between(1, 30), dice(4)][..]) }
+        6 => { ask(s, c, 12, 0, [name, 64, dice(2)][..]) }
+        7 => { ask(s, c, 7, 0, [name, some_window(t).id as i64, place][..]) }
+        8, 9 => {
+            // Shapes of up to three rectangles, or none.
+            let kind = dice(2)
+            if dice(3) == 0 { ask(s, c, SHAPE_OPCODE, 2, [kind << 8, name, 0, 0][..]) }
+            else {
+                ask(s, c, SHAPE_OPCODE, 1, [kind << 8, name, pair(dice(3), dice(3)),
+                    pair(dice(20), dice(15)), pair(dice(20), dice(15)), pair(dice(20), dice(15)), pair(dice(20), dice(15)),
+                    pair(dice(20), dice(15)), pair(dice(20), dice(15))][..])
+            }
+        }
+        10 => { ask(s, c, COMPOSITE_OPCODE, (1 + dice(4)) as u8, [some_window(t).id as i64, dice(2)][..]) }
+        _ => { ask(s, c, SHAPE_OPCODE, 4, [dice(2), name, pair(between(-3, 3), between(-3, 3))][..]) }
+    }
+}
+
+// Where a pixel of the window goes, or null. This is the slow way.
+fn slow_target(d: *Window, x: i64, y: i64, include: bool, u: *i64, v: *i64) -> *Window {
+    var at = d
+    u[0] = x
+    v[0] = y
+    if !shape_clip(d, x, y) { return null }
+    loop {
+        let child = draw_child(at, u[0], v[0])
+        if child == null { return at }
+        if !include || child.depth != d.depth { return null }
+        u[0] -= child.x as i64 + child.border as i64
+        v[0] -= child.y as i64 + child.border as i64
+        if !shape_clip(child, u[0], v[0]) { return null }
+        at = child
+    }
+    return null
+}
+
+fn slow_clip(gc: *GraphicsContext, x: i64, y: i64) -> bool {
+    let a = x - draw_signed(gc.values[17])
+    let b = y - draw_signed(gc.values[18])
+    if gc.clip_mask != null {
+        let d = &gc.clip_mask.surface
+        return a >= 0 && a < d.width && b >= 0 && b < d.height && d.pixels[b * d.width + a] != 0
+    }
+    if gc.clip == null { return true }
+    for i in 0..gc.clip.count {
+        let r = &gc.clip.rects[i]
+        let dx = a - r.x as i64
+        let dy = b - r.y as i64
+        if dx >= 0 && dx < r.width as i64 && dy >= 0 && dy < r.height as i64 { return true }
+    }
+    return false
+}
+
+fn window_value(w: *Window, x: i64, y: i64) -> u32 {
+    if w.pixels == null { return window_background(w, x, y) }
+    return w.pixels[y * w.width as i64 + x]
+}
+
+// Remember all pixels of all windows.
+fn keep(t: *Scene) {
+    for i in 0..WINDOWS + 1 {
+        let k = &t.kept[i]
+        k[0] = Kept {}
+        var id = ROOT
+        if i != 0 { id = t.c.base + i as u32 }
+        let w = find_window(t.s, id)
+        if w == null { continue }
+        let count = w.width as i64 * w.height as i64
+        if count <= 0 || count > 100000 { continue }
+        k.window = w
+        k.pixels = heap_alloc(count * 4) as *u32
+        if k.pixels == null { k.window = null; continue }
+        for y in 0..w.height as i64 { for x in 0..w.width as i64 { k.pixels[y * w.width as i64 + x] = window_value(w, x, y) } }
+    }
+}
+
+fn kept_pixels(t: *Scene, w: *Window) -> *u32 {
+    for i in 0..WINDOWS + 1 { if t.kept[i].window == w { return t.kept[i].pixels } }
+    return null
+}
+
+// Whether all windows have what was expected. Forgets it.
+fn compare(t: *Scene, what: *const u8) -> bool {
+    var same = true
+    for i in 0..WINDOWS + 1 {
+        let k = &t.kept[i]
+        let w = k.window
+        if w == null { continue }
+        let mask = depth_mask(w.depth)
+        for y in 0..w.height as i64 { for x in 0..w.width as i64 {
+            if ((window_value(w, x, y) ^ k.pixels[y * w.width as i64 + x]) & mask) != 0 { same = false }
+        } }
+        heap_free(k.pixels as *u8)
+        k[0] = Kept {}
+    }
+    test_expect(same, what)
+    return same
+}
+
+fn pixels_of(t: *Scene, id: u32) -> *Surface { return &pixmap_lookup(t.s, t.c.base + id).surface }
+
+fn noise(t: *Scene, id: u32, depth: u8, width: i64, height: i64) {
+    ask(t.s, t.c, 53, depth, [(t.c.base + id) as i64, ROOT as i64, pair(width, height)][..])
+    let d = pixels_of(t, id)
+    for i in 0..width * height { d.pixels[i] = dice(1 << 31) as u32 & depth_mask(depth) }
+}
+
+fn drop(t: *Scene, id: u32) { ask(t.s, t.c, 54, 0, [(t.c.base + id) as i64][..]) }
+
+// The last words of a request, for one of these kinds of drawing.
+fn drawing(kind: i64, words: []i64, data: *u8) -> i64 {
+    var n: i64
+    data[0] = 0
+    match kind {
+        64, 65 => { for i in 0..1 + dice(8) { words[n] = pair(between(-5, 60), between(-5, 45)); n += 1 } }
+        66, 67, 70 => { for i in 0..2 * (1 + dice(4)) { words[n] = pair(between(0, 50), between(0, 40)); n += 1 } }
+        68, 71 => { for i in 0..1 + dice(2) {
+            words[n] = pair(between(-5, 40), between(-5, 30))
+            words[n + 1] = pair(between(0, 40), between(0, 40))
+            words[n + 2] = pair(dice(23040), between(-23040, 23040))
+            n += 3
+        } }
+        69 => { words[0] = 0; n = 1; for i in 0..3 + dice(5) { words[n] = pair(between(-5, 60), between(-5, 45)); n += 1 } }
+        72 => {
+            data[0] = 0
+            words[0] = pair(60, 4)
+            words[1] = pair(between(-10, 40), between(-3, 40))
+            words[2] = 1 << 8
+            n = 3
+            for i in 0..8 { words[n] = dice(1 << 32); n += 1 }
+        }
+        _ => {
+            words[0] = pair(between(-10, 40), between(0, 45))
+            words[1] = 0x64636261
+            words[2] = 0x68676665
+            if kind == 74 { words[1] = 0x62610002; words[2] = 0 }
+            n = 3
+            data[0] = 8
+        }
+    }
+    return n
+}
+
+fn draw_something(t: *Scene) {
+    let s = t.s
+    let c = t.c
+    let w = some_window(t)
+    let d = w.id as i64
+    let gc_id = (c.base + GC) as i64
+    let plain_id = (c.base + PLAIN) as i64
+    let plain_gc = (c.base + PLAIN_GC) as i64
+    let width = w.width as i64
+    let height = w.height as i64
+    noise(t, TILE, w.depth, between(1, 9), between(1, 9))
+    noise(t, DOTS, 1, between(1, 9), between(1, 9))
+    noise(t, MASK, 1, between(1, 60), between(1, 50))
+    var op: i64 = 3
+    if dice(3) == 0 { op = dice(16) }
+    var planes: i64 = 0xffffffff
+    if dice(4) == 0 { planes = dice(1 << 32) }
+    var line = dice(6)
+    if line > 4 { line = 0 }
+    var style: i64
+    if dice(3) == 0 { style = dice(4) }
+    ask(s, c, 55, 0, [gc_id, d, 0x7fffff ^ 0x84000, op, planes, dice(1 << 32), dice(1 << 32), line, dice(3), dice(4), dice(3), style, dice(2),
+        (c.base + TILE) as i64, (c.base + DOTS) as i64, between(-9, 9), between(-9, 9), dice(2), 0, between(-9, 9), between(-9, 9),
+        dice(9), 1 + dice(6), dice(2)][..])
+    test_expect(!c.request_error, "graphics context")
+    ask(s, c, 55, 0, [plain_gc, d, 0][..])
+    ask(s, c, 57, 0, [gc_id, plain_gc, 0x7fffff][..])
+    ask(s, c, 56, 0, [plain_gc, 1 << 15, 0][..])
+    let gc = draw_gc(s, gc_id as u32)
+    let include = gc.values[15] != 0
+    match dice(4) {
+        0 => { ask(s, c, 56, 0, [gc_id, 1 << 19, (c.base + MASK) as i64][..]) }
+        1 => { ask(s, c, 59, 0, [gc_id, pair(between(-5, 5), between(-5, 5)), pair(dice(30), dice(30)), pair(dice(40), dice(40))][..]) }
+        2 => { ask(s, c, 59, 0, [gc_id, 0, pair(dice(30), dice(30)), pair(dice(40), dice(40)), pair(dice(30), dice(30)), pair(dice(40), dice(40)),
+            pair(dice(30), dice(30)), pair(dice(40), dice(40))][..]) }
+        _ => {}
+    }
+    test_expect(!c.request_error, "clip")
+    // The same drawing on a pixmap that starts with the pixels of the windows.
+    noise(t, PLAIN, w.depth, width, height)
+    let plain = pixels_of(t, PLAIN)
+    var u: i64
+    var v: i64
+    for y in 0..height { for x in 0..width {
+        let at = slow_target(w, x, y, include, &u, &v)
+        if at != null { plain.pixels[y * width + x] = window_value(at, u, v) & depth_mask(w.depth) }
+    } }
+    keep(t)
+    let kinds: [14]i64 = [62, 62, 62, 64, 65, 66, 67, 68, 69, 70, 70, 71, 72, 74]
+    var kind = kinds[dice(14)]
+    if dice(12) == 0 { kind = 76 }
+    var words: [40]i64
+    var data: u8
+    var source: *Window
+    var dx: i64
+    var dy: i64
+    if kind == 62 {
+        source = some_window(t)
+        if dice(2) == 0 || source.depth != w.depth { source = w }
+        let from = pair(between(-5, 30), between(-5, 30))
+        let to = pair(between(-5, 30), between(-5, 30))
+        dx = draw_signed(from as u32) - draw_signed(to as u32)
+        dy = draw_signed((from >> 16) as u32) - draw_signed((to >> 16) as u32)
+        let size = pair(between(1, 60), between(1, 50))
+        noise(t, SHOT, w.depth, source.width as i64, source.height as i64)
+        let shot = pixels_of(t, SHOT)
+        for y in 0..source.height as i64 { for x in 0..source.width as i64 { shot.pixels[y * source.width as i64 + x] = draw_window_pixel(source, x, y) & depth_mask(w.depth) } }
+        if !include {
+            // Then it reads this window alone.
+            for y in 0..source.height as i64 { for x in 0..source.width as i64 {
+                if shape_clip(source, x, y) && draw_child(source, x, y) == null { shot.pixels[y * source.width as i64 + x] = window_value(source, x, y) & depth_mask(w.depth) }
+            } }
+        }
+        var code: u8 = 62
+        var plane: i64
+        var n: i64 = 6
+        if dice(4) == 0 { code = 63; plane = 1 << dice(24); n = 7 }
+        words[1] = plain_id
+        words[2] = plain_gc
+        words[3] = from
+        words[4] = to
+        words[5] = size
+        words[6] = plane
+        words[0] = (c.base + SHOT) as i64
+        ask(s, c, code, 0, words[..n])
+        test_expect(!c.request_error, "plain copy")
+        words[0] = source.id as i64
+        words[1] = d
+        words[2] = gc_id
+        ask(s, c, code, 0, words[..n])
+        drop(t, SHOT)
+    } else {
+        let n = drawing(kind, words[2..], &data)
+        words[0] = plain_id
+        words[1] = plain_gc
+        ask(s, c, kind as u8, data, words[..n + 2])
+        test_expect(!c.request_error, "plain drawing")
+        words[0] = d
+        words[1] = gc_id
+        ask(s, c, kind as u8, data, words[..n + 2])
+    }
+    test_expect(!c.request_error, "drawing")
+    for y in 0..height { for x in 0..width {
+        let at = slow_target(w, x, y, include, &u, &v)
+        if at == null || !slow_clip(gc, x, y) { continue }
+        if source != null && !include && draw_child(source, x + dx, y + dy) != null { continue }
+        kept_pixels(t, at)[v * at.width as i64 + u] = plain.pixels[y * width + x]
+    } }
+    let _ = compare(t, "drawing among windows is the same as pixel by pixel")
+    drop(t, PLAIN)
+    drop(t, TILE)
+    drop(t, DOTS)
+    drop(t, MASK)
+    ask(s, c, 60, 0, [gc_id][..])
+    ask(s, c, 60, 0, [plain_gc][..])
+}
+
+fn clear_something(t: *Scene) {
+    let w = some_window(t)
+    let x = between(-5, 30)
+    let y = between(-5, 30)
+    let width = dice(40)
+    let height = dice(40)
+    keep(t)
+    let pixels = kept_pixels(t, w)
+    let redirect = w.composite as *Redirect
+    let hidden = redirect != null && redirect.children_manual != 0
+    for v in max_i64(0, y)..w.height as i64 { for u in max_i64(0, x)..w.width as i64 {
+        if hidden || (width != 0 && u >= x + width) || (height != 0 && v >= y + height) { continue }
+        if shape_clip(w, u, v) && draw_child(w, u, v) == null { pixels[v * w.width as i64 + u] = window_background(w, u, v) }
+    } }
+    ask(t.s, t.c, 61, 0, [w.id as i64, pair(x, y), pair(width, height)][..])
+    let _ = compare(t, "clearing among windows is the same as pixel by pixel")
+}
+
+fn render_something(t: *Scene) {
+    let s = t.s
+    let c = t.c
+    let w = some_window(t)
+    let include = dice(2) == 1
+    var format = RF_RGB
+    if w.depth == 32 { format = RF_ARGB }
+    noise(t, PLAIN, w.depth, w.width as i64, w.height as i64)
+    let plain = pixels_of(t, PLAIN)
+    for y in 0..w.height as i64 { for x in 0..w.width as i64 { plain.pixels[y * w.width as i64 + x] = window_value(w, x, y) & depth_mask(w.depth) } }
+    keep(t)
+    ask(s, c, RENDER_OPCODE, 4, [(c.base + PICTURE) as i64, w.id as i64, format as i64, 1 << 8, include as i64][..])
+    ask(s, c, RENDER_OPCODE, 4, [(c.base + PLAIN_PICTURE) as i64, (c.base + PLAIN) as i64, format as i64, 0][..])
+    var words: [7]i64 = [3, (c.base + PLAIN_PICTURE) as i64, 0x20103040, 0x80005060, pair(between(-5, 30), between(-5, 30)), pair(dice(60), dice(60)), 0]
+    ask(s, c, RENDER_OPCODE, 26, words[..6])
+    words[1] = (c.base + PICTURE) as i64
+    ask(s, c, RENDER_OPCODE, 26, words[..6])
+    test_expect(!c.request_error, "picture")
+    let pixels = kept_pixels(t, w)
+    for y in 0..w.height as i64 { for x in 0..w.width as i64 {
+        if shape_clip(w, x, y) && (include || draw_child(w, x, y) == null) { pixels[y * w.width as i64 + x] = plain.pixels[y * w.width as i64 + x] }
+    } }
+    let _ = compare(t, "a picture among windows is the same as pixel by pixel")
+    ask(s, c, RENDER_OPCODE, 7, [(c.base + PICTURE) as i64][..])
+    ask(s, c, RENDER_OPCODE, 7, [(c.base + PLAIN_PICTURE) as i64][..])
+    drop(t, PLAIN)
+}
+
+// The kept regions of all windows, whatever happened to them.
+fn regions_hold(t: *Scene) {
+    var good = true
+    for i in 0..t.s.window_top {
+        let w = &t.s.windows[i]
+        if w.id == 0 || w.input_only || (!has_inferiors(w) && w.shape == null) { continue }
+        let region = visible_region(w)
+        for y in -1..w.height as i64 + 1 { for x in -1..w.width as i64 + 1 {
+            let inside = pixman_region32_contains_point(region, x as i32, y as i32, null) != 0
+            if inside != (shape_clip(w, x, y) && draw_child(w, x, y) == null) { good = false }
+        } }
+    }
+    test_expect(good, "the visible region is right after each change")
+}
+
+fn main() -> i64 {
+    var t: Scene
+    t.s = server_new(64, 48)
+    if t.s == null { return 1 }
+    defer server_free(t.s)
+    t.c = person(t.s, 0)
+    ask(t.s, t.c, 78, 0, [(t.c.base + MAP) as i64, ROOT as i64, ARGB_VISUAL as i64][..])
+    test_expect(!t.c.request_error, "colormap")
+    for i in 0..60 { change_windows(&t) }
+    for i in 0..ROUNDS {
+        for n in 0..dice(4) { change_windows(&t); regions_hold(&t) }
+        match dice(8) {
+            0 => { clear_something(&t) }
+            1 => { render_something(&t) }
+            _ => { draw_something(&t) }
+        }
+    }
+    return test_finish()
+}
+const ROUNDS = 1500

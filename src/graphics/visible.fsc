@@ -1,0 +1,127 @@
+// Which part of a window its own drawing reaches: the inside, cut by its shape,
+// without the children, the overlay and the saver above it. Worked out once and kept in
+// the window until something in it changes. Whoever moves, maps, shapes,
+// redirects or removes a window calls window_shifted for it.
+import std.mem
+import core.model
+import core.windows
+import display.composite
+import graphics.pixman
+import graphics.regions
+import graphics.render
+
+// The part of this window itself.
+fn visible_lost(w: *Window) {
+    let old = w.meta.visible
+    w.meta.visible = null
+    picture_free_clip(old)
+}
+
+// The part of its parent changes with it.
+fn window_shifted(w: *Window) {
+    visible_lost(w)
+    if w.meta.parent != null { visible_lost(w.meta.parent) }
+}
+
+// A child that hides a part of its parent, in the order overlay, top to bottom.
+fn hider_first(w: *Window) -> *Window {
+    let overlay = composite_overlay(w)
+    if overlay != null { return overlay }
+    return hider_from(w.meta.top)
+}
+
+fn hider_from(first: *Window) -> *Window {
+    var w = first
+    while w != null && (!w.mapped || w.input_only || composite_manual(w)) { w = w.meta.below }
+    return w
+}
+
+fn hider_next(parent: *Window, w: *Window) -> *Window {
+    if w.id == OVERLAY_ID { return hider_from(parent.meta.top) }
+    return hider_from(w.meta.below)
+}
+
+// More than all windows and shapes together can have.
+const HIDER_LIMIT = 1 << 32
+struct HiderBoxes { items: *PxBox, count: i64, room: i64 }
+
+// Adds a box as far as it lies inside a window of this size.
+fn hider_add(list: *HiderBoxes, box: PxBox, width: i32, height: i32) -> bool {
+    var b = box
+    if b.x1 < 0 { b.x1 = 0 }
+    if b.y1 < 0 { b.y1 = 0 }
+    if b.x2 > width { b.x2 = width }
+    if b.y2 > height { b.y2 = height }
+    if b.x1 >= b.x2 || b.y1 >= b.y2 { return true }
+    if list.count == list.room {
+        let room = list.room * 2 + 32
+        if room <= 0 || room > HIDER_LIMIT { return false }
+        let next = heap_alloc(room * sizeof(PxBox)) as *PxBox
+        if next == null { return false }
+        if list.count != 0 { mem_copy_bytes(next as *u8, list.items as *u8, list.count * sizeof(PxBox)) }
+        heap_free(list.items as *u8)
+        list.items = next
+        list.room = room
+    }
+    list.items[list.count] = b
+    list.count += 1
+    return true
+}
+
+fn hider_boxes(w: *Window, list: *HiderBoxes) -> bool {
+    let width = w.width as i32
+    let height = w.height as i32
+    var child = hider_first(w)
+    while child != null {
+        let outer = window_outer(child)
+        let bounds = shape_part(child, 0)
+        if bounds == null {
+            if !hider_add(list, outer, width, height) { return false }
+        } else {
+            let dx = child.x as i32 + child.border as i32
+            let dy = child.y as i32 + child.border as i32
+            var count: i32
+            let boxes = pixman_region32_rectangles(bounds, &count)
+            for i in 0..count as i64 {
+                var b = PxBox { x1: boxes[i].x1 + dx, y1: boxes[i].y1 + dy, x2: boxes[i].x2 + dx, y2: boxes[i].y2 + dy }
+                if b.x1 < outer.x1 { b.x1 = outer.x1 }
+                if b.y1 < outer.y1 { b.y1 = outer.y1 }
+                if b.x2 > outer.x2 { b.x2 = outer.x2 }
+                if b.y2 > outer.y2 { b.y2 = outer.y2 }
+                if !hider_add(list, b, width, height) { return false }
+            }
+        }
+        child = hider_next(w, child)
+    }
+    return true
+}
+
+// The rectangle of the window without what lies above it. Its own shape does
+// not count here. The caller frees it. Null without memory.
+fn region_beside(w: *Window, saver: bool) -> *PxRegion {
+    var list: HiderBoxes
+    defer heap_free(list.items as *u8)
+    if !hider_boxes(w, &list) { return null }
+    let hidden = region_from_boxes(list.items, list.count)
+    if hidden == null { return null }
+    defer picture_free_clip(hidden)
+    let rest = region_new()
+    if rest == null { return null }
+    pixman_region32_init_rect(rest, 0, 0, w.width as u32, w.height as u32)
+    let top = w.meta.saver
+    if pixman_region32_subtract(rest, rest, hidden) == 0 ||
+        (saver && top != null && top.mapped && !top.input_only && !shape_subtract_child(top, rest)) {
+        picture_free_clip(rest)
+        return null
+    }
+    return rest
+}
+
+// Belongs to the window and is good until the next change. Null without memory.
+fn visible_region(w: *Window) -> *PxRegion {
+    if w.meta.visible != null { return w.meta.visible }
+    let visible = region_beside(w, true)
+    if visible != null && w.shape != null && !shape_intersect(w, visible) { picture_free_clip(visible); return null }
+    w.meta.visible = visible
+    return visible
+}

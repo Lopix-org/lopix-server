@@ -1,0 +1,568 @@
+// One core drawing request on its drawable. Opened once, it knows where the
+// request may draw, as boxes, and what its graphics context does to a pixel.
+// All drawing hands it boxes, rows or points. Nothing here asks for each pixel
+// which window or clip rectangle it is in.
+import std.math
+import std.mem
+import core.model
+import core.windows
+import display.scanout
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.render
+import graphics.rows
+import graphics.visible
+import graphics.transfer
+
+const PAINT_CHUNK = 256
+
+// One window and where to draw in it. There are several only when a request
+// draws into the children too (IncludeInferiors).
+struct PaintPart {
+    // Its pixels are opened when something is drawn there.
+    window: *Window, pixels: *u32, pitch: i64,
+    // Its corner in the drawable.
+    x: i64, y: i64,
+    // Sorted from top to bottom, and at dx, dy in the drawable.
+    boxes: *const PxBox, count: i64, dx: i64, dy: i64,
+    // Where the boxes are from. Null for the one box around everything.
+    from: *const PxRegion, own: PxRegion, owned: bool,
+    next: *PaintPart, up: *PaintPart, child: *Window,
+}
+
+struct Paint {
+    surface: *Surface, gc: *GraphicsContext,
+    // Nothing is drawn outside.
+    bounds: DrawBox, whole: PxBox,
+    // The foreground and the background colour.
+    ink: [2]RowInk, op: RowOp,
+    // With a tile or a stipple, and one colour with neither that nor a clip mask.
+    pattern: bool, solid: bool,
+    // The source replaces the pixel.
+    plain: bool,
+    first: *PaintPart, one: PaintPart,
+}
+
+fn box_cut(a: DrawBox, b: DrawBox) -> DrawBox {
+    return DrawBox { left: max_i64(a.left, b.left), top: max_i64(a.top, b.top),
+        right: min_i64(a.right, b.right), bottom: min_i64(a.bottom, b.bottom) }
+}
+
+fn box_empty(b: DrawBox) -> bool { return b.left >= b.right || b.top >= b.bottom }
+
+fn part_use(part: *PaintPart, region: *const PxRegion, dx: i64, dy: i64) {
+    var count: i32
+    part.boxes = pixman_region32_rectangles(region, &count)
+    part.count = count as i64
+    part.from = region
+    part.dx = dx
+    part.dy = dy
+}
+
+// Keeps only what is in the region too, which lies at dx, dy in the drawable.
+// It has to outlive the request.
+fn part_limit(part: *PaintPart, region: *const PxRegion, dx: i64, dy: i64) -> bool {
+    if part.from == null { part_use(part, region, dx, dy); return true }
+    if !part.owned {
+        pixman_region32_init(&part.own)
+        part.owned = true
+        if pixman_region32_copy(&part.own, part.from) == 0 { return false }
+    }
+    // Both in the coordinates of the other one.
+    pixman_region32_translate(&part.own, (part.dx - dx) as i32, (part.dy - dy) as i32)
+    if pixman_region32_intersect(&part.own, &part.own, region) == 0 { return false }
+    part_use(part, &part.own, dx, dy)
+    return true
+}
+
+// The clip rectangles of a graphics context as a region, made at the first use.
+fn clip_region(list: *ClipList) -> *PxRegion {
+    if list.region != null { return list.region }
+    let room = list.count
+    if room <= 0 || room > REGION_RECTS { return region_new() }
+    let boxes = heap_alloc(room * sizeof(PxBox)) as *PxBox
+    if boxes == null { return null }
+    var count: i64
+    for i in 0..list.count {
+        let r = &list.rects[i]
+        if r.width == 0 || r.height == 0 { continue }
+        boxes[count] = PxBox { x1: r.x as i32, y1: r.y as i32, x2: r.x as i32 + r.width as i32, y2: r.y as i32 + r.height as i32 }
+        count += 1
+    }
+    list.region = region_from_boxes(boxes, count)
+    heap_free(boxes as *u8)
+    return list.region
+}
+
+// With gc null it paints the background of a window, plainly.
+// False without memory. The caller calls paint_close either way.
+fn paint_open(p: *Paint, d: *Surface, gc: *GraphicsContext, area: DrawBox) -> bool {
+    p.surface = d
+    p.gc = gc
+    p.bounds = box_cut(area, DrawBox { right: d.width, bottom: d.height })
+    p.first = &p.one
+    let part = &p.one
+    part.pixels = d.pixels
+    part.pitch = surface_pitch(d)
+    var clip: *PxRegion
+    var x: i64
+    var y: i64
+    if gc != null {
+        let mask = depth_mask(d.depth)
+        p.op = row_op(gc.values[0], gc.values[1] & mask)
+        p.plain = gc.values[0] == 3 && p.op.write == mask
+        paint_colors(p)
+        p.pattern = (gc.values[8] == 1 && gc.tile != null) || (gc.values[8] > 1 && gc.stipple != null)
+        if gc.values[8] == 1 && gc.tile == null { p.ink[0] = paint_ink(p, 0); p.ink[1] = p.ink[0] }
+        p.solid = gc.clip_mask == null && !p.pattern
+        x = draw_signed(gc.values[17])
+        y = draw_signed(gc.values[18])
+        if gc.clip_mask != null {
+            let mask = &gc.clip_mask.surface
+            p.bounds = box_cut(p.bounds, DrawBox { left: x, top: y, right: x + mask.width, bottom: y + mask.height })
+        } else if gc.clip != null {
+            if gc.clip.count == 0 { p.bounds.right = p.bounds.left }
+            else if gc.clip.count == 1 {
+                let r = &gc.clip.rects[0]
+                let left = x + r.x as i64
+                let top = y + r.y as i64
+                p.bounds = box_cut(p.bounds, DrawBox { left: left, top: top, right: left + r.width as i64, bottom: top + r.height as i64 })
+            } else {
+                clip = clip_region(gc.clip)
+                if clip == null { return false }
+            }
+        }
+    } else { p.solid = true }
+    part.boxes = &p.whole
+    part.count = 1
+    if box_empty(p.bounds) { part.count = 0; return true }
+    p.whole = PxBox { x1: p.bounds.left as i32, y1: p.bounds.top as i32, x2: p.bounds.right as i32, y2: p.bounds.bottom as i32 }
+    let w = d.window
+    if w == null || (w.shape == null && !has_inferiors(w)) { return clip == null || part_limit(part, clip, x, y) }
+    if gc != null && gc.values[15] != 0 && has_inferiors(w) { return paint_inferiors(p, clip, x, y) }
+    let visible = visible_region(w)
+    if visible == null || !part_limit(part, visible, 0, 0) { return false }
+    return clip == null || part_limit(part, clip, x, y)
+}
+
+// The bits of a word past the depth of the drawable mean nothing. They are
+// kept, except here: a word that is only written is faster.
+fn paint_ink(p: *Paint, pixel: u32) -> RowInk {
+    if p.plain { return RowInk { flip: pixel & p.op.write } }
+    return row_ink(&p.op, pixel)
+}
+
+// Points and letters take the foreground whatever the fill style says.
+fn paint_colors(p: *Paint) {
+    p.ink[0] = paint_ink(p, p.gc.values[2])
+    p.ink[1] = paint_ink(p, p.gc.values[3])
+    p.pattern = false
+    p.solid = p.gc.clip_mask == null
+}
+
+fn paint_close(p: *Paint) {
+    var part = p.first
+    while part != null {
+        let next = part.next
+        if part.owned { pixman_region32_fini(&part.own) }
+        if part != &p.one { heap_free(part as *u8) }
+        part = next
+    }
+    p.first = null
+}
+
+// The window and all in it that has the same depth. Upper windows come first
+// and leave the rest to the ones below them.
+fn paint_inferiors(p: *Paint, clip: *const PxRegion, x: i64, y: i64) -> bool {
+    let d = p.surface
+    let root = &p.one
+    root.window = d.window
+    root.child = d.window.meta.saver
+    if root.child == null || !root.child.mapped || root.child.input_only { root.child = hider_first(d.window) }
+    pixman_region32_init_rect(&root.own, p.whole.x1, p.whole.y1, (p.whole.x2 - p.whole.x1) as u32, (p.whole.y2 - p.whole.y1) as u32)
+    root.owned = true
+    if !shape_intersect(d.window, &root.own) { return false }
+    if clip != null {
+        pixman_region32_translate(&root.own, -x as i32, -y as i32)
+        if pixman_region32_intersect(&root.own, &root.own, clip) == 0 { return false }
+        pixman_region32_translate(&root.own, x as i32, y as i32)
+    }
+    var at = root
+    while at != null {
+        let w = at.child
+        let area = &at.own
+        if w == null || area.extents.x1 >= area.extents.x2 {
+            part_use(at, area, 0, 0)
+            at = at.up
+            continue
+        }
+        if w == at.window.meta.saver { at.child = hider_first(at.window) }
+        else { at.child = hider_next(at.window, w) }
+        let left = at.x + w.x as i64
+        let top = at.y + w.y as i64
+        let border = w.border as i64
+        let right = left + w.width as i64 + 2 * border
+        let bottom = top + w.height as i64 + 2 * border
+        if left >= area.extents.x2 as i64 || top >= area.extents.y2 as i64 ||
+            right <= area.extents.x1 as i64 || bottom <= area.extents.y1 as i64 { continue }
+        let part = heap_alloc_zeroed(sizeof(PaintPart)) as *PaintPart
+        if part == null { return false }
+        part.next = p.first
+        p.first = part
+        part.window = w
+        part.x = left + border
+        part.y = top + border
+        pixman_region32_init_rect(&part.own, left as i32, top as i32, (right - left) as u32, (bottom - top) as u32)
+        part.owned = true
+        // In the coordinates of the child from here.
+        let dx = part.x as i32
+        let dy = part.y as i32
+        let bounds = shape_part(w, 0)
+        if bounds != null {
+            pixman_region32_translate(&part.own, -dx, -dy)
+            if pixman_region32_intersect(&part.own, &part.own, bounds) == 0 { return false }
+            pixman_region32_translate(&part.own, dx, dy)
+        }
+        if pixman_region32_intersect(&part.own, &part.own, area) == 0 ||
+            pixman_region32_subtract(area, area, &part.own) == 0 { return false }
+        if w.depth != d.depth { continue }
+        pixman_region32_translate(&part.own, -dx, -dy)
+        if !shape_intersect(w, &part.own) { return false }
+        pixman_region32_translate(&part.own, dx, dy)
+        part.child = hider_first(w)
+        part.up = at
+        at = part
+    }
+    return true
+}
+
+fn part_open(p: *Paint, part: *PaintPart) -> bool {
+    if part.pixels != null { return true }
+    let w = part.window
+    if w == null || !draw_fill_window(p.surface.server, w) || !window_open(w, true) { part.count = 0; return false }
+    part.pixels = w.pixels
+    part.pitch = w.width as i64
+    return true
+}
+
+fn part_at(part: *PaintPart, x: i64, y: i64) -> *u32 {
+    return part.pixels + (y - part.y) * part.pitch + x - part.x
+}
+
+// The first box that ends below this row.
+fn part_find(part: *const PaintPart, y: i64) -> i64 {
+    var low: i64
+    var high = part.count
+    while low < high {
+        let middle = (low + high) / 2
+        if part.boxes[middle].y2 as i64 + part.dy > y { high = middle } else { low = middle + 1 }
+    }
+    return low
+}
+
+fn part_box(part: *const PaintPart, i: i64) -> DrawBox {
+    let b = &part.boxes[i]
+    return DrawBox { left: b.x1 as i64 + part.dx, top: b.y1 as i64 + part.dy, right: b.x2 as i64 + part.dx, bottom: b.y2 as i64 + part.dy }
+}
+
+// Rows and boxes, each pixel once. `odd` is for the gaps of a dashed line.
+fn paint_box(p: *Paint, x1: i64, y1: i64, x2: i64, y2: i64, odd: bool) {
+    let area = box_cut(p.bounds, DrawBox { left: x1, top: y1, right: x2, bottom: y2 })
+    if box_empty(area) { return }
+    var part = p.first
+    while part != null {
+        if part.from == null && part.count == 1 { paint_area(p, part, area, odd) }
+        else if part.count != 0 {
+            for i in part_find(part, area.top)..part.count {
+                let box = part_box(part, i)
+                if box.top >= area.bottom { break }
+                let cut = box_cut(area, box)
+                if cut.left < cut.right { paint_area(p, part, cut, odd) }
+            }
+        }
+        part = part.next
+    }
+}
+
+// This whole area may be drawn.
+fn paint_area(p: *Paint, part: *PaintPart, area: DrawBox, odd: bool) {
+    if !part_open(p, part) { return }
+    var out = part_at(part, area.left, area.top)
+    let width = area.right - area.left
+    let height = area.bottom - area.top
+    var ink = p.ink[0]
+    if odd { ink = p.ink[1] }
+    if p.solid {
+        if width == 1 {
+            for y in 0..height { out[0] = (out[0] & ink.keep) ^ ink.flip; out = out + part.pitch }
+            return
+        }
+        for y in 0..height { row_fill(out, width, ink); out = out + part.pitch }
+        return
+    }
+    paint_pattern(p, part, area, ink, odd)
+}
+
+fn paint_point(p: *Paint, x: i64, y: i64, odd: bool) {
+    if x < p.bounds.left || x >= p.bounds.right || y < p.bounds.top || y >= p.bounds.bottom { return }
+    let part = p.first
+    if part.from == null && p.solid && part.pixels != null && part.next == null {
+        var ink = p.ink[0]
+        if odd { ink = p.ink[1] }
+        let at = part_at(part, x, y)
+        at[0] = (at[0] & ink.keep) ^ ink.flip
+        return
+    }
+    paint_box(p, x, y, x + 1, y + 1, odd)
+}
+
+// Tiles, stipples and clip masks.
+
+// A row of a tile from x, y on, repeated as often as needed.
+fn pattern_row(pm: *Pixmap, x: i64, y: i64, out: *u32, count: i64) {
+    let d = &pm.surface
+    var u = x % d.width
+    var v = y % d.height
+    if u < 0 { u += d.width }
+    if v < 0 { v += d.height }
+    let row = d.pixels + v * surface_pitch(d)
+    // One round, and then what is there already.
+    var done: i64
+    while done < count && done < d.width {
+        let n = min_i64(count - done, min_i64(d.width - u, d.width - done))
+        row_copy(out + done, row + u, n)
+        done += n
+        u = 0
+    }
+    while done < count {
+        let n = min_i64(count - done, done)
+        row_copy(out + done, out, n)
+        done += n
+    }
+}
+
+fn paint_pattern(p: *Paint, part: *PaintPart, area: DrawBox, ink: RowInk, odd: bool) {
+    let gc = p.gc
+    var pm: *Pixmap
+    if p.pattern {
+        pm = gc.stipple
+        if gc.values[8] == 1 { pm = gc.tile }
+        if !pixmap_open(pm, false) {
+            // As if it were empty.
+            if gc.values[8] == 2 { return }
+            pm = null
+        }
+    }
+    if gc.clip_mask != null && !pixmap_open(gc.clip_mask, false) { return }
+    let x = draw_signed(gc.values[12])
+    let y = draw_signed(gc.values[13])
+    // Drawing into its own tile, stipple or mask changes what comes next.
+    let own = (pm != null && pm.surface.pixels == part.pixels) || (gc.clip_mask != null && gc.clip_mask.surface.pixels == part.pixels)
+    if p.plain && gc.values[8] == 1 && pm != null && gc.clip_mask == null && !own {
+        scanout_tile(part_at(part, area.left, area.top), part.pitch, area.right - area.left, area.bottom - area.top,
+            pm, area.left - x, area.top - y)
+        return
+    }
+    var step: i64 = PAINT_CHUNK
+    if own { step = 1 }
+    for row in area.top..area.bottom {
+        for left in area.left..area.right by step {
+            pattern_chunk(p, part, pm, left, row, min_i64(step, area.right - left), x, y, ink, odd)
+        }
+    }
+}
+
+fn pattern_chunk(p: *Paint, part: *PaintPart, pm: *Pixmap, left: i64, row: i64, count: i64, x: i64, y: i64, ink: RowInk, odd: bool) {
+    let gc = p.gc
+    let out = part_at(part, left, row)
+    var where: [PAINT_CHUNK]u32
+    var on: *u32
+    if gc.clip_mask != null {
+        on = &where[0]
+        mask_row(gc, left, row, on, count)
+    }
+    if !p.pattern {
+        row_fill_where(out, on, count, ink)
+        return
+    }
+    var color: [PAINT_CHUNK]u32
+    if pm != null { pattern_row(pm, left - x, row - y, &color[0], count) }
+    if gc.values[8] == 1 { row_mix(out, &color[0], on, count, &p.op); return }
+    if gc.values[8] == 2 {
+        for i in 0..count { if color[i] != 0 { color[i] = 0xffffffff } }
+        if on != null { for i in 0..count { color[i] &= on[i] } }
+        row_fill_where(out, &color[0], count, ink)
+        return
+    }
+    for i in 0..count {
+        if color[i] != 0 { color[i] = gc.values[2] } else { color[i] = gc.values[3] }
+    }
+    row_mix(out, &color[0], on, count, &p.op)
+}
+
+// All bits where the clip mask has any. The bounds keep it inside the mask.
+fn mask_row(gc: *GraphicsContext, left: i64, row: i64, out: *u32, count: i64) {
+    let mask = &gc.clip_mask.surface
+    let from = mask.pixels + (row - draw_signed(gc.values[18])) * surface_pitch(mask) + left - draw_signed(gc.values[17])
+    for i in 0..count {
+        out[i] = 0
+        if from[i] != 0 { out[i] = 0xffffffff }
+    }
+}
+
+// A picture for the drawable. The pixel for x, y is at pixels[(y + dy) * pitch +
+// x + dx]. With a plane, its bit chooses between the two colours of the context.
+struct PaintSource { pixels: *const u32, pitch: i64, dx: i64, dy: i64, plane: u32,
+    // The bits of the picture that count. The rest of a word is not looked at.
+    mask: u32,
+    // It is memory of a client that has to be read in one go.
+    foreign: bool,
+    // Reads faster from a buffer of the graphics card.
+    engine: *Transfer,
+}
+
+fn paint_picture(p: *Paint, src: *const PaintSource, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let area = box_cut(p.bounds, DrawBox { left: x1, top: y1, right: x2, bottom: y2 })
+    if box_empty(area) { return }
+    var part = p.first
+    while part != null {
+        if part.count != 0 { paint_picture_part(p, part, src, area) }
+        part = part.next
+    }
+}
+
+// Boxes in an order that reads each pixel before it is written, for a source
+// in the same memory. The rows of all boxes in one band go together that way
+// too, since the boxes of a band do not touch.
+fn paint_picture_part(p: *Paint, part: *PaintPart, src: *const PaintSource, area: DrawBox) {
+    let first = part_find(part, area.top)
+    var last = first
+    while last < part.count && part.boxes[last].y1 as i64 + part.dy < area.bottom { last += 1 }
+    if first >= last || !part_open(p, part) { return }
+    let up = src.dy < 0
+    let back = src.dx < 0
+    var band = first
+    if up { band = last }
+    loop {
+        // One band: boxes with the same top.
+        var from = band
+        var to = band
+        if up {
+            if band == first { return }
+            to = band
+            from = band - 1
+            while from > first && part.boxes[from - 1].y1 == part.boxes[from].y1 { from -= 1 }
+            band = from
+        } else {
+            if band == last { return }
+            to = band + 1
+            while to < last && part.boxes[to].y1 == part.boxes[from].y1 { to += 1 }
+            band = to
+        }
+        for n in from..to {
+            var i = n
+            if back { i = from + to - 1 - n }
+            let cut = box_cut(area, part_box(part, i))
+            if cut.left < cut.right { paint_picture_area(p, part, src, cut) }
+        }
+    }
+}
+
+fn paint_picture_area(p: *Paint, part: *PaintPart, src: *const PaintSource, area: DrawBox) {
+    let gc = p.gc
+    let width = area.right - area.left
+    let height = area.bottom - area.top
+    let plain = src.plane == 0 && p.plain && gc.clip_mask == null
+    var from = src.pixels + (area.top + src.dy) * src.pitch + area.left + src.dx
+    var out = part_at(part, area.left, area.top)
+    var pitch = src.pitch
+    var step = part.pitch
+    if plain && src.engine != null {
+        transfer_rows(src.engine, out as *u8, step * 4, from as *const u8, pitch * 4, width * 4, height)
+        return
+    }
+    if src.dy < 0 {
+        from = from + (height - 1) * pitch
+        out = out + (height - 1) * step
+        pitch = -pitch
+        step = -step
+    }
+    if plain {
+        for row in 0..height {
+            if src.mask != 0xffffffff || src.foreign { draw_transfer_row(out, from as *const u8, width, src.mask, src.foreign) }
+            else { picture_row(out, from, width, src.dx < 0 && src.dy == 0) }
+            from = from + pitch
+            out = out + step
+        }
+        return
+    }
+    // The caller hands over a copy when source and destination share memory here.
+    var color: [PAINT_CHUNK]u32
+    var where: [PAINT_CHUNK]u32
+    for row in 0..height {
+        var y = area.top + row
+        if src.dy < 0 { y = area.bottom - 1 - row }
+        for at in 0..width by PAINT_CHUNK {
+            let count = min_i64(PAINT_CHUNK, width - at)
+            mem_copy_bytes((&color[0]) as *u8, (from + at) as *const u8, count * 4)
+            if src.plane != 0 {
+                for i in 0..count {
+                    if (color[i] & src.plane) == 0 { color[i] = gc.values[3] } else { color[i] = gc.values[2] }
+                }
+            }
+            var on: *u32
+            if gc.clip_mask != null {
+                on = &where[0]
+                mask_row(gc, area.left + at, y, on, count)
+            }
+            row_mix(out + at, &color[0], on, count, &p.op)
+        }
+        from = from + pitch
+        out = out + step
+    }
+}
+
+fn picture_row(out: *u32, from: *const u32, count: i64, back: bool) {
+    when memory == "fast" || memory == "off" {
+        if back { row_copy_back(out, from, count) } else { row_copy(out, from, count) }
+    } else {
+        mem_move_bytes(out as *u8, from as *const u8, count * 4)
+    }
+}
+
+// Copies pixels of a window as its picture has them: with its border, and with
+// the windows in it.
+fn window_read(d: *Surface, x: i64, y: i64, width: i64, height: i64, out: *u32, pitch: i64) -> bool {
+    let w = d.window
+    if x < 0 || y < 0 || x + width > d.width || y + height > d.height || w.shape != null {
+        if w.meta.border_pixmap != null { scanout_tile(out, pitch, width, height, w.meta.border_pixmap, x, y) }
+        else { scanout_solid(out, width, height, pitch, w.meta.border_pixel) }
+    }
+    return draw_bulk_render(d, x, y, width, height, out, pitch)
+}
+
+// The window's own background, as ClearArea shows it.
+fn paint_background(p: *Paint, w: *Window) {
+    var at = w
+    var x: i64
+    var y: i64
+    while at.meta.parent_relative {
+        x += at.x as i64 + at.border as i64
+        y += at.y as i64 + at.border as i64
+        at = at.meta.parent
+    }
+    let tile = at.meta.background_pixmap
+    if tile == null {
+        p.ink[0] = RowInk { flip: at.background }
+        paint_box(p, p.bounds.left, p.bounds.top, p.bounds.right, p.bounds.bottom, false)
+        return
+    }
+    let part = &p.one
+    for i in 0..part.count {
+        let box = box_cut(p.bounds, part_box(part, i))
+        if box_empty(box) { continue }
+        scanout_tile(part_at(part, box.left, box.top), part.pitch, box.right - box.left, box.bottom - box.top, tile, box.left + x, box.top + y)
+    }
+}
