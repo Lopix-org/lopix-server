@@ -9,6 +9,7 @@ import core.windows
 import protocol.wire
 import graphics.draw
 import graphics.regions
+import graphics.shm
 import graphics.pixman
 import display.composite
 import display.coverage
@@ -19,7 +20,10 @@ import display.scanout
 import protocol.dispatch
 import gpu.dri3
 import gpu.gbm
+import backends.native.card
+import backends.native.direct_apart
 import backends.native.flip
+import gpu.timeline
 import backends.native.kms
 import backends.native.direct
 
@@ -84,6 +88,33 @@ fn composite_ask(s: *Server, c: *Client, minor: u8, id: u32) {
     q[8] = 1
     write32(q[..], 4, id, c.big)
     dispatch_request(s, c, q[..(q[2] as i64 * 4)])
+}
+
+// Which requests leave the picture alone while the window is on the screen.
+fn asks(s: *Server, c: *Client, op: u8, minor: u8, first: u32, second: u32) -> bool {
+    var q: [32]u8
+    q[0] = op
+    q[1] = minor
+    write32(q[..], 4, first, c.big)
+    write32(q[..], 8, second, c.big)
+    return !request_apart(s, c, q[..])
+}
+fn apart(s: *Server, c: *Client, w: *Window) {
+    let root = &s.windows[0]
+    let other = &s.windows[2]
+    other[0] = Window { id: c.base + 90, parent: ROOT, mapped: true, width: 1, height: 1, depth: 24, visual: VISUAL }
+    other.meta.parent = root
+    win_insert(root, other, null)
+    let pm = draw_allocate_pixmap(s, c, c.base + 91, 2, 2, 24, null)
+    test_expect(pm != null, "a pixmap")
+    test_expect(!asks(s, c, 61, 0, other.id, 0) && !asks(s, c, 70, 0, other.id, 0) && !asks(s, c, 62, 0, pm.id, other.id), "drawing in a covered window")
+    test_expect(asks(s, c, 61, 0, w.id, 0) && asks(s, c, 70, 0, ROOT, 0) && asks(s, c, 62, 0, pm.id, w.id), "drawing in the window itself or the screen")
+    test_expect(asks(s, c, 73, 0, ROOT, 0) && asks(s, c, 73, 0, w.id, 0) && asks(s, c, 62, 0, ROOT, pm.id) && asks(s, c, SHM_OPCODE, 4, ROOT, 0),
+        "a screenshot in all its ways")
+    test_expect(!asks(s, c, 73, 0, pm.id, 0) && !asks(s, c, SHM_OPCODE, 4, pm.id, 0), "reading a pixmap")
+    test_expect(asks(s, c, 8, 0, other.id, 0) && asks(s, c, 12, 0, other.id, 0) && asks(s, c, 4, 0, other.id, 0), "windows that come, move or go")
+    win_detach(other)
+    other[0] = Window {}
 }
 
 fn lifecycle() {
@@ -224,6 +255,21 @@ fn lifecycle() {
     buf.layout.offsets[0] = 4
     test_expect(!direct_layout(&buf, w), "nonzero offset")
     buf.layout.offsets[0] = 0
+    // Tiled: the driver holds it, and the plane lists the layout.
+    var plane = CardObject { layout_count: 2 }
+    plane.layouts[1] = 0x100000000000002
+    k.way.plane = &plane
+    buf.layout.modifier = plane.layouts[1]
+    test_expect(!direct_tiled(&k, &buf, w), "a tiled image without a driver to read it")
+    buf.bo = &buf as *void
+    buf.layout.count = 2
+    test_expect(direct_tiled(&k, &buf, w) && !direct_layout(&buf, w), "a tiled image with an extra plane")
+    buf.layout.modifier += 1
+    test_expect(!direct_tiled(&k, &buf, w), "a layout that the plane does not list")
+    buf.layout.modifier = 0
+    buf.layout.count = 1
+    buf.bo = null
+    k.way.plane = null
     var pm = Pixmap { id: c.base + 2, refs: 1, dma: &buf as *void,
         surface: Surface { width: 2, height: 2, depth: 24 } }
     var next_buf = buf
@@ -273,8 +319,18 @@ fn lifecycle() {
     test_expect(pm.refs == 1 && next_pm.refs == 2 && sync_fence_state(s, idle) == 1 &&
         c.out_len == 112 && c.output[48] == 2 && c.output[83] == 1 && w.pixels[0] == 0,
         "only previous front idle, still no copy")
+    apart(s, c, w)
     let again = make_job(&next_pm, w, 9, 0)
     if again == null { test_expect(false, "job"); return }
+    // Two images on one release timeline: the later one may not go back first.
+    var line: Timeline
+    d.front.job.release = &line
+    again.release = &line
+    again.pixmap = &pm
+    test_expect(direct_ahead(d, again) && direct_must_leave(s, again) && !direct_shares(d, again), "one timeline for two images")
+    d.front.job.release = null
+    again.release = null
+    again.pixmap = &next_pm
     test_expect(direct_shares(d, again) && !d.leaving, "an image that is on the screen")
     present_discard(s, again)
     test_expect(direct_tick(s, d.expires - 1) == 1 && direct_tick(s, d.expires) == -1 && d.leaving &&
