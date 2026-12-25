@@ -108,6 +108,7 @@ test-software: present-metrics
 # of the source with counters. Measures, checks nothing, about a minute.
 LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
 PAINT_BLUR ?= 10
+PAINT_CASES ?= "1920 1080 1" "3840 2160 2"
 .PHONY: paint-cost
 build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | build
 	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
@@ -116,7 +117,27 @@ build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | 
 build/test-paint_cost: tests/present_live.fsc
 paint-cost: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/paint_cost.sh" /work/paint_cost.sh
 paint-cost: build/lopix-server-probe build/test-paint_cost
-	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) "1920 1080 1" "3840 2160 2"
+	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) $(PAINT_CASES)
+
+# The same scene on two pairs of server and compositor. Every picture has to be
+# the same. Give the older pair as OLD_SERVER= and OLD_COMPOSITE=.
+PAINT_SAME := $(addprefix paint-same-,nested-18-10 nested-0-0 nested-24-0 nested-none-0 two-18-10)
+.PHONY: paint-same $(PAINT_SAME)
+OLD_COMPOSITE ?= $(LOPIX_COMPOSITE)
+build/test-paint_same: tests/present_live.fsc
+paint-same: $(PAINT_SAME)
+$(PAINT_SAME): SOFTWARE_FIXTURES = --ro-bind "$(CURDIR)/tests/paint_same.sh" /work/paint_same.sh
+$(PAINT_SAME): $(BINARY) build/test-paint_same
+	@test -x "$(OLD_SERVER)" || { echo "paint-same needs OLD_SERVER="; exit 2; }
+	@set -- $(subst -, ,$(@:paint-same-%=%)); \
+	$(patsubst %--,%,$(SOFTWARE_SESSION)) --ro-bind "$(OLD_SERVER)" /work/build/lopix-server --ro-bind "$(OLD_COMPOSITE)" /work/build/lopix-composite -- \
+	    sh paint_same.sh $$@ > build/$@.old & old=$$!; \
+	set -- $(subst -, ,$(@:paint-same-%=%)); \
+	$(patsubst %--,%,$(SOFTWARE_SESSION)) --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite -- sh paint_same.sh $$@ > build/$@.new; new=$$?; \
+	wait $$old && [ $$new = 0 ] || { echo "$@: a run failed"; tail -3 build/$@.old build/$@.new; exit 1; }; \
+	grep -v ^moving build/$@.old > build/$@.old.steps; grep -v ^moving build/$@.new > build/$@.new.steps; \
+	diff build/$@.old.steps build/$@.new.steps && echo "$@: $$(wc -l < build/$@.new.steps) pictures are the same"; same=$$?; \
+	grep -h ^moving build/$@.old | sed 's/^/  old /'; grep -h ^moving build/$@.new | sed 's/^/  new /'; exit $$same
 
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
