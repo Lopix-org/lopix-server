@@ -1,0 +1,278 @@
+// A client of LOPIX-, for XCB. It needs nothing else of lopix-server: copy
+// this file or import it. docs/capture.md tells what each part means.
+//
+//   var stream: Stream
+//   if !open(conn, &stream, Ask { kind: OUTPUT, source: output, pointer: DRAWN, count: 3 }) { ... }
+//   loop {
+//       let frame = wait(&stream)         // or next(&stream) after poll()
+//       if frame == null { break }
+//       if frame.kind == FRAME { use(stream.maps[frame.buffer]); release(&stream, frame.buffer) }
+//       else if frame.kind == STATE && frame.stale { if !buffers(&stream) { ... } }
+//   }
+//   close(&stream)
+//
+// Events of a stream have a queue of their own, so the program's other events stay
+// where they are.
+import std.mem
+import std.os
+
+const OUTPUT: u8 = 0
+const WINDOW: u8 = 1
+const AREA: u8 = 2
+const SHARED: u8 = 0
+const DMABUF: u8 = 1
+const NONE: u8 = 0
+const APART: u8 = 1
+const DRAWN: u8 = 2
+
+const FRAME: u16 = 1
+const STATE: u16 = 2
+const MOVED: u16 = 3
+
+const WHOLE: u8 = 1
+const DIRECT: u8 = 2
+const COPIED: u8 = 4
+
+const HIDDEN: u8 = 0
+const SHOWN: u8 = 1
+const GONE: u8 = 2
+
+const MOST_BUFFERS = 8
+const MOST_RECTS = 32
+const MOST_LAYOUTS = 32
+
+struct Extension { name: *const u8, id: i32 }
+struct Request { count: i64, extension: *Extension, minor: u8, no_reply: u8 }
+struct Vector { data: *const u8, len: i64 }
+var extension: Extension
+
+extern "libxcb.so.1" fn xcb_get_extension_data(c: *void, ext: *Extension) -> *const u8
+extern "libxcb.so.1" fn xcb_send_request(c: *void, flags: i32, v: *Vector, r: *const Request) -> u32
+extern "libxcb.so.1" fn xcb_wait_for_reply(c: *void, seq: u32, error: **void) -> *u8
+extern "libxcb.so.1" fn xcb_get_reply_fds(c: *void, reply: *u8, size: i64) -> *i32
+extern "libxcb.so.1" fn xcb_request_check(c: *void, seq: u32) -> *u8
+extern "libxcb.so.1" fn xcb_generate_id(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_flush(c: *void) -> i32
+extern "libxcb.so.1" fn xcb_register_for_special_xge(c: *void, ext: *Extension, eid: u32, stamp: *u32) -> *void
+extern "libxcb.so.1" fn xcb_unregister_for_special_event(c: *void, queue: *void)
+extern "libxcb.so.1" fn xcb_poll_for_special_event(c: *void, queue: *void) -> *u8
+extern "libxcb.so.1" fn xcb_wait_for_special_event(c: *void, queue: *void) -> *u8
+extern "libc.so.6" fn dlsym(handle: *void, name: *const u8) -> *void
+
+// XCB's memory is from the C library, whose free() is not the one of FicshScript.
+fn reply_free(p: *u8) {
+    let give = dlsym(null, "free")
+    if give != null { (give as extern fn(*u8))(p) }
+}
+
+struct Ask {
+    kind: u8, storage: u8, pointer: u8, count: i64,
+    // An output of RandR, a window, or the root window for an area.
+    source: u32, x: i16, y: i16, width: u16, height: u16,
+    // Pictures in 1000 seconds at most, or 0 for each refresh.
+    rate: u32,
+    // Layouts that the client can use graphics memory in, if not only plain rows.
+    layouts: *const u64, layout_count: i64,
+}
+
+struct Rect { x: u16, y: u16, width: u16, height: u16 }
+
+struct Event {
+    kind: u16,
+    // FRAME: which buffer has the picture, and what it is.
+    buffer: i64, flags: u8, missed: u32, number: u32, time_us: u64,
+    // The parts that changed since the frame before.
+    rects: [MOST_RECTS]Rect, rect_count: i64,
+    // FRAME and MOVED: the pointer in places of the source.
+    pointer_x: i16, pointer_y: i16, pointer_serial: u32, pointer_shown: bool,
+    // STATE: HIDDEN, SHOWN or GONE, and whether new buffers have to be asked for.
+    state: u8, stale: bool,
+}
+
+struct Stream {
+    conn: *void, id: u32, queue: *void, storage: u8, count: i64,
+    generation: u32, width: i64, height: i64, format: u32,
+    modifier: u64, planes: i64, strides: [4]u32, offsets: [4]u32, bytes: i64,
+    fds: [MOST_BUFFERS]i64, maps: [MOST_BUFFERS]*const u8,
+    event: Event,
+}
+
+// The picture of the pointer: premultiplied ARGB, `serial` as in the events.
+struct Shape { serial: u32, width: i64, height: i64, hot_x: i64, hot_y: i64, shown: bool, pixels: *const u32, reply: *u8 }
+
+fn available(conn: *void) -> bool {
+    extension.name = "LOPIX-CAPTURE-1"
+    let ext = xcb_get_extension_data(conn, &extension)
+    return ext != null && ext[8] != 0
+}
+
+fn send(conn: *void, minor: u8, flags: i32, reply: bool, data: []const u8) -> u32 {
+    // XCB reserves the two preceding vectors, and fills in the first four bytes.
+    var v: [3]Vector
+    v[2] = Vector { data: data.ptr, len: data.len }
+    let r = Request { count: 1, extension: &extension, minor: minor, no_reply: !reply as u8 }
+    return xcb_send_request(conn, flags, &v[2], &r)
+}
+
+fn put16(b: *u8, at: i64, value: u16) { mem_copy_bytes(b + at, (&value) as *u8, 2) }
+fn put32(b: *u8, at: i64, value: u32) { mem_copy_bytes(b + at, (&value) as *u8, 4) }
+fn get16(b: *const u8, at: i64) -> u16 { return b[at] as u16 | b[at + 1] as u16 << 8 }
+fn get32(b: *const u8, at: i64) -> u32 { return get16(b, at) as u32 | get16(b, at + 2) as u32 << 16 }
+fn get64(b: *const u8, at: i64) -> u64 { return get32(b, at) as u64 | get32(b, at + 4) as u64 << 32 }
+
+// Whether the server can hand out graphics memory.
+fn has_dmabuf(conn: *void) -> bool {
+    if !available(conn) { return false }
+    var q: [8]u8
+    put32(&q[0], 4, 1)
+    let reply = xcb_wait_for_reply(conn, send(conn, 0, 1, true, q[..]), null)
+    if reply == null { return false }
+    defer reply_free(reply)
+    return (get32(reply, 12) & 1) != 0
+}
+
+// Starts a stream. The first event is a frame with all of the picture, at once when
+// the source can be seen.
+fn open(conn: *void, st: *Stream, ask: Ask) -> bool {
+    st[0] = Stream { conn: conn, storage: ask.storage, count: ask.count }
+    if !available(conn) || ask.layout_count > MOST_LAYOUTS { return false }
+    var q: [32 + MOST_LAYOUTS * 8]u8
+    st.id = xcb_generate_id(conn)
+    put32(&q[0], 4, st.id)
+    q[8] = ask.kind
+    q[9] = ask.storage
+    q[10] = ask.pointer
+    q[11] = ask.count as u8
+    put32(&q[0], 12, ask.source)
+    put16(&q[0], 16, ask.x as u16)
+    put16(&q[0], 18, ask.y as u16)
+    put16(&q[0], 20, ask.width)
+    put16(&q[0], 22, ask.height)
+    put32(&q[0], 24, ask.rate)
+    put32(&q[0], 28, ask.layout_count as u32)
+    for i in 0..ask.layout_count {
+        put32(&q[0], 32 + i * 8, ask.layouts[i] as u32)
+        put32(&q[0], 36 + i * 8, (ask.layouts[i] >> 32) as u32)
+    }
+    st.queue = xcb_register_for_special_xge(conn, &extension, st.id, null)
+    let error = xcb_request_check(conn, send(conn, 1, 1, false, q[..32 + ask.layout_count * 8]))
+    if error != null { reply_free(error); st.id = 0; close(st); return false }
+    if !buffers(st) { close(st); return false }
+    return true
+}
+
+fn forget(st: *Stream) {
+    for i in 0..MOST_BUFFERS {
+        if st.maps[i] != null { @syscall(11, st.maps[i], st.bytes) }
+        if st.fds[i] > 0 { os_close(st.fds[i]) }
+        st.maps[i] = null
+        st.fds[i] = 0
+    }
+}
+
+// Buffers of the size that the source has now. All earlier ones are given back.
+fn buffers(st: *Stream) -> bool {
+    forget(st)
+    var q: [8]u8
+    put32(&q[0], 4, st.id)
+    // The reply comes with descriptors.
+    let reply = xcb_wait_for_reply(st.conn, send(st.conn, 2, 9, true, q[..]), null)
+    if reply == null { return false }
+    defer reply_free(reply)
+    st.count = reply[1] as i64
+    st.generation = get32(reply, 8)
+    st.width = get16(reply, 12) as i64
+    st.height = get16(reply, 14) as i64
+    st.format = get32(reply, 16)
+    st.planes = reply[20] as i64
+    st.modifier = get64(reply, 24)
+    for i in 0..4 { st.strides[i] = get32(reply, 32 + i * 4); st.offsets[i] = get32(reply, 48 + i * 4) }
+    st.bytes = get64(reply, 64) as i64
+    let fds = xcb_get_reply_fds(st.conn, reply, 32 + get32(reply, 4) as i64 * 4)
+    for i in 0..st.count { st.fds[i] = fds[i] as i64 }
+    if st.storage != SHARED { return true }
+    for i in 0..st.count {
+        let view = @syscall(9, 0, st.bytes, 1, 1, st.fds[i], 0) // mmap READ, SHARED
+        if view <= 0 { return false }
+        st.maps[i] = view as *const u8
+    }
+    return true
+}
+
+// The server may fill this buffer again.
+fn release(st: *Stream, buffer: i64) {
+    var q: [16]u8
+    put32(&q[0], 4, st.id)
+    put32(&q[0], 8, st.generation)
+    put32(&q[0], 12, buffer as u32)
+    let _ = send(st.conn, 3, 0, false, q[..])
+    let _ = xcb_flush(st.conn)
+}
+
+fn close(st: *Stream) {
+    if st.queue != null { xcb_unregister_for_special_event(st.conn, st.queue) }
+    if st.id != 0 {
+        var q: [8]u8
+        put32(&q[0], 4, st.id)
+        let _ = send(st.conn, 4, 0, false, q[..])
+        let _ = xcb_flush(st.conn)
+    }
+    forget(st)
+    st[0] = Stream {}
+}
+
+// The next event that is here already, or null. It stays until the next call. Look
+// again after each poll() of the connection and after each reply that you wait for.
+fn next(st: *Stream) -> *const Event { return take(st, xcb_poll_for_special_event(st.conn, st.queue)) }
+
+// The same, but waits for one. Null when the connection is gone.
+fn wait(st: *Stream) -> *const Event { return take(st, xcb_wait_for_special_event(st.conn, st.queue)) }
+
+fn take(st: *Stream, e: *u8) -> *const Event {
+    if e == null { return null }
+    defer reply_free(e)
+    let out = &st.event
+    out[0] = Event { kind: get16(e, 8) }
+    // XCB puts a number of its own behind the first 32 bytes.
+    let more = e + 4
+    if out.kind == FRAME {
+        // From before the last call of buffers().
+        if get32(e, 16) != st.generation { return next(st) }
+        out.buffer = e[10] as i64
+        out.flags = e[11]
+        out.missed = get32(e, 20)
+        out.time_us = get64(e, 24)
+        out.pointer_x = get16(more, 32) as i16
+        out.pointer_y = get16(more, 34) as i16
+        out.pointer_serial = get32(more, 36)
+        out.pointer_shown = more[40] != 0
+        out.rect_count = get16(more, 42) as i64
+        out.number = get32(more, 44)
+        for i in 0..out.rect_count {
+            out.rects[i] = Rect { x: get16(more, 48 + i * 8), y: get16(more, 50 + i * 8), width: get16(more, 52 + i * 8), height: get16(more, 54 + i * 8) }
+        }
+    } else if out.kind == STATE {
+        out.state = e[10]
+        out.stale = e[11] != 0
+    } else if out.kind == MOVED {
+        out.pointer_shown = e[10] != 0
+        out.pointer_serial = get32(e, 16)
+        out.pointer_x = get16(e, 20) as i16
+        out.pointer_y = get16(e, 22) as i16
+        out.time_us = get64(e, 24)
+    }
+    return out
+}
+
+// The pointer's picture now. Give it back with shape_free.
+fn shape(conn: *void, out: *Shape) -> bool {
+    var q: [4]u8
+    if !available(conn) { return false }
+    let reply = xcb_wait_for_reply(conn, send(conn, 5, 1, true, q[..]), null)
+    if reply == null { return false }
+    out[0] = Shape { serial: get32(reply, 8), width: get16(reply, 12) as i64, height: get16(reply, 14) as i64,
+        hot_x: get16(reply, 16) as i64, hot_y: get16(reply, 18) as i64, shown: reply[1] != 0, pixels: (reply + 32) as *const u32, reply: reply }
+    return true
+}
+
+fn shape_free(out: *Shape) { if out.reply != null { reply_free(out.reply); out[0] = Shape {} } }

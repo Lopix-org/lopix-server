@@ -1,0 +1,264 @@
+// The RECORD extension in both byte orders: bad requests, who is registered with what,
+// replies that come in parts, and what is left when clients go in any order.
+// tests/record_live.fsc has libXtst.
+import std.io
+import std.mem
+import std.testing
+import core.model
+import core.record
+import core.slots
+import core.windows
+import picture_script
+import protocol.dispatch
+import protocol.wire
+
+const CTX: u32 = 500
+
+// Like ask(), in the client's byte order and with its output kept.
+fn say(s: *Server, c: *Client, op: u8, minor: u8, q: []u8) {
+    q[0] = op
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.request_error = false
+    c.seq += 1
+    c.minor = minor as u16
+    dispatch_request(s, c, q)
+}
+
+struct Wish { header: u8, specs: [4]u32, m: i64, ranges: [4][24]u8, n: i64 }
+
+fn register(s: *Server, c: *Client, minor: u8, id: u32, w: *const Wish) {
+    var q: [160]u8
+    write32(q[..], 4, id, c.big)
+    q[8] = w.header
+    write32(q[..], 12, w.m as u32, c.big)
+    write32(q[..], 16, w.n as u32, c.big)
+    for i in 0..w.m { write32(q[..], 20 + i * 4, w.specs[i], c.big) }
+    for i in 0..w.n { mem_copy_bytes(&q[20 + w.m * 4 + i * 24], &w.ranges[i][0], 24) }
+    c.out_len = 0
+    say(s, c, RECORD_OPCODE, minor, q[..20 + w.m * 4 + w.n * 24])
+}
+
+fn short(s: *Server, c: *Client, minor: u8, id: u32) {
+    var q: [8]u8
+    write32(q[..], 4, id, c.big)
+    say(s, c, RECORD_OPCODE, minor, q[..])
+}
+
+fn wrong(c: *Client, code: u8) -> bool {
+    let good = c.request_error && c.out_len >= 32 && c.output[c.out_len - 32] == 0 && c.output[c.out_len - 31] == code
+    c.out_len = 0
+    return good
+}
+
+fn everything() -> [24]u8 { return [0, 127, 0, 127, 128, 255, 0, 0, 255, 255, 128, 255, 0, 0, 255, 255, 2, 127, 2, 127, 0, 255, 1, 1] }
+
+// Replies in the output of a data connection. Every one has to be whole.
+fn elements(c: *Client, category: u8, base: u32) -> i64 {
+    var at: i64
+    var n: i64
+    let b = c.output[0..c.out_len]
+    while at < c.out_len {
+        if at + 32 > c.out_len || b[at] != 1 { return -1 }
+        let size = 32 + read32(b, at + 4, c.big) as i64 * 4
+        if at + size > c.out_len { return -1 }
+        if b[at + 1] == category && read32(b, at + 12, c.big) == base { n += 1 }
+        at += size
+    }
+    return n
+}
+
+fn cases(big: bool) {
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "server"); return }
+    s.keep_session = true
+    let c = person(s, 0)
+    let data = person(s, 1)
+    let third = person(s, 2)
+    c.big = big
+    data.big = big
+    third.big = !big
+    c.out_len = 0
+    data.out_len = 0
+    third.out_len = 0
+    let id = c.base + CTX
+    var w = Wish { header: 0, specs: [3, 0, 0, 0], m: 1, n: 1 }
+
+    short(s, c, 0, 1)
+    test_expect(c.out_len == 32 && read16(c.output[0..32], 8, big) == 1 && read16(c.output[0..32], 10, big) == 13, "version")
+    c.out_len = 0
+    for minor in 2..8 { if minor != 3 { if minor == 2 { register(s, c, 2, id, &w) } else { short(s, c, minor as u8, id) } test_expect(wrong(c, RECORD_ERROR), "no such context") } }
+    short(s, c, 8, id)
+    test_expect(wrong(c, 1), "no such request")
+    let bad: [9][2]i64 = [[0, 1], [2, 1], [16, 9], [18, 9], [20, 1], [4, 200], [10, 200], [17, 1], [5, 100]]
+    for b in bad {
+        var none: [24]u8
+        w.ranges[0] = none
+        w.ranges[0][b[0]] = b[1] as u8
+        register(s, c, 1, id, &w)
+        test_expect(wrong(c, 2) && s.record == null, "a range the wrong way round")
+    }
+    w.ranges[0] = everything()
+    write16(w.ranges[0][..], 8, 0xffff, big)
+    write16(w.ranges[0][..], 14, 0xffff, big)
+    w.header = 8
+    register(s, c, 1, id, &w)
+    test_expect(wrong(c, 2), "an unknown header")
+    w.header = 0
+    for spec in [0, 4, ROOT as i64, 6 << 19, (third.base + 77) as i64] {
+        w.specs[0] = spec as u32
+        register(s, c, 1, id, &w)
+        test_expect(wrong(c, 8) && s.record == null, "no such client")
+    }
+    w.specs[0] = 3
+    register(s, c, 1, third.base + 5, &w)
+    test_expect(wrong(c, 14), "an id of somebody else")
+    register(s, c, 1, id, &w)
+    test_expect(!c.request_error && s.record != null, "a context")
+    register(s, c, 1, id, &w)
+    test_expect(wrong(c, 14), "only once")
+    test_expect(!valid_new_id(s, c, id) && c.records == null, "nothing is recorded yet")
+
+    // The data connection waits, and only the others are recorded.
+    short(s, data, 5, id)
+    test_expect(data.sync_wait && data.records == null && c.records != null && third.records != null, "enabled")
+    test_expect(elements(data, 4, 0) == 1, "it says so")
+    short(s, c, 5, id)
+    test_expect(wrong(c, 8), "only one at a time")
+    w.specs[0] = data.base
+    register(s, c, 2, id, &w)
+    test_expect(wrong(c, 8), "the data connection cannot be registered")
+    data.out_len = 0
+    third.out_len = 0
+    var q: [16]u8
+    say(s, third, 43, 0, q[..4])
+    test_expect(elements(data, 1, third.base) == 1 && elements(data, 0, third.base) == 1, "a request and its reply")
+    let b = data.output[0..data.out_len]
+    test_expect(b[9] == 1 && b[32] == 43 && read16(b, 34, third.big) == 1 && read32(b, 20, big) == third.seq as u32 - 1, "in the byte order of that client")
+    test_expect(mem_cmp_bytes(&b[36 + 32], third.output, third.out_len) == 0, "the reply is the same")
+    // A reply in parts, with an event for somebody else between them.
+    data.out_len = 0
+    var reply: [64]u8
+    reply[0] = 1
+    write32(reply[..], 4, 8, third.big)
+    send_bytes(third, reply[..32])
+    var event: [32]u8
+    event[0] = 12
+    send_event(c, event[..])
+    send_bytes(third, reply[32..40])
+    test_expect(elements(data, 0, third.base) == 0 && elements(data, 0, c.base) == 1, "not before all of it is there")
+    send_bytes(third, reply[40..])
+    test_expect(elements(data, 0, third.base) == 1, "then in one piece")
+    c.out_len = 0
+
+    // Times and numbers before each element.
+    w.specs[0] = third.base
+    w.header = 7
+    register(s, c, 2, id, &w)
+    data.out_len = 0
+    third.wraps = 2
+    say(s, third, 43, 0, q[..4])
+    let e = data.output[0..data.out_len]
+    test_expect(read32(e, 4, big) == 3 && read32(e, 36, big) == (2u32 << 16 | third.seq as u32) - 1 && e[40] == 43, "time, number, request")
+    test_expect(read32(e, 44 + 4, big) == 9 && e[44 + 36] == 1, "time, reply")
+
+    // Out again, one by one and all.
+    var u: [16]u8
+    write32(u[..], 4, id, big)
+    write32(u[..], 8, 1, big)
+    write32(u[..], 12, third.base, big)
+    say(s, c, RECORD_OPCODE, 3, u[..])
+    test_expect(!c.request_error && third.records == null && c.records != null, "one client less")
+    write32(u[..], 12, 1, big)
+    say(s, c, RECORD_OPCODE, 3, u[..])
+    test_expect(c.records == null, "nobody now, only those that come")
+    c.out_len = 0
+    short(s, c, 4, id)
+    test_expect(c.output[1] == 1 && read32(c.output[0..64], 12, big) == 1 && read32(c.output[0..64], 32, big) == 2 && c.out_len == 64 &&
+        read16(c.output[0..64], 40 + 14, big) == 0xffff, "which can be asked for")
+    data.out_len = 0
+    record_device(s, 2, 38, 77, 3, 4)
+    test_expect(elements(data, 0, 0) == 1 && read32(data.output[0..68], 40, big) == 77, "the devices all the same")
+
+    // The end, by the control connection.
+    short(s, c, 6, id)
+    test_expect(!data.sync_wait && elements(data, 5, 0) == 1 && s.record != null, "the end")
+    data.out_len = 0
+    short(s, data, 5, id)
+    short(s, c, 7, id)
+    test_expect(!data.sync_wait && elements(data, 5, 0) == 1 && s.record == null, "and by freeing it")
+    server_free(s)
+}
+
+fn roll(d: *u64, n: i64) -> i64 {
+    d[0] = d[0] * 6364136223846793005 + 1442695040888963407
+    return ((d[0] >> 33) % n as u64) as i64
+}
+
+// Clients come, record each other, say anything and go, in any order.
+fn hostile(seed: u64) {
+    var d = seed
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "server"); return }
+    s.keep_session = true
+    let _ = person(s, 0)
+    for step in 0..3000 {
+        let slot = 1 + roll(&d, 7)
+        let c = &s.clients[slot]
+        if c.retained { if roll(&d, 3) == 0 { destroy_retained(s, slot) } continue }
+        if !c.active {
+            let made = person(s, slot)
+            made.big = roll(&d, 2) == 1
+            var setup: [40]u8
+            setup[0] = 1
+            record_started(s, made, setup[..])
+            continue
+        }
+        if c.sync_wait { continue }
+        let owner = &s.clients[1 + roll(&d, 7)]
+        let id = owner.base + CTX + roll(&d, 3) as u32
+        match roll(&d, 12) {
+            0, 1, 2 => {
+                var w = Wish { header: roll(&d, 9) as u8, m: roll(&d, 5), n: roll(&d, 5) }
+                for i in 0..4 {
+                    w.specs[i] = roll(&d, 5) as u32
+                    if roll(&d, 2) == 0 { w.specs[i] = s.clients[1 + roll(&d, 7)].base }
+                    w.ranges[i] = everything()
+                    if roll(&d, 3) == 0 { w.ranges[i][roll(&d, 24)] = roll(&d, 256) as u8 }
+                }
+                register(s, c, 1 + roll(&d, 2) as u8, id, &w)
+            }
+            3, 4 => { if !c.sync_wait { short(s, c, 5, id) } }
+            5 => { short(s, c, 4 + roll(&d, 4) as u8, id) }
+            6 => {
+                var u: [16]u8
+                write32(u[..], 4, id, c.big)
+                write32(u[..], 8, 1, c.big)
+                write32(u[..], 12, roll(&d, 5) as u32, c.big)
+                say(s, c, RECORD_OPCODE, 3, u[..12 + roll(&d, 2) * 4])
+            }
+            7 => { if roll(&d, 3) == 0 { c.close_mode = roll(&d, 3) as u8; server_disconnect(s, slot) } }
+            8 => { record_device_any(s, &d) }
+            9 => { destroy_retained(s, slot) }
+            _ => { var q: [4]u8; say(s, c, 43, 0, q[..]) }
+        }
+        for i in 0..8 {
+            let one = &s.clients[i]
+            if one.sync_wait && elements(one, 9, 9) < 0 { test_expect(false, "every element is whole"); return }
+            one.out_len = 0
+            if !one.active && !one.retained && one.records != null { test_expect(false, "nobody records the dead"); return }
+        }
+    }
+    for i in 1..8 { s.clients[i].close_mode = 0; if s.clients[i].active { server_disconnect(s, i) } else { destroy_retained(s, i) } }
+    test_expect(s.record == null && s.clients[0].records == null, "nothing is left")
+    server_free(s)
+}
+
+fn record_device_any(s: *Server, d: *u64) { if s.record != null { record_device(s, 2 + roll(d, 5) as u8, 9, 1, 2, 3) } }
+
+fn main() -> i64 {
+    cases(false)
+    cases(true)
+    for seed in 1..13 { hostile(seed as u64) }
+    return test_finish()
+}

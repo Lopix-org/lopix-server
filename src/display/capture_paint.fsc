@@ -1,0 +1,513 @@
+// Makes the pictures of the streams in display/capture.fsc.
+//
+// The processor paints straight into the client's buffer when main memory has all
+// that is to be seen. Else the renderer paints:
+//
+//   graphics memory   into the client's buffer. A fence tells when it is done.
+//   shared memory     into an image of the stream, the canvas, of which only the
+//                     new parts come back to main memory.
+//
+// Nothing here waits. The pictures of a game that go to the monitor by themselves
+// are read from the game's own images, so the game stays there.
+//
+// Buffers in graphics memory are tried before the first picture, like those of a
+// monitor (backends/native/plates.fsc). When their colors come out wrong the client
+// is asked to take others, and the last kind is written by the processor.
+import std.math
+import std.mem
+import std.os
+import backends.native.direct
+import core.metrics
+import core.model
+import core.windows
+import display.capture
+import display.capture_watch
+import display.composite
+import display.composite_device
+import display.coverage
+import display.monitors
+import display.modes as rr
+import display.present
+import display.scanout
+import display.scanout_device
+import display.scene_part
+import gpu.dri3
+import gpu.gbm
+import gpu.ready
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.regions
+import graphics.renderer
+import graphics.show
+import graphics.stream
+
+const CAPTURE_IDLE: u8 = 0
+const CAPTURE_PROVE: u8 = 1
+const CAPTURE_PAINTED: u8 = 2
+const CAPTURE_FENCE: u8 = 3
+const CAPTURE_SAVE: u8 = 4
+
+// What capture_begin did.
+const CAPTURE_BEGUN = 0
+const CAPTURE_LATER = 1
+const CAPTURE_FAILED = 2
+
+// The layouts of the client that the renderer takes, then plain rows, and the same
+// with red and blue turned. The last way is plain rows for the processor.
+const CAPTURE_WAYS = 4
+// A picture that a game has drawn into meanwhile is made again so often.
+const CAPTURE_TRIES = 2
+
+// Makes a buffer for a way. Tests have no graphics card and put their own here.
+var capture_make: fn(*Server, *Capture, i64) -> *DriBuffer = null
+
+fn capture_buffer(s: *Server, st: *Capture, way: i64) -> *DriBuffer {
+    let state = s.dri3 as *DriState
+    if state == null || state.device == null { return null }
+    let r = &s.images.renderer
+    var mods: [CAPTURE_LAYOUTS]u64
+    var n: i64
+    if way % 2 == 0 && way < CAPTURE_WAYS && composite_renders(s) {
+        var probe = DriBuffer { fd: -1, layout: DriLayout { width: st.width as u32, height: st.height as u32, depth: 24, count: 1 } }
+        for m in st.layouts[..st.layout_count] {
+            probe.layout.modifier = m
+            if m != DRM_MOD_INVALID && r.ops.accepts(r.ctx, &probe) { mods[n] = m; n += 1 }
+        }
+    }
+    if n == 0 { mods[0] = DRM_MOD_LINEAR; n = 1 }
+    // All of a stream have the same one.
+    if st.planes.modifier != 0 && st.buffers[0].to.image != null { mods[0] = st.planes.modifier; n = 1 }
+    return dri3_buffer(state, st.width, st.height, &mods[0], n, GBM_RENDERING)
+}
+
+fn capture_graphics(s: *Server, st: *Capture, i: i64) -> bool {
+    var make = capture_make
+    if make == null { make = capture_buffer }
+    let buf = make(s, st, st.way)
+    if buf == null { return false }
+    if !dri3_spare(buf.fd) { dri3_drop(buf); return false }
+    buf.screen = true
+    buf.turned = st.way >= 2 && st.way < CAPTURE_WAYS
+    if i != 0 && !direct_same_layout(&buf.layout, &st.planes) { dri3_drop(buf); return false }
+    let image = image_of_buffer(&s.images, st.owner, buf, false)
+    if image == null { dri3_drop(buf); return false }
+    image.derived = true
+    image.screen = true
+    st.buffers[i].to.image = image
+    st.planes = buf.layout
+    return true
+}
+
+// The image of a game that a monitor shows in place of this window's own pixels.
+fn capture_front(s: *Server, w: *Window) -> *Pixmap {
+    let state = s.present as *PresentState
+    if state == null { return null }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job != null && !d.leaving && !job.steps.cancelled && job.target.window == w.id { return job.pixmap }
+    }
+    return null
+}
+
+// Its rows for the processor, until dri3_finish.
+fn capture_front_rows(pm: *Pixmap, pixels: **u32, pitch: *i64) -> bool {
+    let buf = pm.dma as *DriBuffer
+    if buf.mapping != null {
+        // Open for reading for as long as the monitor has it, see direct_acquire.
+        pixels[0] = (buf.mapping + buf.layout.offsets[0] as i64) as *u32
+        pitch[0] = buf.layout.strides[0] as i64 / 4
+        return true
+    }
+    if !dri3_map(pm, true) { return false }
+    pixels[0] = pm.surface.pixels
+    pitch[0] = surface_pitch(&pm.surface)
+    return true
+}
+
+// A window that the root of the stream shows, or one inside of it.
+fn capture_sees(top: *Window, w: *Window) -> bool {
+    var at = w
+    while at != top {
+        if at == null || !at.mapped || composite_manual(at) { return false }
+        at = at.meta.parent
+    }
+    return true
+}
+
+fn capture_top(s: *Server, st: *Capture) -> *Window { return find_window(s, st.watch) }
+
+// Whether main memory lacks something of this picture.
+fn capture_far(s: *Server, top: *Window) -> bool {
+    if s.images.copies == null { return false }
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.id == 0 || w.input_only { continue }
+        var far = image_far(w.image)
+        if w.meta.background_pixmap != null { far = far || image_far(w.meta.background_pixmap.image) }
+        if w.meta.border_pixmap != null { far = far || image_far(w.meta.border_pixmap.image) }
+        if far && capture_sees(top, w) { return true }
+    }
+    return false
+}
+
+// The outputs that this stream shows something of, one bit each.
+fn capture_outputs(s: *Server, st: *Capture) -> u32 {
+    let top = capture_top(s, st)
+    var x: i64
+    var y: i64
+    if top == null { return 0 }
+    window_origin(top, &x, &y)
+    x += st.x
+    y += st.y
+    let box = PxBox { x1: x as i32, y1: y as i32, x2: (x + st.width) as i32, y2: (y + st.height) as i32 }
+    var found: u32
+    for i in 0..s.output_count {
+        let list = &s.outputs[i].monitor.list
+        let mode = rr.mode_active(list)
+        if mode == null { continue }
+        let area = PxBox { x1: list.x as i32, y1: list.y as i32, x2: list.x as i32 + mode.width as i32, y2: list.y as i32 + mode.height as i32 }
+        if boxes_meet(&area, &box) { found |= 1u32 << i }
+    }
+    return found
+}
+
+// Whether a stream needs the frames of this output copied, because the image of its
+// game could not be read. For backends/native/direct.fsc.
+fn capture_refuses(s: *Server, output: i64) -> bool {
+    let state = s.capture as *CaptureState
+    if state == null { return false }
+    for i in 0..state.top {
+        let st = state.list[i]
+        if st != null && (st.refuses & (1u32 << output)) != 0 { return true }
+    }
+    return false
+}
+
+struct CaptureFronts { count: i64, far: bool, last: *Pixmap, slot: i64 }
+
+// The images that monitors show in this picture. One that cannot be read ends that:
+// its frames are copied from then on, for as long as the stream is there.
+fn capture_fronts(s: *Server, st: *Capture, top: *Window, device: bool) -> CaptureFronts {
+    var found = CaptureFronts {}
+    let state = s.present as *PresentState
+    if state == null { return found }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job == null || d.leaving || job.steps.cancelled { continue }
+        let w = find_window(s, job.target.window)
+        if w == null || !capture_sees(top, w) { continue }
+        if st.kind != CAPTURE_WINDOW && (capture_outputs(s, st) & (1u32 << i)) == 0 { continue }
+        let buf = job.pixmap.dma as *DriBuffer
+        let r = &s.images.renderer
+        var good = buf.mapping != null
+        if device && !buf.failed && r.ops.accepts(r.ctx, buf) { good = true }
+        if !good { good = dri3_map(job.pixmap, true); dri3_finish(s) }
+        if !good {
+            st.refuses |= 1u32 << i
+            direct_leave_on(s, 1u32 << i)
+            continue
+        }
+        found.count += 1
+        found.last = job.pixmap
+        found.slot = job.slot
+        if buf.mapping == null { found.far = true }
+    }
+    return found
+}
+
+// Whether the picture reaches past the window, or the window is not a rectangle.
+fn capture_bare(st: *Capture, top: *Window) -> bool {
+    return window_shaped(top) || st.x + st.width > top.width as i64 || st.y + st.height > top.height as i64
+}
+
+fn capture_dark(s: *Server, st: *Capture) -> bool {
+    return st.kind != CAPTURE_WINDOW && s.saver.active && s.windows[0].meta.saver == null
+}
+
+// What to paint, in places of the source. When the pointer is touched, all of it is.
+fn capture_region(st: *Capture, missing: *const PxRegion, pointer: *const CapturePointer, out: *PxRegion) -> bool {
+    if pixman_region32_intersect_rect(out, missing, 0, 0, st.width as u32, st.height as u32) == 0 { return false }
+    if st.pointer != CAPTURE_POINTER_DRAWN || pointer.rect.width <= 0 { return true }
+    let p = pointer.rect
+    var area = PxBox { x1: p.x as i32, y1: p.y as i32, x2: (p.x + p.width) as i32, y2: (p.y + p.height) as i32 }
+    return pixman_region32_contains_rectangle(out, &area) == 0 || screen_rect(out, p)
+}
+
+// Bytes that the processor has written, or -1.
+fn capture_cpu(s: *Server, st: *Capture, b: *CaptureBuffer, pixels: *u32, pitch: i64) -> i64 {
+    let top = capture_top(s, st)
+    var region: PxRegion
+    pixman_region32_init(&region)
+    defer pixman_region32_fini(&region)
+    if top == null || !capture_region(st, &b.to.missing, &st.work.pointer, &region) { return -1 }
+    let bytes = stream_bytes(&region)
+    if capture_bare(st, top) || capture_dark(s, st) {
+        var count: i32
+        let boxes = pixman_region32_rectangles(&region, &count)
+        for i in 0..count as i64 {
+            let box = boxes[i]
+            scanout_solid(pixels + box.y1 as i64 * pitch + box.x1 as i64, (box.x2 - box.x1) as i64, (box.y2 - box.y1) as i64, pitch, 0)
+        }
+    }
+    if !capture_dark(s, st) {
+        defer dri3_finish(s)
+        s.images.peek = true
+        defer s.images.peek = false
+        var clip: PxRegion
+        pixman_region32_init(&clip)
+        defer pixman_region32_fini(&clip)
+        if pixman_region32_copy(&clip, &region) == 0 { return -1 }
+        pixman_region32_translate(&clip, st.x as i32, st.y as i32)
+        var output = ScanOutput { pixels: pixels, pitch: pitch, x: st.x as i32, y: st.y as i32, width: st.width as u32, height: st.height as u32,
+            clip: &clip, fronts: s }
+        if !scanout_tree(top, &output) || output.failed { return -1 }
+    }
+    if st.pointer == CAPTURE_POINTER_DRAWN { capture_lay_pointer(s, st, &region, pixels, pitch) }
+    return bytes
+}
+
+fn capture_lay_pointer(s: *Server, st: *Capture, region: *const PxRegion, pixels: *u32, pitch: i64) {
+    let p = st.work.pointer.rect
+    if p.width <= 0 { return }
+    var area = PxBox { x1: p.x as i32, y1: p.y as i32, x2: (p.x + p.width) as i32, y2: (p.y + p.height) as i32 }
+    if pixman_region32_contains_rectangle(region, &area) == 0 { return }
+    let shape = scanout_cursor_box(s, now_ms())
+    // The rectangle is the part of the shape that is inside of the source.
+    let dx = p.x - (st.work.pointer.x - (s.pointer_x as i64 - shape.x))
+    let dy = p.y - (st.work.pointer.y - (s.pointer_y as i64 - shape.y))
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let at = pixels + (p.y + y) * pitch + p.x + x
+            let over = regions_cursor_pixel(shape.frame, x + dx, y + dy)
+            if over >> 24 == 0 { continue }
+            at[0] = scanout_over(at[0], over) | (at[0] & 0xff000000)
+        }
+    }
+}
+
+// The renderer paints what this image lacks. Bytes, or -1.
+fn capture_device(s: *Server, st: *Capture, to: *ScreenBuffer) -> i64 {
+    let top = capture_top(s, st)
+    var region: PxRegion
+    pixman_region32_init(&region)
+    defer pixman_region32_fini(&region)
+    if top == null || !capture_region(st, &to.missing, &st.work.pointer, &region) { return -1 }
+    pixman_region32_translate(&region, st.x as i32, st.y as i32)
+    var v = ScreenView { x: st.x, y: st.y, width: st.width, height: st.height, fronts: s, bare: capture_bare(st, top) }
+    if st.kind == CAPTURE_WINDOW { v.top = top; window_origin(top, &v.root_x, &v.root_y) }
+    var pointer: ScanRect
+    if st.pointer == CAPTURE_POINTER_DRAWN { pointer = st.work.pointer.rect; pointer.x += st.x; pointer.y += st.y }
+    let bytes = screen_paint(s, &v, &st.works, to.image, &region, pointer, now_ms())
+    if bytes >= 0 { region_clear(&to.missing) } else { capture_all(st, &to.missing) }
+    return bytes
+}
+
+fn capture_show_place(r: *Renderer) -> i64 {
+    for i in MAX_OUTPUTS..SHOW_PLACES { if r.shows[i].state == SHOW_FREE && !r.shows[i].held { return i } }
+    return -1
+}
+
+fn capture_begin(s: *Server, st: *Capture, number: i64, now_us: u64) -> i64 {
+    let r = &s.images.renderer
+    let b = &st.buffers[number]
+    let top = capture_top(s, st)
+    if top == null { return CAPTURE_FAILED }
+    let device = composite_renders(s)
+    let shared = st.storage == CAPTURE_SHARED
+    let work = &st.work
+    let direct = !shared && device && st.way < CAPTURE_WAYS
+    var place: i64 = -1
+    if direct { place = capture_show_place(r) }
+    if direct && place < 0 { return CAPTURE_LATER }
+    if direct && (!st.proven || st.born != r.born) {
+        st.proven = false
+        st.born = r.born
+        if !show_send(r, place, b.to.image, true, false) { return CAPTURE_FAILED }
+        capture_all(st, &b.to.missing)
+        work.stage = CAPTURE_PROVE
+        work.place = place
+        work.buffer = number
+        return CAPTURE_BEGUN
+    }
+    let fronts = capture_fronts(s, st, top, device)
+    work.buffer = number
+    work.time_us = now_us
+    work.pointer = st.seen
+    work.from = null
+    work.torn = false
+    work.flags = 0
+    if st.whole { work.flags |= CAPTURE_WHOLE }
+    if fronts.count != 0 { work.flags |= CAPTURE_DIRECT }
+    if (st.refuses & capture_outputs(s, st)) != 0 { work.flags |= CAPTURE_COPIED }
+    pixman_region32_fini(&work.region)
+    work.region = st.news
+    pixman_region32_init(&st.news)
+    if direct || (device && (fronts.far || capture_far(s, top))) {
+        var to = &b.to
+        if !direct {
+            to = &st.canvas
+            if to.image == null {
+                to.image = image_new(&s.images, st.owner, st.width, st.height, st.depth, 0)
+                if to.image == null { capture_undo(st); return CAPTURE_FAILED }
+                to.image.derived = true
+                to.image.screen = true
+                capture_all(st, &to.missing)
+            }
+        }
+        if fronts.last != null { r.stream.asking = fronts.slot; work.from = fronts.last }
+        let bytes = capture_device(s, st, to)
+        if bytes >= 0 && (!direct || show_send(r, place, to.image, false, true)) {
+            metrics_capture(&s.metrics, 0, bytes)
+            work.place = place
+            work.stage = CAPTURE_SAVE
+            if direct { work.stage = CAPTURE_PAINTED }
+            return CAPTURE_BEGUN
+        }
+        // The processor makes this one from what main memory has.
+        work.from = null
+        if direct { capture_all(st, &b.to.missing) }
+        if device { for i in 0..s.window_top { let w = &s.windows[i]; if w.id != 0 && image_far(w.image) && capture_sees(top, w) { let _ = renderer_fetch(r, w.image) } } }
+    }
+    if !capture_by_cpu(s, st, b) { capture_undo(st); return CAPTURE_FAILED }
+    capture_finish(s, st)
+    return CAPTURE_BEGUN
+}
+
+// Rows of the client's buffer for the processor.
+fn capture_rows(b: *CaptureBuffer, width: i64, pixels: **u32, pitch: *i64) -> bool {
+    if b.view != null { pixels[0] = b.view; pitch[0] = width; return true }
+    let buf = b.to.image.buffer
+    if !dri3_begin(buf, false) { return false }
+    pixels[0] = buf.pixels
+    pitch[0] = buf.pitch
+    return true
+}
+
+fn capture_by_cpu(s: *Server, st: *Capture, b: *CaptureBuffer) -> bool {
+    var pixels: *u32
+    var pitch: i64
+    if !capture_rows(b, st.width, &pixels, &pitch) { return false }
+    let bytes = capture_cpu(s, st, b, pixels, pitch)
+    if b.view == null { dri3_end(b.to.image.buffer); if b.to.image.buffer.failed { return false } }
+    if bytes < 0 { capture_all(st, &b.to.missing); return false }
+    region_clear(&b.to.missing)
+    metrics_capture(&s.metrics, bytes, 0)
+    return true
+}
+
+// The canvas is in main memory. The buffer takes what it lacks of it.
+fn capture_from_canvas(s: *Server, st: *Capture, b: *CaptureBuffer) -> bool {
+    var pixels: *u32
+    var pitch: i64
+    if !capture_rows(b, st.width, &pixels, &pitch) { return false }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&b.to.missing, &count)
+    let from = st.canvas.image.pixels
+    for i in 0..count as i64 {
+        let box = boxes[i]
+        let x = box.x1 as i64
+        for y in box.y1 as i64..box.y2 as i64 {
+            mem_copy_bytes((pixels + y * pitch + x) as *u8, (from + y * st.width + x) as *u8, (box.x2 as i64 - x) * 4)
+        }
+    }
+    metrics_capture(&s.metrics, stream_bytes(&b.to.missing), 0)
+    if b.view == null { dri3_end(b.to.image.buffer); if b.to.image.buffer.failed { return false } }
+    region_clear(&b.to.missing)
+    return true
+}
+
+fn capture_finish(s: *Server, st: *Capture) {
+    capture_send(s, st)
+    st.work.stage = CAPTURE_IDLE
+    st.work.from = null
+    st.tries = 0
+    region_clear(&st.work.region)
+}
+
+// This picture does not get to the client. The next one has all that it had.
+fn capture_undo(st: *Capture) {
+    capture_join(st, &st.news, &st.work.region)
+    region_clear(&st.work.region)
+    st.work.stage = CAPTURE_IDLE
+    st.work.from = null
+}
+
+fn capture_stop(s: *Server, st: *Capture) {
+    let work = &st.work
+    if work.stage == CAPTURE_IDLE { return }
+    if work.stage == CAPTURE_PROVE || work.stage == CAPTURE_PAINTED { show_end(&s.images.renderer, work.place) }
+    if work.fence > 0 { os_close(work.fence) }
+    work.fence = 0
+    if work.stage == CAPTURE_SAVE { capture_all(st, &st.canvas.missing) }
+    capture_all(st, &st.buffers[work.buffer].to.missing)
+    if work.stage == CAPTURE_PROVE { work.stage = CAPTURE_IDLE } else { capture_undo(st) }
+}
+
+// A game takes an image back. A picture that the renderer may still be making from
+// it can have parts of the next frame.
+fn capture_returned(s: *Server, pm: *Pixmap) {
+    let state = s.capture as *CaptureState
+    if state == null { return }
+    for i in 0..state.top { if state.list[i] != null && state.list[i].work.from == pm { state.list[i].work.torn = true; state.list[i].work.from = null } }
+}
+
+fn capture_wait(s: *Server, st: *Capture) -> i64 {
+    if st.work.stage == CAPTURE_FENCE && !st.work.armed { return os_clock_ns() + 1000000 }
+    // No place for its way back, which gets free with a wake of the renderer.
+    return -1
+}
+
+fn capture_go_on(s: *Server, st: *Capture) -> i64 {
+    let r = &s.images.renderer
+    let work = &st.work
+    if work.stage == CAPTURE_PROVE {
+        let show = &r.shows[work.place]
+        if show.state == SHOW_SENT { return -1 }
+        let good = show.state == SHOW_DONE && show.ok
+        show_end(r, work.place)
+        work.stage = CAPTURE_IDLE
+        capture_all(st, &st.buffers[work.buffer].to.missing)
+        if good { st.proven = true; st.last_us = 0; st.next_us = 0; return -1 }
+        // Nothing is known of these buffers when the renderer went.
+        if r.lost { return -1 }
+        st.way += 1
+        capture_buffers_free(s, st)
+        st.stale = true
+        st.say = true
+        return os_clock_ns()
+    }
+    if work.stage == CAPTURE_PAINTED {
+        let show = &r.shows[work.place]
+        if show.state == SHOW_SENT { return -1 }
+        if show.state != SHOW_DONE || !show.ok { capture_stop(s, st); return -1 }
+        work.fence = show.fence
+        show.fence = 0
+        show_end(r, work.place)
+        work.stage = CAPTURE_FENCE
+        work.armed = false
+        if work.fence > 0 && !ready_readable(work.fence) {
+            let state = s.dri3 as *DriState
+            work.armed = state != null && state.ready.on && ready_watch(state.ready.ep, 1, work.fence, 0x40000001, READY_BUFFER)
+        }
+    }
+    if work.stage == CAPTURE_FENCE {
+        if work.fence > 0 && !ready_readable(work.fence) { return capture_wait(s, st) }
+        if work.fence > 0 { os_close(work.fence) }
+        work.fence = 0
+    }
+    if work.stage == CAPTURE_SAVE {
+        let image = st.canvas.image
+        if r.lost || image.lost { capture_stop(s, st); image.lost = false; return -1 }
+        if image.memory != image.serial {
+            if image.saving == 0 && !renderer_save(r, image, false) { return os_clock_ns() + 1000000 }
+            return -1
+        }
+    }
+    if work.torn && st.tries < CAPTURE_TRIES { st.tries += 1; capture_stop(s, st); st.last_us = 0; return -1 }
+    if work.stage == CAPTURE_SAVE && !capture_from_canvas(s, st, &st.buffers[work.buffer]) { capture_stop(s, st); return -1 }
+    capture_finish(s, st)
+    return -1
+}

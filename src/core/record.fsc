@@ -1,0 +1,586 @@
+// The RECORD extension 1.13, from its public specification: a client gets a copy of
+// what others send and receive, and of what the input devices do.
+//
+// A context says which protocol of which clients. While one is enabled, its data
+// connection waits in RecordEnableContext and gets a reply for each element. Nothing
+// here runs otherwise: Client.records and Server.record are null then, and the
+// calls in the way of requests, replies and input look at nothing else.
+//
+// What a data connection gets is not recorded for other contexts. Two recorders of
+// everything would otherwise record each other without end.
+import std.mem
+import std.math
+import core.model
+import core.slots
+import core.syncproto
+import input.input
+import protocol.transport
+import protocol.wire
+
+const RECORD_OPCODE: u8 = 153
+const RECORD_ERROR: u8 = 181
+
+const RECORD_FROM_SERVER: u8 = 0
+const RECORD_FROM_CLIENT: u8 = 1
+const RECORD_STARTED: u8 = 2
+const RECORD_DIED: u8 = 3
+const RECORD_START: u8 = 4
+const RECORD_END: u8 = 5
+
+// ELEMENT_HEADER
+const RECORD_SERVER_TIME: u8 = 1
+const RECORD_CLIENT_TIME: u8 = 2
+const RECORD_CLIENT_SEQUENCE: u8 = 4
+
+const RECORD_CURRENT: u32 = 1
+const RECORD_FUTURE: u32 = 2
+const RECORD_ALL: u32 = 3
+
+const RECORD_RANGE = 24
+// A client's contexts and ranges together, so that none can use up the memory.
+const RECORD_MEMORY = 33554432
+// More than this for a recorder goes to its socket at once and not after the
+// request, because a program can send large images faster than that.
+const RECORD_EAGER = 1048576
+
+// Protocol to intercept, for one or more clients of a context. One bit for each
+// code, and for each minor code of each extension.
+struct RecordSet {
+    refs: i64, count: i64, started: bool, died: bool,
+    requests: [32]u8, replies: [32]u8, events: [32]u8, devices: [32]u8, errors: [32]u8,
+    ext_requests: [4096]u8, ext_replies: [4096]u8,
+}
+
+struct RecordContext {
+    id: u32, owner: i64, header: u8, next: *RecordContext,
+    // The slot of the data connection, or -1.
+    data: i64,
+    sets: [CLIENT_SLOTS]*RecordSet, future: *RecordSet,
+    // Of all sets together.
+    devices: [32]u8,
+}
+
+// A client that is recorded: its request now, and a reply that comes in parts.
+struct Recorded {
+    server: *Server, op: u8, minor: u8,
+    need: i64, got: i64, part: *u8,
+}
+
+struct RecordState {
+    first: *RecordContext,
+    clients: [CLIENT_SLOTS]Recorded, used: [CLIENT_SLOTS]i64,
+}
+
+fn record_bit(map: *const u8, at: i64) -> bool { return (map[at >> 3] & (1u8 << (at & 7) as u8)) != 0 }
+
+fn record_bits(map: *u8, first: i64, last: i64) {
+    for at in first..last + 1 { map[at >> 3] |= 1u8 << (at & 7) as u8 }
+}
+
+fn record_find(s: *Server, id: u32) -> *RecordContext {
+    let state = s.record as *RecordState
+    if state == null || id == 0 { return null }
+    var ctx = state.first
+    while ctx != null && ctx.id != id { ctx = ctx.next }
+    return ctx
+}
+
+fn record_has_id(s: *Server, id: u32) -> bool { return record_find(s, id) != null }
+
+// ---- What a recorder gets ----
+
+// One reply to RecordEnableContext. `c` is the client whose protocol this is, null for
+// a device and for the ends. `head` comes before `data`.
+fn record_put(s: *Server, ctx: *RecordContext, c: *Client, category: u8, swapped: bool, head: []const u8, data: []const u8) {
+    let to = &s.clients[ctx.data]
+    if to.failed { return }
+    var b: [40]u8
+    var n = 32
+    let now = now_ms()
+    var sequence: u32
+    if c != null {
+        sequence = c.wraps << 16 | c.seq as u32
+        if category == RECORD_FROM_CLIENT { sequence -= 1 }
+    }
+    if (category == RECORD_FROM_SERVER && (ctx.header & RECORD_SERVER_TIME) != 0) ||
+       (category == RECORD_FROM_CLIENT && (ctx.header & RECORD_CLIENT_TIME) != 0) { write32(b[..], n, now, to.big); n += 4 }
+    if (category == RECORD_FROM_CLIENT || category == RECORD_DIED) && (ctx.header & RECORD_CLIENT_SEQUENCE) != 0 { write32(b[..], n, sequence, to.big); n += 4 }
+    let bytes = head.len + data.len
+    reply_header(to, b[..], category, n - 32 + bytes)
+    b[8] = ctx.header
+    b[9] = swapped as u8
+    if c != null { write32(b[..], 12, c.base, to.big) }
+    write32(b[..], 16, now, to.big)
+    write32(b[..], 20, sequence, to.big)
+    let records = to.records
+    to.records = null
+    defer to.records = records
+    if to.out_len - to.written > RECORD_EAGER { flush_client(to) }
+    send_bytes(to, b[..n])
+    send_bytes(to, head)
+    send_bytes(to, data)
+    var zero: [4]u8
+    send_bytes(to, zero[..pad4(bytes) - bytes])
+}
+
+fn record_wants(set: *const RecordSet, r: *const Recorded, request: bool, element: []const u8) -> bool {
+    if request {
+        if element[0] < 128 { return record_bit(&set.requests[0], element[0] as i64) }
+        return record_bit(&set.ext_requests[0], (element[0] as i64 - 128) * 256 + element[1] as i64)
+    }
+    let kind = element[0] & 127
+    if kind == 0 { return record_bit(&set.errors[0], element[1] as i64) }
+    if kind > 1 { return record_bit(&set.events[0], kind as i64) }
+    if r.op < 128 { return record_bit(&set.replies[0], r.op as i64) }
+    return record_bit(&set.ext_replies[0], (r.op as i64 - 128) * 256 + r.minor as i64)
+}
+
+fn record_element(r: *Recorded, c: *Client, request: bool, head: []const u8, data: []const u8, only_ask: bool) -> bool {
+    let state = r.server.record as *RecordState
+    var category = RECORD_FROM_SERVER
+    if request { category = RECORD_FROM_CLIENT }
+    var ctx = state.first
+    while ctx != null {
+        let set = ctx.sets[c.slot]
+        var element = data
+        if head.len != 0 { element = head }
+        if ctx.data >= 0 && set != null && record_wants(set, r, request, element) {
+            if only_ask { return true }
+            record_put(r.server, ctx, c, category, c.big != r.server.clients[ctx.data].big, head, data)
+        }
+        ctx = ctx.next
+    }
+    return false
+}
+
+// A request of a client with Client.records, just before it is executed.
+fn record_request(c: *Client, q: []const u8) {
+    let r = c.records as *Recorded
+    r.op = q[0]
+    r.minor = q[1]
+    if q.len <= 65535 * 4 { let _ = record_element(r, c, true, q[..0], q, false); return }
+    // As BIG-REQUESTS sent it. The server has put the two parts of its head together.
+    var head: [8]u8
+    head[0] = q[0]
+    head[1] = q[1]
+    write32(head[..], 4, (q.len / 4 + 1) as u32, c.big)
+    let _ = record_element(r, c, true, head[..], q[4..], false)
+}
+
+// Bytes for a client with Client.records: errors, events, and replies that may come
+// in several parts.
+fn record_sent(c: *Client, data: []const u8) {
+    let r = c.records as *Recorded
+    var at: i64
+    while at < data.len {
+        let rest = data[at..]
+        if r.need == 0 {
+            if rest.len < 32 { return }
+            var size: i64 = 32
+            if rest[0] == 1 || (rest[0] & 127) == 35 { size += read32(rest, 4, c.big) as i64 * 4 }
+            if rest.len >= size { let _ = record_element(r, c, false, rest[..0], rest[..size], false); at += size; continue }
+            r.need = size
+            r.got = 0
+            if size > 32 && size <= MAX_OUTPUT && record_element(r, c, false, rest[..0], rest, true) { r.part = heap_alloc(size) }
+        }
+        let n = min_i64(rest.len, r.need)
+        if r.part != null { mem_copy_bytes(r.part + r.got, rest.ptr, n) }
+        r.got += n
+        r.need -= n
+        at += n
+        if r.need == 0 && r.part != null {
+            let _ = record_element(r, c, false, r.part[0..0], r.part[0..r.got], false)
+            heap_free(r.part)
+            r.part = null
+        }
+    }
+}
+
+// A new client, after its connection setup reply.
+fn record_started(s: *Server, c: *Client, setup: []const u8) {
+    let state = s.record as *RecordState
+    if state == null { return }
+    var ctx = state.first
+    while ctx != null {
+        if ctx.future != null {
+            ctx.sets[c.slot] = ctx.future
+            ctx.future.refs += 1
+            if ctx.data >= 0 && ctx.future.started { record_put(s, ctx, c, RECORD_STARTED, c.big != s.clients[ctx.data].big, setup[..0], setup) }
+        }
+        ctx = ctx.next
+    }
+    record_refresh(s)
+}
+
+// ---- Input devices ----
+
+fn record_device(s: *Server, kind: u8, detail: u8, time: u32, x: i64, y: i64) {
+    let state = s.record as *RecordState
+    var ctx = state.first
+    while ctx != null {
+        if ctx.data >= 0 && record_bit(&ctx.devices[0], kind as i64) {
+            let big = s.clients[ctx.data].big
+            var b: [32]u8
+            b[0] = kind
+            b[1] = detail
+            write32(b[..], 4, time, big)
+            write32(b[..], 8, ROOT, big)
+            write16(b[..], 20, x as u16, big)
+            write16(b[..], 22, y as u16, big)
+            write16(b[..], 24, x as u16, big)
+            write16(b[..], 26, y as u16, big)
+            write16(b[..], 28, s.input_state, big)
+            b[30] = 1
+            record_put(s, ctx, null, RECORD_FROM_SERVER, false, b[..0], b[..])
+        }
+        ctx = ctx.next
+    }
+}
+
+// A key or button as the device sends it. A grab that holds it back later, or gives it
+// to one client alone, changes nothing here. Buttons have the numbers that clients see.
+fn record_input(s: *Server, event: *DeviceEvent, time: u32) {
+    let state = s.input as *InputState
+    var x = s.pointer_x as i64
+    var y = s.pointer_y as i64
+    if state.held_pointer_live { x = state.held_x; y = state.held_y }
+    var detail = event.detail
+    if event.kind <= 3 {
+        if detail < 8 { return }
+        let down = input_held_key_down(s, state, detail)
+        if event.kind == 3 && !down { return }
+        if event.kind == 2 && down {
+            if input_held_key_held_mods(s, state, detail) != 0 || input_held_key_group_action(s, state, detail) != 0 { return }
+            record_device(s, 3, detail, time, x, y)
+        }
+    } else if event.kind <= 5 {
+        if detail < 1 || detail > INPUT_BUTTONS as u8 || input_held_button_down(s, state, detail) == (event.kind == 4) { return }
+        detail = state.buttons[detail as i64 - 1]
+        if detail == 0 { return }
+    } else { return }
+    record_device(s, event.kind, detail, time, x, y)
+}
+
+// ---- Contexts ----
+
+// Which clients are recorded now, and by whom the devices.
+fn record_refresh(s: *Server) {
+    let state = s.record as *RecordState
+    if state == null { return }
+    for i in 0..s.live_count {
+        let c = &s.clients[s.live[i] as i64]
+        let r = &state.clients[c.slot]
+        var wanted = false
+        var ctx = state.first
+        while ctx != null && !wanted { wanted = ctx.data >= 0 && ctx.sets[c.slot] != null; ctx = ctx.next }
+        if wanted == (c.records != null) { continue }
+        if r.part != null { heap_free(r.part) }
+        r[0] = Recorded { server: s }
+        c.records = null
+        if wanted { c.records = r as *void }
+    }
+    var ctx = state.first
+    while ctx != null {
+        mem_set_bytes(&ctx.devices[0], 0, 32)
+        if ctx.data >= 0 {
+            if ctx.future != null { for k in 0..32 { ctx.devices[k] |= ctx.future.devices[k] } }
+            for i in 0..s.live_count {
+                let set = ctx.sets[s.live[i] as i64]
+                if set != null { for k in 0..32 { ctx.devices[k] |= set.devices[k] } }
+            }
+        }
+        ctx = ctx.next
+    }
+}
+
+fn record_charge(s: *Server, slot: i64, bytes: i64) -> bool {
+    let state = s.record as *RecordState
+    if state.used[slot] + bytes > RECORD_MEMORY { return false }
+    state.used[slot] += bytes
+    return true
+}
+
+fn record_release(s: *Server, ctx: *RecordContext, place: **RecordSet) {
+    let set = place[0]
+    place[0] = null
+    if set == null { return }
+    set.refs -= 1
+    if set.refs != 0 { return }
+    (s.record as *RecordState).used[ctx.owner] -= sizeof(RecordSet) + set.count * RECORD_RANGE
+    heap_free(set as *u8)
+}
+
+fn record_ranges(set: *RecordSet) -> *u8 { return (set as *u8) + sizeof(RecordSet) }
+
+// Its data connection goes on with its next request.
+fn record_stop(s: *Server, ctx: *RecordContext) {
+    if ctx.data < 0 { return }
+    let c = &s.clients[ctx.data]
+    var none: [1]u8
+    record_put(s, ctx, null, RECORD_END, c.big, none[..0], none[..0])
+    ctx.data = -1
+    c.sync_wait = false
+    let sync = s.sync_state as *SyncState
+    if sync != null { sync.woke = true }
+}
+
+fn record_free(s: *Server, ctx: *RecordContext) {
+    let state = s.record as *RecordState
+    record_stop(s, ctx)
+    for i in 0..CLIENT_SLOTS { record_release(s, ctx, &ctx.sets[i]) }
+    record_release(s, ctx, &ctx.future)
+    var link = &state.first
+    while link[0] != ctx { link = &link[0].next }
+    link[0] = ctx.next
+    state.used[ctx.owner] -= sizeof(RecordContext)
+    heap_free(ctx as *u8)
+    record_refresh(s)
+    if state.first != null { return }
+    s.record = null
+    table_free(state as *u8, sizeof(RecordState))
+}
+
+// This connection ends. Its contexts stay until its resources go.
+fn record_left(s: *Server, slot: i64) {
+    let state = s.record as *RecordState
+    if state == null { return }
+    let c = &s.clients[slot]
+    c.failed = true
+    var ctx = state.first
+    while ctx != null {
+        if ctx.data == slot { record_stop(s, ctx) }
+        let set = ctx.sets[slot]
+        if set != null {
+            var none: [1]u8
+            if ctx.data >= 0 && set.died { record_put(s, ctx, c, RECORD_DIED, c.big != s.clients[ctx.data].big, none[..0], none[..0]) }
+            record_release(s, ctx, &ctx.sets[slot])
+        }
+        ctx = ctx.next
+    }
+    record_refresh(s)
+}
+
+fn record_disconnect(s: *Server, slot: i64) {
+    loop {
+        let state = s.record as *RecordState
+        if state == null { return }
+        var ctx = state.first
+        while ctx != null && ctx.owner != slot { ctx = ctx.next }
+        if ctx == null { return }
+        record_free(s, ctx)
+    }
+}
+
+// ---- Requests ----
+
+fn record_error(c: *Client, code: u8, value: u32) { send_error(c, RECORD_OPCODE, code, value) }
+
+fn record_range_good(b: []const u8, big: bool) -> bool {
+    for at in [0, 2, 20] { if b[at] > b[at + 1] { return false } }
+    for at in [4, 10] {
+        let first = b[at]
+        let last = b[at + 1]
+        if last == 0 && first == 0 { continue }
+        if first > last || (first > 0 && first < 128) || last < 128 || read16(b, at + 2, big) > read16(b, at + 4, big) { return false }
+    }
+    for at in [16, 18] { if (b[at] != 0 || b[at + 1] != 0) && (b[at] < 2 || b[at] > b[at + 1]) { return false } }
+    return true
+}
+
+fn record_extension_bits(map: *u8, b: []const u8, at: i64, big: bool) {
+    if b[at + 1] == 0 { return }
+    let low = read16(b, at + 2, big) as i64
+    // A minor code has 8 bits.
+    let high = min_i64(read16(b, at + 4, big) as i64, 255)
+    if low > high { return }
+    for major in max_i64(b[at] as i64, 128)..b[at + 1] as i64 + 1 { record_bits(map, (major - 128) * 256 + low, (major - 128) * 256 + high) }
+}
+
+// The ranges are kept in the byte order of the server, for RecordGetContext.
+fn record_set(s: *Server, owner: i64, q: []const u8, n: i64, big: bool) -> *RecordSet {
+    let size = sizeof(RecordSet) + n * RECORD_RANGE
+    if size < sizeof(RecordSet) || size > MAX_REQUEST + sizeof(RecordSet) || !record_charge(s, owner, size) { return null }
+    let set = heap_alloc_zeroed(size) as *RecordSet
+    if set == null { (s.record as *RecordState).used[owner] -= size; return null }
+    set.refs = 1
+    set.count = n
+    let kept = record_ranges(set)[0..n * RECORD_RANGE]
+    for i in 0..n {
+        let b = q[i * RECORD_RANGE..(i + 1) * RECORD_RANGE]
+        let k = kept[i * RECORD_RANGE..(i + 1) * RECORD_RANGE]
+        mem_copy_bytes(k.ptr, b.ptr, RECORD_RANGE)
+        for at in [6, 8, 12, 14] { write16(k, at, read16(b, at, big), false) }
+        // 0 alone is no code at all.
+        if b[1] != 0 { record_bits(&set.requests[0], b[0] as i64, b[1] as i64) }
+        if b[3] != 0 { record_bits(&set.replies[0], b[2] as i64, b[3] as i64) }
+        record_extension_bits(&set.ext_requests[0], b, 4, big)
+        record_extension_bits(&set.ext_replies[0], b, 10, big)
+        if b[17] != 0 { record_bits(&set.events[0], b[16] as i64, b[17] as i64) }
+        if b[19] != 0 { record_bits(&set.devices[0], b[18] as i64, b[19] as i64) }
+        if b[21] != 0 { record_bits(&set.errors[0], b[20] as i64, b[21] as i64) }
+        if b[22] != 0 { set.started = true }
+        if b[23] != 0 { set.died = true }
+    }
+    return set
+}
+
+// The slot of the client that a CLIENTSPEC names: a resource of it, or its base.
+fn record_client(s: *Server, id: u32) -> i64 {
+    let slot = client_slot(id)
+    if slot < 0 { return -1 }
+    let c = &s.clients[slot]
+    // Only a question here, so the mark of its last ID stays.
+    let last = c.last_id
+    let unused = id != c.base && valid_new_id(s, c, id)
+    c.last_id = last
+    if !c.active || unused { return -1 }
+    return slot
+}
+
+fn record_specs_good(s: *Server, c: *Client, ctx: *RecordContext, specs: []const u8, joins: bool) -> bool {
+    var at: i64
+    while at < specs.len {
+        let id = read32(specs, at, c.big)
+        at += 4
+        if id >= RECORD_CURRENT && id <= RECORD_ALL { continue }
+        let slot = record_client(s, id)
+        if slot < 0 || (joins && ctx != null && ctx.data == slot) { record_error(c, 8, id); return false }
+    }
+    return true
+}
+
+fn record_take(s: *Server, ctx: *RecordContext, place: **RecordSet, set: *RecordSet) {
+    if set != null { set.refs += 1 }
+    record_release(s, ctx, place)
+    place[0] = set
+}
+
+// Registers these clients with a set, or unregisters them with null.
+fn record_apply(s: *Server, c: *Client, ctx: *RecordContext, specs: []const u8, set: *RecordSet) {
+    var at: i64
+    while at < specs.len {
+        let id = read32(specs, at, c.big)
+        at += 4
+        if id == RECORD_FUTURE || id == RECORD_ALL { record_take(s, ctx, &ctx.future, set) }
+        if id == RECORD_CURRENT || id == RECORD_ALL {
+            for i in 0..s.live_count {
+                let slot = s.live[i] as i64
+                if s.clients[slot].active && slot != ctx.data { record_take(s, ctx, &ctx.sets[slot], set) }
+            }
+        } else if id > RECORD_ALL { record_take(s, ctx, &ctx.sets[record_client(s, id)], set) }
+    }
+}
+
+// RecordCreateContext and RecordRegisterClients.
+fn record_register(s: *Server, c: *Client, q: []const u8, create: bool) {
+    if q.len < 20 { record_error(c, 16, 0); return }
+    let id = read32(q, 4, c.big)
+    let m = read32(q, 12, c.big) as i64
+    let n = read32(q, 16, c.big) as i64
+    if q.len != 20 + m * 4 + n * RECORD_RANGE { record_error(c, 16, 0); return }
+    var ctx = record_find(s, id)
+    if create && !valid_new_id(s, c, id) { record_error(c, 14, id); return }
+    if !create && ctx == null { record_error(c, RECORD_ERROR, id); return }
+    if q[8] > 7 { record_error(c, 2, q[8] as u32); return }
+    let specs = q[20..20 + m * 4]
+    let ranges = q[20 + m * 4..]
+    for i in 0..n { if !record_range_good(ranges[i * RECORD_RANGE..(i + 1) * RECORD_RANGE], c.big) { record_error(c, 2, i as u32); return } }
+    if !record_specs_good(s, c, ctx, specs, true) { return }
+    if s.record == null { s.record = table_alloc(sizeof(RecordState)) as *void }
+    let state = s.record as *RecordState
+    if state == null { record_error(c, 11, 0); return }
+    if create && record_charge(s, c.slot, sizeof(RecordContext)) {
+        ctx = heap_alloc_zeroed(sizeof(RecordContext)) as *RecordContext
+        if ctx == null { state.used[c.slot] -= sizeof(RecordContext) }
+        else {
+            ctx.id = id
+            ctx.owner = c.slot
+            ctx.data = -1
+            ctx.next = state.first
+            state.first = ctx
+        }
+    }
+    var set: *RecordSet
+    if ctx != null { set = record_set(s, ctx.owner, ranges, n, c.big) }
+    if set == null {
+        if create && ctx != null { record_free(s, ctx) }
+        else if state.first == null { s.record = null; table_free(state as *u8, sizeof(RecordState)) }
+        record_error(c, 11, 0)
+        return
+    }
+    ctx.header = q[8]
+    record_apply(s, c, ctx, specs, set)
+    record_release(s, ctx, &set)
+    record_refresh(s)
+}
+
+fn record_tell_set(c: *Client, client: u32, set: *RecordSet) {
+    var b: [24]u8
+    write32(b[..], 0, client, c.big)
+    write32(b[..], 4, set.count as u32, c.big)
+    send_bytes(c, b[..8])
+    for i in 0..set.count {
+        mem_copy_bytes(&b[0], record_ranges(set) + i * RECORD_RANGE, RECORD_RANGE)
+        for at in [6, 8, 12, 14] { write16(b[..], at, read16(b[..], at, false), c.big) }
+        send_bytes(c, b[..])
+    }
+}
+
+fn record_get(s: *Server, c: *Client, ctx: *RecordContext) {
+    var bytes: i64
+    var count: u32
+    for i in 0..CLIENT_SLOTS + 1 {
+        var set = ctx.future
+        if i < CLIENT_SLOTS { set = ctx.sets[i] }
+        if set != null { count += 1; bytes += 8 + set.count * RECORD_RANGE }
+    }
+    if bytes > MAX_OUTPUT / 2 { record_error(c, 11, 0); return }
+    var b: [32]u8
+    reply_header(c, b[..], (ctx.data >= 0) as u8, bytes)
+    b[8] = ctx.header
+    write32(b[..], 12, count, c.big)
+    send_bytes(c, b[..])
+    for i in 0..CLIENT_SLOTS { if ctx.sets[i] != null { record_tell_set(c, s.clients[i].base, ctx.sets[i]) } }
+    if ctx.future != null { record_tell_set(c, RECORD_FUTURE, ctx.future) }
+}
+
+fn record_enable(s: *Server, c: *Client, ctx: *RecordContext) {
+    if ctx.data >= 0 { record_error(c, 8, ctx.id); return }
+    record_release(s, ctx, &ctx.sets[c.slot])
+    ctx.data = c.slot
+    // Its next request waits for the end, like one behind an Await of SYNC.
+    c.sync_wait = true
+    record_refresh(s)
+    var none: [1]u8
+    record_put(s, ctx, null, RECORD_START, c.big, none[..0], none[..0])
+}
+
+fn record_extension(s: *Server, c: *Client, q: []const u8) {
+    let op = q[1]
+    if op > 7 { record_error(c, 1, 0); return }
+    if op == 1 || op == 2 { record_register(s, c, q, op == 1); return }
+    if op == 3 { if q.len < 12 || q.len != 12 + read32(q, 8, c.big) as i64 * 4 { record_error(c, 16, 0); return } }
+    else if q.len != 8 { record_error(c, 16, 0); return }
+    if op == 0 {
+        var b: [32]u8
+        reply_header(c, b[..], 0, 0)
+        write16(b[..], 8, 1, c.big)
+        write16(b[..], 10, 13, c.big)
+        send_bytes(c, b[..])
+        return
+    }
+    let id = read32(q, 4, c.big)
+    let ctx = record_find(s, id)
+    if ctx == null { record_error(c, RECORD_ERROR, id); return }
+    match op {
+        3 => {
+            if !record_specs_good(s, c, ctx, q[12..], false) { return }
+            record_apply(s, c, ctx, q[12..], null)
+            record_refresh(s)
+        }
+        4 => { record_get(s, c, ctx) }
+        5 => { record_enable(s, c, ctx) }
+        6 => { record_stop(s, ctx); record_refresh(s) }
+        _ => { record_free(s, ctx) }
+    }
+}

@@ -2,7 +2,7 @@
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
-COMPILE = $(FICSHC) -I src -I tests -I $(FICSH_ROOT) $(FLAGS)
+COMPILE = $(FICSHC) -I src -I tests -I . -I $(FICSH_ROOT) $(FLAGS)
 # Other flags than last time build everything again.
 FLAGS_USED := build/flags
 $(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
@@ -46,6 +46,8 @@ UNIT_NAMES += gesture_cases
 UNIT_NAMES += barrier_cases
 UNIT_NAMES += pen_cases
 UNIT_NAMES += console_cases
+UNIT_NAMES += capture_cases
+UNIT_NAMES += record_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -60,6 +62,7 @@ build/test-visible_cases build/test-image_cases build/test-renderer_cases build/
 build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
+build/test-capture_cases: tests/capture_kit.fsc tests/picture_script.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
@@ -120,6 +123,46 @@ test-plates: build/test-plate_cases build/drm-stand-in.so
 	@echo "build/test-plate_cases"; list=; for part in 1 2 3 4 5 6 7 8 9 a b; do \
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+
+# Streams of pictures for recorders: with the renderer, and of a game that the
+# monitor shows by itself.
+.PHONY: test-capture
+build/test-capture_card: tests/capture_kit.fsc tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
+test-capture: build/test-capture_card build/drm-stand-in.so
+	@echo "build/test-capture_card"; list=; for part in 1 2; do \
+	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-capture_card $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+
+# The same from outside, by the client file that other programs copy.
+build/test-capture_live: client/capture.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+.PHONY: capture-live capture-measure
+capture-live: $(BINARY) build/test-capture_live
+	@echo "build/test-capture_live"; list=; for renderer in cpu gles; do \
+	    $(SOFTWARE_SESSION) timeout 60 build/test-capture_live check $$renderer & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+
+test-software: capture-live
+
+# The RECORD extension, by programs that have libXtst alone.
+.PHONY: record-live
+build/test-record_live: client/capture.fsc tests/capture_live.fsc tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
+record-live: $(BINARY) build/test-record_live
+	@echo "build/test-record_live"; $(SOFTWARE_SESSION) timeout 60 build/test-record_live
+
+test-software: record-live
+
+# What the server writes when it crashes.
+.PHONY: crash-live
+crash-live: $(BINARY) build/test-crash_live
+	@echo "build/test-crash_live"; $(SOFTWARE_SESSION) timeout 30 build/test-crash_live
+
+test-software: crash-live
+
+# What 60 pictures a second cost beside XGetImage and MIT-SHM, about 3 minutes.
+CAPTURE_SIZES ?= "1920 1080" "3840 2160"
+capture-measure: $(BINARY) build/test-capture_live
+	@set -e; for size in $(CAPTURE_SIZES); do for renderer in cpu gles; do \
+	    $(SOFTWARE_SESSION) timeout 120 build/test-capture_live measure $$renderer $$size; done; done
 
 .PHONY: test integration
 test: check $(UNIT_BINS)
@@ -248,7 +291,7 @@ test-software: input-devices
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script test-atomic test-heads test-plates
+test-software: test-power-kms test-flip-script test-atomic test-heads test-plates test-capture
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144

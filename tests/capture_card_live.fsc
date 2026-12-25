@@ -1,0 +1,156 @@
+// Streams in graphics memory on a real card, which is the virtual one of a guest: see
+// tests/vkms/capture.mk. A frame comes back to the server as a pixmap by DRI3, and
+// XGetImage has to see in it what it sees on the screen.
+//
+//   test-capture_card_live DISPLAY FULLSCREEN-PROGRAM
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.testing
+import client.capture as capture
+import capture_live as live
+import dri3_live as x
+import present_live as xp
+
+extern "libXfixes.so.3" fn XFixesHideCursor(d: *void, w: u64)
+
+struct Reader { d: *void, conn: *void, root: u64 }
+
+fn same(r: *Reader, st: *capture.Stream, e: *const capture.Event) -> bool {
+    var fd = @syscall(32, st.fds[e.buffer]) as i32
+    var fds: [4]i32
+    fds[0] = fd
+    for i in 1..st.planes { fds[i] = @syscall(32, st.fds[e.buffer]) as i32 }
+    let pm = capture.xcb_generate_id(r.conn)
+    let s = &st.strides
+    let o = &st.offsets
+    let cookie = x.xcb_dri3_pixmap_from_buffers_checked(r.conn, pm, r.root as u32, st.planes as u8, st.width as u16, st.height as u16,
+        s[0], o[0], s[1], o[1], s[2], o[2], s[3], o[3], 24, 32, st.modifier, &fds[0])
+    if !x.live_dri_checked(r.conn, cookie) { return false }
+    let a = xp.XGetImage(r.d, pm as u64, 0, 0, st.width as u32, st.height as u32, 0xffffffff, 2)
+    let b = xp.XGetImage(r.d, r.root, 0, 0, st.width as u32, st.height as u32, 0xffffffff, 2)
+    let _ = x.live_dri_checked(r.conn, x.xcb_free_pixmap_checked(r.conn, pm))
+    if a == null || b == null { return false }
+    defer xp.XDestroyImage(a)
+    defer xp.XDestroyImage(b)
+    let left = a as *live.Image
+    let right = b as *live.Image
+    for y in 0..st.height {
+        let one = (left.data + y * left.stride as i64) as *const u32
+        let two = (right.data + y * right.stride as i64) as *const u32
+        for k in 0..st.width { if ((one[k] ^ two[k]) & 0xffffff) != 0 { return false } }
+    }
+    return true
+}
+
+fn becomes(r: *Reader, st: *capture.Stream) -> bool {
+    for tries in 0..20 {
+        let e = live.frame(st)
+        if e == null { return false }
+        if e.kind != capture.FRAME { if e.stale && !capture.buffers(st) { return false } continue }
+        let good = same(r, st, e)
+        capture.release(st, e.buffer)
+        if good { return true }
+    }
+    return false
+}
+
+fn desktop(d: *void, r: *Reader, output: u32) {
+    let gc = xp.XDefaultGC(d, 0)
+    let w = xp.XCreateSimpleWindow(d, r.root, 40, 30, 500, 400, 3, 0xff8800, 0x203040)
+    let over = xp.XCreateSimpleWindow(d, r.root, 300, 200, 400, 300, 0, 0, 0x00aa55)
+    xp.XMapWindow(d, w)
+    xp.XMapWindow(d, over)
+    live.XWarpPointer(d, 0, r.root, 0, 0, 0, 0, 1000, 700)
+    xp.XSync(d, 0)
+    var st: capture.Stream
+    var shared: capture.Stream
+    test_expect(capture.open(r.conn, &st, capture.Ask { kind: capture.OUTPUT, source: output, storage: capture.DMABUF, count: 3 }), "a stream in graphics memory")
+    test_expect(capture.open(r.conn, &shared, capture.Ask { kind: capture.OUTPUT, source: output, count: 2 }), "and one in shared memory")
+    test_expect(becomes(r, &st), "the screen")
+    io_print("Guest capture: modifier "); io_print_i64(st.modifier as i64); io_print(" planes "); io_print_i64(st.planes); io_println("")
+    test_expect(live.becomes(d, &shared, r.root, 0, 0), "the same in shared memory")
+    for i in 0..40 {
+        xp.XSetForeground(d, gc, 0x112233 + i as u64 * 0x050709)
+        xp.XFillRectangle(d, w, gc, (i * 9) as i32, (i % 7 * 30) as i32, 60, 50)
+        if i % 5 == 0 { live.XMoveResizeWindow(d, over, (300 + i * 3) as i32, 200, (300 + i) as u32, 300) }
+        xp.XSync(d, 0)
+        test_expect(becomes(r, &st), "each change is there")
+        test_expect(live.becomes(d, &shared, r.root, 0, 0), "in both")
+    }
+    capture.close(&st)
+    capture.close(&shared)
+    live.XDestroyWindow(d, w)
+    live.XDestroyWindow(d, over)
+    xp.XSync(d, 0)
+}
+
+// A program in full screen, whose frames the monitor gets without a copy.
+fn game(d: *void, r: *Reader, output: u32, program: *const u8, storage: u8) {
+    let args = [program, "-fullscreen"]
+    let p = proc_spawn(args[..], null)
+    test_expect(p != null, "a full-screen program")
+    var st: capture.Stream
+    test_expect(capture.open(r.conn, &st, capture.Ask { kind: capture.OUTPUT, source: output, storage: storage, count: 3 }), "a stream of it")
+    var early: i64
+    var direct: i64
+    var copied: i64
+    var frames: i64
+    var missed: i64
+    // It starts in its own time. Then two seconds.
+    var until = os_clock_ns() + 15 * live.SECOND
+    var began: i64
+    while os_clock_ns() < until {
+        let e = live.frame(&st)
+        if e == null { io_println("Guest capture: nothing came"); break }
+        if e.kind != capture.FRAME {
+            if e.stale { io_println("Guest capture: the buffers got old") }
+            if e.stale && !capture.buffers(&st) { io_println("Guest capture: no new buffers"); break }
+            continue
+        }
+        early += (began == 0) as i64
+        let one = (e.flags & capture.DIRECT) != 0
+        if one && began == 0 { began = os_clock_ns(); until = began + 2 * live.SECOND }
+        if began != 0 {
+            frames += 1
+            missed += e.missed as i64
+            direct += one as i64
+            copied += ((e.flags & capture.COPIED) != 0) as i64
+        }
+        capture.release(&st, e.buffer)
+    }
+    io_print("Guest capture of a game, memory "); io_print_i64(storage as i64)
+    io_print(": frames "); io_print_i64(frames)
+    io_print(" before it "); io_print_i64(early)
+    io_print(" direct "); io_print_i64(direct)
+    io_print(" copied "); io_print_i64(copied)
+    io_print(" missed "); io_print_i64(missed); io_println("")
+    test_expect(frames >= 30 && direct >= frames - 2 && copied == 0, "stays on the monitor by itself while it is read")
+    capture.close(&st)
+    live.end(p)
+    xp.XSync(d, 0)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 3 { return 2 }
+    mem_copy_bytes(&live.display[0], argv[1], min_i64(str_len(argv[1]) + 1, 31))
+    let d = xp.XOpenDisplay(argv[1])
+    let mine = xp.XOpenDisplay(argv[1])
+    if d == null || mine == null { return 1 }
+    var r = Reader { d: mine, conn: live.XGetXCBConnection(mine), root: xp.XDefaultRootWindow(d) }
+    test_expect(capture.has_dmabuf(r.conn), "graphics memory can be had")
+    let outputs = live.XRRGetScreenResources(d, r.root)
+    if outputs == null || outputs.count < 1 { return 1 }
+    let output = outputs.list[0] as u32
+    live.XRRFreeScreenResources(outputs)
+    desktop(d, &r, output)
+    // This card has no plane for a pointer.
+    XFixesHideCursor(d, r.root)
+    xp.XSync(d, 0)
+    for storage in 0..2 { game(d, &r, output, argv[2], storage as u8) }
+    xp.XCloseDisplay(mine)
+    xp.XCloseDisplay(d)
+    return test_finish()
+}

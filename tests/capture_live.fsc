@@ -1,0 +1,440 @@
+// Streams of LOPIX- seen from outside, through client/capture.fsc alone.
+// No server code here.
+//
+//   check RENDERER                   what a stream shows is what XGetImage shows
+//   measure RENDERER WIDTH HEIGHT    what 60 pictures a second cost the server,
+//                                    beside XGetImage and MIT-SHM
+//   paint, hang                      the other programs of these two
+import std.env
+import std.fmt
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.testing
+import client.capture as capture
+import metrics_report
+import present_live as xp
+import process_stats
+
+struct Image {
+    width: i32, height: i32, xoffset: i32, format: i32, data: *u8,
+    order: i32, unit: i32, bit_order: i32, pad: i32, depth: i32, stride: i32, bpp: i32,
+}
+struct Segment { xid: u64, id: i32, address: *u8, readonly: i32 }
+struct Outputs { time: u64, configured: u64, crtc_count: i32, crtcs: *u64, count: i32, list: *u64 }
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
+extern "libXrandr.so.2" fn XRRGetScreenResources(d: *void, w: u64) -> *Outputs
+extern "libXrandr.so.2" fn XRRFreeScreenResources(r: *Outputs)
+extern "libX11.so.6" fn XDefaultVisual(d: *void, screen: i32) -> *void
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XWarpPointer(d: *void, from: u64, to: u64, sx: i32, sy: i32, sw: u32, sh: u32, x: i32, y: i32) -> i32
+extern "libXext.so.6" fn XShmAttach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmDetach(d: *void, info: *Segment) -> i32
+extern "libXext.so.6" fn XShmCreateImage(d: *void, visual: *void, depth: u32, format: i32, data: *u8, info: *Segment, width: u32, height: u32) -> *Image
+extern "libXext.so.6" fn XShmGetImage(d: *void, id: u64, img: *Image, x: i32, y: i32, planes: u64) -> i32
+extern "libc.so.6" fn shmget(key: i32, bytes: u64, flags: i32) -> i32
+extern "libc.so.6" fn shmat(id: i32, at: *void, flags: i32) -> *u8
+extern "libc.so.6" fn shmdt(at: *u8) -> i32
+extern "libc.so.6" fn shmctl(id: i32, what: i32, buf: *void) -> i32
+
+const AUTH = "build/capture-live-auth"
+const SECOND = 1000000000
+
+var program: *const u8
+var display: [32]u8
+var server: *Process
+var width: i64
+var height: i64
+
+fn number(out: []u8, value: i64) -> *const u8 {
+    var b: StrBuf
+    strbuf_init(&b, 24)
+    defer strbuf_free(&b)
+    strbuf_push_i64(&b, value)
+    mem_copy_bytes(out.ptr, strbuf_cstr(&b), min_i64(str_len(strbuf_cstr(&b)) + 1, out.len))
+    return out.ptr
+}
+
+fn start(renderer: *const u8, w: i64, h: i64) -> bool {
+    width = w
+    height = h
+    display[0] = 58
+    let _ = number(display[1..], 15000 + @syscall(39) % 30000)
+    var wide: [24]u8
+    var high: [24]u8
+    var option: StrBuf
+    strbuf_init(&option, 32)
+    defer strbuf_free(&option)
+    strbuf_push_cstr(&option, "--renderer=")
+    strbuf_push_cstr(&option, renderer)
+    let args = ["build/lopix-server", &display[0], "--headless", "--software", "--width", number(wide[..], w), "--height", number(high[..], h),
+        "--auth-out", AUTH, "--metrics-v1", strbuf_cstr(&option)]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    server = proc_spawn(args[..], &opts)
+    if server == null { return false }
+    var byte: u8
+    for i in 0..256 { if proc_read_stdout(server, &byte, 1) != 1 || byte == 10 { break } }
+    let _ = env_set("XAUTHORITY", AUTH)
+    return byte == 10
+}
+
+fn stop(line: *MetricsLine, text: []u8) -> bool {
+    @syscall(62, proc_pid(server), 15)
+    var len: i64
+    while len < text.len - 1 {
+        let got = proc_read_stdout(server, text.ptr + len, text.len - 1 - len)
+        if got <= 0 { break }
+        len += got
+    }
+    var status: ProcStatus
+    if proc_wait(server, &status) != 0 || !status.exited || status.exit_code != 0 || len < 2 { return false }
+    return metrics_parse(line, text.ptr, len - 1)
+}
+
+fn other(what: *const u8, a: *const u8, b: *const u8) -> *Process {
+    let args = [program, what, &display[0], a, b]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    return proc_spawn(args[..], &opts)
+}
+
+fn end(p: *Process) {
+    if p == null { return }
+    var status: ProcStatus
+    @syscall(62, proc_pid(p), 9)
+    let _ = proc_wait(p, &status)
+}
+
+// ---- What is seen ----
+
+// The next frame that is not from before `after`, with a limit of three seconds.
+fn frame(st: *capture.Stream) -> *const capture.Event {
+    let until = os_clock_ns() + 3 * SECOND
+    while os_clock_ns() < until {
+        let e = capture.next(st)
+        if e != null && (e.kind == capture.FRAME || e.kind == capture.STATE) { return e }
+        // XCB reads the connection when it is asked for anything.
+        os_sleep_ms(1)
+    }
+    return null
+}
+
+// Gives every frame back until one looks as XGetImage has it.
+fn becomes(d: *void, st: *capture.Stream, drawable: u64, x: i64, y: i64) -> bool {
+    let shot = xp.XGetImage(d, drawable, x as i32, y as i32, st.width as u32, st.height as u32, 0xffffffff, 2)
+    if shot == null { return false }
+    defer xp.XDestroyImage(shot)
+    let image = shot as *Image
+    for tries in 0..20 {
+        let e = frame(st)
+        if e == null { return false }
+        if e.kind != capture.FRAME { if e.stale && !capture.buffers(st) { return false } continue }
+        var same = true
+        let map = st.maps[e.buffer]
+        for row in 0..st.height {
+            let a = (map + row * st.strides[0] as i64) as *const u32
+            let b = (image.data + row * image.stride as i64) as *const u32
+            for i in 0..st.width { if ((a[i] ^ b[i]) & 0xffffff) != 0 { same = false; break } }
+            if !same { break }
+        }
+        capture.release(st, e.buffer)
+        if same { return true }
+    }
+    return false
+}
+
+fn check(renderer: *const u8) {
+    if !start(renderer, 320, 200) { test_expect(false, "a private server"); return }
+    let d = xp.XOpenDisplay(&display[0])
+    let reader = xp.XOpenDisplay(&display[0])
+    if d == null || reader == null { test_expect(false, "two connections"); return }
+    let conn = XGetXCBConnection(reader)
+    let root = xp.XDefaultRootWindow(d)
+    let gc = xp.XDefaultGC(d, 0)
+    test_expect(capture.available(conn) && !capture.has_dmabuf(conn), "the extension is there, without a card")
+    let w = xp.XCreateSimpleWindow(d, root, 20, 30, 100, 60, 2, 0xff0000, 0x203040)
+    let over = xp.XCreateSimpleWindow(d, root, 60, 50, 100, 60, 0, 0, 0x00aa55)
+    xp.XMapWindow(d, w)
+    xp.XMapWindow(d, over)
+    xp.XSync(d, 0)
+
+    let outputs = XRRGetScreenResources(d, root)
+    test_expect(outputs != null && outputs.count > 0, "an output")
+    let output = outputs.list[0] as u32
+    XRRFreeScreenResources(outputs)
+    var screen: capture.Stream
+    var window: capture.Stream
+    var slow: capture.Stream
+    test_expect(capture.open(conn, &screen, capture.Ask { kind: capture.OUTPUT, source: output, pointer: capture.APART, count: 3 }) &&
+        screen.width == 320 && screen.height == 200, "a stream of the output")
+    test_expect(capture.open(conn, &window, capture.Ask { kind: capture.WINDOW, source: w as u32, count: 2 }), "one of a covered window")
+    test_expect(capture.open(conn, &slow, capture.Ask { kind: capture.AREA, source: root as u32, x: 10, y: 10, width: 200, height: 150, count: 2 }), "one of an area")
+    test_expect(becomes(d, &screen, root, 0, 0), "the output")
+    test_expect(becomes(d, &slow, root, 10, 10), "the area")
+    var e = frame(&window)
+    test_expect(e != null && e.kind == capture.FRAME && ((window.maps[e.buffer] as *const u32)[59 * window.strides[0] as i64 / 4 + 99] & 0xffffff) == 0x203040, "the covered part of the window")
+    if e != null { capture.release(&window, e.buffer) }
+
+    for i in 0..30 {
+        xp.XSetForeground(d, gc, 0x112233 + i as u64 * 0x050709)
+        xp.XFillRectangle(d, w, gc, (i * 3) as i32, (i % 7) as i32, 20, 20)
+        xp.XSync(d, 0)
+        test_expect(becomes(d, &screen, root, 0, 0), "each change is there")
+    }
+    // The area's stream still has not given two buffers back, and holds nobody.
+    while true {
+        e = frame(&slow)
+        if e == null { test_expect(false, "the slow one has frames"); break }
+        if e.kind == capture.FRAME && e.missed != 0 { break }
+        if e.kind != capture.FRAME { continue }
+        // Its buffers stay full for a while.
+        for i in 0..5 {
+            xp.XSetForeground(d, gc, 0x554433 + i as u64 * 0x0a0b0c)
+            xp.XFillRectangle(d, over, gc, (i * 9) as i32, 4, 9, 9)
+            xp.XSync(d, 0)
+            test_expect(becomes(d, &screen, root, 0, 0), "the other one goes on")
+        }
+        capture.release(&slow, e.buffer)
+    }
+    if e != null { capture.release(&slow, e.buffer) }
+    test_expect(becomes(d, &slow, root, 10, 10), "and then has the newest")
+
+    XMoveResizeWindow(d, w, 5, 5, 130, 90)
+    xp.XSync(d, 0)
+    let until = os_clock_ns() + 3 * SECOND
+    while window.width != 130 && os_clock_ns() < until {
+        e = frame(&window)
+        if e == null { break }
+        if e.kind == capture.STATE && e.stale { let _ = capture.buffers(&window) }
+        if e.kind == capture.FRAME { capture.release(&window, e.buffer) }
+    }
+    test_expect(window.width == 130 && window.height == 90 && becomes(d, &screen, root, 0, 0), "a window of another size")
+
+    XWarpPointer(d, 0, root, 0, 0, 0, 0, 77, 66)
+    xp.XSync(d, 0)
+    var there = false
+    let limit = os_clock_ns() + 3 * SECOND
+    while !there && os_clock_ns() < limit {
+        let m = capture.next(&screen)
+        if m == null { os_sleep_ms(1); continue }
+        if m.kind == capture.FRAME { capture.release(&screen, m.buffer) }
+        there = m.kind != capture.STATE && m.pointer_x == 77 && m.pointer_y == 66
+    }
+    var shape: capture.Shape
+    test_expect(there && capture.shape(conn, &shape) && shape.width > 0 && shape.pixels != null, "where the pointer is, and what it looks like")
+    capture.shape_free(&shape)
+
+    // A program with streams is killed.
+    let pid = proc_pid(server)
+    var before: i64
+    var now: i64
+    let _ = count_process_fds(pid, &before)
+    for i in 0..5 {
+        let p = other("hang", "", "")
+        var byte: u8
+        test_expect(p != null && proc_read_stdout(p, &byte, 1) == 1 && byte == 43, "another reader")
+        let _ = count_process_fds(pid, &now)
+        test_expect(now >= before + 4, "has buffers")
+        end(p)
+    }
+    let last = os_clock_ns() + 3 * SECOND
+    while now > before && os_clock_ns() < last { let _ = count_process_fds(pid, &now); os_sleep_ms(1) }
+    test_expect(now <= before, "and leaves nothing")
+
+    // All streams of one connection hear of it, also those that come after the first.
+    var many: [6]capture.Stream
+    for i in 0..6 {
+        test_expect(capture.open(conn, &many[i], capture.Ask { kind: capture.WINDOW, source: w as u32, count: 1 }), "one more stream of the window")
+        test_expect(frame(&many[i]) != null, "and its picture")
+    }
+    XDestroyWindow(d, w)
+    xp.XSync(d, 0)
+    for i in 0..6 {
+        var last_word = false
+        for n in 0..5 { e = frame(&many[i]); if e == null { break } if e.kind == capture.STATE && e.state == capture.GONE { last_word = true; break } }
+        test_expect(last_word, "each stream says that the window is gone")
+        capture.close(&many[i])
+    }
+    var gone = false
+    for i in 0..10 { e = frame(&window); if e == null { break } if e.kind == capture.STATE && e.state == capture.GONE { gone = true; break } }
+    test_expect(gone, "the window is gone")
+    capture.close(&window)
+    capture.close(&slow)
+    test_expect(becomes(d, &screen, root, 0, 0), "the output's stream is still there")
+    capture.close(&screen)
+    xp.XCloseDisplay(reader)
+    xp.XCloseDisplay(d)
+    var line: MetricsLine
+    var text: [4096]u8
+    test_expect(stop(&line, text[..]) && metrics_value(&line, "capture_frames") > 30 && metrics_value(&line, "capture_missed") > 0, "a clean end with a report")
+}
+
+// Holds its buffers until somebody kills it.
+fn hang() {
+    let d = xp.XOpenDisplay(&display[0])
+    if d == null { return }
+    let conn = XGetXCBConnection(d)
+    var a: capture.Stream
+    var b: capture.Stream
+    let area = capture.Ask { kind: capture.AREA, source: xp.XDefaultRootWindow(d) as u32, width: 100, height: 100, count: 2 }
+    if !capture.open(conn, &a, area) || !capture.open(conn, &b, area) { return }
+    if frame(&a) == null || frame(&b) == null { return }
+    io_print("+")
+    os_sleep_ms(60000)
+}
+
+// ---- What it costs ----
+
+// A window of this size that shows another picture at each refresh.
+fn paint(w: i64, h: i64) {
+    let d = xp.XOpenDisplay(&display[0])
+    if d == null { return }
+    let win = xp.XCreateSimpleWindow(d, xp.XDefaultRootWindow(d), 0, 0, w as u32, h as u32, 0, 0, 0)
+    let gc = xp.XDefaultGC(d, 0)
+    var pictures: [3]u64
+    for i in 0..3 {
+        pictures[i] = xp.XCreatePixmap(d, win, w as u32, h as u32, 24)
+        for k in 0..16 {
+            xp.XSetForeground(d, gc, (i * 5 + k) as u64 * 0x0c0705)
+            xp.XFillRectangle(d, pictures[i], gc, (k * w / 16) as i32, 0, (w / 16 + 1) as u32, h as u32)
+        }
+    }
+    xp.XMapWindow(d, win)
+    xp.XPresentSelectInput(d, win, 2)
+    var raw: [24]u64
+    var n: i64
+    loop {
+        xp.XPresentPixmap(d, win, pictures[n % 3], n as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, 0)
+        if n == 3 { io_print("+") }
+        n += 1
+        // Until it is on the screen.
+        loop {
+            xp.XNextEvent(d, &raw[0])
+            if (&raw[0] as *xp.Cookie).kind == 35 { break }
+        }
+    }
+}
+
+fn cpu_ns(pid: i64) -> i64 {
+    var t: [2]i64
+    if @syscall(228, ((~pid) << 3) | 2, &t[0]) != 0 { return 0 }
+    return t[0] * SECOND + t[1]
+}
+
+const BY_NOBODY = 0
+const BY_STREAM = 1
+const BY_SHM = 2
+const BY_IMAGE = 3
+
+fn cost(renderer: *const u8, w: i64, h: i64, scene_w: i64, scene_h: i64, way: i64) {
+    let names = ["nobody reads", "LOPIX-CAPTURE", "MIT-SHM GetImage", "GetImage"]
+    if !start(renderer, w, h) { test_expect(false, "a private server"); return }
+    var one: [24]u8
+    var two: [24]u8
+    let painter = other("paint", number(one[..], scene_w), number(two[..], scene_h))
+    var byte: u8
+    test_expect(painter != null && proc_read_stdout(painter, &byte, 1) == 1, "something moves")
+    let d = xp.XOpenDisplay(&display[0])
+    if d == null { test_expect(false, "a reader"); return }
+    let root = xp.XDefaultRootWindow(d)
+    var st: capture.Stream
+    var seg = Segment { id: -1 }
+    var image: *Image
+    if way == BY_STREAM {
+        test_expect(capture.open(XGetXCBConnection(d), &st, capture.Ask { kind: capture.AREA, source: root as u32, width: w as u16, height: h as u16, count: 3 }), "a stream")
+        for i in 0..5 { let e = capture.wait(&st); if e != null && e.kind == capture.FRAME { capture.release(&st, e.buffer) } }
+    }
+    if way == BY_SHM {
+        image = XShmCreateImage(d, XDefaultVisual(d, 0), 24, 2, null, &seg, w as u32, h as u32)
+        seg.id = shmget(0, (w * h * 4) as u64, 0x380)
+        seg.address = shmat(seg.id, null, 0)
+        image.data = seg.address
+        XShmAttach(d, &seg)
+        xp.XSync(d, 0)
+        let _ = shmctl(seg.id, 0, null)
+    }
+    os_sleep_ms(300)
+    let pid = proc_pid(server)
+    let began = os_clock_ns()
+    let cpu = cpu_ns(pid)
+    let mine = cpu_ns(@syscall(39))
+    let seconds = 4
+    var frames: i64
+    var missed: i64
+    while os_clock_ns() < began + seconds * SECOND {
+        match way {
+            BY_STREAM => {
+                let e = capture.wait(&st)
+                if e == null { break }
+                if e.kind == capture.FRAME { frames += 1; missed += e.missed as i64; capture.release(&st, e.buffer) }
+            }
+            BY_NOBODY => { os_sleep_ms(10) }
+            _ => {
+                if way == BY_SHM { let _ = XShmGetImage(d, root, image, 0, 0, 0xffffffff) }
+                else { let shot = xp.XGetImage(d, root, 0, 0, w as u32, h as u32, 0xffffffff, 2); if shot != null { xp.XDestroyImage(shot) } }
+                frames += 1
+                let due = began + frames * SECOND / 60 - os_clock_ns()
+                if due > 0 { let ts = [due / SECOND, due % SECOND]; @syscall(35, &ts[0], 0) }
+            }
+        }
+    }
+    let took = os_clock_ns() - began
+    let used = cpu_ns(pid) - cpu
+    let own = cpu_ns(@syscall(39)) - mine
+    if way == BY_STREAM { capture.close(&st) }
+    xp.XCloseDisplay(d)
+    end(painter)
+    var line: MetricsLine
+    var text: [4096]u8
+    test_expect(stop(&line, text[..]), "a report")
+    io_print(names[way])
+    let titles = [": pictures a second x10 ", ", missed ", ", server processor permille ", ", reader permille ", ", KB copied for each picture "]
+    var bytes: i64
+    if way == BY_STREAM { bytes = (metrics_value(&line, "capture_cpu_bytes") + metrics_value(&line, "capture_gpu_bytes")) / max_i64(1, metrics_value(&line, "capture_frames")) }
+    if way == BY_SHM { bytes = w * h * 4 }
+    // Once into the reply, once into the socket.
+    if way == BY_IMAGE { bytes = w * h * 8 }
+    let values = [frames * 10 * SECOND / took, missed, used * 1000 / took, own * 1000 / took, bytes / 1024]
+    for i in 0..5 { io_print(titles[i]); io_print_i64(values[i]) }
+    io_println("")
+}
+
+fn measure(renderer: *const u8, w: i64, h: i64) {
+    for scene in 0..2 {
+        var sw = w
+        var sh = h
+        if scene == 1 { sw = w / 4; sh = h / 4 }
+        io_print("-- ")
+        io_print(renderer)
+        io_print(" ")
+        io_print_i64(w)
+        io_print("x")
+        io_print_i64(h)
+        io_print(", 60 times a second a new picture of ")
+        io_print_i64(sw)
+        io_print("x")
+        io_print_i64(sh)
+        io_println("")
+        for way in 0..4 { cost(renderer, w, h, sw, sh, way) }
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 3 { return 2 }
+    program = argv[0]
+    let what = argv[1]
+    if str_equal(what, "check") { check(argv[2]); return test_finish() }
+    var w: i64
+    var h: i64
+    let sized = argc == 5 && fmt_parse_i64(argv[3], &w) && fmt_parse_i64(argv[4], &h)
+    if str_equal(what, "measure") && sized {
+        measure(argv[2], w, h)
+        return test_finish()
+    }
+    mem_copy_bytes(&display[0], argv[2], min_i64(str_len(argv[2]) + 1, 31))
+    if str_equal(what, "hang") { hang() }
+    if str_equal(what, "paint") && sized { paint(w, h) }
+    return 0
+}
