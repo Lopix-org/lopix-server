@@ -1374,6 +1374,163 @@ fn graphics_roundtrip(big: bool) {
     redirect_cases(s, c)
 }
 
+// Like run_batch: the backing may wait for what the next requests draw.
+fn late_q(s: *Server, c: *Client, q: []u8, late: bool) {
+    if late { composite_before_request(s, c, q) }
+    dispatch_q(s, c, q)
+}
+
+fn late_copy(s: *Server, c: *Client, from: u32, to: u32, gc: u32, x: u16, y: u16, late: bool) {
+    var q: [28]u8
+    q[0] = 62
+    write32(q[..], 4, from, c.big)
+    write32(q[..], 8, to, c.big)
+    write32(q[..], 12, gc, c.big)
+    write16(q[..], 20, x, c.big)
+    write16(q[..], 22, y, c.big)
+    write16(q[..], 24, 40, c.big)
+    write16(q[..], 26, 30, c.big)
+    late_q(s, c, q[..], late)
+}
+
+fn late_sum(sum: u64, id: u32, s: *Server) -> u64 {
+    var out = sum
+    let pm = pixmap_lookup(s, id)
+    if pm == null { return 0 }
+    for i in 0..pm.surface.width * pm.surface.height { out = (out ^ (pm.surface.pixels[i] & 0xffffff) as u64) * 1099511628211 }
+    return out
+}
+
+// The same random requests give the same pictures whether the copy for the
+// compositor waits or not. All ways to look at that copy are among them.
+fn late_run(s: *Server, c: *Client, seed: u64, late: bool, waited: *i64) -> u64 {
+    let w = c.base + 300
+    let child = w + 1
+    let name = w + 2
+    let gc = w + 3
+    let tiled = w + 4
+    let other = w + 5
+    let state = s.composite as *CompositeState
+    test_expect(dispatch_window_fields(s, c, w, ROOT, 3, 4, 40, 30, 0, 0, 0, 0), "late window")
+    dispatch_map(s, c, w)
+    test_expect(dispatch_window_fields(s, c, child, w, 5, 6, 10, 8, 1, 0, 0, 0), "late child")
+    if seed % 2 == 0 { dispatch_map(s, c, child) }
+    send_graphics_ext(s, c, COMPOSITE_OPCODE, 1, 12, w, 1, 0)
+    send_graphics_ext(s, c, COMPOSITE_OPCODE, 6, 12, w, name, 0)
+    test_expect(dispatch_gc(s, c, gc, ROOT, 0) && dispatch_gc(s, c, tiled, ROOT, name), "late contexts")
+    dispatch_change_gc(s, c, tiled, 256, 1)
+    test_expect(dispatch_pixmap(s, c, other, 40, 30, 24), "late pixmap")
+    var sum: u64 = 14695981039346656037
+    var named: bool
+    var r = seed * 6364136223846793005 + 1442695040888963407
+    for step in 0..60 {
+        r = r * 6364136223846793005 + 1442695040888963407
+        let a = (r >> 33) as u32
+        let x = (a % 36) as u16
+        let y = (a / 64 % 26) as u16
+        var q: [28]u8
+        write32(q[..], 4, w, c.big)
+        write32(q[..], 8, gc, c.big)
+        match (a / 4096) % 12 {
+            0 => { late_copy(s, c, w, w, gc, x / 4, y / 4, late) }
+            1 => { late_copy(s, c, name, other, gc, x / 4, 0, late); sum = late_sum(sum, other, s) }
+            2 => { late_copy(s, c, name, w, gc, 0, y / 4, late) }
+            3 => { late_copy(s, c, other, name, gc, x / 4, 0, late); named = true }
+            4 => { dispatch_change_gc(s, c, gc, 4, a) }
+            // ConfigureWindow of the child.
+            5 => {
+                write32(q[..], 4, child, c.big)
+                write32(q[..], 8, 0, c.big)
+                write16(q[..], 8, 3, c.big)
+                write32(q[..], 12, x as u32, c.big)
+                write32(q[..], 16, y as u32, c.big)
+                q[0] = 12
+                late_q(s, c, q[..20], late)
+            }
+            // A line, small and large rectangles, in both contexts.
+            6, 7 => {
+                q[0] = 65
+                write16(q[..], 12, x, c.big)
+                write16(q[..], 14, y, c.big)
+                write16(q[..], 16, (a % 40) as u16, c.big)
+                write16(q[..], 18, 29, c.big)
+                late_q(s, c, q[..20], late)
+            }
+            _ => {
+                q[0] = 70
+                if a / 4096 % 12 == 8 { write32(q[..], 8, tiled, c.big) }
+                write16(q[..], 12, x, c.big)
+                write16(q[..], 14, y, c.big)
+                write16(q[..], 16, (a / 7 % 30 + 1) as u16, c.big)
+                write16(q[..], 18, (a / 11 % 20 + 1) as u16, c.big)
+                late_q(s, c, q[..20], late)
+            }
+        }
+        test_expect(!c.request_error, "late request")
+        if state.late != null { waited[0] += 1 }
+    }
+    if late { composite_after_requests(s) }
+    test_expect(state.late == null && !state.may_wait, "nothing waits after the requests")
+    sum = late_sum(sum, name, s)
+    let window = find_window(s, w)
+    let pm = pixmap_lookup(s, name)
+    var same = true
+    for y in 0..30 { for x in 0..40 {
+        if ((pm.surface.pixels[y * 40 + x] ^ draw_window_pixel(window, x, y)) & 0xffffff) != 0 { same = false }
+    } }
+    // What is drawn to the name goes to the window, but not to the child in it.
+    test_expect(same || (named && seed % 2 == 0), "the copy is what the window shows")
+    // The window goes while its picture has a name and a context as users.
+    dispatch_destroy_window(s, c, w)
+    for id in name..name + 1 { dispatch_free_pixmap(s, c, id) }
+    dispatch_free_pixmap(s, c, other)
+    dispatch_free_gc(s, c, gc)
+    dispatch_free_gc(s, c, tiled)
+    return sum
+}
+
+fn late_cases(s: *Server, c: *Client) {
+    send_graphics_ext(s, c, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    var never: i64
+    var waited: i64
+    for seed in 1..60 {
+        let now = late_run(s, c, seed as u64, false, &never)
+        let later = late_run(s, c, seed as u64, true, &waited)
+        test_expect(now == later && now != 0, "a copy that waits changes no picture")
+    }
+    test_expect(never == 0 && waited > 100, "copies waited, and only where allowed")
+    // Who only wants to hear of shapes does not make the window a shaped one.
+    let id = c.base + 320
+    test_expect(dispatch_window_fields(s, c, id, ROOT, 0, 0, 20, 20, 0, 0, 0, 0), "shape window")
+    let w = find_window(s, id)
+    var q: [24]u8
+    q[0] = SHAPE_OPCODE
+    q[1] = 6
+    write32(q[..], 4, id, c.big)
+    q[8] = 1
+    dispatch_q(s, c, q[..12])
+    test_expect(!c.request_error && w.shape != null && !window_shaped(w), "a subscription is no shape")
+    q[1] = 1
+    write32(q[..], 4, 0, c.big)
+    write32(q[..], 8, id, c.big)
+    write32(q[..], 12, 0, c.big)
+    write16(q[..], 20, 5, c.big)
+    write16(q[..], 22, 5, c.big)
+    dispatch_q(s, c, q[..24])
+    test_expect(!c.request_error && window_shaped(w), "a rectangle is one")
+    dispatch_destroy_window(s, c, id)
+}
+
+fn late_roundtrip(big: bool) {
+    let s = server_new(64, 64)
+    if s == null { test_expect(false, "late server allocated"); return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    c.active = true
+    c.big = big
+    late_cases(s, c)
+}
+
 fn main() -> i64 {
     graphics_roundtrip(false)
     graphics_roundtrip(true)
@@ -1385,5 +1542,7 @@ fn main() -> i64 {
     tile_roundtrip(true)
     move_roundtrip(false)
     move_roundtrip(true)
+    late_roundtrip(false)
+    late_roundtrip(true)
     return test_finish()
 }

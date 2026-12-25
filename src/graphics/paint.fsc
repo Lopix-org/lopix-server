@@ -146,7 +146,7 @@ fn paint_open(p: *Paint, d: *Surface, gc: *GraphicsContext, area: DrawBox) -> bo
     if box_empty(p.bounds) { part.count = 0; return true }
     p.whole = PxBox { x1: p.bounds.left as i32, y1: p.bounds.top as i32, x2: p.bounds.right as i32, y2: p.bounds.bottom as i32 }
     let w = d.window
-    if w == null || (w.shape == null && !has_inferiors(w)) { return clip == null || part_limit(part, clip, x, y) }
+    if w == null || (!window_shaped(w) && !has_inferiors(w)) { return clip == null || part_limit(part, clip, x, y) }
     if gc != null && gc.values[15] != 0 && has_inferiors(w) { return paint_inferiors(p, clip, x, y) }
     let visible = visible_region(w)
     if visible == null || !part_limit(part, visible, 0, 0) { return false }
@@ -302,12 +302,14 @@ fn paint_area(p: *Paint, part: *PaintPart, area: DrawBox, odd: bool) {
     if odd { ink = p.ink[1] }
     if p.solid {
         if width == 1 {
-            let pitch = part.pitch
-            if ink.keep == 0 { for y in 0..height { out[y * pitch] = ink.flip } }
-            else { for y in 0..height { out[0] = (out[0] & ink.keep) ^ ink.flip; out = out + pitch } }
+            // Without a look at the pixel first each row waits for the one
+            // before, because the rows of a picture share few cache lines.
+            for y in 0..height { out[0] = (out[0] & ink.keep) ^ ink.flip; out = out + part.pitch }
             return
         }
-        for y in 0..height { row_fill(out, width, ink); out = out + part.pitch }
+        // Whole rows are one long row.
+        if width == part.pitch { row_fill(out, width * height, ink); return }
+        rows_fill(out, part.pitch, width, height, ink)
         return
     }
     paint_pattern(p, part, area, ink, odd)
@@ -442,14 +444,44 @@ fn paint_points(p: *Paint, list: *const [2]i16, count: i64) {
     let ink = p.ink[0]
     let pitch = part.pitch
     let out = part_at(part, 0, 0)
+    if ink.keep == 0 {
+        for i in 0..count {
+            let a = list[i][0] as i64
+            let b = list[i][1] as i64
+            if (a - left) as u64 < wide && (b - top) as u64 < high { out[b * pitch + a] = ink.flip }
+        }
+        return
+    }
     for i in 0..count {
         let a = list[i][0] as i64
         let b = list[i][1] as i64
         if (a - left) as u64 >= wide || (b - top) as u64 >= high { continue }
-        if ink.keep == 0 { out[b * pitch + a] = ink.flip; continue }
         let to = out + b * pitch + a
         to[0] = (to[0] & ink.keep) ^ ink.flip
     }
+}
+
+// Many columns of the same rows, one row after the other: the memory of a row is
+// near. The columns outside are taken out of the list. False if this is not the
+// place for it, and then nothing is drawn.
+fn paint_columns(p: *Paint, columns: *i64, count: i64, y1: i64, y2: i64) -> bool {
+    let part = p.first
+    if part.from != null || !p.solid || part.pixels == null || part.next != null || part.count == 0 { return false }
+    var inside: i64
+    for i in 0..count {
+        let x = columns[i]
+        if x >= p.bounds.left && x < p.bounds.right { columns[inside] = x - part.x; inside += 1 }
+    }
+    let ink = p.ink[0]
+    for y in max_i64(y1, p.bounds.top)..min_i64(y2, p.bounds.bottom) {
+        let out = part.pixels + (y - part.y) * part.pitch
+        if ink.keep == 0 { for i in 0..inside { out[columns[i]] = ink.flip }; continue }
+        for i in 0..inside {
+            let to = out + columns[i]
+            to[0] = (to[0] & ink.keep) ^ ink.flip
+        }
+    }
+    return true
 }
 
 // Tiles, stipples and clip masks.
@@ -628,11 +660,12 @@ fn paint_picture_area(p: *Paint, part: *PaintPart, src: *const PaintSource, area
         // scrolling down with each row from left to right.
         var back = src.dy > 0 && src.pixels == part.pixels as *const u32
         if src.dy == 0 { back = src.dx < 0 }
-        // Past the caches, the copy of the processor itself is faster.
-        let huge = width >= 1024 && width * height >= PAINT_HUGE && src.pixels != part.pixels as *const u32
+        if src.mask == 0xffffffff && !src.foreign && src.pixels != part.pixels as *const u32 {
+            picture_rows(out, step, from, pitch, width, height, back)
+            return
+        }
         for row in 0..height {
             if src.mask != 0xffffffff || src.foreign { draw_transfer_row(out, from as *const u8, width, src.mask, src.foreign) }
-            else if huge { mem_copy_bytes(out as *u8, from as *const u8, width * 4) }
             else { picture_row(out, from, width, back) }
             from = from + pitch
             out = out + step
@@ -666,6 +699,20 @@ fn paint_picture_area(p: *Paint, part: *PaintPart, src: *const PaintSource, area
     }
 }
 
+// Rows from one picture into another.
+fn picture_rows(to: *u32, step: i64, src: *const u32, pitch: i64, width: i64, height: i64, back: bool) {
+    var out = to
+    var from = src
+    // Past the caches, the copy of the processor itself is faster.
+    let huge = width >= 1024 && width * height >= PAINT_HUGE
+    for row in 0..height {
+        if huge { mem_copy_bytes(out as *u8, from as *const u8, width * 4) }
+        else { picture_row(out, from, width, back) }
+        out = out + step
+        from = from + pitch
+    }
+}
+
 fn picture_row(out: *u32, from: *const u32, count: i64, back: bool) {
     when memory == "fast" || memory == "off" {
         if back { row_copy_back(out, from, count) } else { row_copy(out, from, count) }
@@ -678,7 +725,7 @@ fn picture_row(out: *u32, from: *const u32, count: i64, back: bool) {
 // the windows in it.
 fn window_read(d: *Surface, x: i64, y: i64, width: i64, height: i64, out: *u32, pitch: i64) -> bool {
     let w = d.window
-    if x < 0 || y < 0 || x + width > d.width || y + height > d.height || w.shape != null {
+    if x < 0 || y < 0 || x + width > d.width || y + height > d.height || window_shaped(w) {
         if w.meta.border_pixmap != null { scanout_tile(out, pitch, width, height, w.meta.border_pixmap, x, y) }
         else { scanout_solid(out, width, height, pitch, w.meta.border_pixel) }
     }

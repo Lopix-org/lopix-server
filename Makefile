@@ -254,6 +254,22 @@ $(PAINT_SAME): $(BINARY) build/test-paint_same
 	diff build/$@.old.steps build/$@.new.steps && echo "$@: $$(wc -l < build/$@.new.steps) pictures are the same"; same=$$?; \
 	grep -h ^moving build/$@.old | sed 's/^/  old /'; grep -h ^moving build/$@.new | sed 's/^/  new /'; exit $$same
 
+# How long requests take on this server and on Xvfb, alone, beside a client that
+# draws all the time, and with lopix-composite. Measures, checks nothing, and is
+# part of no test run. COMPARE_CASE="lines" runs the cases with that in the name,
+# OLD_SERVER=PATH adds an older server.
+.PHONY: compare
+COMPARE_ROUNDS ?= 3
+COMPARE_WAYS ?= alone busy composite
+COMPARE_CASE ?=
+# Processors for the server, the client and the program beside them.
+COMPARE_CPUS ?= 5 4 3
+build/test-compare: tests/present_live.fsc
+compare: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/compare.sh" /work/compare.sh \
+	--setenv COMPARE_WAYS "$(COMPARE_WAYS)" --setenv COMPARE_LOG "$(COMPARE_LOG)" $(if $(OLD_SERVER),--ro-bind "$(OLD_SERVER)" /work/build/old-server)
+compare: $(BINARY) build/test-compare
+	@$(SOFTWARE_SESSION) sh compare.sh $(COMPARE_ROUNDS) "$(COMPARE_CPUS)" "$(COMPARE_CASE)"
+
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live
