@@ -13,13 +13,16 @@ import backends.native.flip
 import backends.native.kms
 import backends.native.native_display
 import backends.native.plates
+import backends.native.pointer
 import backends.native.scale
 import card_stage
 import core.metrics
 import core.model
 import core.windows
+import graphics.regions
 import display.composite
 import display.dpms
+import display.frameclock
 import display.modes as rr
 import display.monitors
 import display.scanout
@@ -53,6 +56,8 @@ var memory: DriState
 var first_layout: i64
 var made: i64
 var refused: bool
+// Without a renderer.
+var by_processor: bool
 
 fn memory_plate(s: *Server, k: *Kms, layout: i64) -> *DriBuffer {
     if layout < first_layout { return null }
@@ -83,7 +88,7 @@ fn start(outputs: i64, atomic: bool) -> bool {
     s.metrics.on = true
     s.requested_millihz = 60000
     for i in 0..native.heads.count { head(i).plates.make = memory_plate }
-    if !gles_start(s, GLES_ON, true) { return false }
+    if !by_processor && !gles_start(s, GLES_ON, true) { return false }
     let _ = person(s, 0)
     drm.no_plates = refused
     // The processor paints until the buffers are proven.
@@ -97,16 +102,27 @@ fn busy() -> bool {
         let k = head(i)
         if k.disabled || k.dark || !k.active { continue }
         if k.scene_dirty || k.cursor_dirty || k.pending || k.plates.next != 0 || k.plates.state == PLATES_PROVING { return true }
+        if pointer_late(k) { return true }
     }
     return false
+}
+
+// The plane of the pointer does not show the newest yet.
+fn pointer_late(k: *Kms) -> bool {
+    let p = &k.pointer
+    if !kms_atomic(k) { return false }
+    let spot = pointer_spot(k, server)
+    if !p.bare { return spot.here != p.drawn }
+    if p.drawn { return true }
+    let on = p.bare && spot.here
+    return on != (p.shown.fb != 0) || (on && (p.shown.x != spot.x || p.shown.y != spot.y))
 }
 
 // One turn of the event loop, and the monitors take what they were given.
 fn go() {
     let s = server
     let _ = renderer_poll(s)
-    let _ = scanout_cursor_tick(s, &native.cursor, true)
-    turn(0)
+    step(0)
     for i in 0..native.heads.count { if head(i).pending { flip_done(head(i)) } }
 }
 
@@ -120,33 +136,65 @@ fn rest() -> bool {
     }
 }
 
+// What the cursor plane of the card adds to the picture of an output.
+fn lay_pointer(i: i64, onto: *u32, width: i64, height: i64) -> bool {
+    if i > 1 { return true }
+    let v = &drm.values[fake.S_PLANE + 32 + i * 16]
+    if v[0] == 0 { return true }
+    let p = &head(i).pointer
+    var from: *PointerBuffer
+    for j in 0..2 { if p.list[j].fb as u64 == v[1] { from = &p.list[j] } }
+    if from == null || v[0] != i as u64 + 1 || v[8] != 64 || v[9] != 64 { return false }
+    for y in 0..64 {
+        for x in 0..64 {
+            let left = v[6] as i64 + x
+            let top = v[7] as i64 + y
+            if left < 0 || top < 0 || left >= width || top >= height { continue }
+            let at = onto + top * width + left
+            at[0] = scanout_over(at[0], from.pixels[y * from.pitch as i64 / 4 + x])
+        }
+    }
+    return true
+}
+
 // The number of pixels where the monitor differs from the processor's picture.
 fn differs(i: i64) -> i64 {
     let s = server
     let k = head(i)
     let plate = k.plates.shown
-    if plate == 0 { return -1 }
-    let buf = k.plates.list[plate - 1].to.image.buffer
+    if plate == 0 && !by_processor { return -1 }
     let width = k.mode.width as i64
     let height = k.mode.height as i64
-    let shown = @syscall(9, 0, buf.bytes, 1, 1, buf.fd, 0) as *u32
-    if shown as i64 <= 0 { return -1 }
-    defer { let _ = @syscall(11, shown, buf.bytes) }
-    let pixels = heap_alloc_zeroed(width * height * 4) as *u32
+    let pixels = heap_alloc_zeroed(width * height * 8) as *u32
     if pixels == null { return -1 }
     defer heap_free(pixels as *u8)
+    let shown = pixels + width * height
+    if plate != 0 {
+        let buf = k.plates.list[plate - 1].to.image.buffer
+        let from = @syscall(9, 0, buf.bytes, 1, 1, buf.fd, 0)
+        if from <= 0 { return -1 }
+        for y in 0..height { mem_copy_bytes((shown + y * width) as *u8, (from as *u8) + y * buf.layout.strides[0] as i64, width * 4) }
+        let _ = @syscall(11, from, buf.bytes)
+    } else {
+        let buf = &k.screens[k.front]
+        if shows(i) != buf.id { return -1 }
+        for y in 0..height { mem_copy_bytes((shown + y * width) as *u8, (buf.pixels as *u8) + y * buf.pitch as i64, width * 4) }
+    }
+    if !lay_pointer(i, shown, width, height) { return -1 }
     var want = ScanBuffer { pixels: pixels, pitch: width as u32 * 4, size: (width * height * 4) as u64 }
     s.metrics.on = false
     k.disabled = false
+    let bare = k.pointer.bare
+    k.pointer.bare = false
     let list = &s.outputs[i].monitor.list
     let view = rr.mode_active(&k.options)
     renderer_paint_now(s)
     if view != null && view.scale != 0 { let _ = scale_paint(k, s, &want, list.x, list.y, view, &k.mode) }
     else { kms_paint(k, s, &want, list.x, list.y, &k.mode) }
     s.metrics.on = true
+    k.pointer.bare = bare
     var wrong: i64
-    let stride = buf.layout.strides[0] as i64 / 4
-    for y in 0..height { for x in 0..width { if ((shown[y * stride + x] ^ pixels[y * width + x]) & 0xffffff) != 0 { wrong += 1 } } }
+    for y in 0..height { for x in 0..width { if ((shown[y * width + x] ^ pixels[y * width + x]) & 0xffffff) != 0 { wrong += 1 } } }
     return wrong
 }
 
@@ -426,6 +474,248 @@ fn refusals() {
     first_layout = 0
 }
 
+// A turn after which the first monitor has not answered yet.
+fn step(later: i64) {
+    let _ = renderer_poll(server)
+    let _ = scanout_cursor_tick(server, &native.cursor, true)
+    turn(later)
+    for i in 1..native.heads.count { if head(i).pending { flip_done(head(i)) } }
+}
+
+fn lit(i: i64) -> bool { return drm.values[fake.S_PLANE + 32 + i * 16] != 0 }
+
+fn point(x: i64, y: i64) { server.pointer_x = x as i16; server.pointer_y = y as i16 }
+
+// A cursor of one color and size, set for the whole desktop.
+fn cursor(n: i64, size: i64, alpha: i64, color: i64) {
+    let s = server
+    let c = &s.clients[0]
+    let b = c.base as i64 + 200 + n * 4
+    ask(s, c, 53, 32, [b, ROOT as i64, wide(size, size)][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 1, b, RF_ARGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, b + 1, color | color << 16, color | alpha << 16, 0, wide(size, size)][..])
+    ask(s, c, RENDER_OPCODE, 27, [b + 2, b + 1, wide(3, 2)][..])
+}
+fn use_cursor(n: i64) { ask(server, &server.clients[0], 2, 0, [ROOT as i64, 0x4000, server.clients[0].base as i64 + 202 + n * 4][..]) }
+
+fn painted() -> i64 {
+    let m = &server.metrics
+    return m.screen_gpu_bytes + m.screen_cpu_bytes + server.images.renderer.stream.draws
+}
+
+// The pointer on the planes of the first two monitors. The third has none.
+fn pointers() {
+    pointer_planes = true
+    defer pointer_planes = false
+    if !start(3, true) { test_expect(false, "three outputs"); return }
+    let s = server
+    let c = &s.clients[0]
+    let m = &s.metrics
+    furnish()
+    point(40, 40)
+    test_expect(rest() && lit(0) && !lit(1) && !head(2).pointer.bare, "on the plane of its output")
+    test_expect(same_all("a first picture"), "the same as drawn")
+    // Over all edges of the first monitor, and half on the second one.
+    var before = painted()
+    var commits = m.pointer_commits
+    var same = true
+    for i in 0..60 {
+        point(-2 + i * 5, (i * 7) % 104 - 2)
+        go()
+        if !rest() || !same_all("a move") { same = false; break }
+        // One image for each output that has a part of it.
+        let left = -2 + i * 5 - 3
+        same = same && lit(0) == (left < WIDE) && lit(1) == (left + 24 > WIDE)
+    }
+    test_expect(same, "never two and never none")
+    test_expect(painted() == before && m.pointer_commits >= commits + 60, "and nothing is painted")
+    point(60, 50)
+    let _ = rest()
+    commits = drm.commits
+    point(63, 50)
+    let _ = rest()
+    test_expect(drm.commits == commits + 1 && drm.last_named == 1, "a move is one number")
+    for i in 0..20 { go() }
+    test_expect(drm.commits == commits + 1, "and nothing after it")
+
+    // To the monitor without a plane and back.
+    for i in 0..12 {
+        point(2 * WIDE - 30 + i * 5 * (1 - i % 2 * 2), 40)
+        if !rest() || !same_all("over the border") { same = false }
+    }
+    test_expect(same, "one monitor draws it, the other has a plane")
+
+    // From one way to the other while nothing else changes. Every commit in
+    // between has to show the same.
+    point(70, 40)
+    let _ = rest()
+    for way in 0..6 {
+        s.drawn_pointer = way % 2 == 0
+        for i in 0..300 {
+            go()
+            if differs(0) != 0 { same = false }
+            if lit(0) != s.drawn_pointer && !busy() { break }
+            os_sleep_ms(1)
+        }
+        test_expect(rest() && lit(0) != s.drawn_pointer && head(0).pointer.drawn == s.drawn_pointer, "each way")
+    }
+    test_expect(same, "the same picture at every step")
+
+    // A frame under way: the pointer waits for it, and only its last place counts.
+    let k = head(0)
+    fill(s, c, c.base + 10, 0x123456, 0, wide(70, 50))
+    for i in 0..2000 { step(0); if k.pending { break } os_sleep_ms(1) }
+    test_expect(k.pending && !k.pointer.alone, "a picture is under way")
+    commits = drm.commits
+    for i in 0..5 { point(80 + i, 40); step(0) }
+    test_expect(drm.commits == commits, "no commit during another")
+    flip_done(k)
+    step(0)
+    test_expect(k.pending && k.pointer.alone && drm.commits == commits + 1 && k.pointer.shown.x == 81, "then one with the last place")
+    // While pictures come, a pointer alone is sent late in the refresh.
+    let front = k.front
+    let shown = k.plates.shown
+    let flips = k.flips
+    flip_done(k)
+    test_expect(k.front == front && k.plates.shown == shown && k.flips == flips, "the picture stays")
+    let now = os_clock_ns()
+    k.clock.active = true
+    k.clock.observed = true
+    k.clock.rate = FrameRate { numerator: 1, denominator: 1 }
+    k.clock.anchor.ust = now as u64 / 1000
+    k.pointer.picture_ns = now
+    point(90, 40)
+    step(0)
+    let due = k.pointer.due_ns - now
+    test_expect(!k.pending && due > SECOND - 5000000 && due <= SECOND - 2000000 && flip_deadline(k, now) <= k.pointer.due_ns, "just before the refresh")
+    step(SECOND)
+    test_expect(k.pending && k.pointer.alone && k.pointer.shown.x == 87, "and then it goes")
+    k.clock.observed = false
+    flip_done(k)
+    // Its event does not come.
+    point(95, 40)
+    step(0)
+    test_expect(k.pending && k.pointer.alone, "alone")
+    step(SECOND)
+    test_expect(!k.pointer.alone && k.flip.lost == 1 && !k.pointer.bare, "given up, and drawn from now on")
+    test_expect(rest() && !lit(0) && same_all("after a lost event"), "without a gap")
+    k.pointer.until_ns = 0
+    test_expect(rest() && lit(0) && same_all("on the plane again"), "and later on the plane again")
+    release()
+    clean("the card is given back")
+}
+
+fn pointer_images() {
+    pointer_planes = true
+    defer pointer_planes = false
+    if !start(2, true) { test_expect(false, "two outputs"); return }
+    let s = server
+    let c = &s.clients[0]
+    let b = c.base as i64
+    furnish()
+    point(60, 40)
+    test_expect(rest() && lit(0), "on the plane")
+    cursor(0, 64, 0x9000, 0x7000)
+    cursor(1, 65, 0xffff, 0x7000)
+    cursor(2, 20, 0x4000, 0x7000)
+    cursor(3, 20, 0xffff, 0x3000)
+    for n in 0..4 {
+        use_cursor(n)
+        test_expect(rest() && lit(0) == (n % 3 == 0) && same_all("another image"), "only an image that fits, and with colors as bright as their alpha")
+    }
+    // Two frames of 20 ms.
+    ask(s, c, RENDER_OPCODE, 31, [b + 300, b + 202, 20, b + 214, 20][..])
+    ask(s, c, 2, 0, [ROOT as i64, 0x4000, b + 300][..])
+    let _ = rest()
+    var before = painted()
+    var seen: [2]u64
+    let until = os_clock_ns() + 200000000
+    while os_clock_ns() < until { go(); let fb = drm.values[fake.S_PLANE + 33]; if fb != seen[0] { seen[1] = seen[0]; seen[0] = fb } os_sleep_ms(2) }
+    test_expect(seen[0] != 0 && seen[1] != 0 && painted() == before, "an animated one changes on the plane")
+    before = painted()
+    use_cursor(3)
+    test_expect(rest() && lit(0) && painted() == before, "another cursor for a window paints nothing")
+
+    // Hidden by a client, and by a blank screen.
+    ask(s, c, FIXES_OPCODE, 29, [ROOT as i64][..])
+    test_expect(rest() && !lit(0) && same_all("hidden"), "hidden")
+    ask(s, c, FIXES_OPCODE, 30, [ROOT as i64][..])
+    test_expect(rest() && lit(0) && same_all("shown"), "and there again")
+    s.saver.active = true
+    s.repaint = true
+    test_expect(rest() && !lit(0) && same_all("blank"), "nothing on a blank screen")
+    s.saver.active = false
+    s.repaint = true
+    test_expect(rest() && lit(0) && same_all("not blank"), "back")
+
+    // Colors and sizes that the plane does not follow.
+    gamma(0)
+    test_expect(rest() && !lit(0) && head(1).pointer.bare && same_all("a color table"), "a color table: drawn, only there")
+    s.outputs[0].monitor.correction.active = false
+    s.repaint = true
+    test_expect(rest() && lit(0) && same_all("no table"), "without it on the plane")
+    let list = &s.outputs[0].monitor.list
+    let old = list.current
+    var slot: i64 = -1
+    for i in 0..list.entries[..].len { if list.entries[i].scale == 125 { slot = i; break } }
+    test_expect(kms_select(s, 0, slot, 0, 0) && !lit(0), "a scaled view")
+    list.current = slot
+    s.repaint = true
+    test_expect(rest() && !lit(0) && same_all("scaled"), "is drawn")
+    test_expect(kms_select(s, 0, old, 0, 0), "the mode from before")
+    list.current = old
+    s.repaint = true
+    test_expect(rest() && lit(0) && same_all("not scaled"), "and the plane")
+
+    // Dark and lit.
+    let _ = power_set(s, 3)
+    test_expect(head(0).dark && !lit(0), "off with the monitor")
+    power_wake(s)
+    test_expect(!lit(0) && ours(head(0), 0), "the first picture has the pointer in it")
+    test_expect(rest() && lit(0) && same_all("lit again"), "and the next one the plane")
+    release()
+    clean("the card is given back")
+}
+
+// A driver that does not want it: always, at an edge, or only for a moment.
+fn pointer_refusals() {
+    pointer_planes = true
+    defer pointer_planes = false
+    if !start(2, true) { test_expect(false, "two outputs"); return }
+    let s = server
+    let k = head(0)
+    furnish()
+    point(60, 40)
+    test_expect(rest() && lit(0), "on the plane")
+    drm.pointer_error = -16
+    point(61, 40)
+    step(0)
+    test_expect(!k.pending && k.pointer.bare && k.pointer.due_ns > 0 && k.pointer.refusals == 0, "a busy display is asked again")
+    drm.pointer_error = 0
+    test_expect(rest() && lit(0) && same_all("busy"), "and takes it")
+
+    drm.pointer_edge = -22
+    point(1, 40)
+    test_expect(rest() && !lit(0) && same_all("an edge"), "drawn where the plane cannot go")
+    let asks = drm.pointer_asks
+    for i in 0..20 { point(1 + i, 40); let _ = rest() }
+    test_expect(drm.pointer_asks == asks && !lit(0), "and it stays drawn for a while")
+    drm.pointer_edge = 0
+    k.pointer.until_ns = 0
+    test_expect(rest() && lit(0) && same_all("later"), "then the plane again")
+
+    // A picture that takes the pointer along.
+    drm.pointer_error = -28
+    fill(s, &s.clients[0], s.clients[0].base + 10, 0x654321, 0, wide(70, 50))
+    test_expect(rest() && !lit(0) && same_all("with a picture"), "the picture comes with a drawn pointer")
+    for i in 0..10 { if k.pointer.refusals < POINTER_REFUSALS { k.pointer.until_ns = 0 } let _ = rest() }
+    test_expect(k.pointer.refusals == POINTER_REFUSALS && !lit(0) && drm.pointer_asks < asks + 10, "a few times, and then no more")
+    test_expect(same_all("for good"), "for good")
+    drm.pointer_error = 0
+    release()
+    clean("the card is given back")
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc != 2 || !stage_open() { return 1 }
     memory.ready.ep = -1
@@ -435,6 +725,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
         49 => { pictures(true) }
         50 => { pictures(false) }
         51 => { costs(); refusals() }
+        53 => { pointer_planes = true; pictures(true) }
+        54 => { pointers(); pointer_images(); pointer_refusals() }
+        55 => { by_processor = true; pointers(); pointer_images(); pointer_refusals() }
         _ => { failures() }
     }
     return test_finish()
