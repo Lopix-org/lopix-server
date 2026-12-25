@@ -31,6 +31,7 @@ UNIT_NAMES += direct_cases
 UNIT_NAMES += output_color_cases
 UNIT_NAMES += dpms_cases
 UNIT_NAMES += accessx_cases
+UNIT_NAMES += metrics_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -39,6 +40,8 @@ build/test-live: tests/dpms_live.fsc
 build/test-live: tests/thaw_live.fsc
 build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
+build/test-metrics_cases: tests/metrics_report.fsc
+build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-paint_cases: tests/damage_visibility.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
@@ -71,6 +74,12 @@ build/test-power_kms: tests/drm_stand_state.fsc
 test-power-kms: build/test-power_kms build/drm-stand-in.so
 	@echo "build/test-power_kms"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 20 build/test-power_kms
 
+# Late, lost, refused and doubled page flips through the same stand-in.
+.PHONY: test-flip-script
+build/test-flip_cases: tests/flip_script.fsc tests/drm_stand_state.fsc
+test-flip-script: build/test-flip_cases build/drm-stand-in.so
+	@echo "build/test-flip_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-flip_cases
+
 .PHONY: test integration
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
@@ -90,7 +99,27 @@ SOFTWARE_SESSION = bwrap --unshare-all --die-with-parent --new-session --clearen
 	$(foreach bin,$(filter build/%,$^),--ro-bind "$(CURDIR)/$(bin)" /work/$(bin)) \
 	$(SOFTWARE_FIXTURES) --chdir /work --
 
-.PHONY: test-software applications-software virtual-modes two-outputs accessx
+.PHONY: test-software applications-software virtual-modes two-outputs accessx present-metrics
+# One known frame from an independent client against --metrics-v1.
+present-metrics: $(BINARY) build/test-present_metrics
+	@echo "build/test-present_metrics"; $(SOFTWARE_SESSION) timeout 45 build/test-present_metrics
+
+test-software: present-metrics
+
+# What lopix-composite with shadows and blur makes the server draw, from a copy
+# of the source with counters. Measures, checks nothing, about a minute.
+LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
+PAINT_BLUR ?= 10
+.PHONY: paint-cost
+build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile | build
+	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
+	patch -s -d build/probe/src -p1 < tests/paint_probe.patch
+	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) src/main.fsc -o ../lopix-server-probe
+build/test-paint_cost: tests/present_live.fsc
+paint-cost: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/paint_cost.sh" /work/paint_cost.sh
+paint-cost: build/lopix-server-probe build/test-paint_cost
+	@$(SOFTWARE_SESSION) sh paint_cost.sh $(PAINT_BLUR) "1920 1080 1" "3840 2160 2"
+
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live
@@ -103,7 +132,7 @@ accessx: $(BINARY) build/test-accessx_cases build/test-accessx_live
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms
+test-software: test-power-kms test-flip-script
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144

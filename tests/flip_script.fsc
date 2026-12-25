@@ -1,0 +1,371 @@
+// A display that follows a script: page flips whose answer comes late, never,
+// twice, for somebody else, or that are refused. The server's own direct_flip,
+// direct_restore, kms_finish_flip and event reader run unchanged against it.
+// Only libdrm is replaced, by tests/drm_stand_in.fsc.
+//
+// It keeps a log in words and checks three rules that must hold in any design:
+//   no image is given back to its client while the display reads it, and the
+//   release fence and the Idle event always come together,
+//   no frame gets two results,
+//   no frame is called shown before the display showed it.
+import core.slots
+import std.fmt
+import std.io
+import std.mem
+import std.os
+import std.sync
+import std.testing
+import backends.native.direct
+import backends.native.kms
+import core.model
+import core.properties
+import core.syncproto
+import core.windows
+import display.dpms
+import display.frameclock
+import display.modes as rr
+import display.monitors
+import display.present
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.pixman
+import graphics.regions
+import protocol.dispatch
+import protocol.wire
+import drm_stand_state as fake
+
+const SCREEN_W = 8
+const SCREEN_H = 4
+const IMAGES = 3
+const FB_IMAGE: u32 = 101   // framebuffers of the clients' images A, B and C
+const FB_OWN: u32 = 11      // the server's own two per output: 11, 12 and 21, 22
+
+// What the display does with the next page flips. Later ones are on time.
+const FLIP_ON_TIME: u8 = 0
+const FLIP_LATE: u8 = 1     // shown and answered after `ms`
+const FLIP_LOST: u8 = 2     // shown, but the answer never comes
+const FLIP_REFUSED: u8 = 3
+const FLIP_TWICE: u8 = 4    // the same answer two times
+const FLIP_FOREIGN: u8 = 5  // first an answer with a tag of no flip
+const FLIP_GONE: u8 = 6     // shown, then the device goes away
+struct Cue { kind: u8, ms: i64 }
+
+struct Late { ms: i64, fd: i64, event: [32]u8 }
+struct Stage {
+    s: *Server, k: *Kms, peer: *Kms, io: *fake.StandIn, app: *Client, other: *Client, window: *Window,
+    images: [IMAGES]*Pixmap, buffers: [IMAGES]DriBuffer, fences: [IMAGES]u32, fired: [IMAGES]bool,
+    results: [16]i64, read: i64,
+    cues: [8]Cue, cue_count: i64, cue: i64, refuse_sets: i64,
+    showing: [2]u32, next: [2]u32, read_fd: i64, write_fd: i64,
+    thread: Thread, waiting: bool, due: i64, late_fb: u32, late_head: i64,
+    log: StrBuf, breaks: i64, lit_freed: i64, ops: DirectOps,
+}
+var stage: Stage
+var late_event: Late
+
+fn note(word: *const u8, fb: u32) {
+    if stage.log.len > 0 { strbuf_push_byte(&stage.log, 32) }
+    strbuf_push_cstr(&stage.log, word)
+    if fb >= FB_IMAGE { strbuf_push_byte(&stage.log, (65 + fb - FB_IMAGE) as u8) }
+    else if fb != 0 { strbuf_push_cstr(&stage.log, "own") }
+}
+
+fn on_screen(fb: u32) -> bool {
+    for i in 0..2 { if stage.showing[i] == fb || stage.next[i] == fb { return true } }
+    return false
+}
+
+// Client-visible news since the last look, so the log has the true order.
+fn catch_up() {
+    picture_changes()
+    let c = stage.app
+    var idle = stage.fired
+    while stage.read + 32 <= c.out_len {
+        let e = c.output[stage.read..c.out_len]
+        if e[0] != 35 { stage.read += 32; continue }
+        let serial = read32(e, 20, c.big) as i64
+        let fb = FB_IMAGE + (serial % 10) as u32
+        if read16(e, 8, c.big) == 2 {
+            note("idle:", fb)
+            if on_screen(fb) { stage.breaks += 1 }
+            idle[serial % 10] = true
+            stage.read += 32
+            continue
+        }
+        let words: [3]*const u8 = ["copy:", "flip:", "skip:"]
+        note(words[e[11] as i64], fb)
+        stage.results[serial / 10] += 1
+        if stage.results[serial / 10] > 1 { stage.breaks += 1 }
+        if e[11] == 1 && stage.showing[0] != fb { stage.breaks += 1 }
+        stage.read += 40
+    }
+    for i in 0..IMAGES {
+        let open = sync_fence_state(stage.s, stage.fences[i]) == 1
+        if open && !stage.fired[i] && on_screen(FB_IMAGE + i as u32) { stage.breaks += 1 }
+        stage.fired[i] = open
+        if open != idle[i] && stage.app.active { stage.breaks += 1 }
+    }
+}
+
+// struct drm_event_vblank of drm.h.
+fn event_bytes(e: []u8, head: i64, tag: u64, ns: i64) {
+    write32(e, 0, 2, false)
+    write32(e, 4, 32, false)
+    write32(e, 8, tag as u32, false)
+    write32(e, 12, (tag >> 32) as u32, false)
+    write32(e, 16, (ns / 1000000000) as u32, false)
+    write32(e, 20, (ns / 1000 % 1000000) as u32, false)
+    write32(e, 28, head as u32 + 1, false)
+}
+fn answer(head: i64, tag: u64) {
+    var e: [32]u8
+    event_bytes(e[..], head, tag, os_clock_ns())
+    test_expect(os_write(stage.write_fd, &e[0], 32) == 32, "script writes an event")
+}
+
+fn shown(head: i64, fb: u32) { stage.showing[head] = fb; stage.next[head] = 0 }
+
+// The late thread only sleeps and writes its bytes. The picture changes at
+// `due`, which is never after the bytes can be read.
+fn late_answer(l: *Late) {
+    os_sleep_ms(l.ms)
+    let _ = os_write(l.fd, &l.event[0], 32)
+}
+fn picture_changes() {
+    if stage.due != 0 && os_clock_ns() >= stage.due { stage.due = 0; shown(stage.late_head, stage.late_fb) }
+}
+fn finish_late() {
+    if !stage.waiting { return }
+    stage.waiting = false
+    test_expect(thread_join(&stage.thread), "late event done")
+    picture_changes()
+}
+
+fn on_flip(crtc: u32, fb: u32, tag: u64) -> i32 {
+    let head = crtc as i64 - 1
+    var cue: Cue
+    picture_changes()
+    if stage.cue < stage.cue_count { cue = stage.cues[stage.cue]; stage.cue += 1 }
+    if stage.next[head] != 0 || cue.kind == FLIP_REFUSED { note("refused:", fb); return -16 }
+    note("show:", fb)
+    if cue.kind == FLIP_LATE {
+        stage.next[head] = fb
+        finish_late()
+        let begin = os_clock_ns()
+        stage.due = begin + cue.ms * 1000000
+        stage.late_fb = fb
+        stage.late_head = head
+        late_event = Late { ms: cue.ms, fd: stage.write_fd }
+        event_bytes(late_event.event[..], head, tag, stage.due)
+        stage.waiting = true
+        stage.thread = thread_spawn(late_answer, &late_event)
+        return 0
+    }
+    shown(head, fb)
+    if cue.kind == FLIP_LOST { return 0 }
+    if cue.kind == FLIP_GONE { os_close(stage.write_fd); stage.write_fd = -1; return 0 }
+    if cue.kind == FLIP_FOREIGN { answer(head, tag + 0x700000000) }
+    answer(head, tag)
+    if cue.kind == FLIP_TWICE { answer(head, tag) }
+    return 0
+}
+
+// A synchronous mode change. It waits for a flip that is still under way.
+fn on_set(crtc: u32, fb: u32) -> i32 {
+    finish_late()
+    if stage.refuse_sets > 0 { stage.refuse_sets -= 1; note("mode-refused", 0); return -16 }
+    if fb == 0 { note("mode:off", 0) } else { note("mode:", fb) }
+    shown(crtc as i64 - 1, fb)
+    return 0
+}
+
+fn take_image(k: *Kms, buf: *DriBuffer) -> u32 {
+    for i in 0..IMAGES { if buf == &stage.buffers[i] { return FB_IMAGE + i as u32 } }
+    return 0
+}
+// Removing a framebuffer that is on the screen turns the output off. That is
+// not a reuse by the client, so it is counted apart.
+fn free_image(k: *Kms, buf: *DriBuffer, id: u32) {
+    catch_up()
+    note("free:", id)
+    if on_screen(id) { stage.lit_freed += 1 }
+}
+
+fn output(k: *Kms, st: *MonState, id: u32) -> bool {
+    let m = Mode { clock: 25175, width: SCREEN_W as u16, h_start: 9, h_end: 10, h_total: 800, height: SCREEN_H as u16, v_start: 5, v_end: 6, v_total: 525 }
+    k.fd = stage.read_fd
+    k.connector = id
+    k.previous.id = id
+    k.port_kind = 15
+    k.port_number = id
+    k.known = true
+    k.active = true
+    k.mode = m
+    k.available[0] = m
+    k.mode_count = 1
+    k.count = 1
+    var timing = kms_timing(&k.mode)
+    k.options = rr.DisplayModes { native: true }
+    k.options.entries[0] = rr.mode_from_timing(&timing)
+    k.options.entries[0].id = 70 + id
+    for i in 0..2 {
+        // The server unmaps these itself when it gives up an output.
+        let p = @syscall(9, 0, 4096, 3, 0x22, -1, 0)
+        if p <= 0 { return false }
+        k.screens[i] = ScanBuffer { id: FB_OWN + (id - 1) * 10 + i as u32, pitch: (SCREEN_W * 4) as u32, size: 4096, pixels: p as *u32, valid: true }
+    }
+    k.poll_ns = os_clock_ns() + 60000000000
+    st.list = k.options
+    st.panel.connection = CONNECTED
+    frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
+    return true
+}
+
+// One screen of 8x4, two heads when `dual`, a client with a window over all
+// of it and images A, B and C, and a second client that wants an answer.
+fn open_stage(io: *fake.StandIn, k: *Kms, peer: *Kms, dual: bool) -> bool {
+    let s = server_new(SCREEN_W as u16, SCREEN_H as u16)
+    if s == null { return false }
+    stage = Stage { s: s, k: k, io: io, app: client_open(s, 0), other: client_open(s, 1) }
+    strbuf_init(&stage.log, 256)
+    var ends: [2]i32
+    if @syscall(293, &ends[0], 0x80800) != 0 { return false }
+    stage.read_fd = ends[0] as i64
+    stage.write_fd = ends[1] as i64
+    k[0] = Kms { clock: &s.frame_clock }
+    if !output(k, &s.monitor, 1) { return false }
+    stage.showing[0] = FB_OWN
+    if dual {
+        stage.peer = peer
+        peer[0] = Kms { secondary: true, clock: &s.frame_clock2, peer: k }
+        k.peer = peer
+        if !output(peer, &s.monitor2, 2) { return false }
+        stage.showing[1] = FB_OWN + 10
+        s.dual = true
+    }
+    io[0] = fake.StandIn { on_flip: on_flip, on_set: on_set }
+    io.mode = (&k.mode as *fake.StandMode)[0]
+    for i in 0..2 {
+        io.links[i] = fake.StandConnector { id: i as u32 + 1, kind: 15, number: i as u32 + 1, connection: 1, count: 1 }
+    }
+    s.native_ctx = k as *void
+    s.direct_enabled = true
+    s.metrics.on = true
+    let _ = slot_put(&(s.regions as *RegionState).hidden, 0, 1)
+    let c = stage.app
+    c.active = true
+    stage.other.active = true
+    stage.other.big = true
+    let w = &s.windows[1]
+    s.window_top = 2
+    w[0] = Window { id: c.base + 1, owner: 0, parent: ROOT, mapped: true, width: SCREEN_W as u16, height: SCREEN_H as u16, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    win_insert(&s.windows[0], w, null)
+    stage.window = w
+    let present_state = s.present as *PresentState
+    present_state.used = 1
+    present_state.top = 1
+    present_state.listeners[0] = PresentListener { id: c.base + 2, window: w.id, mask: 6 }
+    let sync = s.sync_state as *SyncState
+    for i in 0..IMAGES {
+        let pm = draw_allocate_pixmap(s, c, c.base + 10 + i as u32, SCREEN_W, SCREEN_H, 24, null)
+        let fd = @syscall(319, "image", 1)
+        if pm == null || fd < 0 { return false }
+        for p in 0..(SCREEN_W * SCREEN_H) { pm.surface.pixels[p] = (i as u32 + 1) * 0x111100 + p as u32 }
+        let buf = &stage.buffers[i]
+        buf[0] = DriBuffer { fd: fd, mapping: pm.surface.pixels as *u8, bytes: SCREEN_W * SCREEN_H * 4,
+            layout: DriLayout { width: SCREEN_W as u32, height: SCREEN_H as u32, count: 1, depth: 24 } }
+        buf.layout.strides[0] = (SCREEN_W * 4) as u32
+        pm.dma = buf as *void
+        pm.refs += 1 // the stage lets go of it last
+        stage.images[i] = pm
+        stage.fences[i] = c.base + 20 + i as u32
+        sync.counter_top = 9 + i
+        sync.counters[8 + i] = SyncCounter { id: stage.fences[i], owner: 0, fence: true, shared_fd: -1 }
+    }
+    stage.ops = DirectOps { acquire: take_image, flip: direct_flip, restore: direct_restore, release: free_image }
+    return true
+}
+
+fn close_stage() {
+    finish_late()
+    let s = stage.s
+    direct_leave(s)
+    for i in 0..IMAGES {
+        stage.images[i].dma = null
+        pixmap_drop(s, stage.images[i])
+        os_close(stage.buffers[i].fd)
+    }
+    s.native_ctx = null
+    for i in 0..2 {
+        if stage.k.screens[i].pixels != null { @syscall(11, stage.k.screens[i].pixels, 4096) }
+        if stage.peer != null && stage.peer.screens[i].pixels != null { @syscall(11, stage.peer.screens[i].pixels, 4096) }
+    }
+    server_free(s)
+    strbuf_free(&stage.log)
+    os_close(stage.read_fd)
+    if stage.write_fd >= 0 { os_close(stage.write_fd) }
+}
+
+fn cue(kind: u8, ms: i64) {
+    stage.cues[stage.cue_count] = Cue { kind: kind, ms: ms }
+    stage.cue_count += 1
+}
+
+// The client presents image `i` as its `nth` frame. This is the loop body of
+// present_poll_ns with the two scripted operations; the target time counts as
+// reached. A real graphics buffer cannot be read here, so the fallback copy
+// reads the same pixels as ordinary memory. Returns how long the server was
+// away, in milliseconds.
+fn frame(nth: i64, i: i64) -> i64 {
+    let s = stage.s
+    let c = stage.app
+    let state = s.present as *PresentState
+    let begin = os_clock_ns()
+    var q: [72]u8
+    q[0] = PRESENT_OPCODE
+    q[1] = 1
+    q[2] = 18
+    write32(q[..], 4, stage.window.id, false)
+    write32(q[..], 8, stage.images[i].id, false)
+    write32(q[..], 12, (nth * 10 + i) as u32, false)
+    write32(q[..], 36, stage.fences[i], false)
+    let fence = sync_counter(s.sync_state as *SyncState, stage.fences[i], true)
+    if fence != null { fence.value = 0 }
+    stage.fired[i] = false
+    dispatch_request(s, c, q[..])
+    if state.count == 1 {
+        let job = state.queue[0]
+        if s.direct_failed || !direct_try_with(s, job, stage.ops) {
+            direct_leave(s)
+            job.pixmap.dma = null
+            if !s.direct_failed { present_complete(s, job) }
+            job.pixmap.dma = &stage.buffers[i] as *void
+            present_drop(s, job)
+        }
+        state.count = 0
+    }
+    catch_up()
+    return (os_clock_ns() - begin) / 1000000
+}
+
+// The second client asks for the size of the root window. False when the
+// server ends the connection instead.
+fn question() -> bool {
+    let c = stage.other
+    var q: [8]u8 = [14, 0, 0, 2, 0, 0, 1, 0]
+    let before = c.out_len
+    dispatch_request(stage.s, c, q[..])
+    catch_up()
+    if c.failed || c.out_len != before + 32 { note("no-reply", 0); return false }
+    note("reply", 0)
+    return true
+}
+
+fn window_shows(i: i64) -> bool {
+    let p = stage.window.pixels
+    if p == null { return false }
+    for at in 0..(SCREEN_W * SCREEN_H) { if p[at] != (i as u32 + 1) * 0x111100 + at as u32 { return false } }
+    return true
+}

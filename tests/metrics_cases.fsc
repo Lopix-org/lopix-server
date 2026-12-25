@@ -1,0 +1,253 @@
+// The counters of --metrics-v1 against areas worked out by hand. The printed
+// line and the options are checked from outside in present_metrics.fsc.
+import core.slots
+import std.mem
+import std.testing
+import core.model
+import core.metrics
+import core.syncproto
+import core.windows
+import display.composite
+import display.present
+import graphics.draw
+import graphics.pixman
+import graphics.regions
+import protocol.wire
+import metrics_report
+
+fn begin(width: u16, height: u16) -> *Server {
+    let s = server_new(width, height)
+    if s == null { test_expect(false, "private server"); return null }
+    s.metrics.on = true
+    client_open(s, 0).active = true
+    return s
+}
+
+fn send(s: *Server, c: *Client, q: []u8, op: u8) {
+    q[0] = PRESENT_OPCODE
+    q[1] = op
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.seq += 1
+    c.out_len = 0
+    c.request_error = false
+    test_expect(handle_present(s, c, q), "a Present request")
+}
+
+fn listen(s: *Server, c: *Client, id: u32, window: u32) {
+    var q: [16]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, window, c.big)
+    write32(q[..], 12, 6, c.big)
+    send(s, c, q[..], 3)
+}
+
+struct Shot { window: u32, pixmap: u32, x: i16, y: i16, update: u32, wait: u32, extra: u32, later: bool }
+
+fn show(s: *Server, shot: Shot) {
+    let c = client_open(s, 0)
+    var q: [80]u8
+    write32(q[..], 4, shot.window, c.big)
+    write32(q[..], 8, shot.pixmap, c.big)
+    write32(q[..], 12, 5, c.big)
+    write32(q[..], 20, shot.update, c.big)
+    write16(q[..], 24, shot.x as u16, c.big)
+    write16(q[..], 26, shot.y as u16, c.big)
+    write32(q[..], 32, shot.wait, c.big)
+    if !shot.later { write32(q[..], 40, 1, c.big) }
+    else { write32(q[..], 48, 1000000, c.big) }
+    var len: i64 = 72
+    if shot.extra != 0 { write32(q[..], 72, shot.extra, c.big); len = 80 }
+    send(s, c, q[..len], 1)
+}
+
+fn picture(s: *Server, id: u32, width: i64, height: i64) -> *Pixmap {
+    let pm = draw_allocate_pixmap(s, &s.clients[0], id, width, height, 24, null)
+    if pm == null { test_expect(false, "source image"); return null }
+    for i in 0..(width * height) { pm.surface.pixels[i] = 0x100000 + i as u32 }
+    return pm
+}
+
+fn known_area() {
+    let s = begin(6, 5)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let other = client_open(s, 1)
+    other.active = true
+    listen(s, c, c.base + 1, ROOT)
+    listen(s, other, other.base + 1, ROOT)
+    if picture(s, c.base + 2, 3, 2) == null { return }
+    show(s, Shot { window: ROOT, pixmap: c.base + 2, x: 2, y: 1, extra: ROOT })
+    test_expect(m.present_accepted == 1 && m.present_queue_peak == 1 && m.present_copy == 0, "accepted, not yet copied")
+    let _ = present_tick(s)
+    test_expect(m.present_copy == 1 && m.present_cpu_bytes == 24 && other.out_len == 112,
+        "two listeners and an extra target are still one frame of 24 bytes")
+    let p = s.windows[0].pixels
+    test_expect(p != null && p[8] == 0x100000 && p[10] == 0x100002 && p[14] == 0x100003 && p[16] == 0x100005 &&
+        p[7] == 0 && p[11] == 0 && p[2] == 0 && p[20] == 0, "six pixels and clean neighbours")
+    test_expect(m.present_flip == 0 && m.present_skip == 0 && m.present_copy_failed == 0 && m.msc_accepted == 0 &&
+        m.present_snapshot_bytes == 0 && m.present_dma_reads == 0 && !m.overflow, "nothing else counted")
+
+    var q: [40]u8
+    write32(q[..], 4, ROOT, c.big)
+    send(s, c, q[..], 2)
+    let _ = present_tick(s)
+    test_expect(m.msc_accepted == 1 && m.present_accepted == 1 && m.present_copy == 1, "NotifyMSC is counted apart")
+    show(s, Shot { window: 0x55, pixmap: c.base + 2 })
+    show(s, Shot { window: ROOT, pixmap: 0x55 })
+    test_expect(c.request_error && m.present_accepted == 1 && m.present_queue_peak == 1, "a refused request counts nothing")
+
+    // Counters belong to the process, not to the X session.
+    server_disconnect(s, 1)
+    server_disconnect(s, 0)
+    test_expect(reset_session(s) && !s.reset_pending && m.on && m.present_accepted == 1 && m.present_cpu_bytes == 24,
+        "a session reset keeps the counters")
+}
+
+fn clipped() {
+    let s = begin(4, 4)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    if picture(s, c.base + 1, 4, 4) == null { return }
+    show(s, Shot { window: ROOT, pixmap: c.base + 1, x: -1, y: 1 })
+    let _ = present_tick(s)
+    test_expect(m.present_cpu_bytes == 36, "4x4 at -1,1 shows 3x3 pixels")
+    let r = region_find(s, 0)
+    r.id = c.base + 2
+    r.owner = 0
+    pixman_region32_init_rect(&r.data, 0, 0, 2, 1)
+    var second: PxRegion
+    pixman_region32_init_rect(&second, 2, 3, 2, 1)
+    test_expect(pixman_region32_union(&r.data, &r.data, &second) != 0, "two boxes")
+    pixman_region32_fini(&second)
+    show(s, Shot { window: ROOT, pixmap: c.base + 1, update: c.base + 2 })
+    let _ = present_tick(s)
+    test_expect(m.present_cpu_bytes == 36 + 16 && m.present_copy == 2, "two 2x1 boxes are 16 bytes")
+    pixman_region32_translate(&r.data, 40, 0)
+    show(s, Shot { window: ROOT, pixmap: c.base + 1, update: c.base + 2 })
+    let _ = present_tick(s)
+    test_expect(m.present_cpu_bytes == 52 && m.present_copy == 3 && m.present_accepted == 3,
+        "an empty region completes as a copy of no bytes")
+
+    // A counter that is off stays at zero, and the frame is the same.
+    s.metrics = Metrics {}
+    show(s, Shot { window: ROOT, pixmap: c.base + 1 })
+    let _ = present_tick(s)
+    test_expect(m.present_accepted == 0 && m.present_cpu_bytes == 0 && s.windows[0].pixels[15] == 0x10000f, "off")
+}
+
+fn waiting_and_lost() {
+    let s = begin(8, 8)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let w = &s.windows[1]
+    s.window_top = 2
+    w[0] = Window { id: c.base + 1, parent: ROOT, mapped: true, width: 4, height: 4, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    win_insert(&s.windows[0], w, null)
+    let pm = picture(s, c.base + 2, 4, 4)
+    if pm == null { return }
+    let fences = s.sync_state as *SyncState
+    fences.counter_top = 4
+    fences.counters[3] = SyncCounter { id: c.base + 3, fence: true, shared_fd: -1 }
+    show(s, Shot { window: w.id, pixmap: c.base + 2, wait: c.base + 3 })
+    show(s, Shot { window: w.id, pixmap: c.base + 2, later: true })
+    let _ = present_tick(s)
+    test_expect(m.present_accepted == 2 && m.present_queue_peak == 2 && m.present_copy == 0 && m.present_cpu_bytes == 0,
+        "waiting frames are accepted and copy nothing")
+    sync_trigger_fence(s, c.base + 3)
+    let _ = present_tick(s)
+    test_expect(m.present_copy == 1 && m.present_cpu_bytes == 64, "the fence lets one frame through")
+    present_forget(s, -1, w.id)
+    test_expect(m.present_accepted == 2 && m.present_copy == 1 && m.present_skip == 0, "a cancelled frame has no result")
+
+    // A source that cannot be read. Today the server reports it as Skip.
+    let pixels = pm.surface.pixels
+    pm.surface.pixels = null
+    show(s, Shot { window: w.id, pixmap: c.base + 2 })
+    let _ = present_tick(s)
+    pm.surface.pixels = pixels
+    test_expect(m.present_copy_failed == 1 && m.present_skip == 1 && m.present_copy == 1 && m.present_cpu_bytes == 64,
+        "a failed copy is both failed and skipped, without bytes")
+}
+
+fn aliased() {
+    let s = begin(8, 8)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let w = &s.windows[1]
+    s.window_top = 2
+    w[0] = Window { id: c.base + 1, parent: ROOT, mapped: true, width: 4, height: 3, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    win_insert(&s.windows[0], w, null)
+    var dst: Surface
+    test_expect(draw_surface(s, w.id, &dst) == 0, "window storage")
+    // An image that shares the pixels of the window it is presented to.
+    let pm = picture(s, c.base + 2, 4, 3)
+    if pm == null { return }
+    let own = pm.surface.pixels
+    pm.surface.pixels = dst.pixels
+    for i in 0..12 { dst.pixels[i] = i as u32 }
+    show(s, Shot { window: w.id, pixmap: c.base + 2, x: 1, y: 1 })
+    let _ = present_tick(s)
+    test_expect(m.present_snapshot_bytes == 48 && m.present_cpu_bytes == 24 && dst.pixels[5] == 0 && dst.pixels[11] == 6,
+        "a shifted alias copies 4x3 aside and 3x2 back")
+    show(s, Shot { window: w.id, pixmap: c.base + 2 })
+    let _ = present_tick(s)
+    test_expect(m.present_snapshot_bytes == 48 && m.present_cpu_bytes == 24 && m.present_copy == 2,
+        "an alias in place copies nothing")
+    pm.surface.pixels = own
+}
+
+fn limits() {
+    var m = Metrics { on: true, present_cpu_bytes: METRICS_MAX - 10 }
+    metrics_rows(&m, 5, 2)
+    test_expect(m.present_cpu_bytes == METRICS_MAX && !m.overflow, "exactly full")
+    metrics_rows(&m, 1, 1)
+    test_expect(m.present_cpu_bytes == METRICS_MAX && m.overflow, "stays full and says so")
+    m = Metrics { on: true }
+    metrics_rows(&m, 0x4000000000000000, 4)
+    test_expect(m.present_cpu_bytes == METRICS_MAX && m.overflow, "a product that is too large")
+    m = Metrics { on: true }
+    metrics_rows(&m, 0, 4)
+    metrics_rows(&m, 4, -1)
+    test_expect(m.present_cpu_bytes == 0 && !m.overflow, "empty rows")
+    metrics_source_read(&m, false)
+    metrics_source_read(&m, true)
+    test_expect(m.present_dma_reads == 1, "only graphics buffers count as such")
+}
+
+fn parses(text: *const u8) -> bool {
+    var r: MetricsLine
+    return metrics_parse(&r, text, str_len(text))
+}
+
+fn reader() {
+    var r: MetricsLine
+    let line = "LOPIX_METRICS_V1 present_copy=12 later_field=7 overflow=0"
+    test_expect(metrics_parse(&r, line, str_len(line)) && metrics_value(&r, "present_copy") == 12 &&
+        metrics_value(&r, "overflow") == 0 && metrics_value(&r, "present_cop") == -1 && metrics_value(&r, "present_flip") == -1,
+        "fields by name, absent is not zero")
+    test_expect(!parses("LOPIX_METRICS_V1") && !parses("LOPIX_METRICS_V2 a=1") && !parses("LOPIX_METRICS_V1 a=1 a=1") &&
+        !parses("LOPIX_METRICS_V1 a=") && !parses("LOPIX_METRICS_V1 a=-1") && !parses("LOPIX_METRICS_V1 a=1x") &&
+        !parses("LOPIX_METRICS_V1 a=1  b=2") && !parses("LOPIX_METRICS_V1 a=01") && !parses("LOPIX_METRICS_V1 a=1 ") &&
+        !parses("LOPIX_METRICS_V1 a=9223372036854775808") && parses("LOPIX_METRICS_V1 a=9223372036854775807"),
+        "broken lines are refused")
+}
+
+fn main() -> i64 {
+    known_area()
+    clipped()
+    waiting_and_lost()
+    aliased()
+    limits()
+    reader()
+    return test_finish()
+}
