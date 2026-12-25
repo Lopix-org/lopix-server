@@ -1,0 +1,250 @@
+// Diskless VKMS guest only. A program before the server leaves a color table
+// and a lit cursor plane. Its DRM file stays open, so the kernel does not
+// clean up by itself, and reads all properties of the card.
+import std.os
+import std.fs
+import std.io
+import std.env
+import std.mem
+import std.process
+import boot as machine
+import backends.native.hdr as hc
+import backends.native.kms
+import backends.native.card
+
+extern "libdrm.so.2" fn drmDropMaster(fd: i32) -> i32
+extern "libdrm.so.2" fn drmSetMaster(fd: i32) -> i32
+
+const LIMIT = 256
+struct Entry { object: u32, kind: u32, id: u32, value: u64, blob: bool }
+struct Picture { count: i64, entries: [LIMIT]Entry }
+
+var fd: i32
+var old: Picture
+var now: Picture
+var cards: Card
+
+fn fail(what: *const u8) -> bool { io_eprintln(what); return false }
+
+fn put(path: *const u8, value: *const u8) -> bool {
+    let f = os_open(path, 1, 0)
+    if f < 0 { return fail(path) }
+    defer os_close(f)
+    return os_write(f, value, str_len(value)) == str_len(value) || fail(path)
+}
+
+fn wait_path(path: *const u8) -> bool {
+    for i in 0..100 {
+        if fs_exists(path) { return true }
+        os_sleep_ms(20)
+    }
+    return fail(path)
+}
+
+// Two outputs, each with a primary and a cursor plane.
+fn setup() -> bool {
+    if @syscall(165, "none", "/sys/kernel/config", "configfs", 0, null) != 0 { return fail("configfs") }
+    let module = ["/bin/busybox", "insmod", "/vkms.ko", "create_default_dev=0"]
+    var status: ProcStatus
+    if proc_run(module[..], null, &status) != 0 || status.exit_code != 0 { return fail("vkms") }
+    let root = "/sys/kernel/config/vkms/two"
+    if @syscall(83, root, 493) != 0 || @syscall(80, root) != 0 { return fail(root) }
+    let dirs = ["planes/a", "planes/b", "planes/c", "planes/d", "crtcs/a", "crtcs/b", "encoders/a", "encoders/b", "connectors/a", "connectors/b"]
+    for dir in dirs { if @syscall(83, dir, 493) != 0 { return fail(dir) } }
+    let links = ["planes/a/possible_crtcs/a", "planes/b/possible_crtcs/b", "planes/c/possible_crtcs/a", "planes/d/possible_crtcs/b",
+        "encoders/a/possible_crtcs/a", "encoders/b/possible_crtcs/b"]
+    let crtcs = ["/sys/kernel/config/vkms/two/crtcs/a", "/sys/kernel/config/vkms/two/crtcs/b"]
+    for i in 0..6 { if @syscall(88, crtcs[i % 2], links[i]) != 0 { return fail(links[i]) } }
+    return @syscall(88, "/sys/kernel/config/vkms/two/encoders/a", "connectors/a/possible_encoders/a") == 0 &&
+        @syscall(88, "/sys/kernel/config/vkms/two/encoders/b", "connectors/b/possible_encoders/b") == 0 &&
+        put("planes/a/type", "1") && put("planes/b/type", "1") && put("planes/c/type", "2") && put("planes/d/type", "2") &&
+        put("connectors/a/status", "1") && put("connectors/b/status", "1") && put("enabled", "1") &&
+        @syscall(80, "/") == 0 && wait_path("/dev/dri/card0")
+}
+
+fn digest(id: u32) -> u64 {
+    if id == 0 { return 0 }
+    let b = hc.drmModeGetPropertyBlob(fd, id)
+    if b == null { return 1 }
+    defer hc.drmModeFreePropertyBlob(b)
+    var sum: u64 = 17
+    for i in 0..(b.length as i64) { sum = sum * 31 + b.data[i] as u64 }
+    return sum
+}
+
+fn look(p: *Picture) -> bool {
+    p.count = 0
+    for i in 0..cards.count {
+        let o = &cards.objects[i]
+        let list = hc.drmModeObjectGetProperties(fd, o.id, o.kind)
+        if list == null { return fail("properties") }
+        defer hc.drmModeFreeObjectProperties(list)
+        for j in 0..(list.count as i64) {
+            let q = hc.drmModeGetProperty(fd, list.ids[j])
+            if q == null || p.count == LIMIT { return fail("property") }
+            let blob = (q.flags & 16) != 0
+            hc.drmModeFreeProperty(q)
+            var value = list.values[j]
+            if blob { value = digest(value as u32) }
+            p.entries[p.count] = Entry { object: o.id, kind: o.kind, id: list.ids[j], value: value, blob: blob }
+            p.count += 1
+        }
+    }
+    return true
+}
+
+fn same() -> bool {
+    if !look(&now) || now.count != old.count { return fail("another list of properties") }
+    var equal = true
+    for i in 0..now.count {
+        if now.entries[i].value == old.entries[i].value { continue }
+        equal = false
+        let q = hc.drmModeGetProperty(fd, now.entries[i].id)
+        if q == null { continue }
+        io_print("Differs: object "); io_print_i64(now.entries[i].object as i64); io_print(" "); io_print(&q.name[0])
+        io_print(" was "); io_print_hex(old.entries[i].value); io_print(" is "); io_print_hex(now.entries[i].value); io_println("")
+        hc.drmModeFreeProperty(q)
+    }
+    return equal
+}
+
+fn value(o: *CardObject, slot: i64) -> u64 {
+    let list = hc.drmModeObjectGetProperties(fd, o.id, o.kind)
+    if list == null { return 0 }
+    defer hc.drmModeFreeObjectProperties(list)
+    for i in 0..(list.count as i64) { if list.ids[i] == o.prop[slot].id { return list.values[i] } }
+    return 0
+}
+
+fn object(kind: u32, use: u32, nth: i64) -> *CardObject {
+    var left = nth
+    for i in 0..cards.count {
+        let o = &cards.objects[i]
+        if o.kind != kind || (kind == hc.PLANE && o.use != use) { continue }
+        if left == 0 { return o }
+        left -= 1
+    }
+    return null
+}
+
+// A color table and a cursor on the first output.
+fn leave_things() -> bool {
+    var handle: u32
+    var pitch: u32
+    var size: u64
+    var handles: [4]u32
+    var pitches: [4]u32
+    var offsets: [4]u32
+    var fb: u32
+    var table: u32
+    let crtc = object(hc.CRTC, 0, 0)
+    let cursor = object(hc.PLANE, PLANE_CURSOR, 0)
+    if crtc == null || cursor == null { return fail("no cursor plane") }
+    if drmModeCreateDumbBuffer(fd, 64, 64, 32, 0, &handle, &pitch, &size) != 0 { return fail("cursor buffer") }
+    handles[0] = handle
+    pitches[0] = pitch
+    if hc.drmModeAddFB2(fd, 64, 64, 0x34325241, &handles[0], &pitches[0], &offsets[0], &fb, 0) != 0 { return fail("cursor framebuffer") }
+    var ramp: [1024]u16
+    for i in 0..256 { for j in 0..3 { ramp[i * 4 + j] = (65535 - i * 257) as u16 } }
+    if hc.drmModeCreatePropertyBlob(fd, &ramp[0] as *void, 2048, &table) != 0 { return fail("color table") }
+    let r = hc.drmModeAtomicAlloc()
+    if r == null { return false }
+    defer hc.drmModeAtomicFree(r)
+    let slots: [10]u64 = [crtc.id as u64, fb as u64, 0, 0, 4194304, 4194304, 10, 10, 64, 64]
+    for i in 0..10 { hc.drmModeAtomicAddProperty(r, cursor.id, cursor.prop[i].id, slots[i]) }
+    if crtc.prop[CRTC_GAMMA].id != 0 { hc.drmModeAtomicAddProperty(r, crtc.id, crtc.prop[CRTC_GAMMA].id, table as u64) }
+    let error = hc.drmModeAtomicCommit(fd, r, 0x400, null)
+    if crtc.prop[CRTC_GAMMA].id == 0 { io_println("VKMS has no color table") }
+    return error == 0 || fail("could not leave a cursor")
+}
+
+fn shown(nth: i64) -> u64 {
+    let crtc = object(hc.CRTC, 0, nth)
+    if value(crtc, CRTC_ACTIVE) == 0 { return 0 }
+    return value(object(hc.PLANE, PLANE_PRIMARY, nth), PLANE_FB)
+}
+
+fn report(what: *const u8) {
+    io_print(what); io_print(": framebuffers "); io_print_i64(shown(0) as i64); io_print(" "); io_print_i64(shown(1) as i64)
+    io_print(" cursor "); io_print_i64(value(object(hc.PLANE, PLANE_CURSOR, 0), PLANE_FB) as i64)
+    io_print(" table "); io_print_i64(value(object(hc.CRTC, 0, 0), CRTC_GAMMA) as i64); io_println("")
+}
+
+fn switch_to(tty: i64, vt: u16) -> bool {
+    var state: [3]u16
+    if @syscall(16, tty, 0x5606, vt) != 0 { return false }
+    for i in 0..120 {
+        os_sleep_ms(15)
+        if @syscall(16, tty, 0x5603, &state[0]) == 0 && state[0] == vt { os_sleep_ms(300); return true }
+    }
+    return fail("VT switch")
+}
+
+// The kernel console switches every other plane off when the terminal goes back
+// to text. Without it, what is left on the card is what the server left.
+fn kernel_console(on: bool) -> bool {
+    var state = "0"
+    if on { state = "1" }
+    return put("/sys/class/vtconsole/vtcon1/bind", state)
+}
+
+fn session(away: bool) -> bool {
+    var args: [12]*const u8 = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0", "--width", "1024",
+        "--height", "768", "--stats", "--auth-out", "/run/auth", null]
+    let server = proc_spawn(machine.way(args[..]), null)
+    if server == null { return false }
+    let console = [shown(0), shown(1)]
+    var ok = wait_path("/tmp/.X11-unix/X72")
+    os_sleep_ms(300)
+    report("With the server")
+    let mine = [shown(0), shown(1)]
+    ok = ok && mine[0] != 0 && mine[1] != 0 && mine[0] != mine[1] && mine[0] != console[0] && mine[1] != console[1]
+    if !fs_exists("/legacy-kms") {
+        ok = ok && value(object(hc.PLANE, PLANE_CURSOR, 0), PLANE_FB) == 0 && value(object(hc.CRTC, 0, 0), CRTC_GAMMA) == 0
+        if !ok { fail("the server shows its own pictures and nothing else") }
+    }
+    if ok && away {
+        let tty = os_open("/dev/tty0", 0x80102, 0)
+        if tty < 0 { ok = false }
+        ok = ok && switch_to(tty, 2)
+        report("On the other VT")
+        ok = ok && shown(0) == console[0] && shown(1) == console[1] || fail("the console has its picture")
+        ok = ok && switch_to(tty, 1)
+        report("Back again")
+        ok = ok && shown(0) != console[0] && shown(1) != console[1] && shown(0) != 0 && shown(1) != 0
+        if tty >= 0 { os_close(tty) }
+    }
+    @syscall(62, proc_pid(server), 15)
+    var status: ProcStatus
+    let ended = proc_wait(server, &status) == 0 && status.exited && status.exit_code == 0
+    report("After the server")
+    return ended && ok
+}
+
+fn run() -> bool {
+    let _ = env_set("PATH", "/bin")
+    let _ = env_set("HOME", "/tmp")
+    let _ = env_set("SEATD_VTBOUND", "1")
+    let _ = env_set("LIBSEAT_BACKEND", "seatd")
+    let _ = env_set("XAUTHORITY", "/run/auth")
+    if !setup() { return false }
+    let udev = ["/bin/systemd-udevd", "--resolve-names=never"]
+    let daemon = proc_spawn(udev[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    if !wait_path("/run/udev/control") { return false }
+    let seat = ["/bin/seatd"]
+    let broker = proc_spawn(seat[..], null)
+    if broker == null { return false }
+    defer proc_close(broker)
+    if !wait_path("/run/seatd.sock") { return false }
+    fd = os_open("/dev/dri/card0", 0x80002, 0) as i32
+    if fd < 0 || drmSetMaster(fd) != 0 || !kms_read_card(&cards, fd, false) || !cards.atomic { return fail("card") }
+    if !kernel_console(false) || !leave_things() || drmDropMaster(fd) != 0 || !look(&old) { return false }
+    report("Before the server")
+    if !session(false) || !same() { return fail("the card is not as it was") }
+    io_println("Every property is as it was")
+    return kernel_console(true) && session(true)
+}
+
+fn main() -> i64 { return machine.boot(run, "ATOMIC") }
