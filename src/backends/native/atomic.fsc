@@ -1,5 +1,5 @@
 // Atomic control of outputs. One commit carries everything that belongs
-// together: route, mode, plane and color of one output or of both. The kernel
+// together: route, mode, plane and color of one output or of several. The kernel
 // takes all of it or nothing.
 //
 // Each new configuration is first sent as TEST_ONLY. A passed test is no
@@ -13,11 +13,11 @@
 // Cursor and overlay planes, variable refresh and fences for the display get
 // their properties in card.fsc and one more line in atomic_show.
 import std.mem
+import core.model
 import backends.native.card
 import backends.native.hdr as hc
 import backends.native.kms
 
-const ATOMIC_ITEMS = 160
 const ATOMIC_TEST: u32 = 0x100
 const ATOMIC_NONBLOCK: u32 = 0x200
 const ATOMIC_MODESET: u32 = 0x400
@@ -39,7 +39,7 @@ struct AtomicHead { connector: *CardObject, crtc: *CardObject, plane: *CardObjec
 
 struct AtomicItem { object: *CardObject, slot: i64, value: u64 }
 struct AtomicChange {
-    card: *Card, count: i64, items: [ATOMIC_ITEMS]AtomicItem,
+    card: *Card, count: i64, limit: i64, items: *AtomicItem,
     // Something the change needs does not exist.
     broken: bool,
 }
@@ -47,8 +47,19 @@ struct AtomicChange {
 // What an output is to show. Framebuffer 0 switches it off.
 struct AtomicSet { k: *Kms, fb: u32, mode: *Mode }
 
+// Room for every property of the card, for as many outputs as it has.
+fn atomic_begin(c: *AtomicChange, card: *Card) {
+    c[0] = AtomicChange { card: card }
+    let limit = card.count * CARD_SLOTS
+    if limit <= 0 || limit > CARD_OBJECTS * CARD_SLOTS { return }
+    c.items = heap_alloc(limit * sizeof(AtomicItem)) as *AtomicItem
+    if c.items != null { c.limit = limit }
+}
+
+fn atomic_end(c: *AtomicChange) { if c.items != null { heap_free(c.items as *u8) } }
+
 fn atomic_put(c: *AtomicChange, o: *CardObject, slot: i64, value: u64) {
-    if c.count == ATOMIC_ITEMS || o == null || o.prop[slot].id == 0 { c.broken = true; return }
+    if c.count == c.limit || o == null || o.prop[slot].id == 0 { c.broken = true; return }
     c.items[c.count] = AtomicItem { object: o, slot: slot, value: value }
     c.count += 1
 }
@@ -101,10 +112,12 @@ fn atomic_show(c: *AtomicChange, k: *Kms, mode: u32, fb: u32, m: *Mode) {
 
 fn atomic_hide(c: *AtomicChange, connector: *CardObject, crtc: *CardObject) {
     atomic_put(c, connector, CON_CRTC, 0)
+    // An output can be there without a CRTC.
     if connector != null { for slot in CON_SPACE..(CON_HDR + 1) { atomic_original(c, connector, slot) } }
+    if crtc == null { return }
     atomic_put(c, crtc, CRTC_ACTIVE, 0)
     atomic_put(c, crtc, CRTC_MODE, 0)
-    if crtc != null { atomic_clear_planes(c, crtc.id, null) }
+    atomic_clear_planes(c, crtc.id, null)
 }
 
 fn atomic_send(c: *AtomicChange, flags: u32, tag: u64) -> i64 {
@@ -164,14 +177,15 @@ fn atomic_apply(c: *AtomicChange, test_only: bool) -> i64 {
 
 // Change one output, or several in the same moment. 0 or a negative errno.
 fn atomic_set(list: []const AtomicSet, test_only: bool) -> i64 {
+    if list.len == 0 || list.len > MAX_OUTPUTS { return ATOMIC_INVALID }
     var c: AtomicChange
-    c.card = list[0].k.card
-    var modes: [2]u32
-    if list.len > 2 { return ATOMIC_INVALID }
+    atomic_begin(&c, list[0].k.card)
+    defer atomic_end(&c)
+    var modes: [MAX_OUTPUTS]u32
     for i in 0..list.len {
         let want = &list[i]
         if want.fb == 0 { atomic_hide(&c, want.k.way.connector, want.k.way.crtc); continue }
-        if want.k.way.plane == null || hc.drmModeCreatePropertyBlob(c.card.fd, want.mode as *void, 68, &modes[i]) != 0 {
+        if want.k.way.plane == null || want.k.way.crtc == null || hc.drmModeCreatePropertyBlob(c.card.fd, want.mode as *void, 68, &modes[i]) != 0 {
             c.broken = true
             continue
         }
@@ -179,13 +193,13 @@ fn atomic_set(list: []const AtomicSet, test_only: bool) -> i64 {
     }
     let error = atomic_apply(&c, test_only)
     // The kernel keeps a mode for as long as an output uses it.
-    for i in 0..2 { if modes[i] != 0 { hc.drmModeDestroyPropertyBlob(c.card.fd, modes[i]) } }
+    for i in 0..list.len { if modes[i] != 0 { hc.drmModeDestroyPropertyBlob(c.card.fd, modes[i]) } }
     return error
 }
 
 fn atomic_flip(k: *Kms, fb: u32) -> i64 {
-    var c: AtomicChange
-    c.card = k.card
+    var item: AtomicItem
+    var c = AtomicChange { card: k.card, limit: 1, items: &item }
     atomic_put(&c, k.way.plane, PLANE_FB, fb as u64)
     if c.broken { return ATOMIC_INVALID }
     let error = atomic_send(&c, ATOMIC_NONBLOCK | ATOMIC_EVENT, k.tag)
@@ -196,13 +210,19 @@ fn atomic_flip(k: *Kms, fb: u32) -> i64 {
 
 // Find the objects of an output whose connector and CRTC are chosen.
 fn atomic_claim(k: *Kms) -> bool {
-    var taken: *CardObject
-    if k.peer != null { taken = k.peer.way.plane }
     // A dock can add connectors later.
     let connector = card_add(k.card, hc.CONNECTOR, k.connector)
-    let crtc = card_find(k.card, hc.CRTC, k.previous.id)
-    if connector == null || connector.prop[CON_CRTC].id == 0 || crtc == null { return false }
-    let plane = card_primary(k.card, crtc, k.color.hdr, taken)
+    if connector == null || connector.prop[CON_CRTC].id == 0 { return false }
+    connector.held = true
+    if k.crtc == 0 { k.way = AtomicHead { connector: connector }; return true }
+    let crtc = card_find(k.card, hc.CRTC, k.crtc)
+    if crtc == null { return false }
+    var plane = k.way.plane
+    if plane == null {
+        var taken: [MAX_OUTPUTS]*CardObject
+        for i in 0..kms_count(k) { taken[i] = kms_at(k, i).way.plane }
+        plane = card_primary(k.card, crtc, k.color.hdr, taken[..])
+    }
     if plane == null { return false }
     k.way = AtomicHead { connector: connector, crtc: crtc, plane: plane }
     return true
@@ -210,9 +230,12 @@ fn atomic_claim(k: *Kms) -> bool {
 
 // Switch off what another program left on for a monitor that is gone.
 fn atomic_drop(card: *Card, connector: u32, crtc: u32) -> i64 {
+    let unused = card_find(card, hc.CRTC, crtc)
+    if unused == null { return ATOMIC_INVALID }
     var c: AtomicChange
-    c.card = card
-    atomic_hide(&c, card_add(card, hc.CONNECTOR, connector), card_find(card, hc.CRTC, crtc))
+    atomic_begin(&c, card)
+    defer atomic_end(&c)
+    atomic_hide(&c, card_add(card, hc.CONNECTOR, connector), unused)
     return atomic_apply(&c, false)
 }
 
@@ -225,9 +248,12 @@ const GIVEN_NOT = 2
 fn atomic_give_back(card: *Card) -> i64 {
     for round in 0..2 {
         var c: AtomicChange
-        c.card = card
+        atomic_begin(&c, card)
+        defer atomic_end(&c)
         for i in 0..card.count {
             let o = &card.objects[i]
+            // One connector of a dock that was pulled must not stop the rest.
+            if o.kind == hc.CONNECTOR && !card_exists(card, o) { continue }
             for slot in 0..CARD_SLOTS {
                 let p = &o.prop[slot]
                 if !p.wrote || (o.kind == hc.CONNECTOR && slot == CON_LINK) { continue }

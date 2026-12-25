@@ -53,7 +53,22 @@ const COLORMAP: u32 = 0x102
 const ARGB_VISUAL: u32 = 0x103
 const MAX_REQUEST = 16777216
 const MAX_OUTPUT = 33554432
-const MAX_SCREEN_PIXELS = 33554432
+// The screen is one drawable, so it can have as many pixels as one.
+const MAX_SCREEN_PIXELS = DRAW_PIXEL_LIMIT
+// The kernel names the CRTCs and the connectors of a card by the bits of 32-bit
+// masks. No card can have more, so no server on one card needs more.
+const MAX_OUTPUTS = 32
+
+// What the server knows of one monitor and the CRTC that drives it. The place in
+// Server.outputs gives the IDs that clients see, and it never changes.
+struct Output {
+    monitor: MonState, clock: FrameClock,
+    // --native-color for this output and --output for a virtual one.
+    color: *const u8, head: VirtualHead,
+    label: [16]u8,
+    // The monitor's own description, as the kernel read it.
+    edid: [MAX_OUT_PROP_DATA]u8, edid_length: i64,
+}
 
 struct Client {
     // The event loop reads these of every client in every pass. They stay
@@ -84,11 +99,13 @@ struct Window {
 
 struct Item { id: u32, owner: i64, kind: u8, value: u32, cursor_refs: u32, cursor_serial: u32, cursor_name: u32, cursor_fg: u32, cursor_bg: u32, hotspot_x: u16, hotspot_y: u16, cursor_width: u16, cursor_height: u16, cursor_bits: *u8 }
 struct Server {
-    native_color: *const u8, native_color2: *const u8,
-    frame_clock: FrameClock, frame_clock2: FrameClock, requested_millihz: i64,
-    virtual_width: u16, virtual_height: u16, heads: [2]VirtualHead,
-    dual: bool, monitor2: MonState, native_select2: fn(*Server, i64, u16, u16) -> bool,
-    native_ctx: *void, native_select: fn(*Server, i64, u16, u16) -> bool,
+    // The first `output_count` are in use. An output stays when its monitor goes.
+    outputs: [MAX_OUTPUTS]Output, output_count: i64, users: [MAX_MONITORS]MonUser,
+    requested_millihz: i64, virtual_width: u16, virtual_height: u16,
+    // Sets the output with this number to a mode, or off with -1.
+    native_ctx: *void, native_select: fn(*Server, i64, i64, u16, u16) -> bool,
+    // A client wants to know which monitors there really are.
+    ports_asked: bool,
     clients: [CLIENT_SLOTS]Client, windows: [MAX_WINDOWS]Window, items: [MAX_ITEMS]Item,
     // The slots in use, in order: connected clients and retained ones.
     live: [CLIENT_SLOTS]u16, live_count: i64, serial: u32,
@@ -106,7 +123,7 @@ struct Server {
     glyphs: [32768]u8, glyphs_ready: bool,
     images: Images,
     composite: *void, sync_state: *void,
-    monitor: MonState, dri3: *void, present: *void, glx: *void,
+    dri3: *void, present: *void, glx: *void,
     render: *void, shm: *void, xi: *void, regions: *void,
     devices: InputDevices,
     input: *void, installed_map: u32, cookie: [16]u8,
@@ -475,34 +492,28 @@ fn reset_session(s: *Server) -> bool {
         height = s.virtual_height
         var rate = FrameRate { numerator: 60, denominator: 1 }
         if s.requested_millihz > 0 { rate = FrameRate { numerator: s.requested_millihz as u64, denominator: 1000 } }
-        frame_virtual_rate(&s.frame_clock, rate, (os_clock_ns() / 1000) as u64)
-        frame_virtual_rate(&s.frame_clock2, rate, (os_clock_ns() / 1000) as u64)
+        for i in 0..s.output_count { frame_virtual_rate(&s.outputs[i].clock, rate, (os_clock_ns() / 1000) as u64) }
     }
-    if !s.dual && s.monitor.list.native && monitor_restore(s) {
-        width = s.monitor.list.entries[0].width
-        height = s.monitor.list.entries[0].height
+    if s.output_count == 1 && s.outputs[0].monitor.list.native && monitor_restore(s) {
+        width = s.outputs[0].monitor.list.entries[0].width
+        height = s.outputs[0].monitor.list.entries[0].height
     }
     end_session(s)
     mem_set_bytes(&s.windows[0] as *u8, 0, s.window_top * sizeof(Window))
     mem_set_bytes(&s.items[0] as *u8, 0, s.item_top * sizeof(Item))
     s.window_top = 0
     s.item_top = 0
-    // Keep both live viewports and the extended root across a protocol
+    // Keep the live viewports and the extended root across a protocol
     // reset. Reset client-owned state (properties, gamma and monitors).
-    if s.dual {
-        let second_panel = s.monitor2.panel
-        let second_modes = s.monitor2.list
-        mem_set_bytes(&s.monitor2 as *u8, 0, sizeof(MonState))
-        if second_modes.native {
-            s.monitor2.panel = second_panel
-            s.monitor2.list = second_modes
-        }
+    for i in 0..s.output_count {
+        let st = &s.outputs[i].monitor
+        let panel = st.panel
+        let modes = st.list
+        mem_set_bytes(st as *u8, 0, sizeof(MonState))
+        if modes.native || (i == 0 && s.virtual_width == 0) { st.panel = panel }
+        if modes.native { st.list = modes }
     }
-    let panel = s.monitor.panel
-    let saved_modes = s.monitor.list
-    mem_set_bytes(&s.monitor as *u8, 0, sizeof(MonState))
-    if s.virtual_width == 0 { s.monitor.panel = panel }
-    if saved_modes.native { s.monitor.list = saved_modes }
+    mem_set_bytes(&s.users[0] as *u8, 0, sizeof(MonUser) * MAX_MONITORS)
     mem_set_bytes(&s.keys[0], 0, 32)
     s.revert = 0
     s.focus_time = 0
@@ -513,8 +524,8 @@ fn reset_session(s: *Server) -> bool {
     s.installed_map = 0
     s.repaint = true
     if !start_session(s, width, height) { return false }
-    if s.heads[0].width != 0 {
-        let first = s.heads[0]
+    let first = &s.outputs[0].head
+    if first.width != 0 {
         s.pointer_x = (first.x + first.width / 2) as i16
         s.pointer_y = (first.y + first.height / 2) as i16
     }
@@ -524,6 +535,7 @@ fn reset_session(s: *Server) -> bool {
 fn server_new(width: u16, height: u16) -> *Server {
     let s = table_alloc(sizeof(Server)) as *Server
     if s == null { return null }
+    s.output_count = 1
     images_init(&s.images)
     if !start_session(s, width, height) { server_free(s); return null }
     return s

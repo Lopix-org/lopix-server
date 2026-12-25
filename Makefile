@@ -99,9 +99,14 @@ test-flip-script: build/test-flip_cases build/drm-stand-in.so
 # Taking a card, changing outputs and giving it back, by atomic commits and by
 # the old calls, with a refusal at every step.
 .PHONY: test-atomic
-build/test-atomic_cases: tests/drm_stand_state.fsc
+build/test-atomic_cases build/test-heads_cases: tests/drm_stand_state.fsc tests/card_stage.fsc
 test-atomic: build/test-atomic_cases build/drm-stand-in.so
 	@echo "build/test-atomic_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-atomic_cases
+
+# Three monitors on such a card, also with too few CRTCs for them.
+.PHONY: test-heads
+test-heads: build/test-heads_cases build/drm-stand-in.so
+	@echo "build/test-heads_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-heads_cases
 
 .PHONY: test integration
 test: check $(UNIT_BINS)
@@ -131,8 +136,11 @@ test-software: present-metrics
 
 # Drawing with OpenGL ES in Mesa's software driver, compared with the processor.
 .PHONY: gles-software
-gles-software: build/test-gles_cases
+gles-software: $(BINARY) build/test-gles_cases
 	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
+	@$(SOFTWARE_SESSION) env __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null timeout 20 build/test-gles_cases no-driver
+	@$(SOFTWARE_SESSION) timeout 5 $(BINARY) :9 --headless --software --renderer=fast > /dev/null 2>&1; \
+	    test $$? = 2 || { echo "an unknown --renderer has to be refused"; exit 1; }
 
 test-software: gles-software
 
@@ -205,7 +213,7 @@ test-software: input-devices
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script test-atomic
+test-software: test-power-kms test-flip-script test-atomic test-heads
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144

@@ -1,0 +1,283 @@
+// Which ports of the card have a monitor. Asking a port for real (a probe) makes
+// the driver talk to the monitor. That can take tens of milliseconds and holds
+// the locks of the display, so it happens only
+//
+//   * after a hotplug event of the kernel, for every port
+//   * when the card is opened
+//   * when a client asks with RRGetScreenResources, at most every ten seconds,
+//     for ports without a picture
+//   * for one port whose state in the kernel is not the one of its last probe
+//   * every ten seconds for ports without a picture when no events can come
+//
+// and then one port in each pass of the event loop. All other code reads what the
+// kernel knows from the last probe.
+import std.os
+import std.math
+import core.model
+import backends.native.kms
+
+const PORTS = 32
+// Events within this time count as one, but nobody waits longer than the limit.
+const PORT_REST_NS: i64 = 100000000
+const PORT_LIMIT_NS: i64 = 1000000000
+const PORT_LOOK_NS: i64 = 1000000000
+const PORT_SLOW_NS: i64 = 10000000000
+// The longest wait for a flip event before a probe. A lost flip takes 200 ms.
+const PORT_FLIP_NS: i64 = 250000000
+const PORT_MESSAGES = 32
+
+struct Ports {
+    // The socket with the kernel's events, or -1. The card is known by its number.
+    fd: i64, major: u64, minor: u64,
+    // When the round for the last events starts, 0 for none, and the first of them.
+    due_ns: i64, first_ns: i64,
+    look_ns: i64, slow_ns: i64, ask_ns: i64,
+    // Connectors to probe, the first one next, and since when it waits.
+    queue: [PORTS]u32, waiting: i64, wait_ns: i64,
+    // The connectors of the card and the state that was last seen of each.
+    ids: [PORTS]u32, seen: [PORTS]i32, count: i64,
+    // A flip event came in this pass of the loop.
+    flipped: bool,
+    // A port without an output has a monitor.
+    found: bool,
+}
+
+struct KernelAddress { family: u16, pad: u16, pid: u32, groups: u32 }
+
+// The kernel sends its events only to namespaces of the first user namespace. In
+// another one the socket opens and stays silent.
+fn ports_first_namespace() -> bool {
+    let fd = os_open("/proc/self/uid_map", 0x80000, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var text: [128]u8
+    let n = os_read(fd, &text[0], 128)
+    var numbers: [3]u64
+    var at: i64
+    var inside: bool
+    for i in 0..n {
+        let b = text[i]
+        if b >= 48 && b <= 57 {
+            if at == 3 { return false }
+            numbers[at] = numbers[at] * 10 + (b - 48) as u64
+            inside = true
+        } else if inside { inside = false; at += 1 }
+    }
+    return at == 3 && numbers[0] == 0 && numbers[1] == 0 && numbers[2] == 0xffffffff
+}
+
+fn ports_open(p: *Ports) -> bool {
+    p.fd = -1
+    if !ports_first_namespace() { return false }
+    // AF_NETLINK, a datagram socket that is closed on exec and never blocks,
+    // NETLINK_KOBJECT_UEVENT. Group 1 is the kernel, 2 would be udev.
+    let fd = @syscall(41, 16, 0x80802, 15)
+    if fd < 0 { return false }
+    var address = KernelAddress { family: 16, groups: 1 }
+    if @syscall(49, fd, &address, sizeof(KernelAddress)) != 0 { os_close(fd); return false }
+    p.fd = fd
+    return true
+}
+
+fn ports_close(p: *Ports) {
+    if p.fd >= 0 { os_close(p.fd) }
+    p.fd = -1
+}
+
+// The number of the open card, as the kernel names it in its events.
+fn ports_card(p: *Ports, fd: i64) {
+    var info: [18]u64
+    p.major = 0
+    p.minor = 0
+    if @syscall(5, fd, &info[0]) != 0 { return }
+    let device = info[5]
+    p.major = ((device >> 8) & 0xfff) | ((device >> 32) & 0xfffff000)
+    p.minor = (device & 0xff) | ((device >> 12) & 0xffffff00)
+}
+
+fn ports_line(line: []const u8, want: []const u8) -> bool {
+    if line.len != want.len { return false }
+    for i in 0..line.len { if line[i] != want[i] { return false } }
+    return true
+}
+
+// The decimal number behind a name, or -1.
+fn ports_number(line: []const u8, name: []const u8) -> i64 {
+    if line.len <= name.len || line.len > name.len + 9 || !ports_line(line[..name.len], name) { return -1 }
+    var value: i64
+    for i in name.len..line.len {
+        if line[i] < 48 || line[i] > 57 { return -1 }
+        value = value * 10 + (line[i] - 48) as i64
+    }
+    return value
+}
+
+// Whether a message says that a monitor of this card came or went. Anyone may
+// have written it: only the kernel has port 0, and nothing in it is trusted.
+fn ports_message(p: *Ports, sender: *KernelAddress, length: i64, b: []const u8) -> bool {
+    if length != sizeof(KernelAddress) || sender.family != 16 || sender.pid != 0 || p.major == 0 { return false }
+    var drm: bool
+    var hotplug: bool
+    var major: i64 = -1
+    var minor: i64 = -1
+    var start: i64
+    for i in 0..b.len {
+        if b[i] != 0 { continue }
+        let line = b[start..i]
+        start = i + 1
+        if ports_line(line, "SUBSYSTEM=drm"[..]) { drm = true }
+        else if ports_line(line, "HOTPLUG=1"[..]) { hotplug = true }
+        else {
+            major = max_i64(major, ports_number(line, "MAJOR="[..]))
+            minor = max_i64(minor, ports_number(line, "MINOR="[..]))
+        }
+    }
+    return drm && hotplug && major == p.major as i64 && minor == p.minor as i64
+}
+
+// Several events that come close together are one.
+fn ports_event(p: *Ports, now: i64) {
+    if p.due_ns == 0 { p.first_ns = now }
+    p.due_ns = min_i64(now + PORT_REST_NS, p.first_ns + PORT_LIMIT_NS)
+}
+
+// What came from the socket: a message, or an error below zero. False to stop.
+fn ports_result(p: *Ports, sender: *KernelAddress, length: i64, b: []const u8, n: i64, now: i64) -> bool {
+    if n == -4 { return true }
+    if n == -11 { return false }
+    // ENOBUFS: events were lost, so there may have been one for this card.
+    if n == -105 { ports_event(p, now); return true }
+    if n < 0 { ports_close(p); ports_event(p, now); return false }
+    if ports_message(p, sender, length, b[..n]) { ports_event(p, now) }
+    return true
+}
+
+fn ports_read(p: *Ports, now: i64) {
+    var b: [8192]u8
+    for i in 0..PORT_MESSAGES {
+        var sender: KernelAddress
+        var length: u32 = sizeof(KernelAddress) as u32
+        let n = @syscall(45, p.fd, &b[0], 8192, 0x40, &sender, &length)
+        if !ports_result(p, &sender, length as i64, b[..], n, now) { return }
+    }
+}
+
+fn ports_want(p: *Ports, id: u32, now: i64) {
+    for i in 0..p.waiting { if p.queue[i] == id { return } }
+    if id == 0 || p.waiting == PORTS { return }
+    if p.waiting == 0 { p.wait_ns = now }
+    p.queue[p.waiting] = id
+    p.waiting += 1
+}
+
+fn ports_list(p: *Ports, fd: i64) {
+    let r = drmModeGetResources(fd as i32)
+    if r == null { return }
+    defer drmModeFreeResources(r)
+    let old_ids = p.ids
+    let old_seen = p.seen
+    let old_count = p.count
+    p.count = min_i64(r.connector_count as i64, PORTS)
+    for i in 0..p.count {
+        p.ids[i] = r.connectors[i]
+        p.seen[i] = 0
+        for j in 0..old_count { if old_ids[j] == p.ids[i] { p.seen[i] = old_seen[j] } }
+    }
+}
+
+fn ports_saw(p: *Ports, id: u32, state: i32) {
+    for i in 0..p.count { if p.ids[i] == id { p.seen[i] = state } }
+}
+
+// The output that uses a port or used it last.
+fn ports_user(heads: *KmsHeads, id: u32, c: *Connector) -> *Kms {
+    for i in 0..heads.count {
+        let k = &heads.list[i]
+        if k.connector == id || (c != null && k.known && k.port_kind == c.kind && k.port_number == c.number) { return k }
+    }
+    return null
+}
+
+// All ports at once, for a card that was just opened.
+fn ports_probe_all(p: *Ports, fd: i64, now: i64) {
+    p.due_ns = 0
+    p.waiting = 0
+    p.found = false
+    p.count = 0
+    ports_list(p, fd)
+    for i in 0..p.count {
+        let c = drmModeGetConnector(fd as i32, p.ids[i])
+        if c == null { continue }
+        p.seen[i] = c.connection
+        drmModeFreeConnector(c)
+    }
+    p.look_ns = now + PORT_LOOK_NS
+    p.slow_ns = now + PORT_SLOW_NS
+    p.ask_ns = now + PORT_SLOW_NS
+}
+
+// Put the ports in the queue. A monitor that could not be used gets another try.
+fn ports_round(p: *Ports, heads: *KmsHeads, all: bool, now: i64) {
+    ports_list(p, heads.list[0].fd)
+    heads.tried = 0
+    for i in 0..p.count {
+        var lit: bool
+        for j in 0..heads.count { lit = lit || (heads.list[j].connector == p.ids[i] && kms_lit(&heads.list[j])) }
+        if all || !lit { ports_want(p, p.ids[i], now) }
+    }
+    // One that the card does not list any more.
+    if all { for j in 0..heads.count { if heads.list[j].active { ports_want(p, heads.list[j].connector, now) } } }
+    p.slow_ns = now + PORT_SLOW_NS
+    p.ask_ns = now + PORT_SLOW_NS
+}
+
+// Some drivers learn of a change without an event. What they say is only a
+// reason to probe.
+fn ports_look(p: *Ports, fd: i64, now: i64) {
+    for i in 0..p.count {
+        let c = drmModeGetConnectorCurrent(fd as i32, p.ids[i])
+        if c == null { continue }
+        if c.connection != p.seen[i] { p.seen[i] = c.connection; ports_want(p, p.ids[i], now) }
+        drmModeFreeConnector(c)
+    }
+}
+
+// Right after a flip there is the most time until the next one. Without a flip
+// under way there is nothing to disturb.
+fn ports_quiet(p: *Ports, heads: *KmsHeads, now: i64) -> bool {
+    if p.flipped || now - p.wait_ns >= PORT_FLIP_NS { return true }
+    for i in 0..heads.count { if heads.list[i].pending { return false } }
+    return true
+}
+
+fn ports_probe_next(p: *Ports, heads: *KmsHeads, now: i64) {
+    let id = p.queue[0]
+    p.waiting -= 1
+    for i in 0..p.waiting { p.queue[i] = p.queue[i + 1] }
+    p.wait_ns = now
+    let c = drmModeGetConnector(heads.list[0].fd as i32, id)
+    let k = ports_user(heads, id, c)
+    if k != null { k.look = true; k.poll_ns = 0 }
+    if c == null { return }
+    ports_saw(p, id, c.connection)
+    if k == null && c.connection == 1 { p.found = true }
+    drmModeFreeConnector(c)
+}
+
+// Called at the end of each pass, when new frames are on their way. Returns the
+// milliseconds until the next call is needed.
+fn ports_tick(p: *Ports, heads: *KmsHeads, asked: bool, now: i64) -> i64 {
+    let fd = heads.list[0].fd
+    if p.due_ns != 0 && now >= p.due_ns { p.due_ns = 0; ports_round(p, heads, true, now) }
+    if (p.fd < 0 && now >= p.slow_ns) || (asked && now >= p.ask_ns) { ports_round(p, heads, false, now) }
+    if now >= p.look_ns { p.look_ns = now + PORT_LOOK_NS; ports_look(p, fd, now) }
+    var next = p.look_ns
+    if p.waiting > 0 {
+        if ports_quiet(p, heads, now) { p.flipped = false; ports_probe_next(p, heads, now); return 0 }
+        next = min_i64(next, p.wait_ns + PORT_FLIP_NS)
+    }
+    p.flipped = false
+    if p.due_ns != 0 { next = min_i64(next, p.due_ns) }
+    if p.fd < 0 { next = min_i64(next, p.slow_ns) }
+    return max_i64((next - now + 999999) / 1000000, 0)
+}
