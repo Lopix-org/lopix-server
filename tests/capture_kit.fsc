@@ -1,0 +1,246 @@
+// A client of LOPIX- inside of a test, without a connection: it reads what
+// the server has put into the output of the client, with the descriptors.
+import std.mem
+import std.os
+import std.testing
+import core.model
+import core.slots
+import core.windows
+import display.capture
+import display.capture_watch
+import display.scanout
+import display.composite
+import gpu.dri3
+import graphics.image
+import graphics.regions
+import graphics.renderer
+import protocol.dispatch
+import protocol.wire
+
+struct Seen {
+    // A frame, a state and a place of the pointer: the last of each, and how many.
+    frames: i64, states: i64, moves: i64,
+    buffer: i64, flags: u8, missed: u32, generation: u32, number: u32, time: u64,
+    x: i64, y: i64, serial: u32, shown: bool,
+    rects: [CAPTURE_RECTS]ScanRect, count: i64,
+    state: u8, stale: bool, width: i64, height: i64,
+}
+
+struct Taken {
+    id: u32, slot: i64, generation: u32, width: i64, height: i64, pitch: i64, format: u32, count: i64, bytes: i64, modifier: u64,
+    fds: [CAPTURE_BUFFERS]i64, views: [CAPTURE_BUFFERS]*u32,
+    seen: Seen,
+    // Which ones the client has now.
+    has: [CAPTURE_BUFFERS]bool,
+}
+
+// Any request, in the byte order of the client.
+fn say(s: *Server, c: *Client, q: []u8, op: u8, minor: u8) {
+    q[0] = op
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.out_len = 0
+    c.request_error = false
+    c.seq += 1
+    c.minor = minor as u16
+    dispatch_request(s, c, q)
+}
+
+fn capture_say(s: *Server, c: *Client, minor: u8, words: []const i64) {
+    var q: [320]u8
+    for i in 0..words.len { write32(q[..], 4 + i * 4, words[i] as u32, c.big) }
+    say(s, c, q[..4 + words.len * 4], CAPTURE_OPCODE, minor)
+}
+
+struct Want { kind: u8, storage: u8, pointer: u8, count: u8, source: u32, x: i64, y: i64, width: i64, height: i64, rate: u32, layouts: i64, layout: u64 }
+
+fn want_create(s: *Server, c: *Client, id: u32, w: Want) {
+    var q: [320]u8
+    write32(q[..], 4, id, c.big)
+    q[8] = w.kind; q[9] = w.storage; q[10] = w.pointer; q[11] = w.count
+    write32(q[..], 12, w.source, c.big)
+    write16(q[..], 16, w.x as u16, c.big)
+    write16(q[..], 18, w.y as u16, c.big)
+    write16(q[..], 20, w.width as u16, c.big)
+    write16(q[..], 22, w.height as u16, c.big)
+    write32(q[..], 24, w.rate, c.big)
+    write32(q[..], 28, w.layouts as u32, c.big)
+    for i in 0..w.layouts { dri3_write_modifier(q[..], 32 + i * 8, w.layout, c.big) }
+    say(s, c, q[..32 + w.layouts * 8], CAPTURE_OPCODE, 1)
+}
+
+fn refused(c: *Client, code: u8) -> bool { return c.request_error && c.out_len == 32 && c.output[0] == 0 && c.output[1] == code && c.output[10] == CAPTURE_OPCODE }
+
+fn taken_forget(t: *Taken) {
+    for i in 0..CAPTURE_BUFFERS {
+        if t.views[i] != null { @syscall(11, t.views[i], t.bytes) }
+        if t.fds[i] > 0 { os_close(t.fds[i]) }
+        t.views[i] = null
+        t.fds[i] = 0
+        t.has[i] = false
+    }
+}
+
+// GetBuffers, and the descriptors that come with the reply.
+fn taken_buffers(s: *Server, t: *Taken) -> bool {
+    let c = &s.clients[t.slot]
+    taken_forget(t)
+    capture_say(s, c, 2, [t.id as i64][..])
+    if c.request_error || c.out_len < 80 || c.output[0] != 1 { return false }
+    let b = c.output[0..c.out_len]
+    t.count = b[1] as i64
+    t.generation = read32(b, 8, c.big)
+    t.width = read16(b, 12, c.big) as i64
+    t.height = read16(b, 14, c.big) as i64
+    t.format = read32(b, 16, c.big)
+    t.pitch = read32(b, 32, c.big) as i64 / 4
+    t.modifier = dri3_read_modifier(b, 24, c.big)
+    t.bytes = dri3_read_modifier(b, 64, c.big) as i64
+    if c.outgoing_count != t.count { return false }
+    for i in 0..t.count {
+        t.fds[i] = c.outgoing[i]
+        let view = @syscall(9, 0, t.bytes, 1, 1, t.fds[i], 0)
+        if view > 0 { t.views[i] = view as *u32 }
+    }
+    c.outgoing_count = 0
+    c.out_len = 0
+    c.written = 0
+    return true
+}
+
+fn taken_open(s: *Server, t: *Taken, slot: i64, id: u32, w: Want) -> bool {
+    t[0] = Taken { id: id, slot: slot }
+    let c = &s.clients[slot]
+    want_create(s, c, id, w)
+    return !c.request_error && taken_buffers(s, t)
+}
+
+// What has come for this stream since the last look.
+fn taken_read(s: *Server, t: *Taken) {
+    let c = &s.clients[t.slot]
+    let b = c.output[0..c.out_len]
+    var at: i64
+    let e = &t.seen
+    while at + 32 <= c.out_len {
+        let part = b[at..]
+        var size: i64 = 32
+        if part[0] == 35 { size += read32(part, 4, c.big) as i64 * 4 }
+        if part[0] != 35 || part[1] != CAPTURE_OPCODE || read32(part, 12, c.big) != t.id { at += size; continue }
+        let kind = read16(part, 8, c.big)
+        if kind == CAPTURE_FRAME {
+            e.frames += 1
+            e.buffer = part[10] as i64
+            t.has[e.buffer] = true
+            e.flags = part[11]
+            e.generation = read32(part, 16, c.big)
+            e.missed = read32(part, 20, c.big)
+            e.time = dri3_read_modifier(part, 24, c.big)
+            e.x = read16(part, 32, c.big) as i16 as i64
+            e.y = read16(part, 34, c.big) as i16 as i64
+            e.serial = read32(part, 36, c.big)
+            e.shown = part[40] != 0
+            e.count = read16(part, 42, c.big) as i64
+            e.number = read32(part, 44, c.big)
+            for i in 0..e.count {
+                e.rects[i] = ScanRect { x: read16(part, 48 + i * 8, c.big) as i64, y: read16(part, 50 + i * 8, c.big) as i64,
+                    width: read16(part, 52 + i * 8, c.big) as i64, height: read16(part, 54 + i * 8, c.big) as i64 }
+            }
+        } else if kind == CAPTURE_STATE {
+            e.states += 1
+            e.state = part[10]
+            e.stale = part[11] != 0
+            e.width = read16(part, 20, c.big) as i64
+            e.height = read16(part, 22, c.big) as i64
+        } else if kind == CAPTURE_MOVED {
+            e.moves += 1
+            e.shown = part[10] != 0
+            e.serial = read32(part, 16, c.big)
+            e.x = read16(part, 20, c.big) as i16 as i64
+            e.y = read16(part, 22, c.big) as i16 as i64
+        }
+        at += size
+    }
+    c.out_len = 0
+    c.written = 0
+}
+
+fn taken_give(s: *Server, t: *Taken, i: i64) {
+    t.has[i] = false
+    capture_say(s, &s.clients[t.slot], 3, [t.id as i64, t.generation as i64, i][..])
+}
+fn taken_release(s: *Server, t: *Taken) { taken_give(s, t, t.seen.buffer) }
+fn taken_release_all(s: *Server, t: *Taken) { for i in 0..t.count { if t.has[i] { taken_give(s, t, i) } } }
+
+// Turns of the event loop until this stream has one more frame.
+fn taken_wait(s: *Server, t: *Taken) -> bool {
+    let before = t.seen.frames
+    let until = os_clock_ns() + 3000000000
+    while os_clock_ns() < until {
+        let _ = renderer_poll(s)
+        let _ = capture_tick(s)
+        taken_read(s, t)
+        if t.seen.frames != before { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+// Whether nothing is on its way and nothing is due.
+fn capture_calm(s: *Server) -> bool {
+    let state = s.capture as *CaptureState
+    if state == null { return true }
+    if capture_tick(s) >= 0 { return false }
+    for i in 0..state.top { if state.list[i] != null && state.list[i].work.stage != 0 { return false } }
+    return true
+}
+
+// Until the server has nothing more for anybody. Frames of this stream are given
+// back, so the last one shows what there is.
+fn taken_settle(s: *Server, t: *Taken) -> bool {
+    var first = true
+    let until = os_clock_ns() + 3000000000
+    while os_clock_ns() < until {
+        let _ = renderer_poll(s)
+        let calm = capture_calm(s)
+        let before = t.seen.frames
+        taken_read(s, t)
+        taken_release_all(s, t)
+        if t.seen.frames != before || first { first = false; continue }
+        if calm { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+fn taken_pixel(t: *Taken, x: i64, y: i64) -> u32 { return t.views[t.seen.buffer][y * t.pitch + x] }
+
+fn taken_color(t: *Taken, x: i64, y: i64) -> u32 { return taken_pixel(t, x, y) & 0xffffff }
+
+fn covers(t: *Taken, x: i64, y: i64) -> bool {
+    for i in 0..t.seen.count { let r = &t.seen.rects[i]; if x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height { return true } }
+    return false
+}
+
+// Main memory has the newest of every window.
+fn fetch_all(s: *Server) {
+    if !s.images.renderer.on { return }
+    var image = s.images.copies
+    while image != null {
+        if !image.derived { let _ = renderer_fetch(&s.images.renderer, image) }
+        image = image.next
+    }
+}
+
+// Pixels of the last frame that differ from what the processor paints now of the
+// same part of the screen. -1 when there is no picture.
+fn differs_from_screen(s: *Server, t: *Taken, left: i64, top: i64, cursor: bool) -> i64 {
+    if t.views[t.seen.buffer] == null || t.seen.frames == 0 { return -1 }
+    let pixels = heap_alloc_zeroed(t.width * t.height * 4) as *u32
+    if pixels == null { return -1 }
+    defer heap_free(pixels as *u8)
+    fetch_all(s)
+    scanout_view(s, pixels, t.width, cursor, left as u16, top as u16, t.width as u16, t.height as u16)
+    var wrong: i64
+    for y in 0..t.height { for x in 0..t.width { if ((pixels[y * t.width + x] ^ taken_pixel(t, x, y)) & 0xffffff) != 0 { wrong += 1 } } }
+    return wrong
+}

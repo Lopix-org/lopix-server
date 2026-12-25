@@ -1,0 +1,438 @@
+// LOPIX- with the processor: requests of good and bad clients in both byte
+// orders, what comes when something changes, and pictures of random windows compared
+// with the screen. tests/capture_card.fsc has the renderer and the monitor.
+import std.io
+import std.mem
+import std.os
+import std.testing
+import capture_kit
+import core.model
+import core.slots
+import core.windows
+import display.capture
+import display.capture_watch
+import display.composite
+import display.monitors
+import display.scanout
+import graphics.image
+import graphics.regions
+import graphics.render
+import graphics.shm
+import picture_script
+import protocol.wire
+
+fn wide(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y & 0xffff) << 16 }
+
+fn plain_server(width: u16, height: u16) -> *Server {
+    let s = server_new(width, height)
+    if s == null { return null }
+    s.keep_session = true
+    let c = person(s, 0)
+    context(s, c)
+    return s
+}
+
+// Gone, and nothing is left of it: no memory, no descriptors, no watcher.
+fn end(s: *Server, t: *Taken) {
+    taken_forget(t)
+    let slot = t.slot
+    if s.clients[slot].active { server_disconnect(s, slot) }
+}
+
+fn descriptors() -> i64 {
+    var n: i64
+    for fd in 0..512 { if @syscall(72, fd, 1, 0) >= 0 { n += 1 } }
+    return n
+}
+
+fn requests(big: bool) {
+    let s = plain_server(64, 48)
+    if s == null { test_expect(false, "server"); return }
+    let c = person(s, 1)
+    let other = person(s, 2)
+    c.big = big
+    let b = c.base
+    var q: [16]u8
+    mem_copy_bytes(&q[8], CAPTURE_NAME, 8)
+    capture_say(s, c, 0, [1][..])
+    test_expect(c.out_len == 32 && c.output[0] == 1 && read32(c.output[0..32], 8, big) == CAPTURE_VERSION &&
+        read32(c.output[0..32], 12, big) == 0 && read32(c.output[0..32], 16, big) == 8, "version, no graphics memory here, buffers")
+    test_expect(s.capture == null, "a question makes nothing")
+    let area = Want { kind: CAPTURE_AREA, count: 2, source: ROOT, x: 8, y: 4, width: 16, height: 12 }
+    var bad = area
+    want_create(s, c, other.base + 1, area)
+    test_expect(refused(c, 14), "the ID of another client")
+    bad = area; bad.kind = 3; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "an unknown source")
+    bad = area; bad.storage = 2; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "an unknown storage")
+    bad = area; bad.pointer = 3; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "an unknown pointer mode")
+    bad = area; bad.count = 0; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "no buffers")
+    bad = area; bad.count = 9; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "too many buffers")
+    bad = area; bad.width = 57; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "past the screen")
+    bad = area; bad.x = -1; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "before the screen")
+    bad = area; bad.height = 0; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "nothing at all")
+    bad = area; bad.source = 0x999; want_create(s, c, b + 1, bad); test_expect(refused(c, 3), "no window")
+    bad = area; bad.kind = CAPTURE_OUTPUT; bad.source = 0x999; want_create(s, c, b + 1, bad); test_expect(refused(c, 2), "no output")
+    bad = area; bad.storage = CAPTURE_DMABUF; want_create(s, c, b + 1, bad); test_expect(refused(c, 8), "graphics memory without a card")
+    bad = area; bad.layouts = 33; want_create(s, c, b + 1, bad); test_expect(refused(c, 16), "too many layouts")
+    for minor in 0..6 {
+        capture_say(s, c, minor as u8, [1, 2, 3, 4, 5][..])
+        test_expect(refused(c, 16), "a wrong length")
+    }
+    capture_say(s, c, 6, [1][..])
+    test_expect(refused(c, 1), "an unknown request")
+    test_expect(s.capture == null && (s.composite as *CompositeState).watchers == 0, "nothing came of all that")
+
+    var t: Taken
+    test_expect(taken_open(s, &t, 1, b + 1, area) && t.count == 2 && t.width == 16 && t.height == 12 && t.generation == 1 && t.format == DRM_XRGB && t.pitch == 16, "a stream")
+    test_expect(!valid_new_id(s, c, b + 1), "its ID is taken")
+    want_create(s, c, b + 1, area)
+    test_expect(refused(c, 14), "and not given twice")
+    for minor in 2..5 {
+        if minor == 3 { capture_say(s, other, 3, [(b + 1) as i64, 1, 0][..]) } else { capture_say(s, other, minor as u8, [(b + 1) as i64][..]) }
+        test_expect(refused(other, 2), "another client has no say in it")
+    }
+    capture_say(s, c, 3, [t.id as i64, t.generation as i64, 0][..])
+    test_expect(refused(c, 2), "a buffer that it does not have")
+    test_expect(taken_wait(s, &t) && t.seen.number == 0 && t.seen.missed == 0 && t.seen.generation == 1 && t.seen.flags == CAPTURE_WHOLE, "the first frame comes by itself")
+    test_expect(t.seen.count == 1 && t.seen.rects[0].x == 0 && t.seen.rects[0].width == 16 && t.seen.rects[0].height == 12, "with all of the picture")
+    let now = (os_clock_ns() / 1000) as u64
+    test_expect(t.seen.time <= now && now - t.seen.time < 3000000, "and its time")
+    capture_say(s, c, 3, [t.id as i64, t.generation as i64, 9][..])
+    test_expect(refused(c, 2), "a buffer that there is not")
+    capture_say(s, c, 3, [t.id as i64, (t.generation + 1) as i64, 0][..])
+    test_expect(!c.request_error, "a buffer of another set is no error")
+    taken_release(s, &t)
+    test_expect(!c.request_error, "given back")
+    capture_say(s, c, 3, [t.id as i64, t.generation as i64, t.seen.buffer as i64][..])
+    test_expect(refused(c, 2), "but only once")
+
+    // What the client can do with a descriptor.
+    let fd = t.fds[0]
+    test_expect(@syscall(77, fd, 0) != 0 && @syscall(77, fd, 1 << 20) != 0, "the size stays")
+    test_expect(@syscall(9, 0, t.bytes, 3, 1, fd, 0) < 0, "it cannot be written")
+    test_expect(@syscall(1, fd, &q[0], 8) < 0 && @syscall(285, fd, 3, 0, 4096) != 0, "in no other way either")
+    test_expect(@syscall(72, fd, 1033, 8) != 0, "and nobody can add seals")
+
+    capture_say(s, c, 5, [1][..0])
+    test_expect(c.output[0] == 1 && read16(c.output[0..32], 12, big) == 16 && c.out_len == 32 + 16 * 16 * 4, "the shape of the pointer")
+    capture_say(s, c, 4, [t.id as i64][..])
+    test_expect(!c.request_error && s.capture == null && valid_new_id(s, c, b + 1), "the end leaves nothing")
+    end(s, &t)
+    server_free(s)
+}
+
+fn changes() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let a = &s.clients[0]
+    let c = person(s, 1)
+    window(s, a, a.base + 1, 20, 20)
+    ask(s, a, 12, 0, [(a.base + 1) as i64, 3, 10, 10][..])
+    fill(s, a, a.base + 1, 0x112233, 0, wide(20, 20))
+    var t: Taken
+    test_expect(taken_open(s, &t, 1, c.base + 1, Want { kind: CAPTURE_AREA, count: 2, source: ROOT, x: 8, y: 8, width: 30, height: 30 }) && taken_wait(s, &t), "a part of the screen")
+    test_expect(taken_color(&t, 2, 2) == 0x112233 && differs_from_screen(s, &t, 8, 8, false) == 0, "its picture")
+    let idle = t.seen.frames
+    test_expect(capture_calm(s), "then nothing is due")
+    fill(s, a, ROOT, 0x445566, wide(50, 2), wide(8, 4))
+    pixmap(s, a, a.base + 5, 8, 8)
+    fill(s, a, a.base + 5, 0x999999, 0, wide(8, 8))
+    test_expect(capture_calm(s), "also after a change beside it")
+    taken_read(s, &t)
+    test_expect(t.seen.frames == idle, "no frame without a change")
+    taken_release(s, &t)
+    fill(s, a, a.base + 1, 0x778899, wide(3, 4), wide(5, 6))
+    test_expect(taken_wait(s, &t) && t.seen.count == 1 && t.seen.flags == 0, "a change")
+    let r = t.seen.rects[0]
+    test_expect(r.x == 5 && r.y == 6 && r.width == 5 && r.height == 6 && differs_from_screen(s, &t, 8, 8, false) == 0, "tells its place")
+
+    // The client keeps both buffers.
+    fill(s, a, a.base + 1, 0x010203, 0, wide(2, 2))
+    test_expect(taken_wait(s, &t), "one more")
+    let frames = t.seen.frames
+    let kept = t.seen.buffer
+    let old = taken_pixel(&t, 2, 2)
+    var other: Taken
+    test_expect(taken_open(s, &other, 0, a.base + 40, Want { kind: CAPTURE_OUTPUT, count: 1, source: OUTPUT_ID }) && taken_wait(s, &other), "another reader")
+    for i in 0..3 {
+        taken_release(s, &other)
+        fill(s, a, a.base + 1, 0x101010 * (i + 1), wide(i * 2, 0), wide(2, 2))
+        test_expect(taken_wait(s, &other), "is served")
+    }
+    taken_read(s, &t)
+    test_expect(t.seen.frames == frames && taken_pixel(&t, 2, 2) == old, "while the slow one has its old picture and no news")
+    taken_release(s, &t)
+    test_expect(taken_wait(s, &t) && t.seen.buffer == kept && t.seen.missed == 3 && t.seen.number as i64 == frames, "until it gives one back, and hears what it missed")
+    test_expect(covers(&t, 2, 2) && covers(&t, 7, 2) && differs_from_screen(s, &t, 8, 8, false) == 0, "with all of the changes")
+    taken_forget(&other)
+    capture_say(s, a, 4, [other.id as i64][..])
+
+    // A background that nobody draws.
+    test_expect(taken_settle(s, &t), "calm")
+    ask(s, a, 1, 24, [(a.base + 2) as i64, ROOT as i64, wide(30, 12), wide(6, 6), wide(1, 1), VISUAL as i64, 2 | 8, 0x00ff00, 0xff0000][..])
+    ask(s, a, 8, 0, [(a.base + 2) as i64][..])
+    test_expect(taken_settle(s, &t) && differs_from_screen(s, &t, 8, 8, false) == 0, "a window comes")
+    ask(s, a, 2, 0, [(a.base + 2) as i64, 8, 0x0000ff][..])
+    test_expect(taken_settle(s, &t) && differs_from_screen(s, &t, 8, 8, false) == 0, "and gets another border")
+    s.saver.timeout = 10
+    ask(s, a, 115, 1, [1][..0])
+    test_expect(s.saver.active && taken_settle(s, &t) && taken_color(&t, 2, 2) == 0, "a dark screen is black")
+    ask(s, a, 115, 0, [1][..0])
+    test_expect(!s.saver.active && taken_settle(s, &t) && differs_from_screen(s, &t, 8, 8, false) == 0, "and comes back")
+    end(s, &t)
+    server_free(s)
+}
+
+fn one_window() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let a = &s.clients[0]
+    let c = person(s, 1)
+    let w = a.base + 1
+    window(s, a, w, 20, 16)
+    ask(s, a, 12, 0, [w as i64, 3, 4, 4][..])
+    fill(s, a, w, 0x112233, 0, wide(20, 16))
+    window(s, a, a.base + 2, 40, 40)
+    fill(s, a, a.base + 2, 0xffffff, 0, wide(40, 40))
+    var t: Taken
+    test_expect(taken_open(s, &t, 1, c.base + 1, Want { kind: CAPTURE_WINDOW, count: 3, source: w, pointer: CAPTURE_POINTER_DRAWN }) && t.width == 20 && t.height == 16 && taken_wait(s, &t), "a window that another one covers")
+    test_expect(taken_color(&t, 0, 0) == 0x112233 && taken_color(&t, 19, 15) == 0x112233, "has its own picture")
+    test_expect(!t.seen.shown, "the pointer is over the other one")
+    fill(s, a, w, 0x445566, wide(1, 1), wide(2, 2))
+    taken_release(s, &t)
+    test_expect(taken_wait(s, &t) && t.seen.rects[0].x == 1 && taken_color(&t, 1, 1) == 0x445566, "its changes come though nobody sees them")
+    // One that a compositor keeps off the screen.
+    ask(s, a, COMPOSITE_OPCODE, 1, [w as i64, 1][..])
+    fill(s, a, w, 0x778899, wide(5, 5), wide(2, 2))
+    test_expect(taken_settle(s, &t) && taken_color(&t, 5, 5) == 0x778899 && taken_color(&t, 1, 1) == 0x445566, "also with a compositor")
+    ask(s, a, COMPOSITE_OPCODE, 3, [w as i64, 1][..])
+
+    // Shapes and windows inside.
+    ask(s, a, 1, 24, [(a.base + 3) as i64, w as i64, wide(10, 10), wide(30, 30), wide(0, 1), VISUAL as i64, 2, 0x00aa00][..])
+    ask(s, a, 8, 0, [(a.base + 3) as i64][..])
+    test_expect(taken_settle(s, &t) && taken_color(&t, 12, 12) == 0x00aa00, "a window inside")
+    ask(s, a, SHAPE_OPCODE, 1, [0, w as i64, 0, wide(0, 0), wide(15, 16)][..])
+    test_expect(taken_settle(s, &t) && taken_pixel(&t, 17, 12) == 0 && taken_color(&t, 12, 12) == 0x00aa00, "outside of its shape there is nothing")
+
+    // Size, unmapping, end.
+    ask(s, a, 12, 0, [w as i64, 4 | 8, 24, 18][..])
+    let _ = capture_tick(s)
+    taken_read(s, &t)
+    test_expect(t.seen.states == 1 && t.seen.stale && t.seen.state == CAPTURE_SHOWN && t.seen.width == 24 && t.seen.height == 18, "a new size is told")
+    fill(s, a, w, 0x0a0b0c, 0, wide(24, 18))
+    test_expect(capture_calm(s), "and no frame comes for the old one")
+    capture_say(s, c, 3, [t.id as i64, t.generation as i64, 0][..])
+    test_expect(!c.request_error, "whatever is given back of it")
+    let before = t.generation
+    test_expect(taken_buffers(s, &t) && t.generation == before + 1 && t.width == 24 && taken_wait(s, &t) && (t.seen.flags & CAPTURE_WHOLE) != 0, "until there are new buffers")
+    ask(s, a, 10, 0, [w as i64][..])
+    let _ = capture_tick(s)
+    taken_read(s, &t)
+    test_expect(t.seen.state == CAPTURE_HIDDEN && !t.seen.stale, "it is unmapped")
+    ask(s, a, 8, 0, [w as i64][..])
+    taken_release(s, &t)
+    test_expect(taken_wait(s, &t) && t.seen.state == CAPTURE_SHOWN, "and back with a picture")
+    ask(s, a, 4, 0, [w as i64][..])
+    window(s, a, w, 24, 18)
+    let _ = capture_tick(s)
+    taken_read(s, &t)
+    test_expect(t.seen.state == CAPTURE_GONE, "its end is told, though another window has the ID")
+    let frames = t.seen.frames
+    fill(s, a, w, 0x0a0b0c, 0, wide(24, 18))
+    test_expect(capture_calm(s), "which is not shown")
+    taken_read(s, &t)
+    capture_say(s, c, 2, [t.id as i64][..])
+    test_expect(t.seen.frames == frames && refused(c, 8), "nor given buffers")
+    end(s, &t)
+    server_free(s)
+}
+
+// A window with alpha keeps it.
+fn alpha() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let a = &s.clients[0]
+    ask(s, a, 78, 0, [(a.base + 30) as i64, ROOT as i64, ARGB_VISUAL as i64][..])
+    ask(s, a, 1, 32, [(a.base + 1) as i64, ROOT as i64, 0, wide(10, 10), wide(0, 1), ARGB_VISUAL as i64, 2 | 8 | 0x2000, 0x80402010, 0, (a.base + 30) as i64][..])
+    ask(s, a, 8, 0, [(a.base + 1) as i64][..])
+    var t: Taken
+    test_expect(taken_open(s, &t, 0, a.base + 9, Want { kind: CAPTURE_WINDOW, count: 1, source: a.base + 1 }) && taken_wait(s, &t), "a window with alpha")
+    test_expect(t.format == DRM_ARGB && taken_pixel(&t, 3, 3) == 0x80402010, "has it in the picture")
+    end(s, &t)
+    server_free(s)
+}
+
+fn pointer() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let a = &s.clients[0]
+    let c = person(s, 1)
+    s.pointer_x = 10
+    s.pointer_y = 10
+    fill(s, a, ROOT, 0x303030, 0, wide(64, 48))
+    var apart: Taken
+    var drawn: Taken
+    let area = Want { kind: CAPTURE_AREA, count: 2, source: ROOT, x: 4, y: 4, width: 40, height: 40 }
+    var how = area
+    how.pointer = CAPTURE_POINTER_APART
+    test_expect(taken_open(s, &apart, 1, c.base + 1, how) && taken_wait(s, &apart), "the pointer apart")
+    test_expect(apart.seen.shown && apart.seen.x == 6 && apart.seen.y == 6 && apart.seen.serial != 0 && taken_color(&apart, 6, 6) == 0x303030, "is told and not in the picture")
+    how.pointer = CAPTURE_POINTER_DRAWN
+    test_expect(taken_open(s, &drawn, 0, a.base + 41, how) && taken_wait(s, &drawn), "the pointer drawn in")
+    test_expect(differs_from_screen(s, &drawn, 4, 4, true) == 0 && taken_color(&drawn, 6, 7) != 0x303030, "is in the picture")
+    taken_release(s, &drawn)
+    let frames = apart.seen.frames
+    s.pointer_x = 20
+    test_expect(taken_wait(s, &drawn) && differs_from_screen(s, &drawn, 4, 4, true) == 0, "it moves")
+    test_expect(covers(&drawn, 6, 6) && covers(&drawn, 16, 6), "from one place to the other")
+    taken_read(s, &apart)
+    test_expect(apart.seen.frames == frames && apart.seen.moves == 1 && apart.seen.x == 16, "and that is no new picture for the other stream")
+    // The events wait for a client that does not read.
+    let _ = capture_tick(s)
+    for i in 0..50 { s.pointer_x = (20 + i % 5) as i16; let _ = capture_tick(s) }
+    test_expect(s.clients[1].out_len <= 32, "a client that does not read has one of them")
+    s.pointer_x = 60
+    taken_read(s, &apart)
+    let _ = capture_tick(s)
+    taken_read(s, &apart)
+    test_expect(!apart.seen.shown && apart.seen.moves >= 2, "it leaves")
+    let moves = apart.seen.moves
+    s.pointer_x = 62
+    let _ = capture_tick(s)
+    taken_read(s, &apart)
+    test_expect(apart.seen.moves == moves, "and nobody hears where it is then")
+    end(s, &apart)
+    end(s, &drawn)
+    server_free(s)
+}
+
+fn pace() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let a = &s.clients[0]
+    var t: Taken
+    test_expect(taken_open(s, &t, 0, a.base + 9, Want { kind: CAPTURE_AREA, count: 8, source: ROOT, width: 8, height: 8, rate: 20000 }) && taken_wait(s, &t), "20 in a second")
+    let first = t.seen.time
+    for i in 0..6 {
+        taken_release(s, &t)
+        fill(s, a, ROOT, i, 0, wide(4, 4))
+        test_expect(taken_wait(s, &t), "one after the other")
+    }
+    let span = t.seen.time - first
+    test_expect(span >= 280000, "are not more than that")
+    end(s, &t)
+    server_free(s)
+}
+
+fn hostile() {
+    let s = plain_server(64, 48)
+    if s == null { return }
+    let fds = descriptors()
+    let owned = s.images.owned
+    let c = person(s, 1)
+    // Many streams, some without buffers, and the end of the client.
+    for i in 0..60 {
+        want_create(s, c, c.base + 100 + i as u32, Want { kind: CAPTURE_OUTPUT, count: 8, source: OUTPUT_ID })
+        test_expect(!c.request_error, "one more")
+        if i < 20 {
+            capture_say(s, c, 2, [(c.base + 100 + i as u32) as i64][..])
+            test_expect(c.out_len == 80 || c.request_error, "buffers, or an error")
+            for k in 0..c.outgoing_count { os_close(c.outgoing[k]) }
+            c.outgoing_count = 0
+        }
+    }
+    // Descriptors that are never sent.
+    for i in 0..9 { capture_say(s, c, 2, [(c.base + 120 + i as u32) as i64][..]) }
+    test_expect(refused(c, 11) && c.outgoing_count == 64, "a client that takes no descriptors gets an error, not its end")
+    let _ = capture_tick(s)
+    test_expect(s.images.owned > owned, "the memory is on its account")
+    server_disconnect(s, 1)
+    test_expect(s.capture == null && s.images.owned == owned && descriptors() == fds, "nothing of a dead client is left")
+    for i in 0..CAPTURE_LIMIT + 1 {
+        if i % 512 == 0 { let _ = person(s, 1 + i / 512) }
+        let d = &s.clients[1 + i / 512]
+        want_create(s, d, d.base + 100 + i as u32, Want { kind: CAPTURE_OUTPUT, count: 1, source: OUTPUT_ID })
+        test_expect(d.request_error == (i == CAPTURE_LIMIT), "the table has an end")
+    }
+    for i in 1..4 { server_disconnect(s, i) }
+    s.images.owned_limit = s.images.owned + 100
+    let d = person(s, 1)
+    want_create(s, d, d.base + 1, Want { kind: CAPTURE_OUTPUT, count: 8, source: OUTPUT_ID })
+    capture_say(s, d, 2, [(d.base + 1) as i64][..])
+    test_expect(refused(d, 11), "no memory is an error")
+    // The screen gets smaller under a stream.
+    s.images.owned_limit = s.images.owned + (1 << 30)
+    var t: Taken
+    test_expect(taken_open(s, &t, 1, d.base + 2, Want { kind: CAPTURE_AREA, count: 2, source: ROOT, x: 20, y: 20, width: 40, height: 20 }) && taken_wait(s, &t), "a part")
+    test_expect(win_screen_resize(s, 30, 30) && taken_settle(s, &t) && taken_pixel(&t, 20, 5) == 0 && taken_pixel(&t, 5, 15) == 0, "what is no screen any more is black")
+    end(s, &t)
+    server_free(s)
+}
+
+struct Dice { state: u64 }
+fn roll(d: *Dice, sides: i64) -> i64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    return (d.state >> 33) as i64 % sides
+}
+
+// Random windows and drawing. The stream always ends with what the screen has.
+fn random(seed: i64) {
+    let s = plain_server(160, 100)
+    if s == null { return }
+    let a = &s.clients[0]
+    let c = person(s, 1)
+    let b = a.base as i64
+    var d = Dice { state: seed as u64 }
+    pixmap(s, a, a.base + 50, 16, 16)
+    fill(s, a, a.base + 50, 0x5588aa, 0, wide(16, 16))
+    for i in 0..5 {
+        ask(s, a, 1, 24, [b + 1 + i, ROOT as i64, wide(roll(&d, 120), roll(&d, 70)), wide(20 + roll(&d, 40), 20 + roll(&d, 30)), wide(i % 3, 1), VISUAL as i64, 2 | 8, 0x112233 * i, 0xaa5500][..])
+        ask(s, a, 1, 24, [b + 11 + i, b + 1 + i, wide(5, 5), wide(12, 12), wide(1, 1), VISUAL as i64, 1, b + 50][..])
+        ask(s, a, 8, 0, [b + 11 + i][..])
+        ask(s, a, 8, 0, [b + 1 + i][..])
+    }
+    var t: Taken
+    if !taken_open(s, &t, 1, c.base + 1, Want { kind: CAPTURE_AREA, count: 1 + (seed % 3) as u8, source: ROOT, x: 10, y: 10, width: 130, height: 80, pointer: CAPTURE_POINTER_DRAWN }) { test_expect(false, "a stream"); return }
+    for step in 0..250 {
+        let w = b + 1 + roll(&d, 5) + 10 * roll(&d, 2)
+        let at = wide(roll(&d, 50) - 5, roll(&d, 40) - 5)
+        let size = wide(1 + roll(&d, 40), 1 + roll(&d, 30))
+        match roll(&d, 14) {
+            0, 1, 2 => { fill(s, a, w as u32, roll(&d, 1 << 24), at, size) }
+            3 => { fill(s, a, (b + 50) as u32, roll(&d, 1 << 24), at, size) }
+            4 => { fill(s, a, ROOT, roll(&d, 1 << 24), at, size) }
+            5 => { ask(s, a, 61, 0, [w, at, size][..]) }
+            6 => { ask(s, a, 12, 0, [w, 3, roll(&d, 130), roll(&d, 80)][..]) }
+            7 => { ask(s, a, 12, 0, [w, 12, 5 + roll(&d, 60), 5 + roll(&d, 40)][..]) }
+            8 => { ask(s, a, 12, 0, [w, 64, roll(&d, 5)][..]) }
+            9 => { ask(s, a, 8 + 2 * roll(&d, 2) as u8, 0, [w][..]) }
+            10 => { ask(s, a, 2, 0, [w, 2, roll(&d, 1 << 24)][..]) }
+            11 => { ask(s, a, SHAPE_OPCODE, 1, [roll(&d, 3) << 24, w, 0, at, size][..]) }
+            12 => { ask(s, a, COMPOSITE_OPCODE, (1 + 2 * roll(&d, 2)) as u8, [w, roll(&d, 2)][..]) }
+            _ => { s.pointer_x = roll(&d, 160) as i16; s.pointer_y = roll(&d, 100) as i16 }
+        }
+        let _ = capture_tick(s)
+        if roll(&d, 4) != 0 { continue }
+        if !taken_settle(s, &t) || differs_from_screen(s, &t, 10, 10, true) != 0 {
+            io_eprint("seed and step "); io_print_i64(seed); io_eprint(" "); io_print_i64(step); io_eprintln("")
+            test_expect(false, "the stream shows the screen")
+            break
+        }
+    }
+    test_expect(t.seen.frames > 20, "there were frames")
+    end(s, &t)
+    server_free(s)
+}
+
+fn main() -> i64 {
+    requests(false)
+    requests(true)
+    changes()
+    one_window()
+    alpha()
+    pointer()
+    pace()
+    hostile()
+    for seed in 1..13 { random(seed) }
+    return test_finish()
+}
