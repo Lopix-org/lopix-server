@@ -10,6 +10,7 @@ import backends.native.native_input
 import backends.native.kms
 import backends.native.direct
 import backends.native.flip
+import backends.native.ports
 import backends.native.card
 import backends.native.atomic
 import display.scanout
@@ -21,12 +22,12 @@ const TOKEN_SEAT: u64 = TOKEN_OWN | 4
 const TOKEN_INPUT: u64 = TOKEN_OWN | 5
 const TOKEN_DRM: u64 = TOKEN_OWN | 6
 const TOKEN_READY: u64 = TOKEN_OWN | 7
+const TOKEN_PORTS: u64 = TOKEN_OWN | 8
 
 struct NativeDisplay {
     session: Seat, devices: NativeInput, heads: KmsHeads,
     reconnect: i64, cursor: ScanCursor,
-    // When to look for a monitor on the ports that no output has.
-    search_ns: i64,
+    ports: Ports,
     // `old_way` after the driver refused atomic control. It stays until the
     // server ends, so the two ways never take turns.
     card: Card, old_way: bool,
@@ -101,6 +102,7 @@ fn lose_device(s: *Server, n: *NativeDisplay) {
 fn native_close(s: *Server, n: *NativeDisplay) {
     native_input_close(&n.devices)
     release_output(s, n)
+    ports_close(&n.ports)
     seat_close(&n.session)
 }
 
@@ -135,6 +137,7 @@ fn open_card(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
         release_output(s, n)
         return false
     }
+    ports_card(&n.ports, a.fd)
     return true
 }
 
@@ -202,7 +205,7 @@ fn light_each(s: *Server, heads: *KmsHeads, initial: bool) -> bool {
         let k = &heads.list[i]
         if !kms_ready(k) || kms_activate(k, s) { continue }
         if (i == 0 && (initial || s.output_count == 1)) || (initial && s.outputs[i].color != null) { return false }
-        if !initial && i < s.output_count { kms_retire(k, false); continue }
+        if !initial && i < s.output_count { kms_retire(k, false); k.look = true; continue }
         // This one stays dark. RandR can still ask for it again.
         k.options.current = -1
         k.disabled = true
@@ -224,6 +227,7 @@ fn light_outputs(s: *Server, n: *NativeDisplay) -> bool {
     for i in 0..MAX_OUTPUTS { if initial || i >= s.output_count { heads.list[i].known = false } }
     heads.count = s.output_count
     heads.tried = 0
+    ports_probe_all(&n.ports, a.fd, os_clock_ns())
     for i in 0..heads.count { heads.list[i].fd = a.fd }
     let first = kms_prepare_head(a, s, w, h, &s.outputs[0].monitor.list)
     if n.card.refused || (!first && initial) { return false }
@@ -271,7 +275,6 @@ fn light_outputs(s: *Server, n: *NativeDisplay) -> bool {
         heads.list[i].poll_ns = now + 1000000000
     }
     if !initial { for i in known..heads.count { monitor_change(s, &s.outputs[i].monitor, true, true, true, true) } }
-    n.search_ns = now + 1000000000
     s.preferred = false
     s.atomic_kms = n.card.atomic
     s.repaint = true
@@ -296,6 +299,7 @@ fn native_resume(s: *Server, n: *NativeDisplay, ep: i64, initial: bool) -> bool 
 
 fn native_heads(s: *Server, n: *NativeDisplay) {
     n.heads.count = 1
+    n.ports.fd = -1
     for i in 0..MAX_OUTPUTS {
         n.heads.list[i] = Kms { fd: -1, card: &n.card, all: &n.heads, index: i,
             clock: &s.outputs[i].clock, cursor: &n.cursor }
@@ -309,15 +313,22 @@ fn native_open(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
         io_eprintln("Native output requires libseat and an available active seat")
         return false
     }
+    if ports_open(&n.ports) && !watch_fd(ep, 1, n.ports.fd, 1, TOKEN_PORTS) { ports_close(&n.ports) }
     return native_resume(s, n, ep, true)
 }
 
 fn output_event(s: *Server, n: *NativeDisplay, flags: u32, now: i64) {
-    if (flags & 24) != 0 || !kms_dispatch(&n.heads.list[0]) { lose_device(s, n) }
-    else { direct_advance(s, now) }
+    var before: i64
+    for i in 0..n.heads.count { before += n.heads.list[i].flips }
+    if (flags & 24) != 0 || !kms_dispatch(&n.heads.list[0]) { lose_device(s, n); return }
+    for i in 0..n.heads.count { before -= n.heads.list[i].flips }
+    n.ports.flipped = n.ports.flipped || before != 0
+    direct_advance(s, now)
 }
 
 fn native_event_batch(s: *Server, n: *NativeDisplay, ep: i64, events: []const PollEvent) -> bool {
+    // Also while the seat is away, or the socket would stay ready.
+    for event in events { if event.token == TOKEN_PORTS { ports_read(&n.ports, os_clock_ns()) } }
     // A pause can be delivered in the same batch as stale input or page
     // flips. Complete the handoff first and discard old device readiness.
     for event in events {
@@ -363,12 +374,12 @@ fn retire_head(s: *Server, k: *Kms, st: *MonState) {
 }
 
 // A monitor on a port that was never used gets a new output, which is off until
-// a client wants it.
-fn add_head(s: *Server, n: *NativeDisplay) {
+// a client wants it. False when no port is left to try.
+fn add_head(s: *Server, n: *NativeDisplay) -> bool {
     let max = &s.outputs[0].monitor.list.entries[0]
     let a = &n.heads.list[0]
     let k = find_head(s, n, max.width, max.height)
-    if k == null { return }
+    if k == null { return false }
     let first = s.output_count == 1
     direct_leave(s)
     k.options.current = -1
@@ -377,7 +388,7 @@ fn add_head(s: *Server, n: *NativeDisplay) {
         kms_retire(k, false)
         k.known = false
         n.heads.count -= 1
-        return
+        return true
     }
     power_wake(s)
     s.output_count = n.heads.count
@@ -394,45 +405,48 @@ fn add_head(s: *Server, n: *NativeDisplay) {
     publish_head(s, k, st)
     monitor_change(s, st, true, true, true, true)
     k.poll_ns = os_clock_ns() + 1000000000
+    return true
 }
 
-// After each search the ports have a second of rest, but a found monitor is
-// followed at once by a look for the next.
-fn search_heads(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
-    if n.heads.count == MAX_OUTPUTS { return -1 }
-    if now >= n.search_ns {
-        n.search_ns = now + 1000000000
-        let before = n.heads.count
-        add_head(s, n)
-        if n.heads.count > before { n.search_ns = now }
-        else { n.heads.tried = 0 }
-        let first = &n.heads.list[0]
-        if n.card.refused {
-            if kms_lit(first) || kms_others_lit(first) { n.card.refused = false }
-            else { first.flip.gone = true; return 0 }
-        }
+// One monitor in each pass. A port that did not work is tried again after the
+// next round of probes.
+fn search_heads(s: *Server, n: *NativeDisplay) -> i64 {
+    if !n.ports.found || n.heads.count == MAX_OUTPUTS { return -1 }
+    n.ports.found = add_head(s, n)
+    let first = &n.heads.list[0]
+    if n.card.refused {
+        if kms_lit(first) || kms_others_lit(first) { n.card.refused = false }
+        else { first.flip.gone = true }
     }
-    return (n.search_ns - now + 999999) / 1000000
+    if n.ports.found { return 0 }
+    return -1
 }
 
-fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
+fn tick_head(s: *Server, n: *NativeDisplay, k: *Kms, st: *MonState, now: i64) -> i64 {
     let news = flip_watch(k, s, now)
     if k.flip.gone { return 0 }
     if now >= k.poll_ns {
         if k.active {
-            if k.relight || !kms_connected(k) {
+            let same = !k.relight && kms_connected(k)
+            if same { output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel) }
+            else if k.relight || k.look {
                 retire_head(s, k, st)
                 if k.flip.gone { return 0 }
-            } else { output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel) }
+                k.look = true
+            } else { ports_want(&n.ports, k.connector, now) }
         }
-        if !k.active {
+        let look = k.look
+        k.look = false
+        // A monitor that cannot be used is left alone until its port was probed
+        // again. A refused commit may pass by itself.
+        if !k.active && look {
             let max = &s.outputs[0].monitor.list.entries[0]
             if kms_prepare_head(k, s, max.width, max.height, &st.list) {
                 if kms_activate(k, s) {
                     // This head is lit. Do not leave the others dark.
                     power_wake(s)
                     publish_head(s, k, st)
-                } else { kms_retire(k, false) }
+                } else { kms_retire(k, false); k.look = true }
             } else if k.unplugged && st.list.native { lost_head(s, st) }
         }
         if k.card != null && k.card.refused {
@@ -444,6 +458,7 @@ fn tick_head(s: *Server, k: *Kms, st: *MonState, now: i64) -> i64 {
     }
     if !kms_present(k, s, now) {
         retire_head(s, k, st)
+        k.look = true
         k.poll_ns = now + 250000000
     }
     if news || k.flip.gone { return 0 }
@@ -469,10 +484,12 @@ fn output_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
     var gone: bool
     for i in 0..n.heads.count {
         let k = &n.heads.list[i]
-        delay = earlier_delay(delay, tick_head(s, k, &s.outputs[i].monitor, now))
+        delay = earlier_delay(delay, tick_head(s, n, k, &s.outputs[i].monitor, now))
         gone = gone || k.flip.gone
     }
-    if !gone { delay = earlier_delay(delay, search_heads(s, n, now)) }
+    if !gone { delay = earlier_delay(delay, search_heads(s, n)) }
+    if !gone { delay = earlier_delay(delay, ports_tick(&n.ports, &n.heads, s.ports_asked, now)) }
+    s.ports_asked = false
     for i in 0..n.heads.count { gone = gone || n.heads.list[i].flip.gone }
     if gone { lose_device(s, n); return 0 }
     // A mode change has no event. Frames that waited for it go on at once.
