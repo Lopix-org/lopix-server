@@ -1,0 +1,436 @@
+// Outputs that the renderer paints, from requests of clients to the page flip:
+// the real KMS code on the libdrm stand-in and OpenGL ES in software, with files
+// in main memory for the buffers. What a monitor shows is compared with what the
+// processor paints of the same windows. Run it with the stand-in preloaded:
+// make test-plates.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+import std.testing
+import backends.native.flip
+import backends.native.kms
+import backends.native.native_display
+import backends.native.plates
+import backends.native.scale
+import card_stage
+import core.metrics
+import core.model
+import core.windows
+import display.composite
+import display.dpms
+import display.modes as rr
+import display.monitors
+import display.scanout
+import drm_stand_state as fake
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.gles
+import graphics.image
+import graphics.render
+import graphics.render_gate
+import graphics.renderer
+import graphics.show
+import picture_script
+import protocol.wire
+
+const WIDE = 160
+const HIGH = 100
+
+fn wide(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y & 0xffff) << 16 }
+
+struct Dice { state: u64 }
+
+fn roll(d: *Dice, sides: i64) -> i64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    return (d.state >> 33) as i64 % sides
+}
+
+var memory: DriState
+// The first layout that this display card has buffers for.
+var first_layout: i64
+var made: i64
+var refused: bool
+
+fn memory_plate(s: *Server, k: *Kms, layout: i64) -> *DriBuffer {
+    if layout < first_layout { return null }
+    let width = k.mode.width as i64
+    let height = k.mode.height as i64
+    let stride = (width * 4 + 255) & ~255
+    let fd = @syscall(319, "plate", 1)
+    if fd < 0 || @syscall(77, fd, stride * height) != 0 { return null }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    var modifier = DRM_MOD_LINEAR
+    if layout == 2 { modifier = DRM_MOD_INVALID }
+    buf[0] = DriBuffer { state: &memory, fd: fd, bytes: stride * height, layout: DriLayout { width: width as u32,
+        height: height as u32, depth: 24, modifier: modifier, count: 1 } }
+    buf.layout.strides[0] = stride as u32
+    made += 1
+    return buf
+}
+
+fn head(i: i64) -> *Kms { return &native.heads.list[i] }
+
+fn start(outputs: i64, atomic: bool) -> bool {
+    wired = outputs
+    prepare(atomic, false, false)
+    if !acquire(!atomic, null) { return false }
+    let s = server
+    s.keep_session = true
+    s.metrics.on = true
+    s.requested_millihz = 60000
+    for i in 0..native.heads.count { head(i).plates.make = memory_plate }
+    if !gles_start(s, GLES_ON, true) { return false }
+    let _ = person(s, 0)
+    drm.no_plates = refused
+    // The processor paints until the buffers are proven.
+    return rest()
+}
+
+fn busy() -> bool {
+    let s = server
+    if s.repaint || s.scene.count != 0 || native.cursor.native_dirty { return true }
+    for i in 0..native.heads.count {
+        let k = head(i)
+        if k.disabled || k.dark || !k.active { continue }
+        if k.scene_dirty || k.cursor_dirty || k.pending || k.plates.next != 0 || k.plates.state == PLATES_PROVING { return true }
+    }
+    return false
+}
+
+// One turn of the event loop, and the monitors take what they were given.
+fn go() {
+    let s = server
+    let _ = renderer_poll(s)
+    let _ = scanout_cursor_tick(s, &native.cursor, true)
+    turn(0)
+    for i in 0..native.heads.count { if head(i).pending { flip_done(head(i)) } }
+}
+
+fn rest() -> bool {
+    let until = os_clock_ns() + 3000000000
+    loop {
+        go()
+        if !busy() { return true }
+        if os_clock_ns() > until { return false }
+        os_sleep_ms(1)
+    }
+}
+
+// The number of pixels where the monitor differs from the processor's picture.
+fn differs(i: i64) -> i64 {
+    let s = server
+    let k = head(i)
+    let plate = k.plates.shown
+    if plate == 0 { return -1 }
+    let buf = k.plates.list[plate - 1].to.image.buffer
+    let width = k.mode.width as i64
+    let height = k.mode.height as i64
+    let shown = @syscall(9, 0, buf.bytes, 1, 1, buf.fd, 0) as *u32
+    if shown as i64 <= 0 { return -1 }
+    defer { let _ = @syscall(11, shown, buf.bytes) }
+    let pixels = heap_alloc_zeroed(width * height * 4) as *u32
+    if pixels == null { return -1 }
+    defer heap_free(pixels as *u8)
+    var want = ScanBuffer { pixels: pixels, pitch: width as u32 * 4, size: (width * height * 4) as u64 }
+    s.metrics.on = false
+    k.disabled = false
+    let list = &s.outputs[i].monitor.list
+    let view = rr.mode_active(&k.options)
+    renderer_paint_now(s)
+    if view != null && view.scale != 0 { let _ = scale_paint(k, s, &want, list.x, list.y, view, &k.mode) }
+    else { kms_paint(k, s, &want, list.x, list.y, &k.mode) }
+    s.metrics.on = true
+    var wrong: i64
+    let stride = buf.layout.strides[0] as i64 / 4
+    for y in 0..height { for x in 0..width { if ((shown[y * stride + x] ^ pixels[y * width + x]) & 0xffffff) != 0 { wrong += 1 } } }
+    return wrong
+}
+
+fn same_all(what: *const u8) -> bool {
+    var good = rest()
+    for i in 0..native.heads.count {
+        let n = differs(i)
+        if n != 0 { io_eprint("output "); io_eprint(&"0\01\02\03\0"[i * 2]); io_eprintln(" differs"); good = false }
+    }
+    if !good { test_expect(false, what) }
+    return good
+}
+
+// Windows with others inside, a pixmap that is copied, blended and tiled, and
+// a pointer that is half transparent.
+fn furnish() {
+    let s = server
+    let c = &s.clients[0]
+    let b = c.base as i64
+    context(s, c)
+    pixmap(s, c, c.base + 1, 64, 48)
+    ask(s, c, 53, 32, [b + 2, ROOT as i64, wide(24, 24)][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 101, b + 1, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 102, b + 2, RF_ARGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, b + 102, 0x40000000, 0x80002000, 0, wide(24, 24)][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, b + 102, 0x0000ffff, 0xffff0000, wide(4, 4), wide(9, 5)][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, b + 102, 0, 0, wide(12, 12), wide(5, 5)][..])
+    ask(s, c, RENDER_OPCODE, 27, [b + 80, b + 102, wide(3, 2)][..])
+    ask(s, c, 2, 0, [ROOT as i64, 0x4002, 0x305070, b + 80][..])
+    for i in 0..4 {
+        let id = b + 10 + i
+        ask(s, c, 1, 24, [id, ROOT as i64, wide(20 + i * 60, 10 + i * 9), wide(70, 50), wide(i % 3, 1), VISUAL as i64, 2 | 8, 0x203040 + i * 0x112233, 0xc08040][..])
+        ask(s, c, 1, 24, [id + 10, id, wide(30, 20), wide(30, 25), wide(1, 1), VISUAL as i64, 1, b + 1][..])
+        ask(s, c, 8, 0, [id + 10][..])
+        ask(s, c, 8, 0, [id][..])
+        ask(s, c, RENDER_OPCODE, 4, [b + 110 + i, id, RF_RGB as i64, 0][..])
+    }
+}
+
+fn act(d: *Dice) {
+    let s = server
+    let c = &s.clients[0]
+    let b = c.base as i64
+    let w = b + 10 + roll(d, 4)
+    let at = wide(roll(d, 70) - 5, roll(d, 50) - 5)
+    let size = wide(1 + roll(d, 60), 1 + roll(d, 40))
+    match roll(d, 12) {
+        0, 1 => { fill(s, c, w as u32, roll(d, 1 << 24), at, size) }
+        2 => { fill(s, c, (b + 1) as u32, roll(d, 1 << 24), at, size) }
+        3, 4 => { ask(s, c, 62, 0, [b + 1, w, b + GC as i64, wide(roll(d, 20), roll(d, 20)), at, size][..]) }
+        5, 6 => { ask(s, c, RENDER_OPCODE, 8, [3, b + 102, 0, b + 110 + w - b - 10, 0, 0, at, size][..]) }
+        7 => { ask(s, c, 12, 0, [w, 3, roll(d, 300) - 20, roll(d, 100) - 20][..]) }
+        8 => { ask(s, c, 12, 0, [w, 64, roll(d, 2)][..]) }
+        9 => { ask(s, c, 61, 0, [w, at, size][..]) }
+        _ => { s.pointer_x = roll(d, WIDE * native.heads.count) as i16; s.pointer_y = roll(d, HIGH) as i16 }
+    }
+}
+
+fn stays(what: *const u8, seed: i64, steps: i64) {
+    var d = Dice { state: seed as u64 }
+    for i in 0..steps {
+        act(&d)
+        if roll(&d, 3) == 0 { go() }
+        if roll(&d, 5) == 0 && !same_all(what) { io_eprint("seed and step "); io_print_i64(seed); io_print(" "); io_print_i64(i); io_println(""); return }
+    }
+    test_expect(same_all(what), what)
+}
+
+fn gamma(i: i64) {
+    let table = &server.outputs[i].monitor.correction
+    table.active = true
+    for v in 0..256 {
+        table.red[v] = (255 - v) as u32 << 16
+        table.green[v] = (v * v / 255) as u32 << 8
+        table.blue[v] = (v / 2 + 40) as u32
+    }
+    server.repaint = true
+}
+
+// Three monitors side by side: a plain one, one with a gamma table and a scaled
+// view, and one with gains.
+fn pictures(atomic: bool) {
+    third_color = true
+    let ready = start(3, atomic)
+    third_color = false
+    if !ready { test_expect(false, "three outputs"); return }
+    let s = server
+    test_expect(head(0).plates.state == PLATES_READY && head(2).plates.state == PLATES_READY, "the buffers are proven")
+    furnish()
+    stays("the renderer paints what the processor paints", 11 + atomic as i64, 120)
+    let list = &s.outputs[1].monitor.list
+    var slot: i64 = -1
+    for i in 0..list.entries[..].len { if list.entries[i].scale == 125 { slot = i; break } }
+    test_expect(slot >= 0 && kms_select(s, 1, slot, list.x, list.y), "a scaled view")
+    // As RandR does it.
+    list.current = slot
+    s.repaint = true
+    stays("in a scaled view", 21, 60)
+    gamma(1)
+    stays("with a gamma table too", 31, 60)
+    test_expect(s.metrics.screen_cpu[SCREEN_FAILED] == 0 && s.metrics.screen_cpu[SCREEN_BUFFERS] == 0 && !s.images.renderer.lost, "without the processor")
+    test_expect(drm.bad_fence == 0, "no flip has a fence that is none")
+    release()
+    test_expect(drm.shown_removed == 0, "no buffer goes while a monitor shows it")
+}
+
+// What a frame costs when only a little changes, and when nothing does.
+fn costs() {
+    if !start(2, true) { test_expect(false, "two outputs"); return }
+    let s = server
+    let r = &s.images.renderer
+    furnish()
+    let c = &s.clients[0]
+    // Without windows inside, so that the renderer draws the fills as well.
+    let w = c.base + 50
+    ask(s, c, 1, 24, [w as i64, ROOT as i64, wide(20, 10), wide(70, 50), 0, VISUAL as i64, 0][..])
+    ask(s, c, 8, 0, [w as i64][..])
+    s.pointer_x = 5
+    s.pointer_y = 90
+    test_expect(rest(), "a first picture")
+    fill(s, c, w, 0x112233, 0, wide(70, 50))
+    test_expect(rest(), "and a second")
+    for i in 0..3 { fill(s, c, w, 0x112230 + i, 0, wide(70, 50)); let _ = rest() }
+    let m = &s.metrics
+    let frames = m.screen_gpu_frames
+    let bytes = m.screen_gpu_bytes
+    let saved = r.saved_bytes
+    let loaded = r.loaded_bytes
+    let cpu = m.screen_cpu_bytes
+    for i in 0..10 { fill(s, c, w, 0x112233 + i, wide(3, 4), wide(20, 10)); let _ = rest() }
+    test_expect(m.screen_gpu_frames == frames + 10 && drm.flips >= 10, "a picture for each change, on the output that has it")
+    // Both buffers have to catch up with what the other one got before.
+    test_expect(m.screen_gpu_bytes - bytes <= 10 * 20 * 10 * 4 + 70 * 50 * 4, "and no more of it than has changed")
+    test_expect(r.saved_bytes == saved && r.loaded_bytes == loaded && m.screen_cpu_bytes == cpu, "no byte passes main memory")
+    let draws = r.stream.draws
+    let commits = drm.commits
+    for i in 0..50 { go() }
+    test_expect(r.stream.draws == draws && drm.commits == commits && !busy(), "nothing to do without a change")
+    // The newest place of the pointer and the old one.
+    let before = m.screen_gpu_bytes
+    s.pointer_x += 1
+    test_expect(rest() && m.screen_gpu_bytes - before <= 3 * 24 * 24 * 4 + 20 * 10 * 4 * 2, "the pointer costs no more than its places")
+    // A slow monitor holds nobody up.
+    let first = head(0)
+    fill(s, c, w, 0x445566, 0, wide(70, 50))
+    for i in 0..2000 { let _ = renderer_poll(s); turn(0); if first.pending { break } os_sleep_ms(1) }
+    test_expect(first.pending, "the first one waits for its refresh")
+    fill(s, c, c.base + 13, 0x778899, 0, wide(70, 50))
+    fill(s, c, w, 0x99aabb, 0, wide(70, 50))
+    let queued = m.screen_gpu_frames
+    for i in 0..2000 { let _ = renderer_poll(s); turn(0); if head(1).pending { break } os_sleep_ms(1) }
+    test_expect(head(1).pending && first.pending && m.screen_gpu_frames == queued + 1, "the second goes on, and nothing queues up behind the first")
+    test_expect(same_all("and both are right in the end"), "both are right in the end")
+    release()
+}
+
+fn blank(i: i64) -> i64 {
+    let buf = &head(i).screens[head(i).front]
+    var lit: i64
+    for n in 0..WIDE * HIGH { if (buf.pixels[n] & 0xffffff) != 0 { lit += 1 } }
+    return lit
+}
+
+fn failures() {
+    if !start(1, true) { test_expect(false, "an output"); return }
+    let s = server
+    let c = &s.clients[0]
+    let r = &s.images.renderer
+    let g = r.ctx as *Gles
+    let k = head(0)
+    let m = &s.metrics
+    furnish()
+    let w = c.base + 10
+    s.pointer_x = 5
+    s.pointer_y = 90
+    test_expect(rest() && k.plates.shown != 0, "painted by the renderer")
+
+    // A flip that the kernel refuses, and one that is lost.
+    drm.fail_at = drm.commits + 1
+    drm.fail = -22
+    fill(s, c, w, 0x102030, 0, wide(70, 50))
+    var cpu = m.screen_cpu[SCREEN_FAILED]
+    test_expect(rest() && k.plates.shown == 0 && m.screen_cpu[SCREEN_FAILED] > cpu && blank(0) > 1000, "after a refusal the processor paints")
+    k.plates.until_ns = 0
+    fill(s, c, w, 0x102031, 0, wide(70, 50))
+    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "and later the renderer again")
+    drm.fail_at = drm.commits + 1
+    drm.fail = -16
+    fill(s, c, w, 0x102032, 0, wide(70, 50))
+    cpu = m.screen_cpu[SCREEN_FAILED]
+    test_expect(rest() && m.screen_cpu[SCREEN_FAILED] == cpu && differs(0) == 0, "a busy display is asked again")
+    fill(s, c, w, 0x102033, 0, wide(70, 50))
+    for i in 0..2000 { let _ = renderer_poll(s); turn(0); if k.pending { break } os_sleep_ms(1) }
+    turn(SECOND)
+    test_expect(k.flip.lost == 1 && k.plates.until_ns != 0 && k.plates.next == 0, "a flip without an end is given up")
+    test_expect(rest() && k.plates.shown == 0 && blank(0) > 1000, "and the processor paints")
+    k.plates.until_ns = 0
+
+    // A step that fails.
+    fill(s, c, w, 0x102034, 0, wide(70, 50))
+    test_expect(rest() && k.plates.shown != 0, "the renderer again")
+    mutex_lock(&g.lock)
+    g.fail_in = 2
+    mutex_unlock(&g.lock)
+    cpu = m.screen_cpu[SCREEN_FAILED]
+    fill(s, c, w, 0x102035, 0, wide(70, 50))
+    test_expect(rest() && m.screen_cpu[SCREEN_FAILED] == cpu + 1 && !r.lost, "a failed step costs no picture")
+    k.plates.until_ns = 0
+    s.repaint = true
+    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "and nothing is missing later")
+
+    // Dark, and lit again: not even for a moment with a picture from before.
+    fill(s, c, w, 0x102036, 0, wide(70, 50))
+    go()
+    test_expect(power_set(s, 3) && k.dark && k.plates.shown == 0, "off")
+    ask(s, c, 1, 24, [(c.base + 70) as i64, ROOT as i64, 0, wide(WIDE, HIGH), 0, VISUAL as i64, 2, 0x77][..])
+    ask(s, c, 8, 0, [(c.base + 70) as i64][..])
+    fill(s, c, c.base + 70, 0x55, 0, wide(WIDE, HIGH))
+    power_wake(s)
+    test_expect(ours(k, 0) && k.screens[k.front].pixels[WIDE * 50 + 80] == 0x55, "the lock is there with the light")
+    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "and stays")
+
+    // A compositor paints everything in the overlay, and then the device goes.
+    ask(s, c, 10, 0, [(c.base + 70) as i64][..])
+    ask(s, c, COMPOSITE_OPCODE, 7, [ROOT as i64][..])
+    let overlay = read32(c.output[0..c.out_len], 8, false)
+    ask(s, c, RENDER_OPCODE, 4, [(c.base + 120) as i64, overlay as i64, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0x8000, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
+    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "the overlay")
+    // The desktop from before comes back to main memory, the lock does not.
+    ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
+    test_expect(rest(), "locked")
+    let shown = k.plates.shown
+    let frames = m.screen_cpu[SCREEN_FAILED]
+    mutex_lock(&g.lock)
+    g.lose_in = 1
+    mutex_unlock(&g.lock)
+    ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0, 0xffff << 16, 0, wide(9, 9)][..])
+    for i in 0..2000 { go(); if r.lost { break } os_sleep_ms(1) }
+    go()
+    test_expect(r.lost && k.plates.shown == shown && m.screen_cpu[SCREEN_FAILED] == frames, "the last picture stays for a moment")
+    r.lost_ns = 1
+    test_expect(rest() && k.plates.shown == 0 && (k.screens[k.front].pixels[WIDE * 50 + 80] & 0xffffff) == 0, "no desktop from before the lock")
+    ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0xffff, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
+    test_expect(rest() && (k.screens[k.front].pixels[WIDE * 50 + 80] & 0xffffff) == 0xff0000, "drawn again, it is shown")
+    release()
+    test_expect(drm.shown_removed == 0, "all buffers were off the screen when they went")
+}
+
+// Cards and kernels without such buffers.
+fn refusals() {
+    for way in 0..3 {
+        first_layout = 0
+        made = 0
+        if way == 0 { first_layout = 3 }
+        if way == 2 { first_layout = 2 }
+        refused = way == 1
+        if !start(1, way != 2) { test_expect(false, "an output"); return }
+        furnish()
+        let k = head(0)
+        test_expect(rest(), "a picture")
+        if way == 2 { test_expect(k.plates.state == PLATES_READY && differs(0) == 0, "a layout without a name is enough") }
+        else {
+            test_expect(k.plates.state == PLATES_OFF && blank(0) > 1000 && server.metrics.screen_cpu[SCREEN_BUFFERS] > 0 &&
+                server.metrics.screen_gpu_frames == 0, "without buffers the processor paints")
+            let tries = made
+            fill(server, &server.clients[0], server.clients[0].base + 10, 0x334455, 0, wide(70, 50))
+            test_expect(rest() && made == tries, "and nobody tries again for each picture")
+        }
+        release()
+    }
+    first_layout = 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 || !stage_open() { return 1 }
+    memory.ready.ep = -1
+    card_wide = WIDE as u16
+    card_high = HIGH as u16
+    match argv[1][0] {
+        49 => { pictures(true) }
+        50 => { pictures(false) }
+        51 => { costs(); refusals() }
+        _ => { failures() }
+    }
+    return test_finish()
+}

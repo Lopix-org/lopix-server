@@ -108,6 +108,15 @@ test-atomic: build/test-atomic_cases build/drm-stand-in.so
 test-heads: build/test-heads_cases build/drm-stand-in.so
 	@echo "build/test-heads_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-heads_cases
 
+# Outputs that the renderer paints, compared with the processor's pictures, and
+# what a monitor shows when a commit, a flip or the device fails.
+.PHONY: test-plates
+build/test-plate_cases: tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
+test-plates: build/test-plate_cases build/drm-stand-in.so
+	@echo "build/test-plate_cases"; list=; for part in 1 2 3 4; do \
+	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+
 .PHONY: test integration
 test: check $(UNIT_BINS)
 	@set -e; for binary in $(UNIT_BINS); do echo "$$binary"; "$$binary"; done
@@ -219,7 +228,7 @@ test-software: input-devices
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script test-atomic test-heads
+test-software: test-power-kms test-flip-script test-atomic test-heads test-plates
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144
