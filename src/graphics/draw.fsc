@@ -1,5 +1,6 @@
 // X11 core protocol, graphics contexts and rendering (requests 53–73).
 // Image layout is fixed by the connection setup, independent of client byte order.
+import core.slots
 import std.mem
 import std.math
 import core.model
@@ -68,27 +69,34 @@ struct GraphicsContext {
     clip: *ClipList, dashes: *DashList,
 }
 
-const DRAW_MAX_PIXMAPS = 4096
-const DRAW_MAX_GCS = 2048
+const DRAW_MAX_PIXMAPS = 65536
+const DRAW_MAX_GCS = 65536
+// The largest single drawable, and all of them together.
 const DRAW_PIXEL_LIMIT = 134217728
+const DRAW_PIXEL_TOTAL = 4 * DRAW_PIXEL_LIMIT
 const DRAW_DIMENSION_LIMIT = 65535
 
 struct DrawState {
     pixmaps: [DRAW_MAX_PIXMAPS]Pixmap,
     gcs: [DRAW_MAX_GCS]GraphicsContext,
+    // No entry at or past these is in use.
+    pixmap_top: i64, gc_top: i64,
+    pixmap_hints: IdHints, gc_hints: IdHints,
     pixels_used: i64,
 }
 
 fn draw_init(s: *Server) -> bool {
-    s.draw = heap_alloc_zeroed(sizeof(DrawState)) as *void
+    s.draw = table_alloc(sizeof(DrawState)) as *void
     return s.draw != null
 }
 
 fn pixmap_lookup(s: *Server, id: u32) -> *Pixmap {
     if id == 0 || s.draw == null { return null }
     let state = s.draw as *DrawState
-    for i in 0..DRAW_MAX_PIXMAPS {
-        if state.pixmaps[i].id == id { return &state.pixmaps[i] }
+    let hint = id_hint(&state.pixmap_hints, id)
+    if state.pixmaps[hint[0] as i64].id == id { return &state.pixmaps[hint[0] as i64] }
+    for i in 0..state.pixmap_top {
+        if state.pixmaps[i].id == id { hint[0] = i as u16; return &state.pixmaps[i] }
     }
     return null
 }
@@ -102,8 +110,10 @@ fn draw_pixmap_depth(s: *Server, id: u32) -> u8 {
 fn draw_gc(s: *Server, id: u32) -> *GraphicsContext {
     if id == 0 || s.draw == null { return null }
     let state = s.draw as *DrawState
-    for i in 0..DRAW_MAX_GCS {
-        if state.gcs[i].id == id { return &state.gcs[i] }
+    let hint = id_hint(&state.gc_hints, id)
+    if state.gcs[hint[0] as i64].id == id { return &state.gcs[hint[0] as i64] }
+    for i in 0..state.gc_top {
+        if state.gcs[i].id == id { hint[0] = i as u16; return &state.gcs[i] }
     }
     return null
 }
@@ -114,7 +124,7 @@ fn draw_has_id(s: *Server, id: u32) -> bool {
 
 fn draw_allocate(s: *Server, count: i64, pixel: u32) -> *u32 {
     let state = s.draw as *DrawState
-    if count <= 0 || count > DRAW_PIXEL_LIMIT || state.pixels_used > DRAW_PIXEL_LIMIT - count { return null }
+    if count <= 0 || count > DRAW_PIXEL_LIMIT || state.pixels_used > DRAW_PIXEL_TOTAL - count { return null }
     let pixels = heap_alloc_zeroed(count * 4) as *u32
     if pixels == null { return null }
     state.pixels_used += count
@@ -294,11 +304,11 @@ fn gc_replace(s: *Server, g: *GraphicsContext, replacement: *GraphicsContext) {
 fn draw_disconnect(s: *Server, slot: i64) {
     if s.draw == null { return }
     let state = s.draw as *DrawState
-    for i in 0..DRAW_MAX_GCS {
+    for i in 0..state.gc_top {
         let g = &state.gcs[i]
         if g.id != 0 && (g.owner == slot || slot < 0) { gc_release(s, g) }
     }
-    for i in 0..DRAW_MAX_PIXMAPS {
+    for i in 0..state.pixmap_top {
         let pm = &state.pixmaps[i]
         if pm.id != 0 && (pm.owner == slot || slot < 0) {
             damage_forget(s, pm.id)
@@ -306,19 +316,21 @@ fn draw_disconnect(s: *Server, slot: i64) {
             pixmap_drop(s, pm)
         }
     }
+    while state.gc_top > 0 && state.gcs[state.gc_top - 1].id == 0 { state.gc_top -= 1 }
+    while state.pixmap_top > 0 && state.pixmaps[state.pixmap_top - 1].refs == 0 { state.pixmap_top -= 1 }
 }
 
 fn draw_destroy(s: *Server) {
     if s.draw == null { return }
     draw_disconnect(s, -1)
-    for i in 0..MAX_WINDOWS {
+    for i in 0..s.window_top {
         let w = &s.windows[i]
         if w.id == 0 { continue }
         draw_free_window(s, w)
         pixmap_drop(s, w.meta.background_pixmap)
         pixmap_drop(s, w.meta.border_pixmap)
     }
-    heap_free(s.draw as *u8)
+    table_free(s.draw as *u8, sizeof(DrawState))
     s.draw = null
 }
 
@@ -438,7 +450,9 @@ fn draw_new_pixmap(s: *Server, c: *Client, q: []const u8) {
 fn pixmap_slot(s: *Server) -> *Pixmap {
     let state = s.draw as *DrawState
     for i in 0..DRAW_MAX_PIXMAPS {
-        if state.pixmaps[i].refs == 0 { return &state.pixmaps[i] }
+        if state.pixmaps[i].refs != 0 { continue }
+        if i >= state.pixmap_top { state.pixmap_top = i + 1 }
+        return &state.pixmaps[i]
     }
     return null
 }
@@ -456,7 +470,8 @@ fn draw_allocate_storage(s: *Server, c: *Client, id: u32, width: i64, height: i6
         !valid_new_id(s, c, id) { return null }
     let state = s.draw as *DrawState
     let pm = pixmap_slot(s)
-    if pm == null || width * height > DRAW_PIXEL_LIMIT - state.pixels_used { return null }
+    if pm == null || width * height > DRAW_PIXEL_LIMIT ||
+        width * height > DRAW_PIXEL_TOTAL - state.pixels_used { return null }
     var storage = pixels
     if !external {
         storage = draw_allocate(s, width * height, 0)
@@ -494,7 +509,10 @@ fn draw_gc_values(s: *Server, c: *Client, q: []const u8) {
         }
         let state = s.draw as *DrawState
         for i in 0..DRAW_MAX_GCS {
-            if state.gcs[i].id == 0 { dest = &state.gcs[i]; break }
+            if state.gcs[i].id != 0 { continue }
+            if i >= state.gc_top { state.gc_top = i + 1 }
+            dest = &state.gcs[i]
+            break
         }
         if dest == null { send_error(c, op, 11, 0); return }
         staged.id = id
@@ -954,9 +972,10 @@ fn draw_clear(s: *Server, c: *Client, q: []const u8, d: *Surface) {
         }
     }
     if q[1] == 0 { return }
-    for i in 0..MAX_CLIENTS {
-        let other = &s.clients[i]
-        if !other.active || (w.masks[i] & 0x8000) == 0 { continue }
+    for i in 0..w.masks.count as i64 {
+        let selection = w.masks.items[i]
+        let other = &s.clients[selection.slot as i64]
+        if !other.active || (selection.mask & 0x8000) == 0 { continue }
         var event: [32]u8
         event[0] = 12
         write32(event[..], 4, id, other.big)

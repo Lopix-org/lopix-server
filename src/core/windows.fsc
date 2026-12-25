@@ -1,5 +1,6 @@
 // X11 core window management, requests 1–15 and 40.
 // See X Window System Protocol, sections 8, 10 and 11 and Appendix B.
+import core.slots
 import core.model
 import protocol.wire
 import graphics.draw
@@ -23,6 +24,9 @@ const MASK_REDIRECT = 0x00100000u32
 const MASK_EXCLUSIVE = MASK_REDIRECT | MASK_RESIZE | 4u32
 const MASK_INPUT_ONLY_ATTRS = 0x5a20u32
 const MASK_PROPAGATE = 0x3f4fu32
+const SAVED = 1u32
+const SAVED_ROOT = 2u32
+const SAVED_UNMAP = 4u32
 
 // Count the number of value words without assuming host POPCNT support.
 fn win_value_bytes(bits: u32) -> i64 {
@@ -52,7 +56,13 @@ struct WindowMeta {
     saver: *Window,
     retained_image: bool,
     parent: *Window, bottom: *Window, top: *Window, above: *Window, below: *Window,
-    saved: u64, saved_root: u64, saved_unmap: u64, bit_gravity: u8, win_gravity: u8, backing: u8,
+    // Clients with this window in their save set, as SAVED_* bits.
+    saved: SlotMasks,
+    // The event mask of a request, and whose, until win_select applies it.
+    selects: bool, selector: i64, select: u32,
+    // Passive grabs that name this window, for win_destroy.
+    grabs: i64,
+    bit_gravity: u8, win_gravity: u8, backing: u8,
     planes: u32, backing_pixel: u32, save_under: bool,
     cursor: u32, border_pixel: u32, border_pixmap: *Pixmap, background_pixmap: *Pixmap, parent_relative: bool, solid_background: bool,
 }
@@ -128,9 +138,10 @@ fn win_insert(parent: *Window, w: *Window, below: *Window) {
 // receives its own copy on the parent, even when selected by the same client.
 fn win_notify_at(s: *Server, target: *Window, w: *Window, mask: u32, code: u8, detail: u8) {
     if target == null { return }
-    for i in 0..MAX_CLIENTS {
-        if (target.masks[i] & mask) == 0 { continue }
-        let c = &s.clients[i]
+    for i in 0..target.masks.count as i64 {
+        let selection = target.masks.items[i]
+        if (selection.mask & mask) == 0 { continue }
+        let c = &s.clients[selection.slot as i64]
         if !c.active { continue }
         var event: [32]u8
         event[0] = code
@@ -179,9 +190,10 @@ fn win_notify(s: *Server, w: *Window, code: u8, detail: u8) {
 
 fn win_expose(s: *Server, w: *Window) {
     if w.input_only { return }
-    for i in 0..MAX_CLIENTS {
-        if (w.masks[i] & MASK_EXPOSURE) == 0 { continue }
-        let c = &s.clients[i]
+    for i in 0..w.masks.count as i64 {
+        let selection = w.masks.items[i]
+        if (selection.mask & MASK_EXPOSURE) == 0 { continue }
+        let c = &s.clients[selection.slot as i64]
         if !c.active { continue }
         var event: [32]u8
         event[0] = 12
@@ -227,9 +239,11 @@ fn win_expose_tree(s: *Server, root: *Window) {
 }
 
 fn win_redirect(s: *Server, target: *Window, slot: i64, mask: u32) -> *Client {
-    for i in 0..MAX_CLIENTS {
-        if i != slot && (target.masks[i] & mask) != 0 && s.clients[i].active {
-            return &s.clients[i]
+    for i in 0..target.masks.count as i64 {
+        let selection = target.masks.items[i]
+        let other = selection.slot as i64
+        if other != slot && (selection.mask & mask) != 0 && s.clients[other].active {
+            return &s.clients[other]
         }
     }
     return null
@@ -301,6 +315,9 @@ fn win_destroy(s: *Server, w: *Window) {
         pixmap_drop(s, at.meta.border_pixmap)
         cursor_drop(s, at.meta.cursor)
         if s.focus == at.id { s.focus = 1 }
+        slot_free(&at.masks)
+        slot_free(&at.randr_masks)
+        slot_free(&at.meta.saved)
         at[0] = Window {}
         if at == w { return }
         at = parent
@@ -357,7 +374,9 @@ fn win_attribute(s: *Server, c: *Client, w: *Window, bit: i64, value: u32) -> u8
         11 => {
             if (value & 0xfe000000) != 0 { return 2 }
             if win_redirect(s, w, c.slot, value & MASK_EXCLUSIVE) != null { return 10 }
-            w.masks[c.slot] = value
+            w.meta.selects = true
+            w.meta.selector = c.slot
+            w.meta.select = value
         }
         12 => {
             if (value & ~MASK_PROPAGATE) != 0 { return 2 }
@@ -412,8 +431,35 @@ fn win_commit(s: *Server, w: *Window, updates: *Window) {
     if updates.meta.border_pixmap != null { updates.meta.border_pixmap.refs += 1 }
     pixmap_drop(s, w.meta.background_pixmap)
     pixmap_drop(s, w.meta.border_pixmap)
+    // What other clients selected here stays with the window.
+    let masks = w.masks
+    let randr = w.randr_masks
+    let saved = w.meta.saved
     w[0] = updates[0]
+    w.masks = masks
+    w.randr_masks = randr
+    w.meta.saved = saved
     w.meta.cursor = cursor
+}
+
+// Before a commit: is there room for the event mask of this request?
+fn win_select_room(w: *Window, updates: *Window) -> bool {
+    return !updates.meta.selects || updates.meta.select == 0 || slot_reserve(&w.masks)
+}
+
+fn win_select(w: *Window) {
+    if w.meta.selects { let _ = slot_put(&w.masks, w.meta.selector, w.meta.select) }
+    w.meta.selects = false
+}
+
+// The lowest free place for a window. Place 0 is the root.
+fn window_unused(s: *Server) -> *Window {
+    for i in 1..MAX_WINDOWS {
+        if s.windows[i].id != 0 { continue }
+        if i >= s.window_top { s.window_top = i + 1 }
+        return &s.windows[i]
+    }
+    return null
 }
 
 fn win_create(s: *Server, c: *Client, q: []const u8) {
@@ -425,15 +471,12 @@ fn win_create(s: *Server, c: *Client, q: []const u8) {
     if !valid_new_id(s, c, id) { send_error(c, 1, 14, id); return }
     var next: Window
     if !win_prepare(s, c, q, id, parent, &next) { return }
-    for i in 1..MAX_WINDOWS {
-        let w = &s.windows[i]
-        if w.id != 0 { continue }
-        win_commit(s, w, &next)
-        win_insert(parent, w, parent.meta.top)
-        win_notify_at(s, parent, w, MASK_SUBSTRUCTURE, 16, 0)
-        return
-    }
-    send_error(c, 1, 11, 0)
+    let w = window_unused(s)
+    if w == null || !win_select_room(w, &next) { send_error(c, 1, 11, 0); return }
+    win_commit(s, w, &next)
+    win_select(w)
+    win_insert(parent, w, parent.meta.top)
+    win_notify_at(s, parent, w, MASK_SUBSTRUCTURE, 16, 0)
 }
 
 // Screen saver attributes have the same validation and resource lifetimes
@@ -500,6 +543,7 @@ fn win_preserve_background(s: *Server, root: *Window) -> bool {
 fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
     var copy = w[0]
     if !win_attributes(s, c, &copy, q, 12) { return }
+    if !win_select_room(w, &copy) { send_error(c, 2, 11, 0); return }
     // Changing the background affects future clears, never the current image.
     if (read32(q, 8, c.big) & 3) != 0 && window_viewable(w) {
         if !win_preserve_background(s, w) { send_error(c, 2, 11, 0); return }
@@ -509,13 +553,15 @@ fn win_change(s: *Server, w: *Window, c: *Client, q: []const u8) {
     let old_outer = window_outer(w)
     let viewable = window_viewable(w)
     win_commit(s, w, &copy)
+    win_select(w)
     if (read32(q, 8, c.big) & 12) != 0 && w.border != 0 {
         composite_transition(s, w, old_outer, viewable, window_viewable(w))
     }
     if changed {
-        for i in 0..MAX_CLIENTS {
-            let other = &s.clients[i]
-            if (w.masks[i] & 0x00800000) == 0 || !other.active { continue }
+        for i in 0..w.masks.count as i64 {
+            let selection = w.masks.items[i]
+            let other = &s.clients[selection.slot as i64]
+            if (selection.mask & 0x00800000) == 0 || !other.active { continue }
             var event: [32]u8
             event[0] = 32
             write32(event[..], 4, w.id, other.big)
@@ -544,10 +590,8 @@ fn win_get_attributes(s: *Server, c: *Client, w: *Window) {
     if window_viewable(w) { reply[26] = 2 }
     if w.override_redirect { reply[27] = 1 }
     write32(reply[..], 28, w.colormap, c.big)
-    var all: u32
-    for i in 0..MAX_CLIENTS { all |= w.masks[i] }
-    write32(reply[..], 32, all, c.big)
-    write32(reply[..], 36, w.masks[c.slot], c.big)
+    write32(reply[..], 32, slot_all(&w.masks), c.big)
+    write32(reply[..], 36, slot_get(&w.masks, c.slot), c.big)
     write16(reply[..], 40, w.do_not_propagate, c.big)
     send_bytes(c, reply[..])
 }
@@ -565,18 +609,22 @@ fn win_get_geometry(c: *Client, w: *Window) {
 }
 
 fn win_query_tree(c: *Client, w: *Window) {
-    var reply: [32 + MAX_WINDOWS * 4]u8
+    var count: i64
     var child = w.meta.bottom
+    while child != null { count += 1; child = child.meta.above }
+    var reply: [1024]u8
+    reply_header(c, reply[..], 0, count * 4)
+    write32(reply[..], 8, ROOT, c.big)
+    write32(reply[..], 12, w.parent, c.big)
+    write16(reply[..], 16, count as u16, c.big)
     var off = 32
+    child = w.meta.bottom
     while child != null {
+        if off == 1024 { send_bytes(c, reply[..]); off = 0 }
         write32(reply[..], off, child.id, c.big)
         child = child.meta.above
         off += 4
     }
-    reply_header(c, reply[..], 0, off - 32)
-    write32(reply[..], 8, ROOT, c.big)
-    write32(reply[..], 12, w.parent, c.big)
-    write16(reply[..], 16, ((off - 32) / 4) as u16, c.big)
     send_bytes(c, reply[..off])
 }
 
@@ -623,16 +671,14 @@ fn window_background(w: *Window, x: i64, y: i64) -> u32 {
 }
 
 fn windows_disconnect(s: *Server, slot: i64) {
-    let bit = 1u64 << slot
-    for i in 0..MAX_WINDOWS {
+    for i in 0..s.window_top {
         let w = &s.windows[i]
-        w.masks[slot] = 0
-        if w.id == 0 || (w.meta.saved & bit) == 0 { continue }
-        w.meta.saved &= ~bit
-        let to_root = (w.meta.saved_root & bit) != 0
-        let unmap = (w.meta.saved_unmap & bit) != 0
-        w.meta.saved_root &= ~bit
-        w.meta.saved_unmap &= ~bit
+        let _ = slot_put(&w.masks, slot, 0)
+        let saved = slot_get(&w.meta.saved, slot)
+        if w.id == 0 || (saved & SAVED) == 0 { continue }
+        let _ = slot_put(&w.meta.saved, slot, 0)
+        let to_root = (saved & SAVED_ROOT) != 0
+        let unmap = (saved & SAVED_UNMAP) != 0
         // Preserve the outer corner while moving above the highest ancestor
         // owned by the exiting client. Unsaved children stay with the window.
         var target = w.meta.parent
@@ -655,10 +701,11 @@ fn windows_disconnect(s: *Server, slot: i64) {
         if !unmap && !w.mapped { win_map(s, w, slot) }
         s.repaint = true
     }
-    for i in 1..MAX_WINDOWS {
+    for i in 1..s.window_top {
         let w = &s.windows[i]
         if w.id != 0 && w.owner == slot { win_destroy(s, w); s.repaint = true }
     }
+    while s.window_top > 1 && s.windows[s.window_top - 1].id == 0 { s.window_top -= 1 }
 }
 
 // Both windows must be mapped to participate in conditional stacking.
@@ -952,10 +999,9 @@ fn win_dispatch(s: *Server, c: *Client, q: []const u8) {
         6 => {
             if q[1] > 1 { send_error(c, 6, 2, q[1] as u32); return }
             if w.owner == c.slot { send_error(c, 6, 8, 0); return }
-            let bit = 1u64 << c.slot
-            w.meta.saved_root &= ~bit
-            w.meta.saved_unmap &= ~bit
-            if q[1] == 0 { w.meta.saved |= bit } else { w.meta.saved &= ~bit }
+            var saved: u32
+            if q[1] == 0 { saved = SAVED }
+            if !slot_put(&w.meta.saved, c.slot, saved) { send_error(c, 6, 11, 0) }
         }
         7 => { win_reparent_request(s, c, w, q) }
         8 => { win_map(s, w, c.slot) }

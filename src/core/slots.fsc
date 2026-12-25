@@ -1,0 +1,154 @@
+// Storage per connected client. A slot number names the XID range and the
+// row of a client. Everything that used to hold one entry for every possible
+// client holds entries only for the clients that asked for something.
+import std.mem
+import std.os
+import core.model
+
+// One client's selection on a window or another shared object.
+struct SlotMask { slot: u32, mask: u32 }
+// Sorted by slot, so delivery keeps the order of the slots.
+struct SlotMasks { items: *SlotMask, count: u32, cap: u32 }
+
+fn slot_place(l: *SlotMasks, slot: i64) -> i64 {
+    var low: i64
+    var high = l.count as i64
+    while low < high {
+        let mid = (low + high) / 2
+        if (l.items[mid].slot as i64) < slot { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+fn slot_get(l: *SlotMasks, slot: i64) -> u32 {
+    if slot < 0 { return 0 }
+    let at = slot_place(l, slot)
+    if at < l.count as i64 && l.items[at].slot as i64 == slot { return l.items[at].mask }
+    return 0
+}
+
+fn slot_all(l: *SlotMasks) -> u32 {
+    var all: u32
+    for i in 0..l.count as i64 { all |= l.items[i].mask }
+    return all
+}
+
+// Make room for one more client, so that the next slot_put cannot fail.
+fn slot_reserve(l: *SlotMasks) -> bool {
+    if l.count < l.cap { return true }
+    var cap: u32 = 2
+    if l.cap != 0 { cap = l.cap * 2 }
+    let items = heap_alloc_zeroed(cap as i64 * sizeof(SlotMask)) as *SlotMask
+    if items == null { return false }
+    if l.items != null {
+        mem_copy_bytes(items as *u8, l.items as *u8, l.count as i64 * sizeof(SlotMask))
+        heap_free(l.items as *u8)
+    }
+    l.items = items
+    l.cap = cap
+    return true
+}
+
+// A mask of zero removes the entry. That needs no memory and never fails.
+fn slot_put(l: *SlotMasks, slot: i64, mask: u32) -> bool {
+    let at = slot_place(l, slot)
+    let count = l.count as i64
+    if at < count && l.items[at].slot as i64 == slot {
+        if mask != 0 { l.items[at].mask = mask; return true }
+        for i in at..count - 1 { l.items[i] = l.items[i + 1] }
+        l.count -= 1
+        if l.count == 0 { slot_free(l) }
+        return true
+    }
+    if mask == 0 { return true }
+    if !slot_reserve(l) { return false }
+    for i in at..count rev { l.items[i + 1] = l.items[i] }
+    l.items[at] = SlotMask { slot: slot as u32, mask: mask }
+    l.count += 1
+    return true
+}
+
+fn slot_free(l: *SlotMasks) {
+    if l.items != null { heap_free(l.items as *u8) }
+    l[0] = SlotMasks {}
+}
+
+// The recipients of one input event.
+const SLOT_WORDS = (MAX_CLIENTS + 63) / 64
+struct SlotSet { some: bool, bits: [SLOT_WORDS]u64 }
+
+fn set_add(set: *SlotSet, slot: i64) {
+    set.some = true
+    set.bits[slot >> 6] |= 1u64 << (slot & 63)
+}
+
+fn set_merge(set: *SlotSet, other: *const SlotSet) {
+    if !other.some { return }
+    set.some = true
+    for i in 0..SLOT_WORDS { set.bits[i] |= other.bits[i] }
+}
+
+fn set_has(set: *const SlotSet, slot: i64) -> bool {
+    return set.some && (set.bits[slot >> 6] & (1u64 << (slot & 63))) != 0
+}
+
+// Where a client stands in the sorted list of used slots, or where it belongs.
+fn live_place(s: *Server, slot: i64) -> i64 {
+    var low: i64
+    var high = s.live_count
+    while low < high {
+        let mid = (low + high) / 2
+        if (s.live[mid] as i64) < slot { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+fn live_has(s: *Server, slot: i64) -> bool {
+    let at = live_place(s, slot)
+    return at < s.live_count && s.live[at] as i64 == slot
+}
+
+// The lowest unused slot from the given range, or -1.
+fn slot_unused(s: *Server, first: i64, end: i64) -> i64 {
+    var slot = first
+    for i in live_place(s, first)..s.live_count {
+        if s.live[i] as i64 != slot { break }
+        slot += 1
+    }
+    if slot >= end { return -1 }
+    return slot
+}
+
+// Start using a slot. A slot that is already in use stays as it is.
+fn client_open(s: *Server, slot: i64) -> *Client {
+    let c = &s.clients[slot]
+    let at = live_place(s, slot)
+    if at < s.live_count && s.live[at] as i64 == slot { return c }
+    for i in at..s.live_count rev { s.live[i + 1] = s.live[i] }
+    s.live[at] = slot as u16
+    s.live_count += 1
+    s.serial += 1
+    c[0] = client_empty(slot)
+    c.serial = s.serial
+    return c
+}
+
+fn client_close(s: *Server, slot: i64) {
+    let at = live_place(s, slot)
+    if at >= s.live_count || s.live[at] as i64 != slot { return }
+    s.live_count -= 1
+    for i in at..s.live_count { s.live[i] = s.live[i + 1] }
+}
+
+// Tables of resources reserve address space and take memory page by page as
+// they are used. Fresh pages are zero, also after a protocol reset.
+fn table_alloc(bytes: i64) -> *u8 { return os_mmap(bytes) }
+fn table_free(p: *u8, bytes: i64) { let _ = os_munmap(p, bytes) }
+
+// Where an ID was found the last time. Always checked against the table, so
+// an entry may be out of date.
+const ID_HINTS = 1024
+struct IdHints { at: [ID_HINTS]u16 }
+fn id_hint(h: *IdHints, id: u32) -> *u16 {
+    return &h.at[((id as u64 * 0x9e3779b1u64) >> 22) as i64 & (ID_HINTS - 1)]
+}

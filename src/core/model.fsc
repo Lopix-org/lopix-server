@@ -9,6 +9,7 @@ import display.dpms
 import display.frameclock
 import input.layout
 import core.windows
+import core.slots
 import core.properties
 import graphics.draw
 import input.input
@@ -26,19 +27,29 @@ import display.present
 import backends.native.direct
 import gpu.glx
 
-const MAX_CLIENTS = 64
-const MAX_WINDOWS = 4096
+// A resource ID has 29 bits. The low ones count within a client, the high ones
+// name it, and prefix 0 is the server's own. 19 bits leave 1,023 clients and
+// 524,288 IDs for each. That is more than all tables of the server together can
+// hold, so no client can use up its range: XC-MISC finds free IDs again.
+const ID_BITS: u32 = 19
+const ID_MASK: u32 = (1u32 << ID_BITS) - 1
+const MAX_CLIENTS = 1023
+// Connections past the limit wait here, without a range, for their refusal.
+const REFUSED_CLIENTS = 64
+const CLIENT_SLOTS = MAX_CLIENTS + REFUSED_CLIENTS
+// QueryTree counts children in 16 bits.
+const MAX_WINDOWS = 65536
+const MAX_ITEMS = 16384
 const ROOT: u32 = 0x100
 const VISUAL: u32 = 0x101
 const COLORMAP: u32 = 0x102
 const ARGB_VISUAL: u32 = 0x103
-const ID_MASK: u32 = 0x1fffff
 const MAX_REQUEST = 16777216
 const MAX_OUTPUT = 33554432
 const MAX_SCREEN_PIXELS = 33554432
 
 struct Client {
-    trace: bool, request_error: bool, sync_wait: bool, active: bool, uid: u32, pid: u32, slot: i64, base: u32, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
+    trace: bool, request_error: bool, sync_wait: bool, active: bool, uid: u32, pid: u32, slot: i64, base: u32, serial: u32, watched: u32, refusal: *const u8, seq: u16, big: bool, failed: bool, impervious: bool, wake_ns: i64,
     fd: i64, closing: bool, large: bool, minor: u16, deadline: i64,
     vidmode_major: u16,
     close_mode: u8, retained: bool,
@@ -55,8 +66,8 @@ struct Client {
 struct Window {
     id: u32, owner: i64, parent: u32, x: i16, y: i16, width: u16, height: u16,
     border: u16, depth: u8, visual: u32, colormap: u32, background: u32,
-    mapped: bool, override_redirect: bool, input_only: bool, masks: [64]u32,
-    randr_masks: [MAX_CLIENTS]u16,
+    mapped: bool, override_redirect: bool, input_only: bool, masks: SlotMasks,
+    randr_masks: SlotMasks,
     do_not_propagate: u16, pixels: *u32, meta: WindowMeta, shape: *void, composite: *void,
 }
 
@@ -67,7 +78,11 @@ struct Server {
     virtual_width: u16, virtual_height: u16, heads: [2]VirtualHead,
     dual: bool, monitor2: MonState, native_select2: fn(*Server, i64, u16, u16) -> bool,
     native_ctx: *void, native_select: fn(*Server, i64, u16, u16) -> bool,
-    clients: [64]Client, windows: [4096]Window, items: [4096]Item,
+    clients: [CLIENT_SLOTS]Client, windows: [MAX_WINDOWS]Window, items: [MAX_ITEMS]Item,
+    // The slots in use, in order: connected clients and retained ones.
+    live: [CLIENT_SLOTS]u16, live_count: i64, serial: u32,
+    // No table entry at or past these is in use.
+    window_top: i64, item_top: i64, window_hints: IdHints,
     focus: u32, pointer_x: i16, pointer_y: i16, properties: *void, draw: *void,
     grab: i64, pointer_grab: i64, keyboard_grab: i64, revert: u8,
     base_mods: u8, latched_mods: u8, locked_mods: u8,
@@ -88,8 +103,10 @@ fn now_ms() -> u32 { return (os_clock_ns() / 1000000) as u32 }
 
 fn find_window(s: *Server, id: u32) -> *Window {
     if id == 0 { return null }
-    for i in 0..MAX_WINDOWS {
-        if s.windows[i].id == id { return &s.windows[i] }
+    let hint = id_hint(&s.window_hints, id)
+    if s.windows[hint[0] as i64].id == id { return &s.windows[hint[0] as i64] }
+    for i in 0..s.window_top {
+        if s.windows[i].id == id { hint[0] = i as u16; return &s.windows[i] }
     }
     return null
 }
@@ -98,7 +115,7 @@ fn window_at(s: *Server, x_in: i64, y_in: i64) -> *Window {
     var w = &s.windows[0]
     var x = x_in
     var y = y_in
-    for depth in 0..MAX_WINDOWS {
+    for depth in 0..s.window_top {
 
         let child = window_child_at(w, x, y)
         if child == null { return w }
@@ -115,7 +132,7 @@ fn pointer_window(s: *Server) -> *Window {
 
 fn find_item(s: *Server, id: u32, kind: u8) -> *Item {
     if id == 0 || (id & 0x80000000) != 0 { return null }
-    for i in 0..4096 {
+    for i in 0..s.item_top {
         let it = &s.items[i]
         if it.id == id && (kind == 0 || it.kind == kind) { return it }
     }
@@ -129,6 +146,13 @@ fn valid_colormap(s: *Server, id: u32, visual: u32) -> bool {
 }
 
 fn valid_cursor(s: *Server, id: u32) -> bool { return find_item(s, id, 93) != null }
+
+// The slot whose range an ID is from, or -1 for the server and for no ID.
+fn client_slot(id: u32) -> i64 {
+    let slot = (id >> ID_BITS) as i64 - 1
+    if slot >= MAX_CLIENTS { return -1 }
+    return slot
+}
 
 fn valid_new_id(s: *Server, c: *Client, id: u32) -> bool {
     return (id & ~ID_MASK) == c.base && find_window(s, id) == null &&
@@ -219,7 +243,13 @@ fn reset_client(c: *Client, slot: i64) {
     for i in 0..c.outgoing_count { os_close(c.outgoing[i]) }
     if c.output != null { heap_free(c.output) }
     if c.input != null { heap_free(c.input) }
-    c[0] = Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: (slot + 1) as u32 << 21 }
+    c[0] = client_empty(slot)
+}
+
+fn client_empty(slot: i64) -> Client {
+    var base: u32
+    if slot < MAX_CLIENTS { base = (slot + 1) as u32 << ID_BITS }
+    return Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: base }
 }
 
 // The XID prefix stays reserved for a retained client until its resources
@@ -232,7 +262,7 @@ fn drop_resources(s: *Server, slot: i64) {
     render_disconnect(s, slot)
     shm_disconnect(s, slot)
     draw_disconnect(s, slot)
-    for i in 0..4096 {
+    for i in 0..s.item_top {
         let it = &s.items[i]
         if it.owner != slot || it.id == 0 { continue }
         if it.kind == 78 { free_colormap(s, it.id); s.repaint = true }
@@ -251,6 +281,7 @@ fn destroy_retained(s: *Server, slot: i64) {
     sync_disconnect(s, slot)
     composite_disconnect(s, slot)
     drop_resources(s, slot)
+    client_close(s, slot)
 }
 
 fn server_disconnect(s: *Server, slot: i64) {
@@ -270,16 +301,16 @@ fn server_disconnect(s: *Server, slot: i64) {
         present_forget(s, slot, 0)
         sync_disconnect(s, slot)
         composite_disconnect(s, slot)
-        for i in 0..MAX_WINDOWS {
-            s.windows[i].randr_masks[slot] = 0
-            s.windows[i].masks[slot] = 0
+        for i in 0..s.window_top {
+            let _ = slot_put(&s.windows[i].randr_masks, slot, 0)
+            let _ = slot_put(&s.windows[i].masks, slot, 0)
         }
         if !c.retained {
             drop_resources(s, slot)
             if !s.keep_session {
                 s.reset_pending = true
-                for i in 0..MAX_CLIENTS {
-                    if s.clients[i].active { s.reset_pending = false; break }
+                for i in 0..s.live_count {
+                    if s.clients[s.live[i] as i64].active { s.reset_pending = false; break }
                 }
                 if s.reset_pending { s.repaint = true }
             }
@@ -289,6 +320,7 @@ fn server_disconnect(s: *Server, slot: i64) {
     reset_client(c, slot)
     c.close_mode = mode
     c.retained = mode != 0
+    if !c.retained { client_close(s, slot) }
 }
 
 fn close_down_request(s: *Server, c: *Client, q: []const u8) {
@@ -302,13 +334,14 @@ fn close_down_request(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { send_error(c, op, 16, 0); return }
     let id = read32(q, 4, c.big)
     if id == 0 {
-        for i in 0..MAX_CLIENTS {
-            if s.clients[i].close_mode == 2 { destroy_retained(s, i) }
+        for i in 0..s.live_count rev {
+            let other = s.live[i] as i64
+            if s.clients[other].close_mode == 2 { destroy_retained(s, other) }
         }
         return
     }
-    let slot = (id >> 21) as i64 - 1
-    if slot < 0 || slot >= MAX_CLIENTS { send_error(c, op, 2, id); return }
+    let slot = client_slot(id)
+    if slot < 0 { send_error(c, op, 2, id); return }
     let owner = &s.clients[slot]
     if (!owner.active && !owner.retained) || valid_new_id(s, owner, id) {
         send_error(c, op, 2, id)
@@ -334,6 +367,7 @@ fn start_session(s: *Server, width: u16, height: u16) -> bool {
     s.pointer_y = (height / 2) as i16
     let root = &s.windows[0]
     root.id = ROOT
+    s.window_top = 1
     root.owner = -1
     root.width = width
     root.height = height
@@ -350,7 +384,7 @@ fn start_session(s: *Server, width: u16, height: u16) -> bool {
 
 fn end_session(s: *Server) {
     direct_leave(s)
-    for i in 0..MAX_CLIENTS { destroy_retained(s, i) }
+    for i in 0..s.live_count rev { destroy_retained(s, s.live[i] as i64) }
     present_destroy(s)
     glx_destroy(s)
     sync_destroy(s)
@@ -362,12 +396,20 @@ fn end_session(s: *Server) {
     shm_destroy(s)
     draw_destroy(s)
     properties_destroy(s)
+    slot_free(&s.saver.masks)
+    slot_free(&s.saver.holds)
+    for i in 0..s.window_top {
+        slot_free(&s.windows[i].masks)
+        slot_free(&s.windows[i].randr_masks)
+        slot_free(&s.windows[i].meta.saved)
+    }
 }
 
 fn new_item(s: *Server, c: *Client, id: u32, kind: u8, value: u32) -> bool {
     if !valid_new_id(s, c, id) { return false }
-    for i in 0..4096 {
+    for i in 0..MAX_ITEMS {
         if s.items[i].id == 0 {
+            if i >= s.item_top { s.item_top = i + 1 }
             s.items[i] = Item { id: id, owner: c.slot, kind: kind, value: value }
             return true
         }
@@ -404,7 +446,7 @@ fn send_fd(c: *Client, fd: i64) {
 fn reset_session(s: *Server) -> bool {
     if !s.reset_pending { return true }
     s.reset_pending = false
-    for i in 0..MAX_CLIENTS { if s.clients[i].active { return true } }
+    for i in 0..s.live_count { if s.clients[s.live[i] as i64].active { return true } }
     power_wake(s)
     var width = s.windows[0].width
     var height = s.windows[0].height
@@ -421,8 +463,10 @@ fn reset_session(s: *Server) -> bool {
         height = s.monitor.list.entries[0].height
     }
     end_session(s)
-    mem_set_bytes(&s.windows[0] as *u8, 0, MAX_WINDOWS * sizeof(Window))
-    mem_set_bytes(&s.items[0] as *u8, 0, 4096 * sizeof(Item))
+    mem_set_bytes(&s.windows[0] as *u8, 0, s.window_top * sizeof(Window))
+    mem_set_bytes(&s.items[0] as *u8, 0, s.item_top * sizeof(Item))
+    s.window_top = 0
+    s.item_top = 0
     // Keep both live viewports and the extended root across a protocol
     // reset. Reset client-owned state (properties, gamma and monitors).
     if s.dual {
@@ -458,16 +502,15 @@ fn reset_session(s: *Server) -> bool {
 }
 
 fn server_new(width: u16, height: u16) -> *Server {
-    let s = heap_alloc_zeroed(sizeof(Server)) as *Server
+    let s = table_alloc(sizeof(Server)) as *Server
     if s == null { return null }
-    for i in 0..MAX_CLIENTS { reset_client(&s.clients[i], i) }
     if !start_session(s, width, height) { server_free(s); return null }
     return s
 }
 
 fn server_free(@consume s: *Server) {
-    for i in 0..MAX_CLIENTS { server_disconnect(s, i) }
+    for i in 0..s.live_count rev { server_disconnect(s, s.live[i] as i64) }
     end_session(s)
     dri3_destroy(s)
-    heap_free(s as *u8)
+    table_free(s as *u8, sizeof(Server))
 }

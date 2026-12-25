@@ -1,5 +1,7 @@
 // X Input Extension. One master pair with virtual pointer and keyboard
 // sources. Device IDs and event mask bits are independent of core keycodes.
+import std.math
+import core.slots
 import std.mem
 import core.model
 import core.windows
@@ -40,9 +42,10 @@ struct XiProperty {
     format: u8,
 }
 
-struct XiSelections {
-    masks: [MAX_CLIENTS * XI_SLOTS]u32,
-}
+// What the clients selected on one window, sorted by slot. A client whose
+// masks are all zero has no entry.
+struct XiSelection { slot: i64, masks: [XI_SLOTS]u32 }
+struct XiSelections { items: *XiSelection, count: i64, cap: i64 }
 
 struct XiState {
     dx: i64, dy: i64,
@@ -53,7 +56,7 @@ struct XiState {
     prop_heads: [XI_SLOTS]*XiProperty,
     prop_counts: [XI_SLOTS]i64,
     prop_bytes: [XI_SLOTS]i64,
-    prop_watch: [MAX_CLIENTS * XI_SLOTS]i64,
+    prop_watch: [MAX_CLIENTS * XI_SLOTS]u32,
 }
 
 fn xi_init(s: *Server) -> bool {
@@ -86,14 +89,16 @@ fn xi_free_window(s: *Server, w: *Window) {
     if w.meta.xi != null {
         if s.xi != null {
             let state = s.xi as *XiState
-            for slot in 0..MAX_CLIENTS {
+            for i in 0..w.meta.xi.count {
+                let e = &w.meta.xi.items[i]
                 for d in 2..XI_SLOTS {
-                    if (xi_mask(w, slot, d as u16) & XI_PROP_BIT) != 0 {
-                        state.prop_watch[slot * XI_SLOTS + d] -= 1
+                    if (xi_entry_mask(e, d as u16) & XI_PROP_BIT) != 0 {
+                        state.prop_watch[e.slot * XI_SLOTS + d] -= 1
                     }
                 }
             }
         }
+        if w.meta.xi.items != null { heap_free(w.meta.xi.items as *u8) }
         heap_free(w.meta.xi as *u8)
         w.meta.xi = null
     }
@@ -101,7 +106,7 @@ fn xi_free_window(s: *Server, w: *Window) {
 
 fn xi_destroy(s: *Server) {
     if s.xi == null { return }
-    for i in 0..MAX_WINDOWS { xi_free_window(s, &s.windows[i]) }
+    for i in 0..s.window_top { xi_free_window(s, &s.windows[i]) }
     let state = s.xi as *XiState
     for d in 0..XI_SLOTS {
         var p = state.prop_heads[d]
@@ -122,11 +127,56 @@ fn xi_disconnect(s: *Server, slot: i64) {
     state.client_pointer[slot] = false
     state.minor[slot] = 0
     for d in 0..XI_SLOTS { state.prop_watch[slot * XI_SLOTS + d] = 0 }
-    for i in 0..MAX_WINDOWS {
+    for i in 0..s.window_top {
         let selections = s.windows[i].meta.xi
         if selections == null { continue }
-        for j in 0..XI_SLOTS { selections.masks[slot * XI_SLOTS + j] = 0 }
+        xi_forget(selections, slot)
     }
+}
+
+fn xi_find(sel: *XiSelections, slot: i64) -> *XiSelection {
+    for i in 0..sel.count {
+        if sel.items[i].slot == slot { return &sel.items[i] }
+    }
+    return null
+}
+
+fn xi_forget(sel: *XiSelections, slot: i64) {
+    for i in 0..sel.count {
+        if sel.items[i].slot != slot { continue }
+        sel.count -= 1
+        for j in i..sel.count { sel.items[j] = sel.items[j + 1] }
+        return
+    }
+}
+
+// Store the masks of one client. False means there was no memory for it.
+fn xi_store(sel: *XiSelections, slot: i64, masks: *const u32) -> bool {
+    var all: u32
+    for i in 0..XI_SLOTS { all |= masks[i] }
+    if all == 0 { xi_forget(sel, slot); return true }
+    var e = xi_find(sel, slot)
+    if e == null {
+        if sel.count == sel.cap {
+            let cap = max_i64(2, sel.cap * 2)
+            if cap < 1 || cap > 2 * MAX_CLIENTS { return false }
+            let items = heap_alloc_zeroed(cap * sizeof(XiSelection)) as *XiSelection
+            if items == null { return false }
+            if sel.items != null {
+                mem_copy_bytes(items as *u8, sel.items as *u8, sel.count * sizeof(XiSelection))
+                heap_free(sel.items as *u8)
+            }
+            sel.items = items
+            sel.cap = cap
+        }
+        var at = sel.count
+        while at > 0 && sel.items[at - 1].slot > slot { sel.items[at] = sel.items[at - 1]; at -= 1 }
+        sel.count += 1
+        e = &sel.items[at]
+        e.slot = slot
+    }
+    for i in 0..XI_SLOTS { e.masks[i] = masks[i] }
+    return true
 }
 
 fn xi_device(c: *Client, id: u16, allow_all: bool) -> bool {
@@ -152,9 +202,9 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
     let count = read16(q, 8, c.big) as i64
     if count == 0 { send_error(c, XI_OPCODE, 2, 0); return }
     var next: [XI_SLOTS]u32
-    let base = c.slot * XI_SLOTS
     if w.meta.xi != null {
-        for i in 0..XI_SLOTS { next[i] = w.meta.xi.masks[base + i] }
+        let own = xi_find(w.meta.xi, c.slot)
+        if own != null { for i in 0..XI_SLOTS { next[i] = own.masks[i] } }
     }
     var off = 12
     for i in 0..count {
@@ -189,9 +239,10 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
             var mask = next[0] | next[device]
             if device < 4 { mask |= next[1] }
             if (mask & XI_TOUCH_EVENTS) == 0 { continue }
-            for slot in 0..MAX_CLIENTS {
-                if slot == c.slot || !s.clients[slot].active { continue }
-                if (xi_mask(w, slot, device as u16) & XI_TOUCH_EVENTS) != 0 {
+            for i in 0..w.meta.xi.count {
+                let e = &w.meta.xi.items[i]
+                if e.slot == c.slot || !s.clients[e.slot].active { continue }
+                if (xi_entry_mask(e, device as u16) & XI_TOUCH_EVENTS) != 0 {
                     send_error(c, XI_OPCODE, 10, 0)
                     return
                 }
@@ -207,7 +258,7 @@ fn xi_select(s: *Server, c: *Client, q: []const u8) {
         if created == null { send_error(c, XI_OPCODE, 11, 0); return }
         w.meta.xi = created
     }
-    for i in 0..XI_SLOTS { w.meta.xi.masks[base + i] = next[i] }
+    if !xi_store(w.meta.xi, c.slot, &next[0]) { send_error(c, XI_OPCODE, 11, 0); return }
     let state = s.xi as *XiState
     for d in 2..XI_SLOTS {
         let watched = (xi_mask(w, c.slot, d as u16) & XI_PROP_BIT) != 0
@@ -222,9 +273,11 @@ fn xi_get_selected(s: *Server, c: *Client, q: []const u8) {
     if w == null { return }
     var b: [32 + 8 * XI_SLOTS]u8
     var off = 32
-    if w.meta.xi != null {
+    var own: *XiSelection
+    if w.meta.xi != null { own = xi_find(w.meta.xi, c.slot) }
+    if own != null {
         for i in 0..XI_SLOTS {
-            let mask = w.meta.xi.masks[c.slot * XI_SLOTS + i]
+            let mask = own.masks[i]
             if mask == 0 { continue }
             write16(b[..], off, i as u16, c.big)
             write16(b[..], off + 2, 1, c.big)
@@ -240,9 +293,14 @@ fn xi_get_selected(s: *Server, c: *Client, q: []const u8) {
 fn xi_mask(w: *Window, slot: i64, device: u16) -> u32 {
     let sel = w.meta.xi
     if sel == null { return 0 }
-    let first = slot * XI_SLOTS
-    var mask = sel.masks[first] | sel.masks[first + device as i64]
-    if device < 4 { mask |= sel.masks[first + 1] }
+    let e = xi_find(sel, slot)
+    if e == null { return 0 }
+    return xi_entry_mask(e, device)
+}
+
+fn xi_entry_mask(e: *const XiSelection, device: u16) -> u32 {
+    var mask = e.masks[0] | e.masks[device as i64]
+    if device < 4 { mask |= e.masks[1] }
     return mask
 }
 
@@ -660,7 +718,8 @@ fn xi_property_notify(s: *Server, device: u16, atom: u32, what: u8) {
     if s.xi == null { return }
     let state = s.xi as *XiState
     let time = now_ms()
-    for i in 0..MAX_CLIENTS {
+    for k in 0..s.live_count {
+        let i = s.live[k] as i64
         let c = &s.clients[i]
         if !c.active { continue }
         if state.prop_watch[i * XI_SLOTS + device as i64] == 0 { continue }
@@ -997,7 +1056,9 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bo
     let evtype = kind + 11
     let mask = 1u32 << evtype
     let grab = input_owner(s, kind <= 3)
-    for i in 0..MAX_CLIENTS {
+    for k in 0..root.meta.xi.count {
+        let e = &root.meta.xi.items[k]
+        let i = e.slot
         let c = &s.clients[i]
         if !c.active { continue }
         let modern = state.minor[i] >= 1
@@ -1005,7 +1066,7 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bo
         if !modern && (frozen || event.scroll_axis != 0 || (grab >= 0 && grab != i)) { continue }
         for d in 0..2 {
             let id = master + (d * 2) as u16
-            if (xi_mask(root, i, id) & mask) == 0 { continue }
+            if (xi_entry_mask(e, id) & mask) == 0 { continue }
             var b: [68]u8
             var len = 32
             if kind == 6 {
@@ -1146,12 +1207,20 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
     if w.meta.xi == null && (owner < 0 || !g.xi || g.window != w) { return }
     var master = XI_MASTER_POINTER
     if key { master = XI_MASTER_KEYBOARD }
-    for i in 0..MAX_CLIENTS {
+    // A pointer grab leaves only its owner, with or without a selection here.
+    let grabbed = !key && owner >= 0
+    var count: i64 = 1
+    if !grabbed {
+        if w.meta.xi == null { return }
+        count = w.meta.xi.count
+    }
+    for k in 0..count {
+        var i = owner
+        if !grabbed { i = w.meta.xi.items[k].slot }
         let c = &s.clients[i]
         if !c.active { continue }
         var mask = xi_mask(w, i, master)
-        if !key && owner >= 0 {
-            if owner != i { continue }
+        if grabbed {
             if !g.owner_events { mask = 0 }
             if g.window == w { mask |= g.xi_mask }
         }
@@ -1189,10 +1258,12 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     while at != null {
         var matched = false
         if at.meta.xi != null {
-            for i in 0..MAX_CLIENTS {
+            for k in 0..at.meta.xi.count {
+                let e = &at.meta.xi.items[k]
+                let i = e.slot
                 if !s.clients[i].active { continue }
                 if scroll && devices.minor[i] == 0 { continue }
-                let mask = xi_mask(at, i, source)
+                let mask = xi_entry_mask(e, source)
                 if (mask & bit) == 0 { continue }
                 xi_packet_state(s, &s.clients[i], at, input_child(at, p), source, source,
                     kind, source_detail, 0, time, event, held, physical)
@@ -1209,8 +1280,9 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
 // Return master XI recipients so selecting a master or AllDevices continues
 // to suppress the duplicate core event for that client.
 fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
-                     time: u32, event: *DeviceEvent) -> u64 {
-    if s.xi == null { return 0 }
+                     time: u32, event: *DeviceEvent) -> SlotSet {
+    var delivered: SlotSet
+    if s.xi == null { return delivered }
     let state = s.input as *InputState
     let devices = s.xi as *XiState
     let scroll = event != null && event.scroll_axis != 0
@@ -1221,7 +1293,6 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     var master = XI_MASTER_POINTER
     if key { master = XI_MASTER_KEYBOARD }
     let source = master + 2
-    var delivered: u64
     // Core and master pointer selections compete at each window. Smooth
     // scroll valuators have no corresponding core motion event.
     var core_mask: u32
@@ -1231,10 +1302,12 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     while at != null {
         var matched = false
         if at.meta.xi != null {
-            for i in 0..MAX_CLIENTS {
+            for k in 0..at.meta.xi.count {
+                let e = &at.meta.xi.items[k]
+                let i = e.slot
                 if (owner >= 0 && owner != i) || !s.clients[i].active { continue }
                 if scroll && devices.minor[i] == 0 { continue }
-                let mask = xi_mask(at, i, master)
+                let mask = xi_entry_mask(e, master)
                 if (mask & bit) == 0 { continue }
                 if owner < 0 && kind == 4 && s.pointer_grab < 0 {
                     var implicit = DeviceGrab { window: at, implicit: true, owner_events: true, xi: true, xi_mask: mask }
@@ -1242,34 +1315,36 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
                 }
                 xi_packet(s, &s.clients[i], at, input_child(at, p), master, source,
                     kind, detail, 0, time, event)
-                delivered |= 1u64 << i
+                set_add(&delivered, i)
                 matched = true
             }
         }
         if matched || (key && at.id == s.focus) { break }
         if core_mask != 0 {
             // Let the core path deliver here before an ancestor can grab.
-            for i in 0..MAX_CLIENTS {
-                if (at.masks[i] & core_mask) != 0 && s.clients[i].active &&
-                   (owner < 0 || owner == i) { return 0 }
+            for k in 0..at.masks.count as i64 {
+                let selection = at.masks.items[k]
+                let i = selection.slot as i64
+                if (selection.mask & core_mask) != 0 && s.clients[i].active &&
+                   (owner < 0 || owner == i) { return SlotSet {} }
             }
             if (core_mask & at.do_not_propagate as u32) != 0 { break }
         }
         at = at.meta.parent
     }
-    if owner >= 0 && g.xi && delivered == 0 && (state.activation_delivery || (g.xi_mask & bit) != 0) &&
+    if owner >= 0 && g.xi && !delivered.some && (state.activation_delivery || (g.xi_mask & bit) != 0) &&
        (!scroll || devices.minor[owner] >= 1) {
         xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source,
             kind, detail, 0, time, event)
-        delivered |= 1u64 << owner
+        set_add(&delivered, owner)
     }
     return delivered
 }
 
 // Send source then master XI2 events before the core equivalents. Only master
 // recipients suppress core delivery; source recipients are independent.
-fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32, event: *DeviceEvent) -> u64 {
-    if s.xi == null { return 0 }
+fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32, event: *DeviceEvent) -> SlotSet {
+    if s.xi == null { return SlotSet {} }
     let state = s.input as *InputState
     if state.replay == null && !state.suppress_source && (event == null || !event.source_sent) {
         var source_src = src

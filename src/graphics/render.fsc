@@ -1,5 +1,6 @@
 // X Rendering Extension. Request numbering and formats follow renderproto
 // and the public xcb-proto render.xml wire descriptions.
+import core.slots
 import std.mem
 import std.math
 import core.model
@@ -23,8 +24,8 @@ const RF_RGB: u32 = 0x203
 const RF_ARGB: u32 = 0x204
 const RF_A4: u32 = 0x205
 const RF_RGB565: u32 = 0x206
-const PICTURE_LIMIT = 4096
-const GLYPH_SET_LIMIT = 512
+const PICTURE_LIMIT = 65536
+const GLYPH_SET_LIMIT = 4096
 const GLYPH_BYTES_LIMIT = 64 * 1024 * 1024
 
 struct Picture {
@@ -49,6 +50,8 @@ struct RenderState {
     pictures: [PICTURE_LIMIT]Picture,
     names: [GLYPH_SET_LIMIT]GlyphName,
     glyph_bytes: i64,
+    // No entry at or past these is in use.
+    picture_top: i64, name_top: i64, picture_hints: IdHints,
 }
 
 fn render_error(c: *Client, code: u8, value: u32) {
@@ -56,16 +59,27 @@ fn render_error(c: *Client, code: u8, value: u32) {
 }
 
 fn render_init(s: *Server) -> bool {
-    s.render = heap_alloc_zeroed(sizeof(RenderState)) as *void
+    s.render = table_alloc(sizeof(RenderState)) as *void
     return s.render != null
 }
 
 fn render_picture(s: *Server, id: u32) -> *Picture {
     if s.render == null || id == 0 { return null }
     let state = s.render as *RenderState
-    for i in 0..PICTURE_LIMIT {
+    let hint = id_hint(&state.picture_hints, id)
+    if state.pictures[hint[0] as i64].id == id { return &state.pictures[hint[0] as i64] }
+    for i in 0..state.picture_top {
         let p = &state.pictures[i]
-        if p.id == id { return p }
+        if p.id == id { hint[0] = i as u16; return p }
+    }
+    return null
+}
+
+fn picture_unused(state: *RenderState) -> *Picture {
+    for i in 0..PICTURE_LIMIT {
+        if state.pictures[i].refs != 0 { continue }
+        if i >= state.picture_top { state.picture_top = i + 1 }
+        return &state.pictures[i]
     }
     return null
 }
@@ -73,7 +87,7 @@ fn render_picture(s: *Server, id: u32) -> *Picture {
 fn glyph_name(s: *Server, id: u32) -> *GlyphName {
     if s.render == null || id == 0 { return null }
     let state = s.render as *RenderState
-    for i in 0..GLYPH_SET_LIMIT {
+    for i in 0..state.name_top {
         if state.names[i].id == id { return &state.names[i] }
     }
     return null
@@ -129,7 +143,7 @@ fn glyph_drop_name(state: *RenderState, name: *GlyphName) {
 fn render_free_window(s: *Server, w: *Window) {
     if s.render == null { return }
     let state = s.render as *RenderState
-    for i in 0..PICTURE_LIMIT {
+    for i in 0..state.picture_top {
         let p = &state.pictures[i]
         if p.id != 0 && p.window == w { p.id = 0; picture_drop(s, p) }
     }
@@ -138,23 +152,25 @@ fn render_free_window(s: *Server, w: *Window) {
 fn render_disconnect(s: *Server, slot: i64) {
     if s.render == null { return }
     let state = s.render as *RenderState
-    for i in 0..PICTURE_LIMIT {
+    for i in 0..state.picture_top {
         let p = &state.pictures[i]
         if p.id != 0 && (slot < 0 || p.owner == slot) {
             p.id = 0
             picture_drop(s, p)
         }
     }
-    for i in 0..GLYPH_SET_LIMIT {
+    for i in 0..state.name_top {
         let name = &state.names[i]
         if name.id != 0 && (slot < 0 || name.owner == slot) { glyph_drop_name(state, name) }
     }
+    while state.picture_top > 0 && state.pictures[state.picture_top - 1].refs == 0 { state.picture_top -= 1 }
+    while state.name_top > 0 && state.names[state.name_top - 1].id == 0 { state.name_top -= 1 }
 }
 
 fn render_destroy(s: *Server) {
     if s.render == null { return }
     render_disconnect(s, -1)
-    heap_free(s.render as *u8)
+    table_free(s.render as *u8, sizeof(RenderState))
     s.render = null
 }
 
@@ -399,9 +415,7 @@ fn picture_attributes(s: *Server, c: *Client, q: []const u8) {
             return
         }
         let state = s.render as *RenderState
-        for i in 0..PICTURE_LIMIT {
-            if state.pictures[i].refs == 0 { target = &state.pictures[i]; break }
-        }
+        target = picture_unused(state)
         if target == null { render_error(c, 11, 0); return }
         staged.format = format
         staged.attr[9] = 1
@@ -558,7 +572,10 @@ fn glyph_acquire(s: *Server, c: *Client, q: []const u8) {
     if !valid_new_id(s, c, id) { render_error(c, 14, id); return }
     var slot: *GlyphName
     for i in 0..GLYPH_SET_LIMIT {
-        if state.names[i].id == 0 { slot = &state.names[i]; break }
+        if state.names[i].id != 0 { continue }
+        if i >= state.name_top { state.name_top = i + 1 }
+        slot = &state.names[i]
+        break
     }
     if slot == null { render_error(c, 11, 0); return }
     if q[1] == 17 {
@@ -1088,9 +1105,7 @@ fn source_create(s: *Server, c: *Client, q: []const u8) {
     if !valid_new_id(s, c, id) { render_error(c, 14, id); return }
     let state = s.render as *RenderState
     var target: *Picture
-    for i in 0..PICTURE_LIMIT {
-        if state.pictures[i].refs == 0 { target = &state.pictures[i]; break }
-    }
+    target = picture_unused(state)
     if target == null { render_error(c, 11, 0); return }
     var source = PictureSource { kind: q[1] }
     var offset: i64

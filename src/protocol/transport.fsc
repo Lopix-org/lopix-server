@@ -1,6 +1,8 @@
 // Linux x86-64 AF_UNIX transport. Level-triggered epoll plus bounded,
 // time-sliced batches so buffered requests keep running fairly without
 // requiring another read edge.
+import std.math
+import core.slots
 import std.os
 import std.io
 import std.mem
@@ -25,10 +27,20 @@ import display.dpms
 
 @packed struct PollEvent { flags: u32, token: u64 }
 struct Timespec { sec: i64, nsec: i64 }
-const TOKEN_LISTENER: u64 = 64
-const TOKEN_ABSTRACT: u64 = 65
-const TOKEN_STOP: u64 = 66
-const TOKEN_HOST: u64 = 67
+// The server's own descriptors have the top bit. A client's token carries its
+// slot and the serial of its connection, so an event for an earlier client in
+// the same slot finds nobody. native_display.fsc continues the numbers.
+const TOKEN_OWN: u64 = 1u64 << 63
+const TOKEN_LISTENER: u64 = TOKEN_OWN | 0
+const TOKEN_ABSTRACT: u64 = TOKEN_OWN | 1
+const TOKEN_STOP: u64 = TOKEN_OWN | 2
+const TOKEN_HOST: u64 = TOKEN_OWN | 3
+// One wait reads this many events. The rest stays ready for the next one.
+const EVENT_BATCH = 256
+const ACCEPT_BATCH = 16
+// Descriptors kept back for buffers and fences of the clients that are here.
+const SPARE_FDS: i64 = 64
+const ACCEPT_RETRY_NS: i64 = 250000000
 const REQUEST_SLICE_NS: i64 = 2000000
 // High-refresh frames and input should not wait behind a full 2ms request slice.
 const REFRESH_SLICE_DIVISOR: i64 = 32
@@ -69,7 +81,7 @@ fn listen_local(path: *const u8, abstract: bool) -> i64 {
         os_close(fd)
         return -1
     }
-    if @syscall(50, fd, 64) != 0 {
+    if @syscall(50, fd, 4096) != 0 {
         os_close(fd)
         if !abstract { fs_unlink(path) }
         return -1
@@ -77,23 +89,68 @@ fn listen_local(path: *const u8, abstract: bool) -> i64 {
     return fd
 }
 
-fn accept_client(s: *Server, ep: i64, listener: i64) {
-    let fd = @syscall(288, listener, null, null, 0x80800)
-    if fd < 0 { return }
-    var cred: [3]u32
-    var len: u32 = 12
-    if @syscall(55, fd, 1, 17, &cred[0], &len) != 0 || len != 12 { os_close(fd); return }
-    for i in 0..MAX_CLIENTS {
-        let c = &s.clients[i]
-        if c.fd >= 0 || c.retained { continue }
-        if !watch_fd(ep, 1, fd, 1, i as u64) { break }
+fn client_token(c: *Client) -> u64 { return (c.serial as u64 << 16) | c.slot as u64 }
+
+fn token_client(s: *Server, token: u64) -> *Client {
+    let slot = (token & 65535) as i64
+    if slot >= CLIENT_SLOTS { return null }
+    let c = &s.clients[slot]
+    if c.fd < 0 || !live_has(s, slot) || client_token(c) != token { return null }
+    return c
+}
+
+struct Limits { soft: u64, hard: u64 }
+
+// Every client needs a descriptor, and its buffers and fences need more.
+// Returns how many this process may open.
+fn raise_descriptors() -> i64 {
+    var limit: Limits
+    if @syscall(97, 7, &limit) != 0 { return 1024 }
+    if limit.soft < limit.hard {
+        let wanted = Limits { soft: limit.hard, hard: limit.hard }
+        if @syscall(160, 7, &wanted) == 0 { limit.soft = limit.hard }
+    }
+    if limit.soft > 0x7fffffff { return 0x7fffffff }
+    return limit.soft as i64
+}
+
+// Where a connection may go. Without a free ID range or with the last
+// descriptors in use it only gets a slot that reads the setup and refuses it.
+fn accept_slot(s: *Server, fd: i64, fd_limit: i64, refusal: **const u8) -> i64 {
+    refusal[0] = null
+    // The kernel hands out the lowest free number.
+    if fd >= fd_limit - min_i64(SPARE_FDS, fd_limit / 4) { refusal[0] = "Lopix has no file descriptors left for another client" }
+    else {
+        let slot = slot_unused(s, 0, MAX_CLIENTS)
+        if slot >= 0 { return slot }
+        refusal[0] = "Maximum number of clients reached"
+    }
+    return slot_unused(s, MAX_CLIENTS, CLIENT_SLOTS)
+}
+
+// False when the kernel has no descriptor for the next connection.
+fn accept_clients(s: *Server, ep: i64, listener: i64, fd_limit: i64) -> bool {
+    for turn in 0..ACCEPT_BATCH {
+        let fd = @syscall(288, listener, null, null, 0x80800)
+        // EMFILE, ENFILE, ENOBUFS and ENOMEM.
+        if fd == -24 || fd == -23 || fd == -105 || fd == -12 { return false }
+        if fd < 0 { return true }
+        var cred: [3]u32
+        var len: u32 = 12
+        if @syscall(55, fd, 1, 17, &cred[0], &len) != 0 || len != 12 { os_close(fd); continue }
+        var refusal: *const u8
+        let slot = accept_slot(s, fd, fd_limit, &refusal)
+        if slot < 0 { os_close(fd); continue }
+        let c = client_open(s, slot)
         c.fd = fd
         c.uid = cred[1]
         c.pid = cred[0]
+        c.refusal = refusal
         c.deadline = os_clock_ns() + 10000000000
-        return
+        c.watched = 1
+        if !watch_fd(ep, 1, fd, 1, client_token(c)) { server_disconnect(s, slot) }
     }
-    os_close(fd)
+    return true
 }
 
 // A complete request is in the buffer. Only more bytes can finish another one.
@@ -250,7 +307,8 @@ fn epoll_wait_until(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64, pre
 
 fn wake_deadlines(s: *Server, current: i64) -> i64 {
     var best = current
-    for i in 0..MAX_CLIENTS {
+    for k in 0..s.live_count {
+        let i = s.live[k] as i64
         let c = &s.clients[i]
         if c.fd < 0 || c.failed { continue }
         let can_run = s.grab < 0 || s.grab == i || c.impervious
@@ -301,8 +359,8 @@ fn flush_one(s: *Server, c: *Client) -> bool {
 
 fn flush_outputs(s: *Server) -> bool {
     var more: bool
-    for i in 0..MAX_CLIENTS {
-        if flush_one(s, &s.clients[i]) { more = true }
+    for i in 0..s.live_count {
+        if flush_one(s, &s.clients[s.live[i] as i64]) { more = true }
     }
     return more
 }
@@ -378,11 +436,10 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     return BATCH_QUOTA
 }
 
-fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay, native: *NativeDisplay) -> i64 {
-    var events: [71]PollEvent
-    var watched_fd: [MAX_CLIENTS]i64
-    var watched_flags: [MAX_CLIENTS]u32
-    for i in 0..MAX_CLIENTS { watched_fd[i] = -1 }
+fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay, native: *NativeDisplay, fd_limit: i64) -> i64 {
+    var events: [EVENT_BATCH]PollEvent
+    // Set while no descriptor is left and the listeners are not watched.
+    var accept_ns: i64
     var next_slot: i64 = 0
     var poll_now: bool
     var precise_wait: bool = true
@@ -442,32 +499,27 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         // A request, a timer, or a nested input event can enqueue output
         // for any client. Flush and rearm before sleeping, but leave idle
         // clients' epoll registrations alone.
-        for i in 0..MAX_CLIENTS {
+        for k in 0..s.live_count rev {
+            let i = s.live[k] as i64
             let c = &s.clients[i]
-            if c.fd < 0 {
-                watched_fd[i] = -1
-                continue
-            }
+            if c.fd < 0 { continue }
             let throttled = c.out_len > MAX_OUTPUT / 2
             flush_client(c)
             if throttled && c.out_len <= MAX_OUTPUT / 2 { poll_now = true }
             let flags = watch_flags(s, c)
             if c.failed {
                 server_disconnect(s, i)
-                watched_fd[i] = -1
                 poll_now = true
                 continue
             }
-            if watched_fd[i] != c.fd || watched_flags[i] != flags {
-                if !watch_fd(ep, 3, c.fd, flags, i as u64) {
+            if c.watched != flags {
+                if !watch_fd(ep, 3, c.fd, flags, client_token(c)) {
                     client_fail(c, "its socket cannot be watched")
                     server_disconnect(s, i)
-                    watched_fd[i] = -1
                     poll_now = true
                     continue
                 }
-                watched_fd[i] = c.fd
-                watched_flags[i] = flags
+                c.watched = flags
             }
         }
         // Include wake deadlines created during the previous dispatch pass,
@@ -475,9 +527,16 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         deadline = wake_deadlines(s, deadline)
         deadline = deadline_earlier(deadline, guarded_deadline(s))
         deadline = deadline_earlier(deadline, accessx_deadline(s))
+        if accept_ns != 0 {
+            if os_clock_ns() >= accept_ns {
+                accept_ns = 0
+                watch_fd(ep, 3, listener, 1, TOKEN_LISTENER)
+                watch_fd(ep, 3, abstract, 1, TOKEN_ABSTRACT)
+            } else { deadline = deadline_earlier(deadline, accept_ns) }
+        }
         if s.reset_pending && !reset_session(s) { return 1 }
         if poll_now { deadline = deadline_earlier(deadline, os_clock_ns()) }
-        let count = epoll_wait_until(ep, &events[0], 71, deadline, &precise_wait)
+        let count = epoll_wait_until(ep, &events[0], EVENT_BATCH, deadline, &precise_wait)
         if count == -4 { continue }
         if count < 0 { return 1 }
         poll_now = false
@@ -493,9 +552,19 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                 host_ready = true
                 continue
             }
-            if token == TOKEN_LISTENER { accept_client(s, ep, listener); continue }
-            if token == TOKEN_ABSTRACT { accept_client(s, ep, abstract); continue }
-            let c = &s.clients[token as i64]
+            if token == TOKEN_LISTENER || token == TOKEN_ABSTRACT {
+                var from = listener
+                if token == TOKEN_ABSTRACT { from = abstract }
+                if !accept_clients(s, ep, from, fd_limit) {
+                    // A waiting connection would wake the loop without end.
+                    watch_fd(ep, 3, listener, 0, TOKEN_LISTENER)
+                    watch_fd(ep, 3, abstract, 0, TOKEN_ABSTRACT)
+                    accept_ns = os_clock_ns() + ACCEPT_RETRY_NS
+                }
+                continue
+            }
+            let c = token_client(s, token)
+            if c == null { continue }
             if (events[i].flags & 1) != 0 && !c.closing { receive(c) }
             // Reading may be paused when the client leaves. Its requests run first.
             else if (events[i].flags & 24) != 0 && !(request_waits(c) && may_run(s, c)) { c.failed = true }
@@ -511,10 +580,21 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         var worked: bool
         let start_slot = next_slot
         let before = s.grab
-        var offset: i64 = 0
-        while offset < MAX_CLIENTS {
-            let i = (start_slot + offset) % MAX_CLIENTS
-            offset += 1
+        // Once around the clients that are here now, from the one whose turn
+        // it is. Slots stay valid when a client leaves on the way.
+        var turn = live_place(s, start_slot)
+        var left = s.live_count
+        if turn == s.live_count { turn = 0 }
+        var i: i64 = -1
+        var follower: i64 = -1
+        while left > 0 && s.live_count > 0 {
+            left -= 1
+            if i >= 0 {
+                turn = live_place(s, i + 1)
+                if turn >= s.live_count { turn = 0 }
+            }
+            i = s.live[turn] as i64
+            if follower < 0 { follower = i + 1 }
             let c = &s.clients[i]
             if c.fd < 0 { continue }
             let can_run = s.grab < 0 || s.grab == i || c.impervious
@@ -538,7 +618,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                     poll_now = true
                     worked = true
                     stopped = true
-                    next_slot = (i + 1) % MAX_CLIENTS
+                    next_slot = i + 1
                 } else if result == BATCH_EXPIRED {
                     poll_now = true
                     stopped = true
@@ -552,12 +632,11 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             if c.failed {
                 server_disconnect(s, i)
-                watched_fd[i] = -1
                 poll_now = true
             }
             if s.reset_pending && !reset_session(s) { return 1 }
         }
-        if !stopped && worked { next_slot = (start_slot + 1) % MAX_CLIENTS }
+        if !stopped && worked { next_slot = follower }
         if flush_outputs(s) { poll_now = true }
         if before != s.grab { poll_now = true }
     }
@@ -577,6 +656,7 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8, software: bool) -
             return 1
         }
     } else if !software && s.native_path == null { dri3_init(s) }
+    let fd_limit = raise_descriptors()
     let ep = @syscall(291, 0x80000)
     if ep < 0 { return 1 }
     defer os_close(ep)
@@ -621,5 +701,5 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8, software: bool) -
     io_print(display)
     io_print("   XAUTHORITY=")
     io_println(auth)
-    return service(s, ep, listener, abstract, &host, &native)
+    return service(s, ep, listener, abstract, &host, &native, fd_limit)
 }
