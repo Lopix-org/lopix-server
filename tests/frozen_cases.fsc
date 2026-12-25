@@ -1,0 +1,279 @@
+import core.model
+import core.slots
+import core.windows
+import input.input
+import input.frozen
+import input.xi
+import protocol.wire
+import std.fmt
+import std.mem
+import std.os
+import std.testing
+
+// Synchronous grabs of clients that answer, that hang and that die, with core
+// requests only. Client 0 has the focus, 1 holds a key
+// or a click, 2 takes it over.
+struct Desk { s: *Server, app: *Client, holder: *Client, taker: *Client, state: *InputState }
+
+fn open(d: *Desk, big: bool) -> bool {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "server"); return false }
+    *d = Desk { s: s, state: s.input as *InputState }
+    for i in 0..3 {
+        let c = client_open(s, i)
+        c.active = true
+        c.big = big != (i == 1)
+    }
+    d.app = &s.clients[0]; d.holder = &s.clients[1]; d.taker = &s.clients[2]
+    let _ = slot_put(&s.windows[0].masks, d.app.slot, 3)
+    return true
+}
+
+fn ask(d: *Desk, c: *Client, q: []u8) {
+    c.out_len = 0
+    c.seq += 1
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    freeze_answered(d.s, c.slot)
+    test_expect(handle_input(d.s, c, q), "input request")
+}
+fn grab_keys(d: *Desk, c: *Client, mode: u8) -> bool {
+    var q: [16]u8
+    q[0] = 31
+    write32(q[..], 4, ROOT, c.big)
+    q[12] = mode
+    q[13] = mode
+    ask(d, c, q[..])
+    return c.out_len >= 32 && c.output[0] == 1 && c.output[1] == 0
+}
+fn grab_pointer(d: *Desk, c: *Client, mode: u8, keys: u8) -> bool {
+    var q: [24]u8
+    q[0] = 26
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 8, 12, c.big)
+    q[10] = mode
+    q[11] = keys
+    ask(d, c, q[..])
+    return c.out_len >= 32 && c.output[0] == 1 && c.output[1] == 0
+}
+fn let_go(d: *Desk, c: *Client, op: u8) {
+    var q: [8]u8
+    q[0] = op
+    ask(d, c, q[..])
+}
+fn allow(d: *Desk, c: *Client, mode: u8) {
+    var q: [8]u8
+    q[0] = 35
+    q[1] = mode
+    ask(d, c, q[..])
+}
+fn passive_key(d: *Desk) {
+    var q: [16]u8
+    q[0] = 33
+    write32(q[..], 4, ROOT, d.holder.big)
+    q[10] = 70
+    q[11] = 1
+    ask(d, d.holder, q[..])
+}
+fn passive_click(d: *Desk) {
+    var q: [24]u8
+    q[0] = 28
+    write32(q[..], 4, ROOT, d.holder.big)
+    write16(q[..], 8, 12, d.holder.big)
+    q[20] = 1
+    ask(d, d.holder, q[..])
+}
+
+fn edge(d: *Desk, kind: u8, code: u8) {
+    var event = DeviceEvent { kind: kind, detail: code }
+    test_expect(input_inject(d.s, &event), "input")
+}
+fn tap(d: *Desk, code: u8) { edge(d, 2, code); edge(d, 3, code) }
+
+// Exactly these events came: + and - for keys, ( and ) for buttons.
+fn got(c: *Client, want: *const u8) -> bool {
+    var text: StrBuf
+    strbuf_init(&text, 64)
+    defer strbuf_free(&text)
+    var at: i64
+    while at < c.out_len {
+        let kind = c.output[at]
+        if kind >= 2 && kind <= 5 {
+            strbuf_push_byte(&text, "+-()"[kind - 2])
+            strbuf_push_i64(&text, c.output[at + 1] as i64)
+        }
+        at += 32
+    }
+    c.out_len = 0
+    return text.len == str_len(want) && (text.len == 0 || mem_cmp_bytes(text.data, want, text.len) == 0)
+}
+fn nothing(c: *Client) -> bool { return got(c, "") }
+fn typing_works(d: *Desk) -> bool {
+    d.app.out_len = 0
+    tap(d, 53)
+    return got(d.app, "+53-53") && d.s.keyboard_grab < 0 && d.s.pointer_grab < 0 &&
+        d.state.held_count == 0 && freeze_deadline(d.s) < 0
+}
+fn age(g: *DeviceGrab) { if g.wait_ns != 0 { g.wait_ns -= FREEZE_LIMIT_NS } }
+fn late(d: *Desk) {
+    age(&d.state.keyboard)
+    age(&d.state.pointer)
+    freeze_expire(d.s)
+}
+
+// A second client freezes the keyboard too, the first lets go, and the second
+// has every key. Nothing passes in between.
+fn handed_over(big: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    passive_key(&d)
+    tap(&d, 70); tap(&d, 38)
+    test_expect(got(d.holder, "+70") && nothing(d.app), "key frozen")
+    test_expect(grab_pointer(&d, d.taker, 1, 0), "a pointer grab freezes the keyboard once more")
+    let_go(&d, d.holder, 32)
+    test_expect(nothing(d.app) && nothing(d.holder) && !grab_keys(&d, d.app, 1), "still frozen for everybody else")
+    d.app.out_len = 0
+    test_expect(grab_keys(&d, d.taker, 1), "taker")
+    d.taker.out_len = 0
+    allow(&d, d.taker, 3)
+    test_expect(got(d.taker, "-70+38-38") && nothing(d.app), "taker has all keys")
+    let_go(&d, d.taker, 32)
+    let_go(&d, d.taker, 27)
+    test_expect(typing_works(&d), "typing after the handover")
+}
+
+// Held keys pass during the click, the release freezes, then menu or cancel.
+fn clicked(big: bool, cancel: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    passive_click(&d)
+    edge(&d, 4, 1); tap(&d, 39); edge(&d, 5, 1); tap(&d, 38)
+    test_expect(got(d.holder, "(1") && nothing(d.app), "the press freezes both")
+    test_expect(grab_pointer(&d, d.holder, 0, 0), "explicit pointer grab")
+    d.holder.out_len = 0
+    allow(&d, d.holder, 7)
+    test_expect(got(d.holder, ")1") && got(d.app, "+39-39"), "keys before the release pass, later ones wait")
+    if cancel {
+        let_go(&d, d.holder, 27)
+        test_expect(got(d.app, "+38-38"), "a cancelled click gives the keys back")
+    } else {
+        test_expect(grab_keys(&d, d.holder, 0), "menu")
+        d.holder.out_len = 0
+        allow(&d, d.holder, 7)
+        test_expect(got(d.holder, "+38"), "one step")
+        allow(&d, d.holder, 7)
+        test_expect(got(d.holder, "-38") && nothing(d.app), "next step")
+        let_go(&d, d.holder, 32)
+        let_go(&d, d.holder, 27)
+    }
+    test_expect(typing_works(&d), "typing after the click")
+}
+
+enum End { Limit, Gone }
+// What was typed for a client that hangs or dies goes nowhere.
+fn lost(big: bool, end: i64, click: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    edge(&d, 2, 39) // held since before
+    test_expect(got(d.app, "+39"), "key before")
+    if click { passive_click(&d); edge(&d, 4, 1) } else { passive_key(&d); edge(&d, 2, 70) }
+    test_expect(freeze_deadline(d.s) < 0, "no clock while nothing waits")
+    late(&d)
+    test_expect(input_frozen(d.state, true), "and no limit")
+    tap(&d, 38); edge(&d, 2, 50)
+    let first = freeze_deadline(d.s)
+    test_expect(first > 0, "the first waiting event starts the clock")
+    os_sleep_ms(1)
+    freeze_answered(d.s, d.app.slot)
+    test_expect(freeze_deadline(d.s) == first, "a request of another client is no answer")
+    freeze_answered(d.s, d.holder.slot)
+    test_expect(freeze_deadline(d.s) > first, "any request of the owner starts it again")
+    freeze_expire(d.s)
+    test_expect(input_frozen(d.state, true) && nothing(d.app), "nothing happens before the limit")
+    if end == End.Limit {
+        d.s.grab = d.app.slot
+        late(&d)
+        test_expect(input_frozen(d.state, true), "a client kept waiting by a server grab is not blamed")
+        d.s.grab = -1
+        late(&d)
+    } else { input_disconnect(d.s, d.holder.slot) }
+    test_expect(d.s.keyboard_grab < 0 && d.s.pointer_grab < 0 && nothing(d.app), "both devices free, no key replayed")
+    test_expect((d.s.input_state & 1) != 0 && input_key_down(d.s, 50), "Shift that is down counts")
+    input_repeat_key(d.s, 50)
+    edge(&d, 3, 50)
+    if click { edge(&d, 5, 1) } else { edge(&d, 3, 70) }
+    test_expect(nothing(d.app), "no release or repeat of what it swallowed")
+    edge(&d, 3, 39)
+    test_expect(got(d.app, "-39") && (d.s.input_state & 1) == 0, "the key held before gets its release")
+    test_expect(typing_works(&d), "typing after the loss")
+}
+
+// The menu is open, takes one event at a time and hangs.
+fn open_menu_hangs(big: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    test_expect(grab_keys(&d, d.holder, 0) && grab_pointer(&d, d.holder, 0, 0), "menu")
+    d.holder.out_len = 0
+    allow(&d, d.holder, 7)
+    tap(&d, 38); tap(&d, 39)
+    test_expect(got(d.holder, "+38"), "one event, then frozen")
+    late(&d)
+    test_expect(nothing(d.app) && d.s.pointer_grab < 0, "the rest goes nowhere, both devices are free")
+    test_expect(typing_works(&d), "typing after the menu")
+}
+
+// One of two clients that froze the keyboard hangs. The other one goes on.
+fn nested(big: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    passive_key(&d)
+    tap(&d, 70)
+    test_expect(grab_pointer(&d, d.taker, 1, 0), "second freeze")
+    tap(&d, 38)
+    d.state.keyboard.wait_ns -= FREEZE_LIMIT_NS
+    freeze_expire(d.s)
+    test_expect(d.s.keyboard_grab < 0 && d.s.pointer_grab == d.taker.slot && input_frozen(d.state, true),
+        "only the silent one loses its grab")
+    let_go(&d, d.taker, 27)
+    test_expect(nothing(d.app), "its keys stay discarded")
+    test_expect(typing_works(&d), "typing after both")
+}
+
+// The same for a grab of XInput 2, both devices frozen.
+fn xinput(big: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    let c = d.holder
+    var q: [28]u8
+    q[0] = 134
+    q[1] = 51
+    write16(q[..], 2, 7, c.big)
+    write32(q[..], 4, ROOT, c.big)
+    write16(q[..], 16, 3, c.big)
+    write16(q[..], 22, 1, c.big)
+    write32(q[..], 24, 12, false)
+    c.seq += 1
+    test_expect(handle_xi(d.s, c, q[..]), "XInput request")
+    test_expect(d.s.keyboard_grab == c.slot && input_frozen(d.state, true) && input_frozen(d.state, false), "XIGrabDevice")
+    tap(&d, 38)
+    late(&d)
+    test_expect(nothing(d.app) && typing_works(&d), "the limit counts for XInput 2 as well")
+}
+
+fn main() -> i64 {
+    for big in [false, true] {
+        handed_over(big)
+        clicked(big, false)
+        clicked(big, true)
+        for end in 0..2 { lost(big, end, false); lost(big, end, true) }
+        open_menu_hangs(big)
+        nested(big)
+        xinput(big)
+    }
+    return test_finish()
+}

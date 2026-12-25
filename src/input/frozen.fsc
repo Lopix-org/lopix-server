@@ -1,0 +1,96 @@
+import core.model
+import core.clock
+import input.input
+
+// What happens to input that waits behind a synchronous grab whose client no
+// longer answers.
+//
+// The clock of a grab runs only while an event really waits for it, and starts
+// again with every request of its client. So a frozen device that nobody uses,
+// a program in a debugger that nobody disturbs, and a program that is slow but
+// talks to the server never meet the limit.
+const FREEZE_LIMIT_NS: i64 = 5000000000
+
+struct FreezePoll { fd: i32, events: i16, ready: i16 }
+
+fn freeze_holds(g: *DeviceGrab, key: bool) -> bool {
+    if key { return g.sync_keyboard && !g.thaw_keyboard }
+    return g.sync_pointer && !g.thaw_pointer
+}
+
+// After an event was queued and after the queue has moved.
+fn freeze_clock(s: *Server) {
+    let state = s.input as *InputState
+    let pointer_waits = state.held_pointer_live || state.held_buttons_live
+    for key in 0..2 {
+        let g = input_grab(state, key == 1)
+        let waits = input_owner(s, key == 1) >= 0 &&
+            ((state.held_keys_live && freeze_holds(g, true)) || (pointer_waits && freeze_holds(g, false)))
+        if !waits { g.wait_ns = 0 }
+        else if g.wait_ns == 0 { g.wait_ns = clock_ns() }
+    }
+}
+
+// Any request is a sign of life.
+fn freeze_answered(s: *Server, slot: i64) {
+    if s.input == null { return }
+    let state = s.input as *InputState
+    if state.keyboard.wait_ns != 0 && s.keyboard_grab == slot { state.keyboard.wait_ns = clock_ns() }
+    if state.pointer.wait_ns != 0 && s.pointer_grab == slot { state.pointer.wait_ns = clock_ns() }
+}
+
+fn freeze_deadline(s: *Server) -> i64 {
+    if s.input == null { return -1 }
+    let state = s.input as *InputState
+    var from = state.keyboard.wait_ns
+    if from == 0 || (state.pointer.wait_ns != 0 && state.pointer.wait_ns < from) { from = state.pointer.wait_ns }
+    if from == 0 { return -1 }
+    return from + FREEZE_LIMIT_NS
+}
+
+// It cannot answer while another client holds the server, and a request that
+// is not read yet is an answer.
+fn freeze_excused(s: *Server, slot: i64) -> bool {
+    let c = &s.clients[slot]
+    if s.grab >= 0 && s.grab != slot && !c.impervious { return true }
+    if (c.watched & 1) == 0 { return false }
+    var p = FreezePoll { fd: c.fd as i32, events: 1 }
+    return @syscall(7, &p, 1, 0) == 1 && (p.ready & 1) != 0
+}
+
+fn freeze_expire(s: *Server) {
+    let deadline = freeze_deadline(s)
+    if deadline < 0 || clock_ns() < deadline { return }
+    let state = s.input as *InputState
+    for key in 0..2 {
+        let g = input_grab(state, key == 1)
+        if g.wait_ns == 0 || clock_ns() < g.wait_ns + FREEZE_LIMIT_NS { continue }
+        let slot = input_owner(s, key == 1)
+        if freeze_excused(s, slot) { g.wait_ns = clock_ns(); continue }
+        freeze_lost(s, slot)
+        // Its other grab would hold the other device just the same.
+        let time = now_ms()
+        if s.keyboard_grab == slot { input_stop_grab(s, true, time) }
+        if s.pointer_grab == slot { input_stop_grab(s, false, time) }
+        input_forget_owner_steps(state, slot)
+        input_drain(s)
+    }
+}
+
+// The client that froze the keyboard hangs or is gone. What was typed since
+// was meant for it, so nobody else gets it: neither the presses that wait nor
+// the releases of keys it saw go down. Key state and modifiers stay right.
+// Clicks and motion that wait go where the pointer was.
+fn freeze_lost(s: *Server, slot: i64) {
+    let state = s.input as *InputState
+    let held = (s.keyboard_grab == slot && freeze_holds(&state.keyboard, true)) ||
+        (s.pointer_grab == slot && freeze_holds(&state.pointer, true))
+    if !held { return }
+    if s.keyboard_grab == slot {
+        for code in 8..256 { if state.grab_down[code] { state.silent_down[code] = true } }
+    }
+    for i in 0..state.held_count {
+        if state.held[i].kind == 2 { state.held[i].discard_press = true }
+    }
+    if state.accessx.waiting.detail != 0 { state.accessx.waiting.discard_press = true }
+}

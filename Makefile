@@ -36,6 +36,7 @@ UNIT_NAMES += direct_cases
 UNIT_NAMES += output_color_cases
 UNIT_NAMES += dpms_cases
 UNIT_NAMES += accessx_cases
+UNIT_NAMES += frozen_cases
 UNIT_NAMES += metrics_cases
 UNIT_NAMES += present_job_cases
 UNIT_NAMES += present_wait_cases
