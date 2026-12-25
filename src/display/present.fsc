@@ -17,6 +17,7 @@ import gpu.gbm
 import backends.native.direct
 import gpu.timeline
 import display.frameclock
+import display.present_job
 import graphics.transfer
 import graphics.pixman
 import graphics.regions
@@ -35,7 +36,7 @@ struct PresentJob {
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
     acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
-    x: i32, y: i32, update: PxRegion, whole: bool,
+    x: i32, y: i32, update: PxRegion, whole: bool, steps: PresentSteps,
 }
 struct PresentState {
     direct: DirectFrame,
@@ -177,20 +178,6 @@ fn present_fence_gone(s: *Server, id: u32) {
     }
 }
 
-fn present_drop(s: *Server, @consume job: *PresentJob) {
-    pixman_region32_fini(&job.update)
-    if !s.direct_failed && job.idle != 0 { sync_trigger_fence(s, job.idle) }
-    pixmap_drop(s, job.pixmap)
-    if job.release != null {
-        // Both completed copies and cancelled jobs have now relinquished
-        // the image. Cancellation needs no wait because it never reads it.
-        if !s.direct_failed { timeline_signal(job.release, job.release_point) }
-        timeline_drop(job.acquire)
-        timeline_drop(job.release)
-    }
-    heap_free(job as *u8)
-}
-
 fn present_forget(s: *Server, slot: i64, window: u32) {
     let state = s.present as *PresentState
     if state == null { return }
@@ -206,7 +193,7 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
     var n: i64
     for i in 0..state.count {
         let job = state.queue[i]
-        if job.slot == slot || job.target.window == window { present_drop(s, job); continue }
+        if job.slot == slot || job.target.window == window { present_discard(s, job); continue }
         for j in 0..job.count {
             if job.extra[j].window == window { job.extra[j].window = 0 }
         }
@@ -219,7 +206,7 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
 fn present_destroy(s: *Server) {
     let state = s.present as *PresentState
     if state == null { return }
-    for i in 0..state.count { present_drop(s, state.queue[i]) }
+    for i in 0..state.count { present_discard(s, state.queue[i]) }
     table_free(state as *u8, sizeof(PresentState))
     s.present = null
 }
@@ -455,27 +442,16 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
 }
 
 
-fn present_idle(s: *Server, job: *PresentJob) {
-    if job.idle != 0 { sync_trigger_fence(s, job.idle); job.idle = 0 }
-    if job.release == null { present_event(s, 2, &job.target, null, job, null, 0) }
-}
-
 fn present_complete(s: *Server, job: *PresentJob) {
     let w = find_window(s, job.target.window)
-    if w == null { return }
     var mode: u8
+    if w == null { present_cancel(job) }
     if job.pixmap != null {
-        if !present_copy(s, w, job) { mode = 2; metrics_copy_failed(&s.metrics) }
-        present_idle(s, job)
+        if w != null && !present_copy(s, w, job) { mode = 2; metrics_copy_failed(&s.metrics) }
+        present_release(job)
+        present_signal(s, job)
     }
-    present_notify(s, job, mode)
-}
-
-fn present_notify(s: *Server, job: *PresentJob, mode: u8) {
-    if job.pixmap != null { metrics_finished(&s.metrics, mode) }
-    var stamp = frame_completion(present_clock(s, job.crtc), os_clock_ns() as u64 / 1000, job.pixmap != null && mode != 1)
-    present_event(s, 1, &job.target, null, job, &stamp, mode)
-    for i in 0..job.count { present_event(s, 1, &job.extra[i], null, job, &stamp, mode) }
+    present_finish(s, job, mode)
 }
 
 fn present_deadline(clock: *FrameClock, job: *PresentJob, now: FrameSample) -> u64 {
@@ -547,7 +523,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             if s.direct_failed || !direct_try(s, job) {
                 if job.pixmap != null { direct_leave(s) }
                 if !s.direct_failed { present_complete(s, job) }
-                present_drop(s, job)
+                present_free(s, job)
             }
             progressed = true
             continue
