@@ -1,0 +1,242 @@
+// Waiting for an acquire point, a fence, a busy buffer and a copy that failed.
+// The kernel's timelines are replaced by a list of points, the descriptors and
+// the clock of the queue are real and simulated in that order.
+import core.slots
+import std.mem
+import std.os
+import std.testing
+import core.model
+import core.syncproto
+import core.windows
+import display.present
+import display.present_job
+import display.present_wait
+import gpu.dri3
+import gpu.ready
+import gpu.timeline
+import graphics.draw
+import graphics.pixman
+import protocol.wire
+
+const SECOND: i64 = 1000000000
+const MS: i64 = 1000000
+
+var reached: u64      // the highest signalled point of the only timeline
+var asked: i64        // registrations
+var refuse: bool
+var overtaken: bool   // signal the point while the server asks for a wake
+
+fn signalled(obj: *Timeline, point: u64) -> bool { return point <= reached }
+fn arm(obj: *Timeline, point: u64, event: i64) -> bool {
+    if refuse { return false }
+    asked += 1
+    if overtaken { reached = point }
+    return true
+}
+fn signal(r: *ReadySet, point: u64) {
+    reached = point
+    var one: u64 = 1
+    test_expect(os_write(r.event, &one as *u8, 8) == 8, "the kernel counts one event")
+}
+
+struct Bench { s: *Server, c: *Client, w: *Window, dri: *DriState, r: *ReadySet, state: *PresentState, line: *Timeline }
+fn bench() -> Bench {
+    let s = server_new(8, 8)
+    let c = client_open(s, 0)
+    c.active = true
+    let w = &s.windows[1]
+    w[0] = Window { id: c.base + 1, parent: ROOT, mapped: true, width: 4, height: 4, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    s.window_top = 2
+    win_insert(&s.windows[0], w, null)
+    let state = s.present as *PresentState
+    state.used = 1
+    state.top = 1
+    state.listeners[0] = PresentListener { id: c.base + 4, window: w.id, mask: 6 }
+    s.metrics.on = true
+    let dri = table_alloc(sizeof(DriState)) as *DriState
+    test_expect(ready_open(&dri.ready), "a wake descriptor")
+    dri.ready.points = true
+    dri.ready.ops = ReadyOps { signalled: signalled, arm: arm }
+    s.dri3 = dri as *void
+    dri.timelines.objects[0] = Timeline { refs: 1, fd: -1 }
+    reached = 0
+    asked = 0
+    refuse = false
+    overtaken = false
+    return Bench { s: s, c: c, w: w, dri: dri, r: &dri.ready, state: state, line: &dri.timelines.objects[0] }
+}
+fn close(b: *Bench) {
+    present_forget(b.s, -1, b.w.id)
+    b.s.dri3 = null
+    server_free(b.s)
+    ready_close(b.r)
+    table_free(b.dri as *u8, sizeof(DriState))
+}
+
+fn image(b: *Bench, n: u32) -> *Pixmap {
+    let pm = draw_allocate_pixmap(b.s, b.c, b.c.base + 10 + n, 4, 4, 24, null)
+    for i in 0..16 { pm.surface.pixels[i] = n * 0x100 + i as u32 }
+    return pm
+}
+// Due at once. The pixmap keeps its name.
+fn queue(b: *Bench, pm: *Pixmap, serial: u32) -> *PresentJob {
+    let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
+    job.crtc = 0x100
+    job.target = PresentNotice { window: b.w.id, serial: serial }
+    job.pixmap = pm
+    job.pixmap_id = pm.id
+    pm.refs += 1
+    pixman_region32_init_rect(&job.update, 0, 0, 4, 4)
+    b.state.queue[b.state.count] = job
+    b.state.count += 1
+    return job
+}
+fn synced(b: *Bench, pm: *Pixmap, serial: u32, point: u64) -> *PresentJob {
+    let job = queue(b, pm, serial)
+    job.acquire = b.line
+    job.release = b.line
+    job.acquire_point = point
+    job.release_point = 1000
+    b.line.refs += 2
+    return job
+}
+
+fn timelines() {
+    var b = bench()
+    let pm = image(&b, 1)
+    let now = os_clock_ns()
+    synced(&b, pm, 1, 5)
+    test_expect(present_poll_ns(b.s, now) == now + SECOND && asked == 1 && b.line.waits == 1, "one request, then sleep")
+    test_expect(present_poll_ns(b.s, now + MS) == now + MS + SECOND && asked == 1, "not asked for again")
+    test_expect(!ready_readable(b.r.ep), "nothing woke the loop")
+    signal(b.r, 4)
+    test_expect(ready_readable(b.r.ep), "a wake for somebody else")
+    ready_drain(b.r)
+    test_expect(!ready_readable(b.r.ep) && present_poll_ns(b.s, now + 2 * MS) > 0 && b.state.count == 1, "changes nothing")
+    signal(b.r, 5)
+    test_expect(ready_readable(b.r.ep), "the wake")
+    ready_drain(b.r)
+    test_expect(present_poll_ns(b.s, now + 3 * MS) == -1 && b.state.count == 0 && b.w.pixels[1] == 0x101 && b.line.waits == 0,
+        "the frame runs at once")
+
+    // Signalled between the look and the request: no wake may be needed.
+    overtaken = true
+    synced(&b, pm, 2, 9)
+    test_expect(present_poll_ns(b.s, now + 4 * MS) == -1 && b.state.count == 0 && b.line.waits == 0, "overtaken")
+    overtaken = false
+
+    // A kernel without the request, and a timeline with too many of them.
+    refuse = true
+    synced(&b, pm, 3, 20)
+    test_expect(present_poll_ns(b.s, now) == now + 2 * MS, "polled when the kernel cannot wake")
+    test_expect(present_poll_ns(b.s, now + 200 * MS) == now + 204 * MS && present_poll_ns(b.s, now + 2 * SECOND) == now + 2 * SECOND + 16 * MS,
+        "a fence that never comes is asked less and less often")
+    refuse = false
+    present_forget(b.s, -1, b.w.id)
+    let before = asked
+    for i in 0..(READY_PER_TIMELINE + 5) {
+        synced(&b, pm, 4, 100)
+        present_poll_ns(b.s, now)
+        present_forget(b.s, -1, b.w.id)
+    }
+    test_expect(asked - before == READY_PER_TIMELINE && b.line.waits == READY_PER_TIMELINE && b.line.refs == 1 && pm.refs == 1,
+        "cancelled waits leave a limited number behind and hold nothing")
+    synced(&b, pm, 5, 100)
+    test_expect(present_poll_ns(b.s, now) == now + 2 * MS, "past the limit it polls")
+    reached = 100
+    test_expect(present_poll_ns(b.s, now + 2 * MS) == -1 && b.line.waits == READY_PER_TIMELINE, "and still finishes")
+    close(&b)
+}
+
+fn fences() {
+    var b = bench()
+    let pm = image(&b, 1)
+    let sync = b.s.sync_state as *SyncState
+    sync.counters[10] = SyncCounter { id: b.c.base + 5, fence: true, shared_fd: -1 }
+    sync.counter_top = 11
+    let now = os_clock_ns()
+    queue(&b, pm, 1).wait = b.c.base + 5
+    test_expect(present_poll_ns(b.s, now) == -1 && b.state.count == 1, "an ordinary fence needs no timer")
+    sync_trigger_fence(b.s, b.c.base + 5)
+    test_expect(present_poll_ns(b.s, now) == -1 && b.state.count == 0, "its trigger is a request")
+    let shared = sync_export_fence(b.s, b.c.base + 5)
+    test_expect(shared >= 0, "a fence in shared memory")
+    os_close(shared)
+    let fence = &sync.counters[10]
+    xshmfence_reset(fence.shared)
+    queue(&b, pm, 2).wait = b.c.base + 5
+    test_expect(present_poll_ns(b.s, now) == now + 2 * MS, "shared memory is polled")
+    present_fence_gone(b.s, b.c.base + 5)
+    test_expect(present_poll_ns(b.s, now + MS) == -1 && b.state.count == 0, "a destroyed fence ends the wait")
+    close(&b)
+}
+
+// A pipe is busy until somebody writes to it, like a buffer with a fence.
+fn buffers() {
+    var b = bench()
+    var ends: [2]i32
+    test_expect(@syscall(293, &ends[0], 0x80800) == 0, "pipe")
+    let pm = image(&b, 1)
+    let next = image(&b, 2)
+    var memory: [16]u32
+    for i in 0..16 { memory[i] = 0x500 + i as u32 }
+    var buf = DriBuffer { state: b.dri, fd: ends[0] as i64, pixels: &memory[0], pitch: 4, read_only: true }
+    let own = pm.surface.pixels
+    pm.dma = &buf as *void
+    let now = os_clock_ns()
+    queue(&b, pm, 1)
+    queue(&b, next, 2)
+    let start = os_clock_ns()
+    test_expect(present_poll_ns(b.s, now) == now + SECOND && b.state.count == 2 && buf.watched, "a busy image waits, and the later frame behind it")
+    test_expect(os_clock_ns() - start < 40 * MS, "without blocking")
+    test_expect(b.c.out_len == 0 && !ready_readable(b.r.ep), "nothing told")
+    var byte: u8
+    test_expect(os_write(ends[1] as i64, &byte, 1) == 1 && ready_readable(b.r.ep), "the buffer wakes the loop")
+    ready_drain(b.r)
+    test_expect(!ready_readable(b.r.ep), "once")
+    test_expect(present_poll_ns(b.s, now + MS) == -1 && b.state.count == 0, "both frames run")
+    test_expect(read32(b.c.output[..144], 32 + 20, false) == 1 && read32(b.c.output[..144], 32 + 40 + 32 + 20, false) == 2 && b.w.pixels[0] == 0x200,
+        "in order")
+    ready_forget_buffer(b.r, &buf)
+    test_expect(!buf.watched, "watch removed")
+    pm.dma = null
+    pm.surface.pixels = own
+    os_close(ends[0] as i64)
+    os_close(ends[1] as i64)
+    close(&b)
+}
+
+fn retries() {
+    var b = bench()
+    let pm = image(&b, 1)
+    let next = image(&b, 2)
+    let own = pm.surface.pixels
+    pm.surface.pixels = null
+    let now = os_clock_ns()
+    queue(&b, pm, 1)
+    test_expect(present_poll_ns(b.s, now) == now + 4 * MS && b.c.out_len == 0 && b.state.count == 1, "a failed copy tells nothing yet")
+    queue(&b, next, 2)
+    test_expect(present_poll_ns(b.s, now + MS) == now + 5 * MS && b.state.count == 2, "a later frame does not overtake it")
+    pm.surface.pixels = own
+    present_poll_ns(b.s, now + 5 * MS)
+    test_expect(b.s.metrics.present_copy == 2 && b.s.metrics.present_skip == 0 && b.s.metrics.present_copy_failed == 0 && b.w.pixels[0] == 0x200,
+        "a fault that passes costs no frame")
+    b.c.out_len = 0
+    pm.surface.pixels = null
+    queue(&b, pm, 3)
+    present_poll_ns(b.s, now + 10 * MS)
+    test_expect(present_poll_ns(b.s, now + 109 * MS) > 0 && b.c.out_len == 0, "still trying")
+    test_expect(present_poll_ns(b.s, now + 110 * MS) == -1 && b.c.out_len == 72 && b.c.output[32 + 11] == 2 && b.s.metrics.present_copy_failed == 1,
+        "a fault that stays ends as not shown, and the image comes back")
+    pm.surface.pixels = own
+    close(&b)
+}
+
+fn main() -> i64 {
+    timelines()
+    fences()
+    buffers()
+    retries()
+    return test_finish()
+}
