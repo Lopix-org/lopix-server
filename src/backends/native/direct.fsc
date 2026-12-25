@@ -18,6 +18,7 @@ import core.properties
 import core.syncproto
 import display.present
 import display.present_job
+import display.frameclock
 import display.scanout
 import display.monitors
 import display.composite
@@ -54,6 +55,9 @@ struct DirectOps {
     release: fn(*Kms, *DriBuffer, u32),
 }
 
+// A kind of image that went through direct_prove, by its size and layout.
+struct DirectKind { layout: DriLayout, good: bool, until: i64 }
+
 struct DirectFrame { job: *PresentJob, id: u32 }
 
 struct DirectState {
@@ -64,6 +68,7 @@ struct DirectState {
     lost: bool,
     expires: i64, barred: i64, losses: i64, good: i64,
     ops: DirectOps,
+    kind: DirectKind,
 }
 
 fn direct_size(buf: *DriBuffer, w: *Window) -> bool {
@@ -79,6 +84,44 @@ fn direct_tiled(k: *Kms, buf: *DriBuffer, w: *Window) -> bool {
        l.modifier == DRM_MOD_LINEAR || l.modifier == DRM_MOD_INVALID { return false }
     for m in k.way.plane.layouts[..k.way.plane.layout_count] { if m == l.modifier { return true } }
     return false
+}
+
+// An image that the processor cannot map, in plain rows or in a layout that only
+// the driver knows. Whether the monitor can show it is for direct_prove to say.
+fn direct_opaque(k: *Kms, buf: *DriBuffer, w: *Window) -> bool {
+    let l = &buf.layout
+    return direct_size(buf, w) && buf.mapping == null && buf.bo != null && kms_atomic(k) && k.way.plane != null &&
+        l.count == 1 && l.offsets[0] == 0 && (l.modifier == DRM_MOD_LINEAR || l.modifier == DRM_MOD_INVALID) &&
+        dri3_fits(l, buf.bytes) && l.strides[0] as i64 * l.height as i64 <= buf.bytes
+}
+
+fn direct_same_layout(a: *DriLayout, b: *DriLayout) -> bool {
+    if a.width != b.width || a.height != b.height || a.depth != b.depth || a.modifier != b.modifier || a.count != b.count { return false }
+    for i in 0..a.count { if a.strides[i] != b.strides[i] || a.offsets[i] != b.offsets[i] { return false } }
+    return true
+}
+
+// A kind that was refused is copied, and tried again after a while.
+fn direct_refused(d: *DirectState, job: *PresentJob, now: i64) -> bool {
+    return !d.kind.good && now < d.kind.until && direct_same_layout(&d.kind.layout, &(job.pixmap.dma as *DriBuffer).layout)
+}
+
+fn direct_refuse(d: *DirectState, job: *PresentJob, now: i64) {
+    d.kind = DirectKind { layout: (job.pixmap.dma as *DriBuffer).layout, until: now + DIRECT_BAR_NS }
+}
+
+// Before the first image of a kind that the processor cannot map goes to the
+// monitor: it is on the card that has the monitor, the kernel says in a test
+// that the plane takes it, and the driver can read it back, which the way out
+// needs.
+fn direct_prove(s: *Server, k: *Kms, job: *PresentJob, id: u32) -> bool {
+    let buf = job.pixmap.dma as *DriBuffer
+    let kind = &(s.present as *PresentState).direct.kind
+    if buf.mapping != null || !kms_atomic(k) || (kind.good && direct_same_layout(&kind.layout, &buf.layout)) { return true }
+    if !plate_same_card(buf.state, k) || atomic_try(k, id) != 0 || !dri3_map(job.pixmap, true) { return false }
+    dri3_end(buf)
+    kind[0] = DirectKind { layout: buf.layout, good: !buf.failed }
+    return kind.good
 }
 
 fn direct_layout(buf: *DriBuffer, w: *Window) -> bool {
@@ -120,9 +163,12 @@ fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
     if handles[0] == k.screens[0].handle || handles[0] == k.screens[1].handle { return 0 }
     defer drmCloseBufferHandle(fd, handles[0])
     for i in 1..l.count { handles[i] = handles[0] }
-    for i in 0..l.count { mods[i] = l.modifier }
+    // With modifiers, unless nobody named one or the driver has none at all.
+    var flags: u32 = 2
+    if l.modifier == DRM_MOD_INVALID || (l.modifier == DRM_MOD_LINEAR && k.way.plane != null && k.way.plane.layout_count == 0) { flags = 0 }
+    if flags != 0 { for i in 0..l.count { mods[i] = l.modifier } }
     if drmModeAddFB2WithModifiers(fd, l.width, l.height, DRM_XRGB8888, &handles[0],
-        &l.strides[0], &l.offsets[0], &mods[0], &id, 2) != 0 { return 0 }
+        &l.strides[0], &l.offsets[0], &mods[0], &id, flags) != 0 { return 0 }
     if buf.mapping != null && !dma_sync(buf.fd, false, true) { drmModeRmFB(fd, id); return 0 }
     return id
 }
@@ -346,7 +392,7 @@ fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
        pm.surface.width != w.width as i64 || pm.surface.height != w.height as i64 ||
        pm.surface.depth != 24 { return false }
     let buf = pm.dma as *DriBuffer
-    if !direct_layout(buf, w) && !direct_tiled(k, buf, w) { return false }
+    if !direct_layout(buf, w) && !direct_tiled(k, buf, w) && !direct_opaque(k, buf, w) { return false }
     // Frames that need not wait are copied unless the driver can keep up.
     if job.hurry && !(job.tear && vrr_tears(k)) { return false }
     if w.pixels == null && (w.meta.parent_relative || w.meta.background_pixmap != null) { return false }
@@ -358,7 +404,32 @@ fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
 fn direct_takes(s: *Server, job: *PresentJob, now: i64) -> bool {
     let d = &(s.present as *PresentState).direct
     let k = s.native_ctx as *Kms
-    return k != null && !k.flip.gone && now >= d.barred && !flip_wants_mode(k, now) && !direct_shares(d, job) && direct_suits(s, k, job)
+    return k != null && !k.flip.gone && now >= d.barred && !flip_wants_mode(k, now) && !direct_shares(d, job) &&
+        direct_suits(s, k, job) && !direct_refused(d, job, now)
+}
+
+// A page flip is on the screen at the refresh after it. A frame for refresh N that
+// the monitor reads itself is therefore sent once refresh N - 1 has passed. Sent at
+// N it would be seen at N + 1, and a client that waits for each frame before the
+// next would get every second refresh only.
+//
+// When to send this job, as an absolute time that may be over. DIRECT_NEVER when it
+// keeps its own time: it is not for the monitor, or the monitor waits for frames.
+const DIRECT_NEVER: i64 = 0x7fffffffffffffff
+// The predicted time of a refresh that no event has told of may be a little off.
+const DIRECT_MARGIN_US: u64 = 1000
+
+fn direct_start_ns(s: *Server, job: *PresentJob, clock: *FrameClock, deadline: u64, now: i64) -> i64 {
+    if !s.direct_enabled || job.pixmap == null || job.refused || !clock.active || !clock.observed || clock.variable { return DIRECT_NEVER }
+    let rate = frame_rate(clock)
+    let period = frame_scale(1000000, rate.denominator, rate.numerator, true)
+    if deadline <= period || deadline - period > 0x7fffffffffffffffu64 / 2000 || !direct_takes(s, job, now) { return DIRECT_NEVER }
+    let before = deadline - period
+    // Its event is here, so the next page flip cannot be too early.
+    if frame_add(clock.anchor.ust, period / 8) >= before { return now }
+    var margin = DIRECT_MARGIN_US
+    if margin > period / 8 { margin = period / 8 }
+    return (before + margin) as i64 * 1000
 }
 
 // Hand the image of a job to the display. DIRECT_NO asks for a copy, and
@@ -370,28 +441,32 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     // One image of a window after the other.
     if d.next.job != null && d.next.job.target.window == job.target.window { return DIRECT_WAIT }
     if direct_shares(d, job) { direct_leave(s); return DIRECT_WAIT }
-    if k == null || k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) { return DIRECT_NO }
+    if k == null || k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) || direct_refused(d, job, now) { return DIRECT_NO }
     if k.pending || d.next.job != null { return DIRECT_WAIT }
     if d.ops.flip == null { d.ops = DirectOps { acquire: direct_acquire, flip: direct_flip, release: direct_release } }
     let buf = job.pixmap.dma as *DriBuffer
     let id = d.ops.acquire(k, buf)
-    if id == 0 { return DIRECT_NO }
+    if id == 0 { direct_refuse(d, job, now); return DIRECT_NO }
+    if !direct_prove(s, k, job, id) { direct_refuse(d, job, now); d.ops.release(k, buf, id); return DIRECT_NO }
     vrr_decide(s, k, find_window(s, job.target.window))
     // Only from one image of the client to the next. Everything else in the same
     // flip has to wait for the end of the picture.
     k.vrr.tear = job.hurry && job.tear && d.front.job != null && !d.leaving && !vrr_turns(k)
     var error: i64 = -1
+    // The kernel was asked, and nothing but the image can be why it said no.
+    var image: bool
     k.pointer.bare = pointer_fits(k, s, now)
     if !pointer_aim(k, s, k.pointer.bare) { k.pointer.bare = false }
     else {
         // The pointer cannot move in the middle of a picture either.
         if !pointer_same(&k.pointer.next, &k.pointer.shown) { k.vrr.tear = false }
-        if kms_next_tag(k) { error = d.ops.flip(k, id) }
+        if kms_next_tag(k) { error = d.ops.flip(k, id); image = atomic_refusal(error) }
     }
-    if error != 0 && k.vrr.tear && atomic_refusal(error) { k.vrr.tears = TEAR_NO }
+    if image && k.vrr.tear { k.vrr.tears = TEAR_NO; image = false }
     k.vrr.tear = false
     if error != 0 {
-        pointer_refused(k, error)
+        if pointer_refused(k, error) { image = false }
+        if image { direct_refuse(d, job, now) }
         if flip_no_device(error) { k.flip.gone = true }
         d.ops.release(k, buf, id)
         return DIRECT_NO

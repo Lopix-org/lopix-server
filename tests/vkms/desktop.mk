@@ -1,16 +1,22 @@
 # What a frame of the desktop costs up to the monitor, with the unchanged window
 # manager and compositor in the virgl guest, once with each renderer:
 #   make -j2 virgl-desktop LOPIX_WM=PATH LOPIX_COMPOSITE=PATH
+# And what a full-screen program costs, alone and on the desktop. DIRECT= gives the
+# server one more option, such as --no-direct-scanout:
+#   make -j2 virgl-games LOPIX_WM=PATH LOPIX_COMPOSITE=PATH
+.PHONY: virgl-games virgl-games-gles virgl-games-cpu
 .PHONY: virgl-desktop virgl-desktop-gles virgl-desktop-cpu
 LOPIX_WM ?= ../lopix-desktop/build/lopix-wm
 virgl-desktop: virgl-desktop-gles virgl-desktop-cpu
-virgl-desktop-gles virgl-desktop-cpu: private VM_USR = --ro-bind /usr /usr
+virgl-games: virgl-games-gles virgl-games-cpu
+DESKTOP_GUESTS = virgl-desktop-gles virgl-desktop-cpu virgl-games-gles virgl-games-cpu
+$(DESKTOP_GUESTS): private VM_USR = --ro-bind /usr /usr
 ifneq ($(VKMS_TOOLS),)
-virgl-desktop-gles virgl-desktop-cpu: private VM_USR = --overlay-src /usr --overlay-src "$(VKMS_TOOLS)/usr" --ro-overlay /usr
+$(DESKTOP_GUESTS): private VM_USR = --overlay-src /usr --overlay-src "$(VKMS_TOOLS)/usr" --ro-overlay /usr
 endif
-virgl-desktop-gles virgl-desktop-cpu: private VM_DIR = build/$@
-virgl-desktop-gles virgl-desktop-cpu: private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(GLES_LIBS) "$(LOPIX_WM)" "$(LOPIX_COMPOSITE)" build/test-paint_cost /usr/bin/glxgears
-virgl-desktop-gles virgl-desktop-cpu: $(VM_SERVER) $(VM_CHECK) build/virgl-desktop/init build/test-paint_cost build/test-virtual_monitor
+$(DESKTOP_GUESTS): private VM_DIR = build/$@
+$(DESKTOP_GUESTS): private VM_EXTRA_LIBS = $(VIRGL_LIBS) $(GLES_LIBS) "$(LOPIX_WM)" "$(LOPIX_COMPOSITE)" build/test-paint_cost /usr/bin/glxgears
+$(DESKTOP_GUESTS): $(VM_SERVER) $(VM_CHECK) build/virgl-desktop/init build/test-paint_cost build/test-virtual_monitor
 	@test -x "$(LOPIX_WM)" -a -x "$(LOPIX_COMPOSITE)" || { echo "virgl-desktop needs LOPIX_WM= and LOPIX_COMPOSITE="; exit 2; }
 	mkdir -p $(VM_DIR) && cp build/virgl-desktop/init $(VM_DIR)/init
 	$(VM_BASE)
@@ -26,12 +32,13 @@ virgl-desktop-gles virgl-desktop-cpu: $(VM_SERVER) $(VM_CHECK) build/virgl-deskt
 	cp build/test-paint_cost $(VKMS_ROOT)/bin/paint-cost
 	echo "v2 backdrop=basic shadow=18 shadow_alpha=115 fade_ms=0 move_ms=0 blur=10 reduced_motion=0" > $(VKMS_ROOT)/profile
 	$(if $(filter %-cpu,$@),touch $(VKMS_ROOT)/cpu)
+	$(if $(filter virgl-games%,$@),touch $(VKMS_ROOT)/games && printf %s "$(DIRECT)" > $(VKMS_ROOT)/flags)
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/virtio/virtio_dma_buf.ko.zst > $(VKMS_ROOT)/virtio_dma_buf.ko
 	zstd -dc $(VKMS_MODULES)/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.zst > $(VKMS_ROOT)/virtio-gpu.ko
 	cd $(VKMS_ROOT) && find . -print0 | cpio --quiet -0oH newc --owner=0:0 > ../initramfs
 	$(VIRGL_RUN) /usr/bin/timeout -k 2 60 $(VM_QEMU) -smp 2 -m $(VIRGL_RAM) \
 	  -display sdl,gl=on -device virtio-gpu-gl-pci,xres=1024,yres=768 > $(VM_DIR)/console.log 2>&1 || { tail -n 35 $(VM_DIR)/console.log; exit 1; }
-	grep '^Guest desktop\|^Guest scene' $(VM_DIR)/console.log
+	grep '^Guest desktop\|^Guest scene\|^Guest game\|^T ' $(VM_DIR)/console.log
 	grep -q '^LOPIX_DESKTOP_PASS' $(VM_DIR)/console.log
 
 build/virgl-desktop/init: tests/vkms/desktop_guest.fsc tests/vkms/virtio.fsc tests/vkms/boot.fsc tests/process_stats.fsc tests/dri3_live.fsc tests/vkms/desktop.mk Makefile $(FLAGS_USED)
