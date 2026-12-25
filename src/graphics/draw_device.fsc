@@ -37,8 +37,17 @@ fn core_plain(s: *Server, id: u32, out: *Surface) -> *Image {
         image = pm.image
     }
     out[0] = Surface { width: image.width, height: image.height, depth: image.depth, pixels: image.pixels, window: w, server: s }
-    if w != null && (w.width as i64 != image.width || !draw_linear(out)) { return null }
+    if w == null { return image }
+    out.width = w.width as i64
+    out.height = w.height as i64
+    if (w.store == null && out.width != image.width) || !draw_linear(out) { return null }
     return image
+}
+
+// Whether this is a name of a window's picture. A compositor reads it.
+fn named_storage(s: *Server, id: u32) -> bool {
+    let pm = pixmap_lookup(s, id)
+    return pm != null && pm.backing != null
 }
 
 fn core_far(image: *const Image) -> bool { return image.memory != image.serial }
@@ -55,7 +64,7 @@ fn core_plan(s: *Server, c: *Client, op: u8, data: u8, q: []const u8, plan: *Cor
     if op == 62 {
         plan.from = core_plain(s, target, &plan.source)
         if plan.from == null || !stream_reads(plan.from) { return false }
-        asked = core_far(plan.from) || plan.from.derived
+        asked = core_far(plan.from) || plan.from.derived || (plan.source.window == null && named_storage(s, target))
         target = read32(q, 8, c.big)
     }
     plan.image = core_plain(s, target, &plan.surface)
@@ -71,7 +80,7 @@ fn core_plan(s: *Server, c: *Client, op: u8, data: u8, q: []const u8, plan: *Cor
     let gc = draw_gc(s, read32(q, at, c.big))
     if gc == null || gc.depth != plan.surface.depth || (op == 70 && gc.values[8] != 0) { return false }
     plan.gc = gc
-    var all = DrawBox { right: plan.image.width, bottom: plan.image.height }
+    var all = DrawBox { right: plan.surface.width, bottom: plan.surface.height }
     if !draw_replace(&plan.surface, gc, &all) { return false }
     if op == 62 { return plan.source.depth == plan.surface.depth && (plan.source.window == null || draw_linear(&plan.source)) }
     if op == 72 { return data == 2 && q[20] == 0 && q[21] == plan.surface.depth && plan.surface.depth >= 24 }
@@ -89,6 +98,12 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
     if !core_plan(s, c, q[0], q[1], q, &plan) { return false }
     let r = &s.images.renderer
     let image = plan.image
+    let wide = plan.surface.width
+    let high = plan.surface.height
+    // Where the window begins in its image.
+    var left: i64
+    var up: i64
+    if plan.surface.window != null { left = plan.surface.window.store_x as i64; up = plan.surface.window.store_y as i64 }
     stream_begin(r)
     var region: PxRegion
     if q[0] == 70 {
@@ -99,8 +114,8 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
         for off in 12..q.len by 8 {
             let x = read16(q, off, c.big) as i16 as i64
             let y = read16(q, off + 2, c.big) as i16 as i64
-            var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(image.width, x + read16(q, off + 4, c.big) as i64),
-                bottom: min_i64(image.height, y + read16(q, off + 6, c.big) as i64) }
+            var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(wide, x + read16(q, off + 4, c.big) as i64),
+                bottom: min_i64(high, y + read16(q, off + 6, c.big) as i64) }
             let _ = draw_replace(&plan.surface, plan.gc, &area)
             var part: PxRegion
             core_region(&part, area)
@@ -108,6 +123,7 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
             pixman_region32_fini(&part)
             if !ok { return false }
         }
+        pixman_region32_translate(&region, left as i32, up as i32)
         return stream_fill(r, image, &region, plan.gc.values[2] & depth_mask(image.depth))
     }
     var at: i64 = 20
@@ -119,13 +135,14 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
     let y = read16(q, at + 2, c.big) as i16 as i64
     let width = read16(q, size, c.big) as i64
     let height = read16(q, size + 2, c.big) as i64
-    var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(image.width, x + width), bottom: min_i64(image.height, y + height) }
+    var area = DrawBox { left: max_i64(0, x), top: max_i64(0, y), right: min_i64(wide, x + width), bottom: min_i64(high, y + height) }
     if q[0] == 61 {
-        if width == 0 { area.right = image.width }
-        if height == 0 { area.bottom = image.height }
+        if width == 0 { area.right = wide }
+        if height == 0 { area.bottom = high }
         let w = plan.surface.window
         let redirect = w.composite as *Redirect
         core_region(&region, area)
+        pixman_region32_translate(&region, left as i32, up as i32)
         let ok = (redirect != null && redirect.children_manual != 0) || stream_fill(r, image, &region, w.background)
         pixman_region32_fini(&region)
         if ok { draw_clear_events(s, c, q, w, area) }
@@ -135,18 +152,21 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
         if q.len != 24 + width * height * 4 { return false }
         let _ = draw_replace(&plan.surface, plan.gc, &area)
         core_region(&region, area)
-        let ok = stream_load(r, image, &region, (q.ptr + 24) as *const u32, width, x, y, 0xffffffff)
+        pixman_region32_translate(&region, left as i32, up as i32)
+        let ok = stream_load(r, image, &region, (q.ptr + 24) as *const u32, width, x + left, y + up, 0xffffffff)
         pixman_region32_fini(&region)
         return ok
     }
     let dx = x - read16(q, 16, c.big) as i16 as i64
     let dy = y - read16(q, 18, c.big) as i16 as i64
     let valid = DrawBox { left: max_i64(area.left, dx), top: max_i64(area.top, dy),
-        right: min_i64(area.right, plan.from.width + dx), bottom: min_i64(area.bottom, plan.from.height + dy) }
+        right: min_i64(area.right, plan.source.width + dx), bottom: min_i64(area.bottom, plan.source.height + dy) }
     var part = valid
     let _ = draw_replace(&plan.surface, plan.gc, &part)
     core_region(&region, part)
-    let ok = stream_copy(r, image, plan.from, &region, dx, dy)
+    pixman_region32_translate(&region, left as i32, up as i32)
+    if plan.source.window != null { left -= plan.source.window.store_x as i64; up -= plan.source.window.store_y as i64 }
+    let ok = stream_copy(r, image, plan.from, &region, dx + left, dy + up)
     pixman_region32_fini(&region)
     if ok && plan.gc.values[16] != 0 { draw_copy_expose(c, q, area, valid) }
     return ok

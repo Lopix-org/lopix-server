@@ -1,0 +1,636 @@
+// One picture for a redirected window and the windows inside it. Each of them is
+// a view of the same image, and so are the names from NameWindowPixmap.
+//
+// There is one pixel for each place, so the picture has only what is seen. Whoever
+// changes the tree calls storage_begin before and storage_end after it. They
+// move the pixels, paint what comes into view with the backgrounds of the windows
+// there and send Expose for it.
+//
+// Regions here are in the inside of the redirected window, the store's window. The
+// image has them at CompositeBacking.border.
+import std.math
+import std.mem
+import core.model
+import core.windows
+import display.composite
+import display.composite_device
+import display.scanout
+import graphics.draw
+import graphics.image
+import graphics.paint
+import graphics.pixman
+import graphics.regions
+import graphics.render
+import graphics.stream
+import graphics.visible
+import protocol.transport
+import protocol.wire
+
+// More boxes than this become one Expose for the box around them.
+const EXPOSE_BOXES = 64
+
+// The first index in Window.pixels of the next row.
+fn window_pitch(w: *const Window) -> i64 {
+    if w.store != null { return w.store.surface.width }
+    return w.width as i64
+}
+
+// Whether this window can be a view of the storage that its parent is in.
+fn storage_fits(w: *Window, store: *CompositeBacking) -> bool {
+    return w.mapped && !w.input_only && w.depth == store.surface.depth && !composite_manual(w) && !redirected(w)
+}
+
+fn storage_shown(w: *Window) -> bool { return w.mapped && !w.input_only && !composite_manual(w) }
+
+// Cuts a region of w down to what its ancestors and the windows above it leave,
+// up to `top`. It is in the coordinates of `top` afterwards.
+fn storage_climb(w: *Window, top: *Window, region: *PxRegion) -> bool {
+    var at = w
+    while at != top && at.meta.parent != null {
+        pixman_region32_translate(region, at.x as i32 + at.border as i32, at.y as i32 + at.border as i32)
+        var above = at.meta.above
+        while above != null && region.extents.x1 != region.extents.x2 {
+            if storage_shown(above) {
+                let e = &region.extents
+                let o = window_outer(above)
+                if o.x1 < e.x2 && o.y1 < e.y2 && o.x2 > e.x1 && o.y2 > e.y1 && !shape_subtract_child(above, region) { return false }
+            }
+            above = above.meta.above
+        }
+        at = at.meta.parent
+        if !shape_intersect(at, region) { return false }
+    }
+    return true
+}
+
+// The same, but the region stays in the coordinates of w.
+fn storage_cut(w: *Window, region: *PxRegion) -> bool {
+    if w.store == null || w.store.window == w { return true }
+    let ok = storage_climb(w, w.store.window, region)
+    let b = w.store.border as i32
+    pixman_region32_translate(region, b - w.store_x, b - w.store_y)
+    return ok
+}
+
+// Whether nothing of a window lies outside of what is seen, apart from the windows
+// inside and its shape, for which the caller has looked.
+fn storage_open(w: *Window) -> bool {
+    if w.store == null || w.store.window == w { return true }
+    let visible = visible_region(w)
+    if visible == null { return false }
+    var count: i32
+    let box = pixman_region32_rectangles(visible, &count)
+    return count == 1 && box.x1 == 0 && box.y1 == 0 && box.x2 == w.width as i32 && box.y2 == w.height as i32
+}
+
+// Without windows inside, without a shape, and all of it is there: the pixels are
+// one rectangle that belongs to this window alone.
+fn window_whole(w: *Window) -> bool { return !has_inferiors(w) && !window_shaped(w) && storage_open(w) }
+
+// Cuts a region of the window down to where a picture for it may go.
+fn window_limit(w: *Window, region: *PxRegion) -> bool {
+    if !shape_intersect(w, region) { return false }
+    if w.store == null || window_whole(w) { return true }
+    let visible = visible_region(w)
+    return visible != null && pixman_region32_intersect(region, region, visible) != 0
+}
+
+// The part of the storage that shows this window with its border, or only its inside.
+fn storage_cover(store: *CompositeBacking, w: *Window, inner: bool, out: *PxRegion) -> bool {
+    pixman_region32_init(out)
+    if w != store.window && !storage_shown(w) { return true }
+    shape_default(w, 0, out)
+    if inner { if !shape_intersect(w, out) { return false } }
+    else if w == store.window { return true }
+    else { let bounds = shape_part(w, 0); if bounds != null && pixman_region32_intersect(out, out, bounds) == 0 { return false } }
+    return storage_climb(w, store.window, out)
+}
+
+// The next window of a tree, each before the windows inside it.
+fn tree_next(at: *Window, top: *Window) -> *Window {
+    if at.meta.bottom != null { return at.meta.bottom }
+    var w = at
+    while w != top {
+        if w.meta.above != null { return w.meta.above }
+        w = w.meta.parent
+    }
+    return null
+}
+
+// What of a window without storage nobody has kept. It owns the region.
+fn window_lost(s: *Server, w: *Window, @consume lost: *PxRegion) {
+    let state = s.composite as *CompositeState
+    if w.meta.lost != null {
+        state.lost_count -= 1
+        picture_free_clip(w.meta.lost)
+        w.meta.lost = null
+    }
+    if lost == null { return }
+    if lost.extents.x1 == lost.extents.x2 { picture_free_clip(lost); return }
+    w.meta.lost = lost
+    state.lost_count += 1
+}
+
+fn window_lost_all(s: *Server, w: *Window) {
+    let all = region_new()
+    if all != null { pixman_region32_init_rect(all, 0, 0, w.width as u32, w.height as u32) }
+    window_lost(s, w, all)
+}
+
+// The client was told to draw all of the window. It cannot draw below the windows
+// inside.
+fn storage_told(s: *Server, w: *Window) {
+    if w.meta.lost == null { return }
+    let visible = visible_region(w)
+    if visible == null || pixman_region32_subtract(w.meta.lost, w.meta.lost, visible) == 0 { return }
+    if w.meta.lost.extents.x1 == w.meta.lost.extents.x2 { window_lost(s, w, null) }
+}
+
+// After a change of the tree: lost parts that can be seen now are asked for.
+fn storage_found(s: *Server) {
+    let state = s.composite as *CompositeState
+    if state == null || state.lost_count == 0 { return }
+    for i in 0..s.window_top {
+        let w = &s.windows[i]
+        if w.id == 0 || w.meta.lost == null || !window_viewable(w) { continue }
+        var seen: PxRegion
+        pixman_region32_init(&seen)
+        defer pixman_region32_fini(&seen)
+        let visible = visible_region(w)
+        if visible == null || pixman_region32_intersect(&seen, w.meta.lost, visible) == 0 || seen.extents.x1 == seen.extents.x2 { continue }
+        var top = w
+        while top.meta.parent != null && !composite_manual(top) { top = top.meta.parent }
+        if !storage_climb(w, top, &seen) || seen.extents.x1 == seen.extents.x2 { continue }
+        var x: i64
+        var y: i64
+        var left: i64
+        var up: i64
+        window_origin(w, &x, &y)
+        window_origin(top, &left, &up)
+        pixman_region32_translate(&seen, (left - x) as i32, (up - y) as i32)
+        win_expose_region(s, w, &seen)
+        if pixman_region32_subtract(w.meta.lost, w.meta.lost, &seen) != 0 && w.meta.lost.extents.x1 == w.meta.lost.extents.x2 { window_lost(s, w, null) }
+    }
+}
+
+fn win_expose_region(s: *Server, w: *Window, region: *const PxRegion) {
+    if w.input_only || !window_viewable(w) { return }
+    var count: i32
+    var boxes = pixman_region32_rectangles(region, &count)
+    if count > EXPOSE_BOXES { count = 1; boxes = pixman_region32_extents(region) }
+    for i in 0..w.masks.count as i64 {
+        let selection = w.masks.items[i]
+        let c = &s.clients[selection.slot as i64]
+        if (selection.mask & MASK_EXPOSURE) == 0 || !c.active { continue }
+        for k in 0..count as i64 {
+            let b = boxes[k]
+            var event: [32]u8
+            event[0] = 12
+            write32(event[..], 4, w.id, c.big)
+            write16(event[..], 8, b.x1 as u16, c.big)
+            write16(event[..], 10, b.y1 as u16, c.big)
+            write16(event[..], 12, (b.x2 - b.x1) as u16, c.big)
+            write16(event[..], 14, (b.y2 - b.y1) as u16, c.big)
+            write16(event[..], 16, (count as i64 - 1 - k) as u16, c.big)
+            send_event(c, event[..])
+        }
+    }
+}
+
+// Whether the renderer has to do it, because main memory lacks some of the pixels.
+fn storage_far(image: *const Image) -> bool {
+    let r = &image.all.renderer
+    return image_far(image) && r.on && r.draws && !r.lost && !r.tired && !r.resting
+}
+
+// Each pixel of the region, which is in `onto`, comes from dx, dy to the left and
+// above in `from`. Both may be the same image.
+fn storage_copy(onto: *Image, from: *Image, region: *const PxRegion, dx: i64, dy: i64) -> bool {
+    if region.extents.x1 == region.extents.x2 { return true }
+    if storage_far(from) || storage_far(onto) {
+        let r = &onto.all.renderer
+        stream_begin(r)
+        if stream_copy(r, onto, from, region, dx, dy) { return true }
+    }
+    if (onto != from && !image_open(from, false)) || !image_open_area(onto, region.extents) { return false }
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    if onto == from && count > 1 {
+        // The boxes would write over each other's pixels.
+        let bytes = stream_bytes(region)
+        if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
+        let aside = heap_alloc(bytes) as *u32
+        if aside == null { return false }
+        defer heap_free(aside as *u8)
+        for pass in 0..2 {
+            var at = aside
+            for i in 0..count as i64 {
+                let b = boxes[i]
+                let width = b.x2 as i64 - b.x1 as i64
+                for y in b.y1 as i64..b.y2 as i64 {
+                    if pass == 0 { mem_copy_bytes(at as *u8, (from.pixels + (y - dy) * from.width + b.x1 as i64 - dx) as *u8, width * 4) }
+                    else { mem_copy_bytes((onto.pixels + y * onto.width + b.x1 as i64) as *u8, at as *u8, width * 4) }
+                    at += width
+                }
+            }
+        }
+        return true
+    }
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        var out = onto.pixels + b.y1 as i64 * onto.width + b.x1 as i64
+        var src = from.pixels + (b.y1 as i64 - dy) * from.width + b.x1 as i64 - dx
+        var step = onto.width
+        var pitch = from.width
+        let width = b.x2 as i64 - b.x1 as i64
+        let height = b.y2 as i64 - b.y1 as i64
+        if onto == from {
+            if dy > 0 {
+                out = out + (height - 1) * step
+                src = src + (height - 1) * pitch
+                step = -step
+                pitch = -pitch
+            }
+            for row in 0..height { mem_move_bytes((out + row * step) as *u8, (src + row * pitch) as *const u8, width * 4) }
+        } else { picture_rows(out, step, src, pitch, width, height, false) }
+    }
+    return true
+}
+
+// The background of a window on a region of an image. The region is in the window,
+// which begins at x, y of the image.
+fn storage_blank(onto: *Image, w: *Window, region: *const PxRegion, x: i64, y: i64) -> bool {
+    if region.extents.x1 == region.extents.x2 { return true }
+    var dx: i64
+    var dy: i64
+    var at = w
+    while at.meta.parent_relative {
+        dx += at.x as i64 + at.border as i64
+        dy += at.y as i64 + at.border as i64
+        at = at.meta.parent
+    }
+    let tile = at.meta.background_pixmap
+    if storage_far(onto) {
+        stream_begin(&onto.all.renderer)
+        if device_rows(onto, null, tile, at.background, region, x, y, dx, dy, x, y) { return true }
+    }
+    let e = region.extents
+    if !image_open_area(onto, PxBox { x1: e.x1 + x as i32, y1: e.y1 + y as i32, x2: e.x2 + x as i32, y2: e.y2 + y as i32 }) { return false }
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        let out = onto.pixels + (b.y1 as i64 + y) * onto.width + b.x1 as i64 + x
+        let width = b.x2 as i64 - b.x1 as i64
+        let height = b.y2 as i64 - b.y1 as i64
+        if tile == null { scanout_solid(out, width, height, onto.width, at.background) }
+        else { scanout_tile(out, onto.width, width, height, tile, b.x1 as i64 + dx, b.y1 as i64 + dy) }
+    }
+    return true
+}
+
+// What of the window its storage does not have.
+fn storage_missing(w: *Window) -> *PxRegion {
+    let rest = region_new()
+    if rest == null { return null }
+    pixman_region32_init_rect(rest, 0, 0, w.width as u32, w.height as u32)
+    let visible = visible_region(w)
+    if visible != null && pixman_region32_subtract(rest, rest, visible) != 0 { return rest }
+    picture_free_clip(rest)
+    return null
+}
+
+// The window becomes a view of the storage. Its pixels are there already.
+fn storage_view(s: *Server, store: *CompositeBacking, w: *Window, x: i64, y: i64) {
+    let image = image_hold(store.image)
+    draw_set_window(w, null)
+    w.image = image
+    w.store = store
+    w.store_x = x as i32
+    w.store_y = y as i32
+    w.pixels = image.pixels + (y * image.width + x)
+    window_lost(s, w, null)
+    visible_lost(w)
+    var deep: i64 = 1
+    var at = w
+    while at != store.window { deep += 1; at = at.meta.parent }
+    store.deep = max_i64(store.deep, deep)
+}
+
+// All of a tree that belongs in the storage becomes a view of it. The parent of
+// `top` is one already, or it is the window of the storage.
+fn storage_views(s: *Server, store: *CompositeBacking, top: *Window) {
+    var at = top
+    while at != null {
+        if at == store.window { storage_view(s, store, at, store.border, store.border) }
+        else if at.meta.parent.store == store && storage_fits(at, store) {
+            let p = at.meta.parent
+            storage_view(s, store, at, p.store_x as i64 + at.x as i64 + at.border as i64, p.store_y as i64 + at.y as i64 + at.border as i64)
+        }
+        at = tree_next(at, top)
+    }
+    store.layout += 1
+}
+
+// The window gets pixels of its own, with what is seen of it when `keep`.
+fn storage_own(s: *Server, w: *Window, keep: bool) {
+    let store = w.store
+    var own: *Image
+    var known = !keep
+    window_lost(s, w, null)
+    if keep {
+        own = draw_window_buffer(s, w, w.width as i64, w.height as i64)
+        let visible = visible_region(w)
+        if own != null && visible != null && storage_copy(own, store.image, visible, -w.store_x as i64, -w.store_y as i64) { window_lost(s, w, storage_missing(w)); known = true }
+        else { image_drop(own); own = null }
+    }
+    draw_set_window(w, own)
+    if !known { window_lost_all(s, w) }
+    visible_lost(w)
+}
+
+// A tree leaves the storage. Nothing about the tree has changed yet, or only whether
+// `top` is shown.
+fn storage_leave(s: *Server, top: *Window, keep: bool, inside: bool) {
+    let store = top.store
+    if store == null { return }
+    var at = tree_next(top, top)
+    while at != null {
+        if at.store == store { storage_own(s, at, inside) }
+        at = tree_next(at, top)
+    }
+    storage_own(s, top, keep)
+}
+
+// Paints a region of the storage. The windows that are not a part of it are painted
+// from their own pixels. With `bare` the others show their backgrounds and are told.
+fn storage_paint(s: *Server, back: *CompositeBacking, region: *PxRegion, bare: bool) -> bool {
+    let w = back.window
+    let b = back.border as i32
+    var part: PxRegion
+    pixman_region32_init_rect(&part, -b, -b, back.surface.width as u32, back.surface.height as u32)
+    defer pixman_region32_fini(&part)
+    if pixman_region32_intersect(&part, &part, region) == 0 { return false }
+    if part.extents.x1 == part.extents.x2 { return true }
+    let e = part.extents
+    let width = back.surface.width
+    var target = ScanOutput { x: e.x1, y: e.y1, width: (e.x2 - e.x1) as u32, height: (e.y2 - e.y1) as u32, clip: &part, store: back, bare: bare, server: s }
+    if backing_on_device(back, &target) { return true }
+    let box = PxBox { x1: e.x1 + b, y1: e.y1 + b, x2: e.x2 + b, y2: e.y2 + b }
+    if !image_open_area(back.image, box) { return false }
+    target.onto = null
+    target.failed = false
+    target.pixels = back.image.pixels + box.y1 as i64 * width + box.x1 as i64
+    target.pitch = width
+    return storage_scan(w, &target) && storage_frame(back, &target)
+}
+
+// Expose must not be sent twice, so the place for all levels is there at once.
+fn storage_scan(w: *Window, target: *ScanOutput) -> bool {
+    if target.store.deep < 32 { return scanout_tree(w, target) }
+    let large = heap_alloc(MAX_WINDOWS * sizeof(ScanLayer)) as *ScanLayer
+    if large == null { return false }
+    defer heap_free(large as *u8)
+    return scanout_stack(w, target, large, MAX_WINDOWS)
+}
+
+// The border of the store's window and what lies outside its shape.
+fn storage_frame(back: *CompositeBacking, target: *ScanOutput) -> bool {
+    let w = back.window
+    if w.store == back && !target.bare { return true }
+    if back.border == 0 && !window_shaped(w) { return true }
+    var frame: PxRegion
+    var visible: PxRegion
+    pixman_region32_init(&frame)
+    pixman_region32_init(&visible)
+    defer pixman_region32_fini(&frame)
+    defer pixman_region32_fini(&visible)
+    if pixman_region32_copy(&frame, target.clip) == 0 || pixman_region32_copy(&visible, target.clip) == 0 ||
+        !shape_intersect(w, &visible) || pixman_region32_subtract(&frame, &frame, &visible) == 0 { return false }
+    if frame.extents.x1 == frame.extents.x2 { return true }
+    var layer = ScanLayer { window: w, x: -(target.x as i64), y: -(target.y as i64) }
+    scanout_rows(target, &layer, &frame, true)
+    return !target.failed
+}
+
+// What one change of the tree does to the storage that the parent is in, or with
+// `own` to the one of the window itself.
+struct StoreChange { store: *CompositeBacking, window: *Window, cover: PxRegion, inner: PxRegion, x: i64, y: i64 }
+
+fn storage_place(store: *CompositeBacking, w: *Window, change: *StoreChange) {
+    var at = w
+    while at != store.window {
+        change.x += at.x as i64 + at.border as i64
+        change.y += at.y as i64 + at.border as i64
+        at = at.meta.parent
+    }
+}
+
+fn storage_begin(s: *Server, w: *Window, change: *StoreChange, own: bool) {
+    change[0] = StoreChange {}
+    var store: *CompositeBacking
+    if own { if w.store != null && w.store.window == w { store = w.store } }
+    else if w.meta.parent != null { store = w.meta.parent.store }
+    if store == null || w.input_only { return }
+    composite_catch_up(s)
+    change.store = store
+    change.window = w
+    let _ = storage_cover(store, w, false, &change.cover)
+    let _ = storage_cover(store, w, true, &change.inner)
+    storage_place(store, w, change)
+}
+
+fn storage_end(s: *Server, old: *StoreChange, keep: bool) {
+    let store = old.store
+    if store == null { return }
+    defer pixman_region32_fini(&old.cover)
+    defer pixman_region32_fini(&old.inner)
+    let w = old.window
+    let fits = w == store.window || storage_fits(w, store)
+    if w.store == store && !fits { storage_leave(s, w, keep, keep) }
+    store.layout += 1
+    var now = StoreChange {}
+    let _ = storage_cover(store, w, false, &now.cover)
+    let _ = storage_cover(store, w, true, &now.inner)
+    defer pixman_region32_fini(&now.cover)
+    defer pixman_region32_fini(&now.inner)
+    storage_place(store, w, &now)
+    // What has to be painted with backgrounds.
+    var bare: PxRegion
+    pixman_region32_init(&bare)
+    defer pixman_region32_fini(&bare)
+    let _ = pixman_region32_union(&bare, &old.cover, &now.cover)
+    if fits && w.store == null {
+        let _ = storage_paint(s, store, &now.cover, false)
+        storage_views(s, store, w)
+        let _ = pixman_region32_subtract(&bare, &old.cover, &now.cover)
+    } else if fits {
+        let dx = now.x - old.x
+        let dy = now.y - old.y
+        let moved = dx != 0 || dy != 0
+        if moved { storage_shift(store, w, dx, dy) }
+        if !moved || !w.meta.parent_relative {
+            pixman_region32_translate(&old.cover, dx as i32, dy as i32)
+            pixman_region32_translate(&old.inner, dx as i32, dy as i32)
+            var same: PxRegion
+            var turned: PxRegion
+            pixman_region32_init(&same)
+            pixman_region32_init(&turned)
+            defer pixman_region32_fini(&same)
+            defer pixman_region32_fini(&turned)
+            // Border that is inside now, or the other way round, is not the same.
+            var ok = pixman_region32_intersect(&same, &old.cover, &now.cover) != 0 &&
+                pixman_region32_subtract(&turned, &old.inner, &now.inner) != 0 && pixman_region32_subtract(&same, &same, &turned) != 0 &&
+                pixman_region32_subtract(&turned, &now.inner, &old.inner) != 0 && pixman_region32_subtract(&same, &same, &turned) != 0
+            if ok && moved {
+                let b = store.border as i32
+                pixman_region32_translate(&same, b, b)
+                ok = storage_copy(store.image, store.image, &same, dx, dy)
+                pixman_region32_translate(&same, -b, -b)
+            }
+            if ok { let _ = pixman_region32_subtract(&bare, &bare, &same) }
+        }
+    }
+    let _ = storage_paint(s, store, &bare, true)
+}
+
+// A tree in the storage has another place there.
+fn storage_shift(store: *CompositeBacking, top: *Window, dx: i64, dy: i64) {
+    var at = top
+    while at != null {
+        if at.store == store {
+            at.store_x += dx as i32
+            at.store_y += dy as i32
+            at.pixels = store.image.pixels + (at.store_y as i64 * store.image.width + at.store_x as i64)
+        }
+        at = tree_next(at, top)
+    }
+}
+
+// Another border around the window, in color only.
+fn storage_border(s: *Server, w: *Window) {
+    for own in 0..2 {
+        var change: StoreChange
+        storage_begin(s, w, &change, own == 1)
+        if change.store == null { continue }
+        if pixman_region32_subtract(&change.cover, &change.cover, &change.inner) != 0 { let _ = storage_paint(s, change.store, &change.cover, true) }
+        pixman_region32_fini(&change.cover)
+        pixman_region32_fini(&change.inner)
+    }
+}
+
+// Children of this window began or ended to have pictures of their own, or to be a
+// part of it at all.
+fn storage_settle(s: *Server, parent: *Window) {
+    let store = parent.store
+    if store == null { return }
+    store.layout += 1
+    var bare: PxRegion
+    var inside: PxRegion
+    pixman_region32_init(&bare)
+    defer pixman_region32_fini(&bare)
+    var child = parent.meta.bottom
+    while child != null {
+        let fits = storage_fits(child, store)
+        if child.store == store && !fits { storage_leave(s, child, true, true) }
+        if child.mapped && !child.input_only {
+            let o = window_outer(child)
+            let _ = pixman_region32_union_rect(&bare, &bare, o.x1, o.y1, (o.x2 - o.x1) as u32, (o.y2 - o.y1) as u32)
+        }
+        child = child.meta.above
+    }
+    let b = store.border as i32
+    pixman_region32_translate(&bare, parent.store_x - b, parent.store_y - b)
+    let _ = storage_cover(store, parent, true, &inside)
+    defer pixman_region32_fini(&inside)
+    let _ = pixman_region32_intersect(&bare, &bare, &inside)
+    child = parent.meta.bottom
+    while child != null {
+        if storage_fits(child, store) {
+            var cover: PxRegion
+            let _ = storage_cover(store, child, false, &cover)
+            if child.store == null {
+                let _ = storage_paint(s, store, &cover, false)
+                storage_views(s, store, child)
+            }
+            let _ = pixman_region32_subtract(&bare, &bare, &cover)
+            pixman_region32_fini(&cover)
+        }
+        child = child.meta.above
+    }
+    let _ = storage_paint(s, store, &bare, true)
+}
+
+fn storage_unsettled(parent: *Window) -> bool {
+    if parent.store == null { return false }
+    var child = parent.meta.bottom
+    while child != null {
+        if (child.store == parent.store) != storage_fits(child, parent.store) { return true }
+        child = child.meta.above
+    }
+    return false
+}
+
+// Whether a window in the picture has pixels of its own, which are copied there.
+fn storage_guests(back: *CompositeBacking) -> bool {
+    var at = back.window
+    while at != null {
+        if at != back.window && at.store == null && at.meta.parent.store == back && storage_shown(at) { return true }
+        at = tree_next(at, back.window)
+    }
+    return false
+}
+
+// The storage of a redirected window, made now. Null without memory.
+fn storage_make(s: *Server, w: *Window) -> *CompositeBacking {
+    let b = w.border as i64
+    let width = w.width as i64 + 2 * b
+    let height = w.height as i64 + 2 * b
+    if width > 65535 || height > 65535 { return null }
+    // Its own pixels serve when there is no border around them.
+    let takes = b == 0
+    if takes && !draw_fill_window(s, w) { return null }
+    let back = heap_alloc_zeroed(sizeof(CompositeBacking)) as *CompositeBacking
+    if back == null { return null }
+    var image: *Image
+    if takes { image = image_hold(w.image) } else { image = image_new(&s.images, w.owner, width, height, w.depth, 0) }
+    if image == null { heap_free(back as *u8); return null }
+    back[0] = CompositeBacking { window: w, refs: 1, border: b, image: image, layout: 1,
+        surface: Surface { width: width, height: height, pixels: image.pixels, depth: w.depth } }
+    if takes { storage_view(s, back, w, 0, 0) }
+    var all: PxRegion
+    pixman_region32_init_rect(&all, -b as i32, -b as i32, width as u32, height as u32)
+    defer pixman_region32_fini(&all)
+    var ok = true
+    // What lies outside of the shape shows the border.
+    if takes && window_shaped(w) {
+        var frame: PxRegion
+        ok = storage_cover(back, w, true, &frame) && pixman_region32_subtract(&frame, &all, &frame) != 0 && storage_paint(s, back, &frame, true)
+        pixman_region32_fini(&frame)
+    }
+    if !takes || w.meta.bottom != null { ok = storage_paint(s, back, &all, false) && ok }
+    if !ok && !takes { image_drop(image); heap_free(back as *u8); return null }
+    storage_views(s, back, w)
+    return back
+}
+
+// The window goes on without this storage. Whoever has a name of it keeps the picture.
+fn storage_release(s: *Server, back: *CompositeBacking, keep: bool, inside: bool) {
+    let w = back.window
+    composite_catch_up(s)
+    // Nobody else has it, so the window takes it along.
+    if keep && back.refs == 1 && back.border == 0 {
+        var at = tree_next(w, w)
+        while at != null {
+            if at.store == back { storage_own(s, at, inside) }
+            at = tree_next(at, w)
+        }
+        let lost = storage_missing(w)
+        if lost != null { let _ = storage_blank(back.image, w, lost, 0, 0) }
+        w.store = null
+        back.image.window = w
+        window_lost(s, w, lost)
+        visible_lost(w)
+    } else { storage_leave(s, w, keep, inside) }
+    back.window = null
+}
