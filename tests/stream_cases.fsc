@@ -254,6 +254,11 @@ fn pair_free(@consume p: *Pair) {
     heap_free(p as *u8)
 }
 
+fn unpin(p: *Pair) {
+    var image = p.with.images.copies
+    while image != null { image.pin = Pin {}; image.account.pin = Pin {}; image = image.next }
+}
+
 // `fails` makes a command fail now and then.
 fn random(seed: i64, steps: i64, eager: bool, fails: bool) {
     let p = pair_new(seed)
@@ -262,6 +267,8 @@ fn random(seed: i64, steps: i64, eager: bool, fails: bool) {
     let g = r.ctx as *Gles
     let base = p.with.clients[0].base as i64
     r.eager = eager
+    // As on a device whose own blending rounds in another way.
+    if seed % 4 == 2 { mutex_lock(&g.lock); g.careful = true; mutex_unlock(&g.lock) }
     scene(p)
     if trace { p.trace = traced }
     var done: i64
@@ -277,8 +284,7 @@ fn random(seed: i64, steps: i64, eager: bool, fails: bool) {
         }
         // So much back and forth would keep all of it in main memory.
         if r.lost { break }
-        var image = p.with.images.copies
-        while image != null { image.pin = Pin {}; image.account.pin = Pin {}; image = image.next }
+        unpin(p)
         paint(p, THINGS)
         if trace && p.differ == 0 && closely { p.trace = null; for k in 0..THINGS { look(p, base + 1 + k) } p.trace = traced }
         if roll(d, 6) == 0 { look(p, base + 1 + roll(d, THINGS)) }
@@ -304,6 +310,154 @@ fn test_number(n: i64) {
     io_eprint(&text[at])
 }
 
+// What a blur does: the picture over itself, a little aside and weaker each
+// time, rows into one pixmap and columns back.
+fn smear(p: *Pair, from: i64, to: i64) {
+    let base = p.with.clients[0].base as i64
+    for way in 0..2 {
+        var source = base + 200 + from
+        var target = base + 200 + to
+        if way == 1 { source = target; target = base + 200 + from }
+        for i in 0..7 {
+            var at = wide((i + 1) / 2 * (1 - i % 2 * 2), 0)
+            if way == 1 { at = wide(0, (i + 1) / 2 * (1 - i % 2 * 2)) }
+            var op: i64 = 3
+            if i == 0 { op = 1 }
+            both(p, RENDER_OPCODE, 33, [base + 300, 0, (65535 / (i + 1)) << 16][..])
+            both(p, RENDER_OPCODE, 8, [op, source, base + 300, target, at, 0, 0, wide(WIDTH, HEIGHT)][..])
+            both(p, RENDER_OPCODE, 7, [base + 300][..])
+        }
+    }
+}
+
+// Glass: behind the window, blurred, a tint, the name of the window, a shadow.
+fn frame(p: *Pair, x: i64) {
+    let base = p.with.clients[0].base as i64
+    both(p, RENDER_OPCODE, 26, [3, base + 200, 0x20001000, 0x40003000, wide(x % 30, 3), wide(9, 9)][..])
+    smear(p, 0, 3)
+    both(p, RENDER_OPCODE, 8, [3, base + 230, base + 202, base + 200, 0, 0, wide(x % 7, 2), wide(20, 20)][..])
+    both(p, RENDER_OPCODE, 8, [3, base + 220, base + 205, base + 200, 0, 0, wide(5, x % 9), wide(20, 20)][..])
+    both(p, RENDER_OPCODE, 8, [1, base + 200, 0, base + 201, 0, 0, 0, wide(WIDTH, HEIGHT)][..])
+}
+
+fn settle(p: *Pair) {
+    let r = &p.with.images.renderer
+    let until = os_clock_ns() + 5000000000
+    while r.stream.first != null && os_clock_ns() < until { let _ = renderer_poll(p.with); os_sleep_ms(1) }
+    test_expect(r.stream.first == null || r.lost, "the device gets everything done")
+}
+
+// Hundreds of frames that build on each other. No byte passes main memory.
+fn frames() {
+    let p = pair_new(77)
+    if p == null { test_expect(false, "OpenGL ES in software"); return }
+    let r = &p.with.images.renderer
+    scene(p)
+    for i in 0..9 { frame(p, i) }
+    settle(p)
+    let saved = r.saved_bytes
+    let loaded = r.loaded_bytes
+    let waits = r.waits
+    for i in 0..300 { frame(p, i) }
+    settle(p)
+    test_expect(r.saved_bytes == saved && r.loaded_bytes == loaded, "frames stay on the device")
+    test_expect(r.waits == waits && r.stream.bounced == 0, "and nobody waits for it")
+    for i in 0..THINGS { look(p, p.with.clients[0].base as i64 + 1 + i) }
+    look(p, p.with.clients[0].base as i64 + 60)
+    test_expect(p.differ == 0, "no color drifts")
+
+    // Nobody draws any more. What only the device has comes back, once.
+    frame(p, 5)
+    settle(p)
+    var stale: i64
+    for turn in 0..60 {
+        var image = p.with.images.copies
+        while image != null { image.drawn_ns -= 3000000000; image = image.next }
+        r.stream.quiet_ns = min_i64(r.stream.quiet_ns, 1)
+        let _ = renderer_poll(p.with)
+        os_sleep_ms(1)
+    }
+    var image = p.with.images.copies
+    while image != null { if image.memory != image.serial && !image.derived { stale += 1 } image = image.next }
+    test_expect(stale == 0 && r.stream.quiet_bytes > 0 && r.stream.bounced == 0, "quiet pictures are kept in main memory as well")
+    let quiet = r.saved_bytes
+    for turn in 0..9 { r.stream.quiet_ns = 0; let _ = renderer_poll(p.with); os_sleep_ms(1) }
+    test_expect(r.saved_bytes == quiet && stream_deadline(r) == -1, "and then the server rests")
+
+    // The device goes away in the middle of a blur.
+    let g = r.ctx as *Gles
+    let c = &p.with.clients[0]
+    let window = p.with.clients[0].base as i64 + 5
+    both(p, 2, 0, [window, 0x800, 0x8000][..])
+    frame(p, 6)
+    mutex_lock(&g.lock)
+    g.lose_in = 9
+    mutex_unlock(&g.lock)
+    frame(p, 7)
+    let until = os_clock_ns() + 3000000000
+    while !r.lost && os_clock_ns() < until { let _ = renderer_poll(p.with); os_sleep_ms(1) }
+    test_expect(r.lost, "the device is gone")
+    for i in 0..3 { let _ = renderer_poll(p.with) }
+    // Clients draw their windows again. All goes on in main memory.
+    p.differ = 0
+    for i in 0..THINGS {
+        for k in 0..2 {
+            both(p, RENDER_OPCODE, 5, [p.with.clients[0].base as i64 + 200 + i, 1 << 6, 0][..])
+            both(p, RENDER_OPCODE, 26, [1, p.with.clients[0].base as i64 + 200 + i, 0x30004000, 0x80002000 + i * 0x1000000, wide(k * 20, 0), wide(20, HEIGHT)][..])
+        }
+    }
+    frame(p, 8)
+    for i in 0..THINGS { look(p, p.with.clients[0].base as i64 + 1 + i) }
+    look(p, p.with.clients[0].base as i64 + 60)
+    look(p, ROOT as i64)
+    test_expect(p.differ == 0, "main memory goes on with the same pictures")
+    pair_free(p)
+}
+
+// The device is only good for a part of what this client does.
+fn mixed() {
+    let p = pair_new(78)
+    if p == null { test_expect(false, "OpenGL ES in software"); return }
+    let r = &p.with.images.renderer
+    let base = p.with.clients[0].base as i64
+    r.eager = false
+    scene(p)
+    frame(p, 1)
+    let before = r.saved_bytes
+    var turns: i64
+    for i in 0..200 {
+        let had = r.saved_bytes
+        // The window's own name, which is on the device, and an operator that is not.
+        both(p, RENDER_OPCODE, 8, [3, base + 230, 0, base + 200, 0, 0, 0, wide(WIDTH, HEIGHT)][..])
+        both(p, RENDER_OPCODE, 8, [13, base + 201, 0, base + 200, 0, 0, 0, wide(WIDTH, HEIGHT)][..])
+        if r.saved_bytes != had { turns += 1 }
+    }
+    test_expect(turns <= 12 && r.stream.bounced <= 12, "it does not go back and forth for ever")
+    look(p, base + 1)
+    test_expect(p.differ == 0, "with the right picture")
+    pair_free(p)
+}
+
+// Less memory than the pictures need, and a client that goes in the middle.
+fn crowded() {
+    let p = pair_new(79)
+    if p == null { test_expect(false, "OpenGL ES in software"); return }
+    let r = &p.with.images.renderer
+    r.limit = 6 * WIDTH * HEIGHT * 4
+    scene(p)
+    for i in 0..60 { unpin(p); frame(p, i); paint(p, THINGS); if roll(&p.dice, 5) == 0 { look(p, p.with.clients[0].base as i64 + 1 + roll(&p.dice, THINGS)) } }
+    for i in 0..THINGS { look(p, p.with.clients[0].base as i64 + 1 + i) }
+    test_expect(p.differ == 0 && r.stream.draws > 200 && p.with.images.device <= r.limit, "the limit holds and the pictures are right")
+    r.limit = ROOMY
+    unpin(p)
+    for i in 0..9 { frame(p, i) }
+    server_disconnect(p.with, 0)
+    test_expect(r.stream.first != null, "a client goes while the device draws for it")
+    settle(p)
+    test_expect(p.with.images.device == 0 && p.with.images.copies == null && !r.lost, "and nothing of it stays")
+    pair_free(p)
+}
+
 fn traced(op: u8, data: u8, words: []const i64) {
     var text: [400]u8
     var at: i64
@@ -326,6 +480,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if argc < 2 { return 2 }
     let part = (argv[1][0] - 48) as i64
     if argc >= 3 { trace = true; closely = argc == 4; let seed = (argv[2][0] - 48) as i64; random(seed, steps, seed % 3 != 0, seed % 4 == 0); return test_finish() }
+    if part == 1 { frames() }
+    if part == 2 { mixed() }
+    if part == 3 { crowded() }
     for seed in 1..9 { if seed % 4 + 1 == part { random(seed, steps, seed % 3 != 0, seed % 4 == 0) } }
     return test_finish()
 }
