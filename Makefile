@@ -298,6 +298,14 @@ compare: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-co
 compare: $(BINARY) build/test-compare
 	@$(SOFTWARE_SESSION) sh compare.sh $(COMPARE_ROUNDS) "$(COMPARE_CPUS)" "$(COMPARE_CASE)"
 
+# What becomes of the picture of a window with a name, here and on Xvfb.
+.PHONY: storage-live
+storage-live: SOFTWARE_FIXTURES = --ro-bind "$(CURDIR)/tests/storage.sh" /work/storage.sh
+storage-live: $(BINARY) build/test-storage_live
+	@echo "build/test-storage_live"; $(SOFTWARE_SESSION) sh storage.sh
+
+test-software: storage-live
+
 # Two headless outputs from --output, and the refusals of bad values.
 two-outputs: $(BINARY) build/test-two_outputs_live
 	@$(SOFTWARE_SESSION) timeout 45 build/test-two_outputs_live
