@@ -36,6 +36,7 @@ import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.pixman
+import graphics.recover
 import graphics.render_gate
 import graphics.show
 import graphics.stream
@@ -83,6 +84,8 @@ const RENDER_NO = 2
 struct DeviceCopy { id: u64, width: i64, height: i64, depth: u8, bytes: i64, data: *void, next: *DeviceCopy, after: u64,
     // Commands of the stream that use it, and whether its image has let go.
     users: i64, gone: bool,
+    // Its renderer has ended. Only the memory is left to free.
+    dead: bool,
     // Its contents in main memory while a failure is made good.
     shadow: *u32, exact: bool, owed: bool }
 
@@ -174,11 +177,14 @@ struct Renderer {
     side: i64,
     // Jobs that are sent or failed. They stand in the way of others.
     open: i64,
+    // Which one this is, counted from 1 on. A new one has seen nothing of what an
+    // earlier one had or proved.
+    born: u64,
     // Jobs that others have not heard of yet, also when they are done.
     pending: i64, clock: u64, copies: u64,
-    jobs: [RENDER_PLACES]RenderJob,
-    // One for each output.
-    shows: [MAX_OUTPUTS]RenderShow,
+    // RENDER_PLACES jobs, and a show for each output. The renderer looks at the
+    // commands in them, so one that hangs keeps its tables, see graphics/recover.fsc.
+    jobs: *RenderJob, shows: *RenderShow,
     // A result was taken or published since the last look.
     moved: bool,
     failures: i64,
@@ -198,8 +204,39 @@ struct Renderer {
 }
 
 // The renderer may use `limit` bytes for its images.
-fn renderer_attach(s: *Server, ops: RendererOps, ctx: *void, fd: i64, limit: i64) {
-    s.images.renderer = Renderer { on: true, ops: ops, ctx: ctx, fd: fd, limit: limit }
+fn renderer_attach(s: *Server, ops: RendererOps, ctx: *void, fd: i64, limit: i64) -> bool {
+    let r = &s.images.renderer
+    let old = r[0]
+    var jobs = old.jobs
+    var shows = old.shows
+    if jobs == null { jobs = heap_alloc_zeroed(RENDER_PLACES * sizeof(RenderJob)) as *RenderJob }
+    if shows == null { shows = heap_alloc_zeroed(MAX_OUTPUTS * sizeof(RenderShow)) as *RenderShow }
+    r.jobs = jobs
+    r.shows = shows
+    if jobs == null || shows == null { return false }
+    // The numbers go on, because images remember some of them.
+    r[0] = Renderer { on: true, ops: ops, ctx: ctx, fd: fd, limit: limit, jobs: jobs, shows: shows, born: old.born + 1,
+        clock: old.clock, copies: old.copies, open_peak: old.open_peak, waits: old.waits, stale: old.stale,
+        saved_bytes: old.saved_bytes, loaded_bytes: old.loaded_bytes, copied_bytes: old.copied_bytes,
+        stream: Stream { uses: old.stream.uses, draws: old.stream.draws, bounced: old.stream.bounced,
+            quiet_bytes: old.stream.quiet_bytes, redone: old.stream.redone, waited_ns: old.stream.waited_ns } }
+    return true
+}
+
+// The tables of a renderer that uses them no more.
+fn renderer_tables_free(r: *Renderer) {
+    if r.jobs != null { heap_free(r.jobs as *u8) }
+    if r.shows != null { heap_free(r.shows as *u8) }
+    r.jobs = null
+    r.shows = null
+}
+
+// This renderer has ended and looks at nothing any more. Free all that was kept
+// for it.
+fn renderer_bury(r: *Renderer) {
+    stream_end(r)
+    show_close(r)
+    for i in 0..RENDER_PLACES { if r.jobs[i].held { r.jobs[i].held = false; renderer_free(&r.jobs[i]) } }
 }
 
 // Whether opening this image has to wait.
@@ -477,7 +514,7 @@ fn renderer_take(all: *Images, result: *const RenderResult) {
 fn renderer_tire(r: *Renderer) {
     if r.tired { return }
     r.tired = true
-    io_eprintln("The renderer failed again and again. Lopix draws without it from now on")
+    io_eprintln("The renderer failed again and again. The processor draws")
 }
 
 // What the device copied, with what it had to keep of the target.
@@ -593,7 +630,7 @@ fn renderer_lose(all: *Images, why: *const u8) {
     stream_lost(all)
     io_eprint("The renderer stopped working: ")
     io_eprint(why)
-    io_eprintln(". Lopix draws without it from now on")
+    io_eprintln(". The processor draws")
     var image = all.copies
     while image != null {
         if image.memory != image.serial {
@@ -767,6 +804,10 @@ fn renderer_expose_lost(s: *Server) {
         w.image.lost = false
         if window_viewable(w) { win_expose(s, w) }
         damage_post(s, w.id, 0, 0, w.width as u32, w.height as u32)
+        // The overlay was the whole screen. What main memory had of it may be from
+        // before the screen was locked, and must not come back between the first
+        // and the last step of a compositor that draws it again.
+        if w.id == OVERLAY_ID && w.image.old && w.image.pixels != null { mem_set_bytes(w.image.pixels as *u8, 0, w.image.width * w.image.height * 4) }
         s.repaint = true
     }
     // A compositor may have lost pictures of its own, which only it can make
@@ -812,6 +853,7 @@ fn renderer_poll(s: *Server) -> bool {
         renderer_publish(s, first)
     }
     if r.lost { renderer_expose_lost(s) }
+    if r.lost || r.tired || s.images.recovery.left != null { recover_tick(s) }
     if r.owed && r.moved { r.owed = false; s.repaint = true }
     let moved = r.moved
     r.moved = false
@@ -834,8 +876,15 @@ fn renderer_oldest(r: *Renderer) -> i64 {
 
 // When renderer_poll has to run again without a wake: 0 at once, -1 never.
 fn renderer_deadline(s: *Server) -> i64 {
+    if !s.images.renderer.on { return -1 }
+    let due = renderer_due(s)
+    let again = recover_deadline(&s.images)
+    if due < 0 || (again >= 0 && again < due) { return again }
+    return due
+}
+
+fn renderer_due(s: *Server) -> i64 {
     let r = &s.images.renderer
-    if !r.on { return -1 }
     for i in 0..RENDER_JOBS {
         if r.jobs[i].state == JOB_FAILED || (r.jobs[i].state == JOB_DONE && !r.jobs[i].waits) { return 0 }
     }
@@ -885,10 +934,9 @@ fn renderer_close(s: *Server) {
     var image = s.images.buffers
     while image != null { image_drop_copies(image); image = image.next }
     // What a renderer still holds after that is never freed.
-    let ended = r.ops.close(r.ctx)
-    if ended { stream_end(r); show_close(r) }
-    for i in 0..RENDER_PLACES {
-        if r.jobs[i].held && ended { r.jobs[i].held = false; renderer_free(&r.jobs[i]) }
-    }
+    if r.ops.close(r.ctx) { renderer_bury(r); renderer_tables_free(r) }
     r.on = false
+    r.jobs = null
+    r.shows = null
+    recover_close(&s.images)
 }

@@ -1,0 +1,278 @@
+// What follows when the renderer is lost: a reset of the graphics card, a driver
+// that fails or a fence that never comes. renderer_lose has given all pictures to
+// main memory by then, and the processor draws. Here the old renderer is ended
+// and a new one started, step by step in renderer_poll. Nothing waits for either.
+//
+//   RECOVER_NONE   the renderer works, or nobody has asked for one
+//   RECOVER_END    its thread is told to end, and what it used is freed after that
+//   RECOVER_REST   a pause, twice as long after each loss
+//   RECOVER_START  a new thread opens the card and proves the colors
+//   RECOVER_OVER   lost too often. The processor draws until the server ends
+//
+// A thread that hangs in the driver is left behind with all that it may still
+// look at. Two of them at most, because each may keep pictures.
+//
+// The new renderer knows no image. What main memory has is loaded when it is used
+// again. What only the old one had is gone, and renderer_expose_lost has asked
+// the windows and the compositor for it. The buffers of the monitors have to be
+// proven again, see Renderer.born and backends/native/plates.fsc.
+import std.io
+import std.math
+import std.mem
+import std.os
+import core.model
+import gpu.dri3
+import graphics.gles
+import graphics.image
+import graphics.renderer
+import graphics.show
+import graphics.stream
+
+const RECOVER_NONE: u8 = 0
+const RECOVER_END: u8 = 1
+const RECOVER_REST: u8 = 2
+const RECOVER_START: u8 = 3
+const RECOVER_OVER: u8 = 4
+
+const RECOVER_REST_NS: i64 = 1000000000
+const RECOVER_REST_MOST_NS: i64 = 60000000000
+// So many losses with less than this between them, and it is over.
+const RECOVER_LOSSES = 6
+const RECOVER_GOOD_NS: i64 = 600000000000
+// So long an old renderer may finish by itself what it was given, and so long it
+// may take to end or to start.
+const RECOVER_CALM_NS: i64 = 200000000
+const RECOVER_WAIT_NS: i64 = 5000000000
+const RECOVER_LEFT = 2
+// A look at the thread, which has no other way to be heard while it ends.
+const RECOVER_LOOK_NS: i64 = 10000000
+const RECOVER_LEFT_NS: i64 = 1000000000
+
+// A renderer that hangs, with its tables and commands.
+struct LeftBehind { next: *LeftBehind, g: *Gles, renderer: Renderer }
+
+struct Recovery {
+    // How to start one: the mode of gles_start, or GLES_OFF for never again.
+    mode: u8, software: bool,
+    // Wakes the server. All renderers use the same, so the loop watches one.
+    wake: i64,
+    state: u8, losses: i64, next_ns: i64, since_ns: i64, attached_ns: i64,
+    // The first pause. Tests take a shorter one.
+    rest_ns: i64,
+    // The thread that ends or starts. `ours` when it is the one of all.renderer.
+    g: *Gles, ours: bool, dropped: bool,
+    left: *LeftBehind, left_count: i64,
+    // Started again so often. For tests: so many starts fail.
+    restarts: i64, fail_starts: i64,
+}
+
+fn idle_submit(ctx: *void, command: *const RenderCommand) {}
+fn idle_next(ctx: *void, wait_ns: i64, out: *RenderResult) -> bool { return false }
+fn idle_release(ctx: *void, copy: *DeviceCopy) { heap_free(copy.data as *u8); heap_free(copy as *u8) }
+fn idle_accepts(ctx: *void, buf: *DriBuffer) -> bool { return false }
+fn idle_close(ctx: *void) -> bool { return true }
+
+// The place of a renderer that has ended.
+fn recover_idle(r: *Renderer) {
+    r.ctx = null
+    r.ops = RendererOps { submit: idle_submit, next: idle_next, release: idle_release, accepts: idle_accepts, close: idle_close }
+}
+
+fn recover_go(rec: *Recovery, state: u8, now: i64) {
+    rec.state = state
+    rec.since_ns = now
+    rec.next_ns = now
+}
+
+// One more loss, or a start that failed.
+fn recover_count(rec: *Recovery, now: i64) {
+    if rec.attached_ns != 0 && now - rec.attached_ns >= RECOVER_GOOD_NS { rec.losses = 0 }
+    rec.attached_ns = 0
+    rec.losses += 1
+}
+
+fn recover_pause(rec: *Recovery) -> i64 {
+    return min_i64(rec.rest_ns << min_i64(max_i64(rec.losses - 1, 0), 16), RECOVER_REST_MOST_NS)
+}
+
+// Its thread has ended or is left behind.
+fn recover_rest(rec: *Recovery, now: i64) {
+    rec.g = null
+    if rec.losses >= RECOVER_LOSSES || rec.left_count > RECOVER_LEFT {
+        recover_go(rec, RECOVER_OVER, now)
+        io_eprintln("The renderer was lost too often. The processor draws from now on")
+        return
+    }
+    recover_go(rec, RECOVER_REST, now)
+    rec.next_ns = now + recover_pause(rec)
+}
+
+// Nothing of the old renderer is found through an image any more.
+fn recover_drop(all: *Images) {
+    while all.copies != null { image_drop_copies(all.copies) }
+    var image = all.buffers
+    while image != null { image_drop_copies(image); image = image.next }
+}
+
+// The thread does not end. It keeps what it has, and others get new tables.
+@allow(mem_leak)
+fn recover_leave(all: *Images) {
+    let rec = &all.recovery
+    let left = heap_alloc_zeroed(sizeof(LeftBehind)) as *LeftBehind
+    gles_leave(rec.g)
+    rec.left_count += 1
+    if left == null {
+        // Then its tables are never freed.
+        if rec.ours { all.renderer.jobs = null; all.renderer.shows = null }
+    } else {
+        left[0] = LeftBehind { next: rec.left, g: rec.g }
+        if rec.ours { left.renderer = all.renderer }
+        rec.left = left
+    }
+    if !rec.ours { return }
+    let r = &all.renderer
+    r.jobs = heap_alloc_zeroed(RENDER_PLACES * sizeof(RenderJob)) as *RenderJob
+    r.shows = heap_alloc_zeroed(MAX_OUTPUTS * sizeof(RenderShow)) as *RenderShow
+    r.stream.first = null
+    r.stream.last = null
+    r.stream.kept = null
+    recover_idle(r)
+    // Nothing goes on without tables.
+    if r.jobs == null || r.shows == null { renderer_tables_free(r); r.on = false; rec.mode = GLES_OFF }
+}
+
+// Those that have come out of the driver after all.
+fn recover_sweep(all: *Images) {
+    var link = &all.recovery.left
+    while link[0] != null {
+        let left = link[0]
+        if !gles_quit(left.g) { link = &left.next; continue }
+        link[0] = left.next
+        if left.renderer.jobs != null { renderer_bury(&left.renderer); renderer_tables_free(&left.renderer) }
+        heap_free(left as *u8)
+        all.recovery.left_count -= 1
+    }
+}
+
+// A renderer that fails again and again still has pictures. When main memory has
+// all of them it can go like one that was lost.
+fn recover_tired(all: *Images, now: i64) {
+    let r = &all.renderer
+    let rec = &all.recovery
+    if rec.since_ns == 0 { rec.since_ns = now }
+    var more = r.open != 0 || r.pending != 0 || r.stream.first != null
+    var image = all.copies
+    while image != null {
+        if image.memory != image.serial { more = true; let _ = renderer_save(r, image, false) }
+        image = image.next
+    }
+    if more && now - rec.since_ns < RECOVER_WAIT_NS { return }
+    // Without a picture that is lost nobody has to draw again.
+    r.told = !more
+    renderer_lose(all, "it failed too often")
+}
+
+fn recover_tick(s: *Server) {
+    let all = &s.images
+    let rec = &all.recovery
+    let r = &all.renderer
+    let now = os_clock_ns()
+    if rec.left != null { recover_sweep(all) }
+    if rec.mode == GLES_OFF { return }
+    if rec.state == RECOVER_NONE {
+        if !r.lost && r.tired { recover_tired(all, now) }
+        if !r.lost { return }
+        recover_count(rec, now)
+        rec.g = r.ctx as *Gles
+        rec.ours = true
+        rec.dropped = false
+        recover_go(rec, RECOVER_END, now)
+    }
+    if rec.state == RECOVER_END { recover_end(all, now) }
+    if rec.state == RECOVER_REST && now >= rec.next_ns {
+        rec.restarts += 1
+        rec.ours = false
+        rec.g = gles_begin(s)
+        if rec.fail_starts > 0 && rec.g != null { rec.fail_starts -= 1; recover_failed(rec, now) }
+        else if rec.g != null { recover_go(rec, RECOVER_START, now) }
+        else { recover_count(rec, now); recover_rest(rec, now) }
+    }
+    if rec.state == RECOVER_START { recover_start(s, now) }
+}
+
+// The seat or the card has come back, so what went wrong may be over. A thread
+// that ends or starts is not disturbed.
+fn recover_again(all: *Images) {
+    let rec = &all.recovery
+    if rec.state != RECOVER_REST && rec.state != RECOVER_OVER { return }
+    rec.losses = 0
+    recover_go(rec, RECOVER_REST, os_clock_ns())
+}
+
+fn recover_failed(rec: *Recovery, now: i64) {
+    recover_count(rec, now)
+    recover_go(rec, RECOVER_END, now)
+}
+
+fn recover_end(all: *Images, now: i64) {
+    let rec = &all.recovery
+    let r = &all.renderer
+    rec.next_ns = now + RECOVER_LOOK_NS
+    if rec.ours {
+        // Results still have to be published, in this pass or the next.
+        if r.open != 0 || r.pending != 0 { return }
+        if !rec.dropped { rec.dropped = true; recover_drop(all) }
+        // One that works through its commands by itself ends in good order.
+        if r.stream.kept != null && now - rec.since_ns < RECOVER_CALM_NS { return }
+    }
+    if gles_quit(rec.g) {
+        if rec.ours { renderer_bury(r); recover_idle(r) }
+    } else if now - rec.since_ns < RECOVER_WAIT_NS { return }
+    else {
+        io_eprintln("The old renderer hangs in the driver and is left behind")
+        recover_leave(all)
+    }
+    recover_rest(rec, now)
+}
+
+fn recover_start(s: *Server, now: i64) {
+    let rec = &s.images.recovery
+    let answer = gles_answer(rec.g)
+    // It wakes the server when it knows. This is for one that never does.
+    rec.next_ns = rec.since_ns + RECOVER_WAIT_NS
+    if answer == 0 && now < rec.next_ns { return }
+    if answer != 1 || !gles_attach(s, rec.g) {
+        gles_say(gles_why(rec.g))
+        recover_failed(rec, now)
+        return
+    }
+    rec.g = null
+    rec.attached_ns = now
+    io_eprintln("The renderer works again")
+    recover_go(rec, RECOVER_NONE, 0)
+    // The picture stays the same, but now the renderer can put it together.
+    s.repaint = true
+}
+
+// When recover_tick has to run again: -1 is never.
+fn recover_deadline(all: *Images) -> i64 {
+    let rec = &all.recovery
+    let r = &all.renderer
+    if rec.left == null && !r.lost && !r.tired { return -1 }
+    var next: i64 = -1
+    if rec.left != null { next = os_clock_ns() + RECOVER_LEFT_NS }
+    if rec.mode == GLES_OFF || rec.state == RECOVER_OVER { return next }
+    var at = rec.next_ns
+    if rec.state == RECOVER_NONE { at = os_clock_ns() + RECOVER_LOOK_NS }
+    if next < 0 || at < next { next = at }
+    return next
+}
+
+// The server ends.
+fn recover_close(all: *Images) {
+    let rec = &all.recovery
+    if rec.g != null && !rec.ours { let _ = gles_close(rec.g as *void) }
+    recover_sweep(all)
+    if rec.wake > 0 { os_close(rec.wake) }
+    rec[0] = Recovery {}
+}

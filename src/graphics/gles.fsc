@@ -26,11 +26,15 @@ import graphics.gles_probe
 import graphics.gles_screen
 import graphics.gles_stream
 import graphics.image
+import graphics.recover
 import graphics.renderer
 
 const GLES_OFF: u8 = 0
 const GLES_ON: u8 = 1
 const GLES_AUTO: u8 = 2
+
+const GLES_HANG_FENCE: u8 = 1
+const GLES_HANG_CALL: u8 = 2
 
 const GLES_START_MS = 5000
 const GLES_STOP_MS = 3000
@@ -83,6 +87,10 @@ struct Gles {
     programs: [32]u32, places: [32]i32, scratch: [4]GlesScratch,
     // For tests: the command of the stream that fails, counted from now.
     fail_in: i64, lose_in: i64,
+    // Fences that never come, or a call into the driver that does not return.
+    hang: u8,
+    // Left behind. Others use the same display of the software driver.
+    left: bool,
 }
 
 fn gles_say(why: *const u8) {
@@ -98,15 +106,35 @@ fn gles_say(why: *const u8) {
 fn gles_start(s: *Server, mode: u8, software: bool) -> bool {
     if mode == GLES_OFF { return false }
     if software && mode == GLES_AUTO { gles_say("--software leaves the graphics card alone"); return false }
-    let state = s.dri3 as *DriState
-    if !software && state == null { gles_say("there is no graphics card that clients can use"); return false }
-    let g = heap_alloc_zeroed(sizeof(Gles)) as *Gles
-    if g == null { gles_say("main memory is full"); return false }
-    g.software = software
-    g.auto = mode == GLES_AUTO
-    g.card = -1
+    if !software && s.dri3 == null { gles_say("there is no graphics card that clients can use"); return false }
+    let rec = &s.images.recovery
+    rec[0] = Recovery { mode: mode, software: software, rest_ns: RECOVER_REST_NS }
+    rec.wake = @syscall(290, 0, 0x80800)
     // Mesa looks at this and then opens no device at all.
     if software { let _ = env_set("LIBGL_ALWAYS_SOFTWARE", "1") }
+    let g = gles_begin(s)
+    if g == null { recover_close(&s.images); return false }
+    if gles_await(g, GLES_START_MS) && gles_attach(s, g) {
+        io_eprint("Drawing with OpenGL ES: ")
+        io_eprintln(&g.name[0])
+        return true
+    }
+    gles_say(gles_why(g))
+    let _ = gles_close(g as *void)
+    recover_close(&s.images)
+    return false
+}
+
+// Start the thread. Null when it cannot, and that was said.
+@allow(mem_leak)
+fn gles_begin(s: *Server) -> *Gles {
+    let rec = &s.images.recovery
+    let state = s.dri3 as *DriState
+    let g = heap_alloc_zeroed(sizeof(Gles)) as *Gles
+    if g == null { gles_say("main memory is full"); return null }
+    g.software = rec.software
+    g.auto = rec.mode == GLES_AUTO
+    g.card = -1
     for i in 0..2 {
         let list = &g.wanted[i]
         list.ids[0] = DRM_MOD_INVALID
@@ -123,28 +151,39 @@ fn gles_start(s: *Server, mode: u8, software: bool) -> bool {
     }
     if state != null { mem_copy_bytes(&g.path[0], &state.path[0], 32) }
     g.wake = @syscall(290, 0, 0x80000)
-    g.fd = @syscall(290, 0, 0x80800)
-    if g.wake < 0 || g.fd < 0 { gles_free(g); gles_say("no descriptors are left"); return false }
+    // A second name for the one of the server, so that a thread that was left
+    // behind never writes to another file.
+    g.fd = @syscall(72, rec.wake, 1030, 0)
+    if g.wake < 0 || g.fd < 0 { gles_free(g); gles_say("no descriptors are left"); return null }
     g.thread = thread_spawn(gles_thread, g)
-    if !thread_valid(g.thread) { gles_free(g); gles_say("its thread cannot start"); return false }
-    if gles_await(g, GLES_START_MS) {
-        io_eprint("Drawing with OpenGL ES: ")
-        io_eprintln(&g.name[0])
-        renderer_attach(s, RendererOps { submit: gles_submit, next: gles_next, release: gles_release, accepts: gles_accepts,
-            close: gles_close }, g as *void, g.fd, g.memory)
-        s.images.renderer.side = g.side
-        s.images.renderer.draws = true
-        s.images.renderer.stream.epoch = 1
-        s.images.renderer.eager = software
-        return true
-    }
+    if !thread_valid(g.thread) { gles_free(g); gles_say("its thread cannot start"); return null }
+    return g
+}
+
+// The proven renderer gets all work from here on.
+fn gles_attach(s: *Server, g: *Gles) -> bool {
+    let r = &s.images.renderer
+    if !renderer_attach(s, RendererOps { submit: gles_submit, next: gles_next, release: gles_release, accepts: gles_accepts,
+        close: gles_close }, g as *void, s.images.recovery.wake, g.memory) { return false }
+    r.side = g.side
+    r.draws = true
+    r.stream.epoch = 1
+    r.eager = g.software
+    return true
+}
+
+fn gles_why(g: *Gles) -> *const u8 {
     mutex_lock(&g.lock)
-    var why = g.why
-    mutex_unlock(&g.lock)
-    if why == null { why = "it did not start in time" }
-    gles_say(why)
-    let _ = gles_close(g as *void)
-    return false
+    defer mutex_unlock(&g.lock)
+    if g.why != null { return g.why }
+    return "it did not start in time"
+}
+
+// How the start went: 0 is not known yet, 1 good, 2 bad.
+fn gles_answer(g: *Gles) -> i64 {
+    mutex_lock(&g.lock)
+    defer mutex_unlock(&g.lock)
+    return g.state
 }
 
 fn gles_sleep(fd: i64, ms: i64) {
@@ -166,9 +205,7 @@ fn gles_drain(fd: i64) {
 fn gles_await(g: *Gles, ms: i64) -> bool {
     let until = os_clock_ns() + ms * 1000000
     loop {
-        mutex_lock(&g.lock)
-        let state = g.state
-        mutex_unlock(&g.lock)
+        let state = gles_answer(g)
         if state != 0 { gles_drain(g.fd); return state == 1 }
         let left = until - os_clock_ns()
         if left <= 0 { return false }
@@ -177,6 +214,19 @@ fn gles_await(g: *Gles, ms: i64) -> bool {
 }
 
 fn gles_free(@consume g: *Gles) {
+    // Fences of pictures that nobody has asked for any more.
+    for i in 0..g.result_count {
+        let fence = g.results[(g.result_head + i) % GLES_RESULTS].fence
+        if fence > 0 { os_close(fence) }
+    }
+    // Copies that were given back after the thread had looked for the last time.
+    // Their textures went with its context.
+    while g.gone != null {
+        let copy = g.gone
+        g.gone = copy.next
+        heap_free(copy.data as *u8)
+        heap_free(copy as *u8)
+    }
     if g.wake >= 0 { os_close(g.wake) }
     if g.fd >= 0 { os_close(g.fd) }
     heap_free(g as *u8)
@@ -244,27 +294,50 @@ fn gles_layout(list: *GlesLayouts, modifier: u64) -> i64 {
     return -1
 }
 
+// Tell the thread to end, without waiting for it. True when it has, and then all
+// of it is free.
+fn gles_quit(g: *Gles) -> bool {
+    mutex_lock(&g.lock)
+    let told = g.stop
+    g.stop = true
+    let ended = g.ended
+    mutex_unlock(&g.lock)
+    if !told { gles_wake(g.wake) }
+    if !ended { return false }
+    let _ = thread_join(&g.thread)
+    gles_free(g)
+    return true
+}
+
+fn gles_stopped(g: *Gles) -> bool {
+    mutex_lock(&g.lock)
+    defer mutex_unlock(&g.lock)
+    return g.stop
+}
+
+fn gles_hangs(g: *Gles) -> u8 {
+    mutex_lock(&g.lock)
+    defer mutex_unlock(&g.lock)
+    return g.hang
+}
+
+fn gles_leave(g: *Gles) {
+    mutex_lock(&g.lock)
+    g.left = true
+    mutex_unlock(&g.lock)
+}
+
 // A thread that hangs in the driver is left behind with all it may still use.
 // The end of the process takes it along.
 fn gles_close(ctx: *void) -> bool {
     let g = ctx as *Gles
-    mutex_lock(&g.lock)
-    g.stop = true
-    mutex_unlock(&g.lock)
-    gles_wake(g.wake)
     let until = os_clock_ns() + GLES_STOP_MS * 1000000
-    loop {
-        mutex_lock(&g.lock)
-        let ended = g.ended
-        mutex_unlock(&g.lock)
-        if ended { break }
+    while !gles_quit(g) {
         let left = until - os_clock_ns()
         if left <= 0 { let _ = thread_detach(&g.thread); return false }
-        gles_drain(g.fd)
         gles_sleep(g.fd, min_i64(left / 1000000 + 1, 20))
+        gles_drain(g.fd)
     }
-    let _ = thread_join(&g.thread)
-    gles_free(g)
     return true
 }
 
@@ -486,7 +559,11 @@ fn gles_shut(g: *Gles) {
         let _ = g.gl.egl_current(g.display, null, null, null)
         let _ = g.gl.egl_context_free(g.display, g.context)
     }
-    if g.display != null { let _ = g.gl.egl_terminate(g.display); let _ = g.gl.egl_release_thread() }
+    mutex_lock(&g.lock)
+    let shared = g.left && g.software
+    mutex_unlock(&g.lock)
+    if g.display != null && !shared { let _ = g.gl.egl_terminate(g.display) }
+    if g.display != null { let _ = g.gl.egl_release_thread() }
     if g.device != null { gbm_device_destroy(g.device) }
     if g.card >= 0 { os_close(g.card) }
 }
@@ -653,9 +730,13 @@ fn gles_finish(g: *Gles) -> bool {
     if fence == null { return false }
     defer gl.fence_free(fence)
     loop {
-        let result = gl.fence_wait(fence, 1, 100000000)
+        var result = gl.fence_wait(fence, 1, 100000000)
+        while gles_hangs(g) == GLES_HANG_CALL { os_sleep_ms(2) }
+        if gles_hangs(g) == GLES_HANG_FENCE { result = 0x911b; os_sleep_ms(2) }
         if result == 0x911a || result == 0x911c { return true }
         if result != 0x911b { return false }
         if gl.reset_status() != 0 { g.lost = "the graphics card was reset"; return false }
+        // The server has given this one up.
+        if gles_stopped(g) { g.lost = "it does not finish its work"; return false }
     }
 }

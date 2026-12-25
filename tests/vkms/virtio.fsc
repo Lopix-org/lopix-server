@@ -317,6 +317,77 @@ fn virtio_run(render: i64, mode: *const u8, minimum: i64, gles: bool) -> bool {
         !fs_exists("/run/auth") && !fs_exists("/tmp/.X11-unix/X72")
 }
 
+fn virtio_vt(tty: i64, vt: u16) -> bool {
+    if @syscall(16, tty, 0x5606, vt) != 0 { return false }
+    var state: [3]u16
+    for i in 0..200 {
+        os_sleep_ms(15)
+        if @syscall(16, tty, 0x5603, &state[0]) == 0 && state[0] == vt { os_sleep_ms(300); return true }
+    }
+    io_eprintln("Guest VT switch failed")
+    return false
+}
+
+fn virtio_put(path: *const u8, value: *const u8) -> bool {
+    if !fs_exists("/lopix-vkms-initramfs") { return false }
+    let fd = os_open(path, 1, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, value, str_len(value)) == str_len(value)
+}
+
+// Only this guest sleeps, for three seconds. Its card forgets all that OpenGL
+// has, and tells nobody.
+fn virtio_sleep() -> bool {
+    io_println("Guest entering virtual suspend-to-RAM")
+    let ok = virtio_put("/sys/power/mem_sleep", "deep") && virtio_put("/sys/class/rtc/rtc0/wakealarm", "+3") &&
+        virtio_put("/sys/power/state", "mem")
+    // The server notices, rests for a second and starts another renderer.
+    os_sleep_ms(3000)
+    if !ok { io_eprintln("Guest suspend failed") } else { io_println("Guest is awake") }
+    return ok
+}
+
+// The renderer paints the monitor before and after a switch to another VT and
+// after sleep. If its buffers came back only sometimes, most frames of the client
+// would be painted by the processor.
+fn virtio_away(swaps: *const u8) -> bool {
+    let args: [13]*const u8 = ["/bin/lopix-server", ":72", "--native", "/dev/dri/card0",
+        "--width", "1024", "--height", "768", "--stats", "--auth-out", "/run/auth", "--renderer=gles", "--metrics-v1"]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(args[..], &opts)
+    if child == null { return false }
+    let tty = os_open("/dev/tty0", 0x80102, 0)
+    var status: ProcStatus
+    var ok = tty >= 0 && virtio_wait("/tmp/.X11-unix/X72")
+    let probe: [3]*const u8 = ["/bin/test-virgl", ":72", swaps]
+    for round in 0..3 {
+        if ok && round == 1 { ok = virtio_vt(tty, 2) && virtio_vt(tty, 1) }
+        if ok && round == 2 { ok = virtio_sleep() }
+        ok = ok && proc_run(probe[..], null, &status) == 0 && status.exited && status.exit_code == 0
+    }
+    if tty >= 0 { os_close(tty) }
+    @syscall(62, proc_pid(child), 15)
+    var output: [4096]u8
+    var length: i64
+    while length < 4095 {
+        let got = proc_read_stdout(child, &output[length], 4095 - length)
+        if got <= 0 { break }
+        length += got
+    }
+    let ended = proc_wait(child, &status) == 0 && status.exited && status.exit_code == 0
+    let frames = counter(output[..length], "total frames ")
+    let copied = counter(output[..length], "present_gpu_copies=")
+    let painted = counter(output[..length], "screen_gpu_frames=")
+    io_print("Guest VT with OpenGL ES: frames "); io_print_i64(frames); io_print(" painted by the renderer "); io_print_i64(painted); io_println("")
+    if !ok || !ended || frames < 100 || painted < frames * 9 / 10 || copied < frames * 9 / 10 || counter(output[..length], "screen_cpu_buffers=") != 0 {
+        io_println(&output[0])
+        io_eprintln("The renderer did not come back after a VT switch")
+        return false
+    }
+    return true
+}
+
 fn virtio_sessions(render: i64) -> bool {
     let config = os_open("/swap-count", 0, 0)
     if config < 0 { return false }
@@ -337,13 +408,15 @@ fn virtio_sessions(render: i64) -> bool {
     var status: ProcStatus
     if proc_run(check[..], null, &status) != 0 || !status.exited || status.exit_code != 0 { return false }
     // Requests of toolkits and compositors, compared with the processor.
-    for part in ["1", "3", "5"] {
+    for part in ["1", "3", "5", "6"] {
         let drawing: [4]*const u8 = ["/bin/stream-cases", part, "card", "/dev/dri/renderD128"]
         if proc_run(drawing[..], null, &status) != 0 || !status.exited || status.exit_code != 0 { return false }
     }
     let _ = env_set("XAUTHORITY", "/run/auth")
     if !virtio_run(render, &text[0], swaps + 3, true) { return false }
     io_println("LOPIX_VIRGL_GLES_PASS")
+    if !virtio_away(&text[0]) { return false }
+    io_println("LOPIX_VIRGL_AWAY_PASS")
     if fs_exists("/bin/test-game") {
         io_println("Guest starting Blobby Volley 2 on a fresh virtual display")
         if !virtio_server(render, "game", 10) { return false }

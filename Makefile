@@ -113,7 +113,7 @@ test-heads: build/test-heads_cases build/drm-stand-in.so
 .PHONY: test-plates
 build/test-plate_cases: tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
 test-plates: build/test-plate_cases build/drm-stand-in.so
-	@echo "build/test-plate_cases"; list=; for part in 1 2 3 4 5 6 7; do \
+	@echo "build/test-plate_cases"; list=; for part in 1 2 3 4 5 6 7 8 9 a b; do \
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
@@ -147,7 +147,7 @@ test-software: present-metrics
 .PHONY: gles-software
 gles-software: $(BINARY) build/test-gles_cases build/test-stream_cases
 	@echo "build/test-gles_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-gles_cases
-	@echo "build/test-stream_cases"; list=; for part in 1 2 3 4; do \
+	@echo "build/test-stream_cases"; list=; for part in 1 2 3 4 6 7; do \
 	    $(SOFTWARE_SESSION) timeout 90 build/test-stream_cases $$part & list="$$list $$!"; done; \
 	    for one in $$list; do wait $$one || exit 1; done
 	@$(SOFTWARE_SESSION) env __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null timeout 20 build/test-gles_cases no-driver
@@ -684,6 +684,7 @@ endif
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_GLES_PASS' build/virgl/console.log
+	grep -q '^LOPIX_VIRGL_AWAY_PASS' build/virgl/console.log
 	grep -q '^Lopix display check passed' build/virgl/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/virgl/console.log
 	grep -q '^Virtual monitor verified chart bars' build/virgl/console.log

@@ -1,0 +1,162 @@
+// Leaving the display and coming back: a switch to another VT, and sleep.
+//
+// At a VT switch the seat takes the control of the card away before the server
+// hears of it. Other programs set their own picture then, but most know nothing
+// of HDR or variable refresh, and the monitor would show their colors wrong or
+// flicker. So the server asks for the control once more, which the kernel grants
+// only to some, for the moment until it lets the seat go. Without it the
+// properties stay as they are. They are remembered, so that the server knows them
+// when it comes back, and still gives the card back as it was before the first
+// time.
+//
+// Sleep takes nothing away, but nobody knows what the monitors do after it. All
+// ports are probed, all outputs painted, and the renderer proves its buffers
+// again.
+import std.math
+import std.mem
+import core.model
+import backends.native.card
+import backends.native.hdr as hc
+import backends.native.kms
+import backends.native.native_display
+import backends.native.plates
+import backends.native.pointer
+import backends.native.ports
+import backends.native.vrr
+import display.frameclock
+
+const AWAKE_LOOK_NS: i64 = 50000000
+// The two clocks are read one after the other, so they differ a little.
+const SLEPT_NS: i64 = 100000000
+
+extern "libdrm.so.2" fn drmSetMaster(fd: i32) -> i32
+extern "libdrm.so.2" fn drmDropMaster(fd: i32) -> i32
+
+// What other programs do not switch off by themselves.
+fn away_marked(k: *Kms) -> bool { return k.active && (k.color.hdr || k.vrr.on) }
+
+// Before the outputs are given back. True when this took the control, so that it
+// has to be dropped before the card is closed.
+fn away_leave(heads: *KmsHeads, card: *Card) -> bool {
+    let fd = heads.list[0].fd as i32
+    if fd < 0 || drmIsMaster(fd) == 1 { return false }
+    var marked: bool
+    for i in 0..heads.count { marked = marked || away_marked(&heads.list[i]) }
+    if !marked { return false }
+    // Fails when another program has the control already.
+    if drmSetMaster(fd) == 0 { return true }
+    for i in 0..heads.count {
+        let k = &heads.list[i]
+        if !k.active { continue }
+        let c = card_find(card, hc.CONNECTOR, k.connector)
+        if k.color.hdr && c != null {
+            away_note(card, CardLeft { kind: hc.CONNECTOR, id: k.connector, old: c.prop[CON_SPACE].old, given: k.hdr.space, bpc: c.prop[CON_BPC].old })
+        }
+        if k.vrr.on { away_note(card, CardLeft { kind: hc.CRTC, id: k.way.crtc.id, old: k.way.crtc.prop[CRTC_VRR].old, given: 1 }) }
+    }
+    return false
+}
+
+fn away_find(card: *Card, kind: u32, id: u32) -> *CardLeft {
+    for i in 0..card.left_count { if card.left[i].kind == kind && card.left[i].id == id { return &card.left[i] } }
+    return null
+}
+
+fn away_note(card: *Card, new: CardLeft) {
+    var left = away_find(card, new.kind, new.id)
+    if left == null {
+        if card.left_count == CARD_LEFT { return }
+        left = &card.left[card.left_count]
+        card.left_count += 1
+    }
+    left[0] = new
+}
+
+// Whether these are the metadata that this server sends.
+fn away_ours(fd: i32, blob: u64) -> bool {
+    if blob == 0 { return false }
+    let b = hc.drmModeGetPropertyBlob(fd, blob as u32)
+    if b == null { return false }
+    defer hc.drmModeFreePropertyBlob(b)
+    var mine = hc.hdr_metadata()
+    return b.data != null && b.length == 32 && mem_cmp_bytes(b.data, &mine as *u8, 32) == 0
+}
+
+// An object of the card that was just opened. What still is as the server left
+// it counts as written by the server, with the old value from before that.
+fn away_recall(card: *Card, o: *CardObject) {
+    let left = away_find(card, o.kind, o.id)
+    if left == null { return }
+    var ours: bool
+    if o.kind == hc.CRTC {
+        let vrr = &o.prop[CRTC_VRR]
+        if vrr.id != 0 && vrr.old == left.given { ours = true; vrr.old = left.old; vrr.wrote = true }
+    } else {
+        let space = &o.prop[CON_SPACE]
+        let data = &o.prop[CON_HDR]
+        let bpc = &o.prop[CON_BPC]
+        // HDR starts only on a connector without metadata.
+        if data.id != 0 && away_ours(card.fd, data.old) { ours = true; data.old = 0; data.wrote = true }
+        if space.id != 0 && left.given != left.old && space.old == left.given { ours = true; space.old = left.old; space.wrote = true }
+        if ours && bpc.id != 0 && bpc.old == 10 { bpc.old = left.bpc; bpc.wrote = true }
+    }
+    // Another program has set its own. Those are what to give back now.
+    if !ours { left.id = 0 }
+}
+
+// The metadata on a connector that hdr_open may take for no other program's.
+fn away_metadata(card: *Card, connector: u32) -> u32 {
+    if card == null || away_find(card, hc.CONNECTOR, connector) == null { return 0 }
+    let list = hc.drmModeObjectGetProperties(card.fd, connector, hc.CONNECTOR)
+    if list == null { return 0 }
+    defer hc.drmModeFreeObjectProperties(list)
+    for i in 0..(list.count as i64) {
+        var name: CardName
+        if card_name(card, hc.CONNECTOR, list.ids[i], &name) && name.slot == CON_HDR as i32 && away_ours(card.fd, list.values[i]) { return list.values[i] as u32 }
+    }
+    return 0
+}
+
+// The old way keeps its values in Hdr. Metadata of zero are the only ones that it
+// starts from.
+fn away_original(card: *Card, h: *hc.Hdr) {
+    if card == null { return }
+    let left = away_find(card, hc.CONNECTOR, h.connector)
+    if left == null || h.mine == 0 { return }
+    if h.prop[1].old == left.given { h.prop[1].old = left.old }
+    if h.prop[2].old == 10 { h.prop[2].old = left.bpc }
+    h.prop[3].old = 0
+}
+
+struct AwayTime { seconds: i64, nanoseconds: i64 }
+
+// Whether the machine has slept since the last look. The clock that all else uses
+// stands still while it does.
+fn away_slept(n: *NativeDisplay, now: i64) -> bool {
+    var boot: AwayTime
+    var run: AwayTime
+    let first = n.awake_ns == 0
+    n.awake_ns = now
+    if @syscall(228, 7, &boot) != 0 || @syscall(228, 1, &run) != 0 { return false }
+    let slept = (boot.seconds - run.seconds) * 1000000000 + boot.nanoseconds - run.nanoseconds
+    let before = n.slept_ns
+    n.slept_ns = slept
+    return !first && slept - before > SLEPT_NS
+}
+
+fn away_woke(s: *Server, n: *NativeDisplay, now: i64) {
+    if n.heads.list[0].fd < 0 { return }
+    ports_event(&n.ports, now)
+    for i in 0..n.heads.count {
+        let k = &n.heads.list[i]
+        // None is born as 0, so the buffers are made and proven again.
+        k.plates.born = 0
+        for j in 0..2 { if j != k.front { kms_buffer_invalidate(&k.screens[j]) } }
+        pointer_woke(k)
+        if !kms_lit(k) { continue }
+        var timing = kms_timing(&k.mode)
+        frame_attach(k.clock, &timing, now as u64 / 1000)
+        k.clock.variable = k.vrr.on
+    }
+    s.repaint = true
+}

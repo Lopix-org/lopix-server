@@ -21,6 +21,7 @@ import graphics.draw
 import graphics.gles
 import graphics.image
 import graphics.pixman
+import graphics.recover
 import graphics.regions
 import graphics.render
 import graphics.renderer
@@ -410,19 +411,209 @@ fn frames() {
     test_expect(r.lost, "the device is gone")
     for i in 0..3 { let _ = renderer_poll(p.with) }
     // Clients draw their windows again. All goes on in main memory.
-    p.differ = 0
-    for i in 0..THINGS {
-        for k in 0..2 {
-            both(p, RENDER_OPCODE, 5, [p.with.clients[0].base as i64 + 200 + i, 1 << 6, 0][..])
-            both(p, RENDER_OPCODE, 26, [1, p.with.clients[0].base as i64 + 200 + i, 0x30004000, 0x80002000 + i * 0x1000000, wide(k * 20, 0), wide(20, HEIGHT)][..])
-        }
-    }
-    frame(p, 8)
+    again(p, 8)
+    test_expect(p.differ == 0, "main memory goes on with the same pictures")
+    pair_free(p)
+}
+
+fn look_all(p: *Pair) {
     for i in 0..THINGS { look(p, p.with.clients[0].base as i64 + 1 + i) }
     look(p, p.with.clients[0].base as i64 + 60)
     look(p, ROOT as i64)
-    test_expect(p.differ == 0, "main memory goes on with the same pictures")
+}
+
+// Everything is drawn from the beginning, as clients do after a loss.
+fn again(p: *Pair, x: i64) {
+    p.differ = 0
+    let base = p.with.clients[0].base as i64
+    for i in 0..THINGS {
+        for k in 0..2 {
+            both(p, RENDER_OPCODE, 5, [base + 200 + i, 1 << 6, 0][..])
+            both(p, RENDER_OPCODE, 26, [1, base + 200 + i, 0x30004000, 0x80002000 + i * 0x1000000, wide(k * 20, 0), wide(20, HEIGHT)][..])
+        }
+    }
+    frame(p, x)
+    look_all(p)
+}
+
+fn spoil(p: *Pair, lose: bool, hang: u8) {
+    let g = p.with.images.renderer.ctx as *Gles
+    mutex_lock(&g.lock)
+    if lose { g.lose_in = 3 }
+    g.hang = hang
+    mutex_unlock(&g.lock)
+}
+
+// Turns of the event loop until the recovery is in this state, at most some
+// seconds. The longest turn is what everybody else would have waited.
+var longest: i64
+fn until_state(p: *Pair, state: u8, restarts: i64) -> bool {
+    let rec = &p.with.images.recovery
+    let until = os_clock_ns() + 12000000000
+    while os_clock_ns() < until {
+        let from = os_clock_ns()
+        let _ = renderer_poll(p.with)
+        longest = max_i64(longest, os_clock_ns() - from)
+        if rec.state == state && rec.restarts >= restarts && (state != RECOVER_NONE || !p.with.images.renderer.lost) { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+// A renderer that is lost is started again, and draws the same as before.
+fn restarts() {
+    let p = pair_new(80)
+    if p == null { test_expect(false, "OpenGL ES in software"); return }
+    let all = &p.with.images
+    let r = &all.renderer
+    let rec = &all.recovery
+    let base = p.with.clients[0].base as i64
+    rec.rest_ns = 20000000
+    scene(p)
+    longest = 0
+    for i in 0..3 {
+        frame(p, i)
+        // Read back, so main memory has all of it. This must outlive the loss.
+        look_all(p)
+        spoil(p, true, 0)
+        for k in 0..9 { both(p, RENDER_OPCODE, 8, [3, base + 200, 0, base + 201, 0, 0, 0, wide(WIDTH, HEIGHT)][..]) }
+        test_expect(until_state(p, RECOVER_REST, i), "after a loss it rests")
+        look(p, base + 1)
+        test_expect(until_state(p, RECOVER_NONE, i + 1) && r.ctx != null, "and starts again")
+        r.eager = true
+        let draws = r.stream.draws
+        // Nobody draws this one again. The new renderer loads it.
+        both(p, RENDER_OPCODE, 8, [1, base + 200, 0, base + 203, 0, 0, 0, wide(WIDTH, HEIGHT)][..])
+        p.differ = 0
+        look(p, base + 1)
+        look(p, base + 4)
+        test_expect(p.differ == 0, "what main memory had is still right")
+        again(p, i)
+        test_expect(p.differ == 0 && r.stream.draws > draws + 20, "the new renderer draws the same")
+        // Each of these counts, but there is time between them.
+        test_expect(rec.losses == i + 1, "and the loss is remembered")
+    }
+    // The pauses grow, and a good time in between is a new beginning.
+    rec.losses = 3
+    test_expect(recover_pause(rec) == 80000000, "the pause doubles")
+    rec.attached_ns = os_clock_ns() - RECOVER_GOOD_NS
+    rec.fail_starts = 2
+    spoil(p, true, 0)
+    frame(p, 4)
+    test_expect(until_state(p, RECOVER_NONE, 6) && rec.losses == 3, "two starts fail, the third one works")
+    r.eager = true
+    again(p, 5)
+    test_expect(p.differ == 0, "with the same pictures")
+
+    // A renderer that fails again and again keeps its pictures.
+    frame(p, 6)
+    r.tired = true
+    test_expect(until_state(p, RECOVER_NONE, 7), "a tired one is changed for another")
+    p.differ = 0
+    look_all(p)
+    test_expect(p.differ == 0, "without losing a picture")
+    r.eager = true
+    again(p, 7)
+
+    // Too often.
+    rec.fail_starts = 99
+    spoil(p, true, 0)
+    frame(p, 8)
+    test_expect(until_state(p, RECOVER_OVER, 7), "it is given up")
+    let tries = rec.restarts
+    for i in 0..60 { let _ = renderer_poll(p.with); os_sleep_ms(1) }
+    test_expect(rec.restarts == tries && recover_deadline(all) == -1, "and then nobody tries or wakes up any more")
+    again(p, 9)
+    test_expect(p.differ == 0, "the processor draws")
+    rec.fail_starts = 0
+    recover_again(all)
+    test_expect(until_state(p, RECOVER_NONE, tries + 1), "a card that comes back is a new chance")
+    r.eager = true
+    again(p, 10)
+    test_expect(p.differ == 0, "and it draws")
+    io_print("Longest turn while the renderer changes: "); io_print_i64(longest / 1000); io_println(" us")
+    test_expect(longest < 100000000, "nobody waited for any of it")
     pair_free(p)
+}
+
+// Fences that never come, and a driver that does not return.
+fn hangs() {
+    for way in [GLES_HANG_FENCE, GLES_HANG_CALL] {
+        let p = pair_new(81)
+        if p == null { test_expect(false, "OpenGL ES in software"); return }
+        let all = &p.with.images
+        let r = &all.renderer
+        let rec = &all.recovery
+        rec.rest_ns = 20000000
+        scene(p)
+        frame(p, 1)
+        look_all(p)
+        let old = r.ctx as *Gles
+        spoil(p, false, way)
+        longest = 0
+        frame(p, 2)
+        test_expect(until_state(p, RECOVER_END, 0) || r.lost, "it is given up")
+        test_expect(until_state(p, RECOVER_NONE, 1), "and another one starts")
+        r.eager = true
+        let left = rec.left_count
+        test_expect(left == (way == GLES_HANG_CALL) as i64, "only one inside the driver is left behind")
+        again(p, 3)
+        test_expect(p.differ == 0, "it draws the same")
+        test_expect(longest < 100000000, "nobody waited for it")
+        if left != 0 {
+            mutex_lock(&old.lock)
+            old.hang = 0
+            mutex_unlock(&old.lock)
+            for i in 0..3000 { let _ = renderer_poll(p.with); if rec.left == null { break } os_sleep_ms(1) }
+            test_expect(rec.left == null && rec.left_count == 0, "what comes back from the driver is freed")
+            again(p, 4)
+            test_expect(p.differ == 0, "without harm to the new one")
+        }
+        pair_free(p)
+    }
+}
+
+// Reading the screen brings back what is seen there and nothing else.
+fn captures() {
+    let p = pair_new(82)
+    if p == null { test_expect(false, "OpenGL ES in software"); return }
+    let r = &p.with.images.renderer
+    let base = p.with.clients[0].base as i64
+    scene(p)
+    frame(p, 1)
+    look_all(p)
+    settle(p)
+    // A second window, that only a compositor shows, and one beside it.
+    both(p, 1, 24, [base + 50, ROOT as i64, wide(0, 0), wide(64, 48), 0, VISUAL as i64, 0][..])
+    both(p, COMPOSITE_OPCODE, 1, [base + 50, 1][..])
+    both(p, 8, 0, [base + 50][..])
+    both(p, RENDER_OPCODE, 4, [base + 250, base + 50, RF_RGB as i64, 0][..])
+    both(p, 1, 24, [base + 51, ROOT as i64, wide(50, 36), wide(14, 12), 0, VISUAL as i64, 0][..])
+    both(p, 8, 0, [base + 51][..])
+    both(p, RENDER_OPCODE, 4, [base + 251, base + 51, RF_RGB as i64, 0][..])
+    for i in 0..5 {
+        both(p, RENDER_OPCODE, 26, [1, base + 250, 0x1000 * i, 0xffff << 16, 0, wide(64, 48)][..])
+        both(p, RENDER_OPCODE, 26, [1, base + 251, 0x2000 * i, 0xffff << 16, 0, wide(14, 12)][..])
+        unpin(p)
+    }
+    settle(p)
+    p.differ = 0
+    var had = r.saved_bytes
+    both(p, 73, 2, [ROOT as i64, 0, wide(20, 20), 0xffffffff][..])
+    test_expect(r.saved_bytes == had, "a part without them needs neither")
+    look_root(p, wide(50, 36), wide(14, 12))
+    test_expect(p.differ == 0 && r.saved_bytes - had == 14 * 12 * 4, "the other part needs the one that is seen")
+    had = r.saved_bytes
+    look_root(p, 0, wide(64, 48))
+    test_expect(p.differ == 0 && r.saved_bytes == had, "and only once")
+    pair_free(p)
+}
+
+fn look_root(p: *Pair, at: i64, size: i64) {
+    let a = &p.without.clients[0]
+    let b = &p.with.clients[0]
+    both(p, 73, 2, [ROOT as i64, at, size, 0xffffffff][..])
+    if a.out_len != b.out_len || a.out_len <= 32 || mem_cmp_bytes(&a.output[32], &b.output[32], a.out_len - 32) != 0 { p.differ += 1 }
 }
 
 // The device is only good for a part of what this client does.
@@ -603,8 +794,8 @@ fn monitor() {
     test_expect(all != 0 && p.differ == 0 && !r.lost, "the card paints for a monitor what the processor paints")
 }
 
-// Part 1 to 4, and 5 for buffers that a monitor shows, only with a card. Then "card" and a render node, or a seed to look at one that went
-// wrong.
+// Part 1 to 4 and 6 to 7, and 5 for buffers that a monitor shows, only with a
+// card. Then "card" and a render node, or a seed to look at one that went wrong.
 fn main(argc: i64, argv: **u8) -> i64 {
     let steps: i64 = 1500
     if argc < 2 { return 2 }
@@ -622,6 +813,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if part == 2 { mixed() }
     if part == 3 { crowded() }
     if part == 5 { monitor() }
+    if part == 6 { restarts(); captures() }
+    if part == 7 { hangs() }
     for seed in 1..9 { if seed % 4 + 1 == part { random(seed, steps, seed % 3 != 0, seed % 4 == 0) } }
     return test_finish()
 }
