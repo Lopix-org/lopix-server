@@ -1,0 +1,215 @@
+// What clients cost the server: memory, processor time and wakeups with a
+// given number of connected clients. Run it on two servers to compare them.
+import std.fmt
+import std.io
+import std.os
+import std.process
+import crowd_live as crowds
+import process_stats as stats
+import protocol.wire
+
+const CLIENT_WINDOWS = 3
+const CLIENT_PIXMAPS = 5
+const CLIENT_GCS = 4
+const BUSY_ROUNDS = 200
+const BUSY_RECTS = 40
+const LATENCY_TRIPS = 20000
+const GRABS = 1000
+const PRESSES = 20000
+
+fn show(name: *const u8, value: i64) {
+    io_print(" ")
+    io_print(name)
+    io_print("=")
+    io_print_i64(value)
+}
+
+fn read_text(pid: i64, file: *const u8, out: []u8) -> i64 {
+    var path: StrBuf
+    strbuf_init(&path, 64)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "/proc/")
+    strbuf_push_i64(&path, pid)
+    strbuf_push_cstr(&path, file)
+    let fd = os_open(strbuf_cstr(&path), OS_O_RDONLY, 0)
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    return os_read(fd, out.ptr, out.len)
+}
+
+// Nanoseconds this process has run on a processor.
+fn cpu_ns(pid: i64) -> i64 {
+    var text: [128]u8
+    let n = read_text(pid, "/schedstat", text[..])
+    var value: i64
+    for i in 0..n {
+        if text[i] < 48 || text[i] > 57 { break }
+        value = value * 10 + text[i] as i64 - 48
+    }
+    return value
+}
+
+fn wakeups(pid: i64) -> i64 {
+    var text: [8192]u8
+    let n = read_text(pid, "/status", text[..])
+    return stats.parse_status_kb(&text[0], n, "\nvoluntary_ctxt_switches:")
+}
+
+fn rss(pid: i64) -> i64 {
+    var kb: i64
+    if !stats.read_process_rss_kb(pid, &kb) { return -1 }
+    return kb
+}
+
+// A small ordinary application: windows, pixmaps, contexts and events.
+fn furnish(p: *crowds.Peer) -> bool {
+    var id = p.base
+    for i in 0..CLIENT_WINDOWS {
+        id += 1
+        if !crowds.crowd_window(p, id) { return false }
+        var q: [16]u8
+        q[0] = 2
+        write32(q[..], 4, id, p.big)
+        write32(q[..], 8, 0x800, p.big)
+        write32(q[..], 12, 0x42807f, p.big)
+        if !crowds.crowd_request(p, q[..]) { return false }
+    }
+    var watch: [16]u8
+    watch[0] = 2
+    write32(watch[..], 4, p.root, p.big)
+    write32(watch[..], 8, 0x800, p.big)
+    write32(watch[..], 12, 0x400000, p.big)
+    if !crowds.crowd_request(p, watch[..]) { return false }
+    for i in 0..CLIENT_PIXMAPS {
+        var q: [16]u8
+        id += 1
+        q[0] = 53
+        q[1] = 24
+        write32(q[..], 4, id, p.big)
+        write32(q[..], 8, p.root, p.big)
+        write16(q[..], 12, 16, p.big)
+        write16(q[..], 14, 16, p.big)
+        if !crowds.crowd_request(p, q[..]) { return false }
+    }
+    for i in 0..CLIENT_GCS {
+        var q: [16]u8
+        id += 1
+        q[0] = 55
+        write32(q[..], 4, id, p.big)
+        write32(q[..], 8, p.root, p.big)
+        if !crowds.crowd_request(p, q[..]) { return false }
+    }
+    return crowds.crowd_sync(p)
+}
+
+fn join(crowd: *crowds.Crowd, count: i64) -> bool {
+    var reason: [256]u8
+    let before = crowd.count
+    if crowds.crowd_fill(crowd, count, reason[..]) != 1 { return false }
+    for i in before..count { if !furnish(&crowd.peers[i]) { return false } }
+    return true
+}
+
+// Every client draws into its pixmaps and asks for an answer in between.
+fn busy(crowd: *crowds.Crowd, active: i64) -> bool {
+    for round in 0..BUSY_ROUNDS {
+        for i in 0..active {
+            let p = &crowd.peers[i]
+            for k in 0..BUSY_RECTS {
+                var q: [20]u8
+                q[0] = 70
+                write32(q[..], 4, p.base + 4 + (k % CLIENT_PIXMAPS) as u32, p.big)
+                write32(q[..], 8, p.base + 9 + (k % CLIENT_GCS) as u32, p.big)
+                write16(q[..], 16, 2, p.big)
+                write16(q[..], 18, 2, p.big)
+                if !crowds.crowd_request(p, q[..]) { return false }
+            }
+        }
+        for i in 0..active { if !crowds.crowd_sync(&crowd.peers[i]) { return false } }
+    }
+    return true
+}
+
+fn grab_keys(p: *crowds.Peer) -> bool {
+    for i in 0..GRABS {
+        var q: [16]u8
+        q[0] = 33
+        q[1] = 1
+        write32(q[..], 4, p.root, p.big)
+        write16(q[..], 8, (i / 200) as u16, p.big)
+        q[10] = (20 + i % 200) as u8
+        q[11] = 1
+        q[12] = 1
+        if !crowds.crowd_request(p, q[..]) { return false }
+    }
+    return crowds.crowd_sync(p)
+}
+
+fn press_keys(p: *crowds.Peer) -> bool {
+    for i in 0..PRESSES {
+        // XTEST FakeInput of a key that nobody grabbed.
+        var q: [36]u8
+        q[0] = 129
+        q[1] = 2
+        q[4] = 2 + (i & 1) as u8
+        q[5] = 10
+        if !crowds.crowd_request(p, q[..]) { return false }
+        if (i & 255) == 255 && !crowds.crowd_sync(p) { return false }
+    }
+    return crowds.crowd_sync(p)
+}
+
+fn measure(crowd: *crowds.Crowd, count: i64) -> bool {
+    let pid = proc_pid(crowd.process)
+    show("rss_start_kb", rss(pid))
+    if !join(crowd, count) { return false }
+    show("rss_clients_kb", rss(pid))
+    var active = count
+    if active > 60 { active = 60 }
+
+    os_sleep_ms(200)
+    var cpu = cpu_ns(pid)
+    let woken = wakeups(pid)
+    os_sleep_ms(2000)
+    show("idle_wakeups", wakeups(pid) - woken)
+    show("idle_us", (cpu_ns(pid) - cpu) / 1000)
+
+    cpu = cpu_ns(pid)
+    if !busy(crowd, active) { return false }
+    show("busy_ns_per_request", (cpu_ns(pid) - cpu) / (active * BUSY_ROUNDS * (BUSY_RECTS + 1)))
+
+    let p = &crowd.peers[0]
+    let clock = os_clock_ns()
+    cpu = cpu_ns(pid)
+    for i in 0..LATENCY_TRIPS { if !crowds.crowd_sync(p) { return false } }
+    show("trip_ns", (os_clock_ns() - clock) / LATENCY_TRIPS)
+    show("trip_cpu_ns", (cpu_ns(pid) - cpu) / LATENCY_TRIPS)
+
+    if !grab_keys(p) { return false }
+    cpu = cpu_ns(pid)
+    if !press_keys(p) { return false }
+    show("press_cpu_ns", (cpu_ns(pid) - cpu) / PRESSES)
+
+    cpu = cpu_ns(pid)
+    crowds.crowd_leave(crowd)
+    os_sleep_ms(300)
+    show("leave_us", (cpu_ns(pid) - cpu) / 1000)
+    show("rss_after_kb", rss(pid))
+    return true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var count: i64
+    if argc != 3 || !fmt_parse_i64(argv[2], &count) || count < 1 || count > 1023 {
+        io_eprintln("Usage: build/test-crowd_measure SERVER CLIENTS")
+        return 2
+    }
+    if !crowds.crowd_raise() { io_eprintln("Too few file descriptors"); return 1 }
+    var crowd: crowds.Crowd
+    var ok = crowds.crowd_start(&crowd, argv[1], 41000 + @syscall(39) % 5000, null)
+    if ok { ok = measure(&crowd, count) }
+    io_println("")
+    if !crowds.crowd_stop(&crowd) { ok = false }
+    if !ok { io_eprintln("The measurement failed"); return 1 }
+    return 0
+}

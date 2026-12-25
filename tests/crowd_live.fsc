@@ -1,0 +1,307 @@
+// Many raw connections to a private server: up to the client limit, past it,
+// and past the file descriptors. crowd_measure.fsc measures with the same calls.
+import std.fmt
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+import protocol.wire
+
+struct Peer { fd: i64, big: bool, base: u32, mask: u32, root: u32, seq: u16 }
+struct Crowd { process: *Process, display: i64, auth: StrBuf, cookie: [16]u8, peers: *Peer, count: i64 }
+
+const CROWD_MAX = 1200
+
+// Blocking calls give up after five seconds, so a lost reply is a failure.
+fn crowd_socket(display: i64) -> i64 {
+    var path: StrBuf
+    strbuf_init(&path, 32)
+    defer strbuf_free(&path)
+    strbuf_push_cstr(&path, "/tmp/.X11-unix/X")
+    strbuf_push_i64(&path, display)
+    var address: [110]u8
+    address[0] = 1
+    mem_copy_bytes(&address[2], strbuf_cstr(&path), str_len(strbuf_cstr(&path)))
+    let fd = @syscall(41, 1, 0x80001, 0)
+    if fd < 0 { return -1 }
+    let patience: [2]i64 = [5, 0]
+    @syscall(54, fd, 1, 20, &patience[0], 16)
+    @syscall(54, fd, 1, 21, &patience[0], 16)
+    if @syscall(42, fd, &address[0], 110) != 0 { os_close(fd); return -1 }
+    return fd
+}
+
+fn crowd_read(fd: i64, out: *u8, bytes: i64) -> bool {
+    var got: i64
+    while got < bytes {
+        let n = os_read(fd, out + got, bytes - got)
+        if n <= 0 { return false }
+        got += n
+    }
+    return true
+}
+
+fn crowd_send(fd: i64, data: []const u8) -> bool {
+    var sent: i64
+    while sent < data.len {
+        let n = @syscall(44, fd, data.ptr + sent, data.len - sent, 0x4000, null, 0)
+        if n <= 0 { return false }
+        sent += n
+    }
+    return true
+}
+
+// Returns the setup status, or -1 without an answer. The reason of a refusal
+// goes to reason with a zero behind it.
+fn crowd_join(crowd: *Crowd, big: bool, peer: *Peer, reason: []u8) -> i64 {
+    peer[0] = Peer { fd: crowd_socket(crowd.display), big: big }
+    if peer.fd < 0 { return -1 }
+    var q: [48]u8
+    q[0] = 0x6c
+    if big { q[0] = 0x42 }
+    write16(q[..], 2, 11, big)
+    write16(q[..], 6, 18, big)
+    write16(q[..], 8, 16, big)
+    mem_copy_bytes(&q[12], "MIT-MAGIC-COOKIE-1", 18)
+    mem_copy_bytes(&q[32], &crowd.cookie[0], 16)
+    var b: [8192]u8
+    var status: i64 = -1
+    if crowd_send(peer.fd, q[..]) && crowd_read(peer.fd, &b[0], 8) {
+        let rest = read16(b[..], 6, big) as i64 * 4
+        if rest <= 8184 && crowd_read(peer.fd, &b[8], rest) { status = b[0] as i64 }
+    }
+    if status == 1 {
+        peer.base = read32(b[..], 12, big)
+        peer.mask = read32(b[..], 16, big)
+        peer.root = read32(b[..], 40 + pad4(read16(b[..], 24, big) as i64) + b[29] as i64 * 8, big)
+        return 1
+    }
+    if status == 0 && b[1] as i64 < reason.len {
+        mem_copy_bytes(reason.ptr, &b[8], b[1] as i64)
+        reason[b[1] as i64] = 0
+        // The server closes a refused connection by itself.
+        if crowd_read(peer.fd, &b[0], 1) { status = -1 }
+    }
+    os_close(peer.fd)
+    peer.fd = -1
+    return status
+}
+
+fn crowd_request(p: *Peer, q: []u8) -> bool {
+    write16(q, 2, (q.len / 4) as u16, p.big)
+    p.seq += 1
+    return crowd_send(p.fd, q)
+}
+
+// GetInputFocus answers after everything this client sent before it.
+fn crowd_sync(p: *Peer) -> bool {
+    var q: [4]u8
+    var b: [32]u8
+    q[0] = 43
+    if !crowd_request(p, q[..]) { return false }
+    loop {
+        if !crowd_read(p.fd, &b[0], 32) || b[0] == 0 { return false }
+        if b[0] == 1 { return read16(b[..], 2, p.big) == p.seq }
+    }
+    return false
+}
+
+fn crowd_window(p: *Peer, id: u32) -> bool {
+    var q: [32]u8
+    q[0] = 1
+    write32(q[..], 4, id, p.big)
+    write32(q[..], 8, p.root, p.big)
+    write16(q[..], 16, 20, p.big)
+    write16(q[..], 18, 10, p.big)
+    return crowd_request(p, q[..])
+}
+
+// Zero when the drawable exists, or the code of the error.
+fn crowd_geometry(p: *Peer, id: u32) -> i64 {
+    var q: [8]u8
+    var b: [32]u8
+    q[0] = 14
+    write32(q[..], 4, id, p.big)
+    if !crowd_request(p, q[..]) || !crowd_read(p.fd, &b[0], 32) { return -1 }
+    if b[0] == 0 { return b[1] as i64 }
+    return 0
+}
+
+fn crowd_start(crowd: *Crowd, binary: *const u8, display: i64, descriptors: *const u8) -> bool {
+    crowd.display = display
+    strbuf_init(&crowd.auth, 64)
+    strbuf_push_cstr(&crowd.auth, "/tmp/lopix-crowd-")
+    strbuf_push_i64(&crowd.auth, display)
+    let auth = strbuf_cstr(&crowd.auth)
+    var name: StrBuf
+    strbuf_init(&name, 32)
+    defer strbuf_free(&name)
+    strbuf_push_byte(&name, 58)
+    strbuf_push_i64(&name, display)
+    let args: [13]*const u8 = ["prlimit", descriptors, binary, strbuf_cstr(&name), "--headless", "--software",
+        "--no-reset", "--width", "1920", "--height", "1080", "--auth-out", auth]
+    var from: i64
+    if descriptors == null { from = 2 }
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    crowd.peers = heap_alloc_zeroed(CROWD_MAX * sizeof(Peer)) as *Peer
+    crowd.process = proc_spawn(args[from..], &opts)
+    if crowd.process == null || crowd.peers == null { return false }
+    var byte: u8
+    for i in 0..256 {
+        if proc_read_stdout(crowd.process, &byte, 1) != 1 { return false }
+        if byte == 10 { break }
+    }
+    // The cookie is the end of the authority file.
+    let fd = os_open(auth, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var file: [512]u8
+    let n = os_read(fd, &file[0], 512)
+    if n < 16 { return false }
+    mem_copy_bytes(&crowd.cookie[0], &file[n - 16], 16)
+    return true
+}
+
+fn crowd_leave(crowd: *Crowd) {
+    for i in 0..crowd.count { if crowd.peers[i].fd >= 0 { os_close(crowd.peers[i].fd); crowd.peers[i].fd = -1 } }
+    crowd.count = 0
+}
+
+fn crowd_stop(crowd: *Crowd) -> bool {
+    var status: ProcStatus
+    var ok: bool
+    if crowd.process != null {
+        @syscall(62, proc_pid(crowd.process), 15)
+        ok = proc_wait(crowd.process, &status) == 0 && status.exited && status.exit_code == 0
+    }
+    crowd_leave(crowd)
+    if crowd.peers != null { heap_free(crowd.peers as *u8) }
+    strbuf_free(&crowd.auth)
+    return ok
+}
+
+// Join until the server refuses. Both byte orders take turns.
+fn crowd_fill(crowd: *Crowd, limit: i64, reason: []u8) -> i64 {
+    while crowd.count < limit {
+        let status = crowd_join(crowd, (crowd.count & 1) != 0, &crowd.peers[crowd.count], reason)
+        if status != 1 { return status }
+        crowd.count += 1
+    }
+    return 1
+}
+
+fn crowd_all_answer(crowd: *Crowd) -> bool {
+    for i in 0..crowd.count { if !crowd_sync(&crowd.peers[i]) { return false } }
+    return true
+}
+
+// A place is free as soon as the server has seen the other one leave.
+fn crowd_retry(crowd: *Crowd, big: bool, peer: *Peer, reason: []u8) -> bool {
+    let end = os_clock_ns() + 5000000000
+    while os_clock_ns() < end {
+        if crowd_join(crowd, big, peer, reason) == 1 { return true }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn crowd_ceiling(display: i64) {
+    var crowd: Crowd
+    defer test_expect(crowd_stop(&crowd), "server with a full house ends cleanly")
+    if !crowd_start(&crowd, "build/lopix-server", display, null) { test_expect(false, "server for many clients"); return }
+    var reason: [256]u8
+    let status = crowd_fill(&crowd, CROWD_MAX, reason[..])
+    test_eq_i64(crowd.count, 1023, "every XID range has a client")
+    test_expect(status == 0 && str_equal(&reason[0], "Maximum number of clients reached"),
+        "the next client is refused with the reason")
+    if crowd.count != 1023 { return }
+    var ranges = true
+    for i in 0..crowd.count {
+        let p = &crowd.peers[i]
+        if p.mask != 0x7ffff || p.base != (i + 1) as u32 << 19 { ranges = false }
+    }
+    test_expect(ranges, "each client has its own range of 524,288 IDs")
+    var extra: Peer
+    reason[0] = 0
+    test_expect(crowd_join(&crowd, true, &extra, reason[..]) == 0 && crowd_join(&crowd, false, &extra, reason[..]) == 0 &&
+        str_equal(&reason[0], "Maximum number of clients reached"), "refusal in both byte orders")
+    test_expect(crowd_all_answer(&crowd), "everybody else goes on after refusals")
+
+    // Every client watches the root. One new window tells all of them.
+    var watching = true
+    for i in 0..crowd.count {
+        let p = &crowd.peers[i]
+        var q: [16]u8
+        q[0] = 2
+        write32(q[..], 4, p.root, p.big)
+        write32(q[..], 8, 0x800, p.big)
+        write32(q[..], 12, 0x80000, p.big)
+        if !crowd_request(p, q[..]) || !crowd_sync(p) { watching = false }
+    }
+    test_expect(watching, "all clients select events on one window")
+    let maker = &crowd.peers[499]
+    let window = maker.base + 7
+    test_expect(crowd_window(maker, window), "one of them makes a window")
+    var told = true
+    for i in 0..crowd.count {
+        let p = &crowd.peers[i]
+        var e: [32]u8
+        if !crowd_read(p.fd, &e[0], 32) || e[0] != 16 || read32(e[..], 8, p.big) != window { told = false; break }
+    }
+    test_expect(told, "every client gets the event once, in its byte order")
+
+    // The place of a client that left goes to a new one, without its windows.
+    let first = &crowd.peers[0]
+    os_close(maker.fd)
+    maker.fd = -1
+    let back = crowd_retry(&crowd, true, maker, reason[..])
+    test_expect(back && maker.base == 500u32 << 19, "a new client takes the place that became free")
+    if !back { return }
+    var gone: [32]u8
+    test_expect(crowd_read(first.fd, &gone[0], 32) && gone[0] == 17 && read32(gone[..], 8, first.big) == window,
+        "the window of the client that left is destroyed")
+    test_eq_i64(crowd_geometry(maker, window), 9, "the new client owns nothing of the old one")
+    test_expect(crowd_window(maker, window) && crowd_geometry(maker, window) == 0, "it can use the same ID")
+}
+
+fn crowd_descriptors(display: i64) {
+    var crowd: Crowd
+    defer test_expect(crowd_stop(&crowd), "server without descriptors ends cleanly")
+    if !crowd_start(&crowd, "build/lopix-server", display, "--nofile=100:100") { test_expect(false, "server with few descriptors"); return }
+    var reason: [256]u8
+    let status = crowd_fill(&crowd, 100, reason[..])
+    let wanted = "Lopix has no file descriptors left for another client"
+    test_expect(status == 0 && crowd.count > 40 && crowd.count < 80 && str_equal(&reason[0], wanted),
+        "without spare descriptors a client is refused with the reason")
+    test_expect(crowd_all_answer(&crowd), "the clients that are here go on")
+    // Silent connections take the last descriptors, and more of them wait.
+    var silent: [60]i64
+    for i in 0..60 { silent[i] = crowd_socket(crowd.display) }
+    test_expect(crowd_all_answer(&crowd) && crowd_all_answer(&crowd), "full descriptor table does not stop anybody")
+    for i in 0..60 { if silent[i] >= 0 { os_close(silent[i]) } }
+    var extra: Peer
+    reason[0] = 0
+    var refused: bool
+    for i in 0..5 { if crowd_join(&crowd, true, &extra, reason[..]) == 0 { refused = true; break } }
+    test_expect(refused && str_equal(&reason[0], wanted), "clean refusals return with the descriptors")
+    let leaver = &crowd.peers[3]
+    os_close(leaver.fd)
+    leaver.fd = -1
+    test_expect(crowd_retry(&crowd, false, leaver, reason[..]) && crowd_all_answer(&crowd), "a freed descriptor admits a client")
+}
+
+// This process needs a descriptor for each of its connections as well.
+fn crowd_raise() -> bool {
+    var limit: [2]u64
+    if @syscall(97, 7, &limit[0]) != 0 || (limit[1] >> 1) as i64 < CROWD_MAX { return false }
+    limit[0] = limit[1]
+    return @syscall(160, 7, &limit[0]) == 0
+}
+
+fn crowd_live() {
+    let display = 46000 + @syscall(39) % 5000
+    if !crowd_raise() { test_expect(false, "file descriptors for the test clients"); return }
+    crowd_ceiling(display)
+    crowd_descriptors(display + 5000)
+}
