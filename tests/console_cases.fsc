@@ -1,0 +1,321 @@
+// Ctrl+Alt+F1 to F12 up to the call of the seat. The seat is a stand-in, and the
+// file that names the console in front is one of this test. No VT is touched.
+import core.slots
+import std.os
+import std.io
+import std.testing
+import core.model
+import input.input
+import input.layout
+import input.accessx
+import input.xi
+import protocol.wire
+import protocol.transport
+import backends.native.seat
+import backends.native.native_input
+import backends.native.console_keys
+import backends.native.native_display
+
+const CTRL: u32 = 29
+const ALT: u32 = 56
+const SHIFT: u32 = 42
+const F1: u32 = 59
+const A: u32 = 30
+
+struct Asked { calls: i64, number: i32, refuse: bool, pause: bool, session: *Seat, acks: i64 }
+var asked: Asked
+
+fn stand_switch(handle: *void, number: i32) -> i32 {
+    asked.calls += 1
+    asked.number = number
+    // Some seats deliver the pause before they answer.
+    if asked.pause { seat_on_disable(handle, asked.session as *void) }
+    if asked.refuse { return -1 }
+    return 0
+}
+fn stand_disable(handle: *void) -> i32 { asked.acks += 1; return 0 }
+
+struct Desk { s: *Server, c: *Client, session: Seat, n: NativeInput, a: *NativeSource }
+
+fn desk(d: *Desk, layouts: *const u8) -> bool {
+    d.s = server_new(640, 480)
+    if d.s == null { return false }
+    if layouts != null && !layout_apply(d.s, layouts) { server_free(d.s); return false }
+    asked = Asked { session: &d.session }
+    d.session = Seat { enabled: true, handle: &asked as *void, switch: stand_switch, disable: stand_disable }
+    d.n = NativeInput { server: d.s, session: &d.session, fd: -1 }
+    d.a = native_source(&d.n, 10, true)
+    d.c = client_open(d.s, 0)
+    d.c.active = true
+    let _ = slot_put(&d.s.windows[0].masks, 0, 3)
+    return true
+}
+
+fn done(d: *Desk) { native_input_close(&d.n); server_free(d.s) }
+fn key(d: *Desk, code: u32, down: bool) { native_key(&d.n, d.a, code, down) }
+fn tap(d: *Desk, code: u32) { key(d, code, true); key(d, code, false) }
+fn chord(d: *Desk, down: bool) { key(d, CTRL, down); key(d, ALT, down) }
+
+// What the loop does after the key. 0 when nobody asked the seat.
+fn taken(d: *Desk) -> i32 {
+    asked.calls = 0
+    asked.number = 0
+    seat_switch(&d.session)
+    if asked.calls != 1 { return -(asked.calls as i32) }
+    return asked.number
+}
+
+fn quiet(d: *Desk) -> bool {
+    let state = d.s.input as *InputState
+    for i in 0..32 { if d.s.keys[i] != 0 { return false } }
+    for i in 0..256 { if d.n.keys[i] != 0 || d.n.kept[i] || state.held_mods[i] != 0 { return false } }
+    return (d.s.input_state & 0xff) == 0 && d.s.base_mods == 0 && d.s.latched_mods == 0 && d.n.repeat_code == 0
+}
+
+fn place(number: i64) -> u32 {
+    if number > 10 { return (76 + number) as u32 }
+    return (58 + number) as u32
+}
+
+// The built-in map, which "us" is too, knows no such symbols. All others do.
+fn all_keys(layouts: *const u8) {
+    var d: Desk
+    if !desk(&d, layouts) { test_expect(false, "console desk"); return }
+    let state = d.s.input as *InputState
+    test_expect(console_named(state, 0, 5) == (layouts != null), "where the symbols are")
+    for number in 1..13 {
+        let f = place(number)
+        d.c.out_len = 0
+        tap(&d, f)
+        test_expect(d.c.out_len == 64 && taken(&d) == 0, "a plain F key goes to the client")
+        chord(&d, true)
+        d.c.out_len = 0
+        key(&d, f, true)
+        test_expect(taken(&d) == number as i32 && taken(&d) == 0, "one request for this console")
+        test_expect(!input_key_down(d.s, (f + 8) as u8) && d.n.repeat_code == 0, "the key is kept and does not repeat")
+        key(&d, f, false)
+        test_expect(d.c.out_len == 0, "no client hears of press or release")
+        chord(&d, false)
+        test_expect(d.c.out_len == 64 && quiet(&d), "Ctrl and Alt end as always")
+    }
+    key(&d, CTRL, true)
+    d.c.out_len = 0
+    tap(&d, F1)
+    test_expect(d.c.out_len == 64 && taken(&d) == 0, "Ctrl alone")
+    key(&d, CTRL, false)
+    key(&d, ALT, true)
+    tap(&d, F1)
+    test_expect(taken(&d) == 0, "Alt alone")
+    key(&d, CTRL, true)
+    key(&d, SHIFT, true)
+    tap(&d, F1)
+    test_expect(taken(&d) == 0, "with Shift")
+    key(&d, SHIFT, false)
+    tap(&d, 14)
+    test_expect(taken(&d) == 0 && d.s.input_state == 12, "Backspace is an ordinary key")
+    // Caps Lock and Num Lock do not matter.
+    chord(&d, false)
+    tap(&d, 58)
+    tap(&d, 69)
+    chord(&d, true)
+    tap(&d, F1 + 1)
+    test_expect(d.s.locked_mods == 18 && taken(&d) == 2, "with the locks on")
+    done(&d)
+}
+
+// A client maps one key anew. The place of the key still counts, and other keys of
+// the layout keep their symbols.
+fn remapped() {
+    var d: Desk
+    if !desk(&d, "de") { test_expect(false, "console desk"); return }
+    let state = d.s.input as *InputState
+    var q: [12]u8
+    q[0] = 100
+    q[1] = 1
+    write16(q[..], 2, 3, false)
+    q[4] = 69 // F3
+    q[5] = 1
+    write32(q[..], 8, 97, false)
+    handle_input(d.s, d.c, q[..])
+    chord(&d, true)
+    tap(&d, F1 + 2)
+    test_expect(state.symbols[69 * INPUT_KEYSYMS] == 97 && taken(&d) == 3, "without the symbol by its place")
+    // F4 becomes the key for console 9, so F9 is not needed for it.
+    q[4] = 70
+    write32(q[..], 8, 0x1008fe09, false)
+    handle_input(d.s, d.c, q[..])
+    tap(&d, F1 + 3)
+    test_expect(taken(&d) == 9, "the symbol counts before the place")
+    done(&d)
+}
+
+fn grab_keyboard(d: *Desk, frozen: bool) {
+    var q: [16]u8
+    q[0] = 31
+    write16(q[..], 2, 4, false)
+    write32(q[..], 4, ROOT, false)
+    q[12] = 1
+    q[13] = 1
+    if frozen { q[13] = 0 }
+    d.c.out_len = 0
+    handle_input(d.s, d.c, q[..])
+    test_expect(d.c.out_len == 32 && d.c.output[1] == 0, "the keyboard is grabbed")
+    d.c.out_len = 0
+}
+
+fn ungrab_keyboard(d: *Desk) {
+    var q: [8]u8
+    q[0] = 32
+    write16(q[..], 2, 2, false)
+    handle_input(d.s, d.c, q[..])
+}
+
+fn hears(d: *Desk, code: u8) -> bool {
+    var at: i64
+    while at + 32 <= d.c.out_len {
+        if d.c.output[at] >= 2 && d.c.output[at] <= 3 && d.c.output[at + 1] == code { return true }
+        at += 32
+    }
+    return false
+}
+
+fn held_by_client() {
+    var d: Desk
+    if !desk(&d, "us,ru") { test_expect(false, "console desk"); return }
+    let state = d.s.input as *InputState
+    grab_keyboard(&d, false)
+    chord(&d, true)
+    tap(&d, F1 + 1)
+    test_expect(taken(&d) == 2 && !hears(&d, 68), "during a grab")
+    chord(&d, false)
+    ungrab_keyboard(&d)
+    // The client hangs with the keyboard frozen.
+    grab_keyboard(&d, true)
+    chord(&d, true)
+    test_expect(input_frozen(state, true) && d.s.input_state == 0, "clients have not got the modifiers yet")
+    tap(&d, F1 + 2)
+    test_expect(taken(&d) == 3, "during a freeze")
+    chord(&d, false)
+    ungrab_keyboard(&d)
+    test_expect(hears(&d, 37) && !hears(&d, 69) && quiet(&d), "the queue is played without the key")
+    // It hangs so long that the queue has no room left.
+    grab_keyboard(&d, true)
+    for i in 0..INPUT_HELD_CAPACITY { tap(&d, A) }
+    let full = state.held_count
+    chord(&d, true)
+    test_expect(state.held_count == full, "Ctrl and Alt found no room")
+    tap(&d, F1 + 3)
+    test_expect(taken(&d) == 4, "with a full queue")
+    // Everything is still down when the seat goes away.
+    key(&d, F1 + 4, true)
+    test_expect(taken(&d) == 5, "again")
+    native_remove(&d.n, d.a)
+    d.c.out_len = 0
+    ungrab_keyboard(&d)
+    test_expect(quiet(&d), "nothing stays down")
+    done(&d)
+}
+
+fn slow_and_sticky() {
+    var d: Desk
+    if !desk(&d, "us") { test_expect(false, "console desk"); return }
+    let state = d.s.input as *InputState
+    state.control.accessx = ACCESSX_SLOW
+    chord(&d, true)
+    test_expect(d.s.input_state == 0, "slow keys hold Ctrl and Alt back")
+    tap(&d, F1 + 1)
+    test_expect(taken(&d) == 2, "slow keys")
+    chord(&d, false)
+    test_expect(quiet(&d), "nothing after slow keys")
+    state.control.accessx = ACCESSX_STICKY
+    for frozen in 0..2 {
+        if frozen == 1 { grab_keyboard(&d, true) }
+        tap(&d, CTRL)
+        tap(&d, ALT)
+        tap(&d, F1 + 1)
+        test_expect(taken(&d) == 2, "tapped one after the other")
+        tap(&d, F1 + 1)
+        test_expect(taken(&d) == 0, "the latches are used up")
+        tap(&d, CTRL)
+        key(&d, ALT, true)
+        tap(&d, F1 + 2)
+        test_expect(taken(&d) == 3, "one tapped, one held")
+        key(&d, ALT, false)
+        if frozen == 1 { ungrab_keyboard(&d) }
+        test_expect(quiet(&d) && state.sticky == 0, "no latch stays")
+    }
+    done(&d)
+}
+
+fn write_front(path: *const u8, text: []const u8) {
+    let fd = os_open(path, 0x80241, 0x180)
+    test_expect(fd >= 0 && os_write(fd, text.ptr, text.len) == text.len, "a file for the console in front")
+    os_close(fd)
+}
+
+fn answers() {
+    var d: Desk
+    if !desk(&d, "us") { test_expect(false, "console desk"); return }
+    let path = "build/console-front"
+    d.session.front = path
+    write_front(path, "tty12\n"[..])
+    chord(&d, true)
+    d.c.out_len = 0
+    tap(&d, place(12))
+    test_expect(taken(&d) == 0 && d.c.out_len == 0, "the console in front is not asked for")
+    tap(&d, F1)
+    test_expect(taken(&d) == 1, "another one is")
+    let _ = @syscall(87, path)
+    tap(&d, place(12))
+    test_expect(taken(&d) == 12, "without the file the seat decides")
+    asked.refuse = true
+    tap(&d, F1 + 6)
+    test_expect(taken(&d) == 7 && d.session.enabled && !d.session.pause_pending && d.session.wanted == 0, "a refusal changes nothing")
+    d.session.switch = null
+    tap(&d, F1 + 6)
+    test_expect(taken(&d) == 0, "a seat without the call")
+    // A key that repeats ends with the kept one, also when nothing comes of it.
+    key(&d, A, true)
+    test_expect(d.n.repeat_code == 38, "A repeats")
+    key(&d, F1, true)
+    test_expect(d.n.repeat_code == 0, "and ends")
+    key(&d, A, false)
+    key(&d, F1, false)
+    chord(&d, false)
+    test_expect(quiet(&d), "all released")
+    done(&d)
+}
+
+// Through the loop, when the pause comes with the answer and nothing else wakes it.
+var native: NativeDisplay
+fn pause_with_answer() {
+    var d: Desk
+    if !desk(&d, "us") { test_expect(false, "console desk"); return }
+    native_heads(d.s, &native)
+    native.session = d.session
+    asked.session = &native.session
+    asked.pause = true
+    native.devices = NativeInput { server: d.s, session: &native.session, fd: -1 }
+    let a = native_source(&native.devices, 10, true)
+    native_key(&native.devices, a, CTRL, true)
+    native_key(&native.devices, a, ALT, true)
+    native_key(&native.devices, a, F1 + 1, true)
+    test_expect(native_tick(d.s, &native, -1) == 0 && asked.number == 2 && native.session.pause_pending, "the loop goes on at once")
+    var none: [1]PollEvent
+    test_expect(native_event_batch(d.s, &native, -1, none[..0]) && asked.acks == 1 && d.s.seat_pauses == 1 &&
+        !native.session.pause_pending && !native.session.enabled, "the pause is answered")
+    test_expect(quiet(&d) && native_tick(d.s, &native, -1) == -1, "all keys are up while away")
+    done(&d)
+}
+
+fn main() -> i64 {
+    all_keys(null)
+    all_keys("fr")
+    all_keys("de,ru")
+    remapped()
+    held_by_client()
+    slow_and_sticky()
+    answers()
+    pause_with_answer()
+    return test_finish()
+}

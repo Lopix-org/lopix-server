@@ -43,6 +43,7 @@ UNIT_NAMES += touch_cases
 UNIT_NAMES += gesture_cases
 UNIT_NAMES += barrier_cases
 UNIT_NAMES += pen_cases
+UNIT_NAMES += console_cases
 UNIT_BINS := $(addprefix build/test-,$(UNIT_NAMES))
 
 build/test-live: tests/xi_live.fsc tests/render_live.fsc tests/nested_live.fsc tests/nested_sparse.fsc tests/nested_pointer.fsc tests/composite_live.fsc tests/sync_live.fsc tests/present_live.fsc tests/vulkan_live.fsc tests/glx_live.fsc tests/dri3_live.fsc tests/wm_live.fsc tests/sdl_live.fsc tests/clipboard_live.fsc tests/egl_live.fsc tests/xkb_live.fsc tests/vidmode_live.fsc tests/session_live.fsc tests/fixes_live.fsc tests/saver_live.fsc tests/xres_live.fsc
@@ -406,7 +407,7 @@ VM_QEMU = /tools/usr/bin/qemu-system-x86_64 -L /tools/usr/share/qemu \
 	-no-user-config -nodefaults -cpu host -accel kvm -no-reboot -serial stdio \
 	-nic none -monitor none -kernel /kernel -initrd /initramfs -append "console=ttyS0 panic=-1 loglevel=4"
 
-build/vm/init: tests/vkms/init.fsc tests/vkms/touch_devices.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/wheel_order.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
+build/vm/init: tests/vkms/consoles.fsc tests/vkms/init.fsc tests/vkms/touch_devices.fsc tests/vkms/devices.fsc tests/vkms/crc.fsc tests/vkms/scroll.fsc tests/vkms/wheel_order.fsc tests/vkms/link.fsc tests/vkms/modeswitch.fsc tests/guest_devices.fsc tests/process_stats.fsc
 build/virgl/init: tests/vkms/virgl.fsc tests/vkms/virtio.fsc tests/dri3_live.fsc src/gpu/gbm.fsc src/gpu/timeline.fsc tests/process_stats.fsc
 build/test-soak: tests/process_stats.fsc
 build/test-reset_soak: tests/process_stats.fsc
@@ -483,6 +484,7 @@ endif
 	grep -q '^LOPIX_VKMS_PASS' build/vm/console.log
 	grep -q ' control $(VM_WAY)' build/vm/console.log
 	grep -q '^Input passed for motion' build/vm/console.log
+	grep -q '^Guest console keys passed' build/vm/console.log
 	test "$$(grep -c '^Guest .* passed, events' build/vm/console.log)" -eq 4
 	grep -q '^Rechecked the original viewport and scanout after input' build/vm/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/vm/console.log

@@ -1,0 +1,153 @@
+// Ctrl+Alt+F2 on a keyboard of the guest's kernel, through libinput, the server and
+// seatd to the other VT, and Ctrl+Alt+F1 there, which the kernel's console handles.
+// The client in between has the keyboard, has it frozen, or is stopped.
+import std.os
+import std.io
+import std.fs
+import std.mem
+import guest_devices
+import crc
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, event: *u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pointer: i32, keyboard: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XQueryKeymap(d: *void, keys: *u8) -> i32
+extern "libX11.so.6" fn XQueryPointer(d: *void, w: u64, root: *u64, child: *u64, x: *i32, y: *i32, wx: *i32, wy: *i32, mask: *u32) -> i32
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, width: u32, height: u32, border: u32, frame: u64, color: u64) -> u64
+extern "libX11.so.6" fn XMapRaised(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+
+const CTRL: u16 = 29
+const ALT: u16 = 56
+const F1: u16 = 59
+
+fn front() -> i64 {
+    let fd = os_open("/sys/class/tty/tty0/active", 0x80000, 0)
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    var text: [16]u8
+    if os_read(fd, &text[0], 15) != 5 { return 0 }
+    return text[3] as i64 - 48
+}
+
+fn arrives(number: i64) -> bool {
+    for i in 0..150 {
+        if front() == number { os_sleep_ms(150); return true }
+        os_sleep_ms(10)
+    }
+    io_print("Guest console in front "); io_print_i64(front()); io_print(" instead of "); io_print_i64(number); io_println("")
+    return false
+}
+
+fn send(keys: i64, code: u16, down: i32) -> bool {
+    os_sleep_ms(10)
+    return packet(keys, 1, code, down)
+}
+fn chord(keys: i64, down: i32) -> bool { return send(keys, CTRL, down) && send(keys, ALT, down) }
+fn tap(keys: i64, code: u16) -> bool { return send(keys, code, 1) && send(keys, code, 0) }
+
+// The checksum of what the monitor shows, 0 if there is none.
+fn shown() -> u64 {
+    let fd = crc_open()
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    for i in 0..20 {
+        os_sleep_ms(20)
+        let sum = crc_sample(fd)
+        if sum != 0 { return sum }
+    }
+    return 0
+}
+
+// Nothing is down for clients, and none of them has seen an F key.
+fn clean(d: *void, root: u64) -> bool {
+    var held: [32]u8
+    var other: u64
+    var at: [4]i32
+    var mask: u32
+    XSync(d, 0)
+    XQueryKeymap(d, &held[0])
+    for part in held { if part != 0 { io_println("Guest key still down"); return false } }
+    XQueryPointer(d, root, &other, &other, &at[0], &at[1], &at[2], &at[3], &mask)
+    if mask != 0 { io_println("Guest modifier still on"); return false }
+    var event: [24]u64
+    while XPending(d) > 0 {
+        XNextEvent(d, &event[0])
+        let kind = event[0] as u32
+        let code = event[10] >> 32
+        if (kind == 2 || kind == 3) && code >= 67 && code <= 76 { io_println("Guest client saw an F key"); return false }
+    }
+    return true
+}
+
+fn plain_key(d: *void, keys: i64) -> bool {
+    XSync(d, 1)
+    if !tap(keys, 30) { return false }
+    var event: [24]u64
+    for i in 0..60 {
+        while XPending(d) > 0 {
+            XNextEvent(d, &event[0])
+            if event[0] as u32 == 2 { return event[10] >> 32 == 38 && event[10] as u32 == 0 }
+        }
+        os_sleep_ms(10)
+    }
+    io_println("Guest keyboard is silent after the way back")
+    return false
+}
+
+// The keys are let go on the other console, or only after the way back.
+fn there_and_back(keys: i64, late: bool) -> bool {
+    if !chord(keys, 1) || !send(keys, F1 + 1, 1) || !arrives(2) { return false }
+    if !send(keys, F1 + 1, 0) { return false }
+    if !late && (!chord(keys, 0) || !chord(keys, 1)) { return false }
+    if !send(keys, F1, 1) || !arrives(1) { return false }
+    return send(keys, F1, 0) && chord(keys, 0)
+}
+
+fn guest_consoles(d: *void, root: u64) -> bool {
+    if @syscall(39) != 1 || !fs_exists("/lopix-vkms-initramfs") || front() != 1 { return false }
+    let keys = os_open("/dev/uinput", 0x80801, 0)
+    if keys < 0 { return false }
+    defer os_close(keys)
+    if !configure(keys, true) { return false }
+    os_sleep_ms(500)
+    let w = XCreateSimpleWindow(d, root, 0, 0, 1024, 768, 0, 0, 0x205080)
+    XMapRaised(d, w)
+    if !plain_key(d, keys) { return false }
+    // The console in front.
+    if !chord(keys, 1) || !tap(keys, F1) || !chord(keys, 0) { return false }
+    os_sleep_ms(200)
+    if front() != 1 || !clean(d, root) { return false }
+    let picture = shown()
+    if picture == 0 { io_println("Guest console check has no checksum"); return false }
+    for round in 0..4 {
+        let other = XOpenDisplay(":72")
+        if other == null { return false }
+        // 0: nobody. 1: a grab. 2: a frozen keyboard. 3: that, and the server kept
+        // for a client that says nothing more.
+        if round > 0 && XGrabKeyboard(other, root, 0, 1, (round == 1) as i32, 0) != 0 { return false }
+        if round == 3 { XGrabServer(other) }
+        XSync(other, 0)
+        let ok = there_and_back(keys, round == 1)
+        if round == 3 { XUngrabServer(other) }
+        if round > 0 { XUngrabKeyboard(other, 0) }
+        XSync(other, 0)
+        let same = ok && shown() == picture && clean(other, root)
+        XCloseDisplay(other)
+        if !same || !clean(d, root) || !plain_key(d, keys) {
+            io_print("Guest console round "); io_print_i64(round); io_println(" failed")
+            return false
+        }
+    }
+    XDestroyWindow(d, w)
+    XSync(d, 1)
+    io_println("Guest console keys passed: there and back, grabbed, frozen, server held")
+    return true
+}
