@@ -1,5 +1,15 @@
 // Transport scheduler cases: request order, bounded quotas, slice yields,
 // incomplete input, grabs and sync/wake blocking without socket I/O.
+import gpu.timeline
+import gpu.glx
+import display.present
+import display.composite
+import core.syncproto
+import graphics.shm
+import graphics.regions
+import graphics.render
+import graphics.draw
+import core.free_ids
 import core.slots
 import std.math
 import std.mem
@@ -290,7 +300,92 @@ fn flood_cases() {
     test_expect(c.failed && c.reason == null, "then its connection ends without a complaint")
 }
 
+// The slot of a client that left goes to the next one. Nothing that was on
+// its way to the old client may arrive at the new one.
+fn slot_cases() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "slot display"); return }
+    defer server_free(s)
+    let c = client_open(s, 5)
+    c.fd = os_open("/dev/null", OS_O_RDONLY, 0)
+    let token = client_token(c)
+    test_expect(token_client(s, token) == c && token < TOKEN_OWN, "an event finds its client")
+    server_disconnect(s, 5)
+    test_expect(token_client(s, token) == null && s.live_count == 0, "an event for a client that left finds nobody")
+    client_open(s, 5).fd = os_open("/dev/null", OS_O_RDONLY, 0)
+    test_expect(token_client(s, token) == null && token_client(s, client_token(c)) == c,
+        "a late event does not reach the next client in the slot")
+    test_expect(token_client(s, 0xffff) == null, "an event for no slot at all")
+    server_disconnect(s, 5)
+
+    // Fill all slots from both ends, so that the list has to sort them.
+    for i in 0..MAX_CLIENTS {
+        var slot = i / 2
+        if (i & 1) != 0 { slot = MAX_CLIENTS - 1 - i / 2 }
+        client_open(s, slot).active = true
+    }
+    var sorted = s.live_count == MAX_CLIENTS
+    for i in 0..s.live_count { if s.live[i] as i64 != i { sorted = false } }
+    test_expect(sorted, "the list of clients stays in order")
+    let last = &s.clients[MAX_CLIENTS - 1]
+    test_expect(client_slot(last.base | ID_MASK) == MAX_CLIENTS - 1 && (last.base | ID_MASK) < 0x20000000,
+        "the last client has IDs of 29 bits")
+    test_expect(client_slot(ROOT) == -1 && client_slot(0) == -1 && client_slot(0xffffffff) == -1, "IDs that no client has")
+    var why: *const u8
+    let waiting = accept_slot(s, 20, 1024, &why)
+    test_expect(waiting == MAX_CLIENTS && why != null && client_open(s, waiting).base == 0, "one more client only waits for its refusal")
+    server_disconnect(s, waiting)
+    s.clients[700].close_mode = 1
+    server_disconnect(s, 700)
+    test_expect(accept_slot(s, 20, 1024, &why) == MAX_CLIENTS, "the IDs of a retained client are not handed out")
+    server_disconnect(s, 900)
+    test_expect(accept_slot(s, 20, 1024, &why) == 900 && why == null, "the lowest free slot is next")
+    test_expect(accept_slot(s, 960, 1024, &why) == MAX_CLIENTS && why != null, "the last descriptors are kept back")
+}
+
+fn ids_request(s: *Server, c: *Client, count: i64) -> []const u8 {
+    var q: [8]u8
+    q[0] = 136
+    q[1] = 1
+    write32(q[..], 4, count as u32, c.big)
+    c.out_len = 0
+    if count > 0 { q[1] = 2; free_ids_request(s, c, q[..]) } else { free_ids_request(s, c, q[..4]) }
+    return c.output[0..c.out_len]
+}
+
+fn free_id_cases(big: bool) {
+    let total = MAX_WINDOWS + DRAW_MAX_PIXMAPS + DRAW_MAX_GCS + PICTURE_LIMIT + MAX_ITEMS + GLYPH_SET_LIMIT +
+        REGION_LIMIT + BARRIER_LIMIT + DAMAGE_LIMIT + SYNC_COUNTERS + SYNC_ALARMS + MAX_SEGMENTS + MAX_TIMELINES +
+        PRESENT_LISTENERS + GLX_LIMIT
+    test_expect(total < ID_COUNT - 1, "one client cannot use up its IDs")
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "ID display"); return }
+    defer server_free(s)
+    let c = client_open(s, 64)
+    c.active = true
+    c.big = big
+    var b = ids_request(s, c, 0)
+    test_expect(b.len == 32 && read32(b, 8, big) == c.base + 1 && read32(b, 12, big) == 262144,
+        "half of all IDs at once")
+    let pm = draw_allocate_pixmap(s, c, c.base + 262150, 1, 1, 24, null)
+    test_expect(pm != null, "pixmap in the second half")
+    b = ids_request(s, c, 0)
+    test_expect(read32(b, 8, big) == c.base + 262151 && read32(b, 12, big) == 262137,
+        "the next range skips an ID in use and a short gap before it")
+    test_expect(draw_allocate_pixmap(s, c, c.base + 3, 1, 1, 24, null) != null, "pixmap at the start")
+    b = ids_request(s, c, 0)
+    test_expect(read32(b, 8, big) == c.base + 4 && read32(b, 12, big) == 262144, "the search starts over at the end")
+    c.next_xid = ID_MASK
+    b = ids_request(s, c, 4)
+    test_expect(b.len == 48 && read32(b, 8, big) == 4 && read32(b, 32, big) == c.base + ID_MASK &&
+        read32(b, 36, big) == c.base + 1 && read32(b, 40, big) == c.base + 2 && read32(b, 44, big) == c.base + 4,
+        "a list passes the end and skips an ID in use")
+}
+
 fn main() -> i64 {
+    slot_cases()
+    free_id_cases(false)
+    free_id_cases(true)
     scheduler_cases()
     flood_cases()
     timing_cases()
