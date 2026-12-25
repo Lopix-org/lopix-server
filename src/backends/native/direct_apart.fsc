@@ -1,92 +1,288 @@
-// Requests that have nothing to do with the window that the monitor shows by
-// itself, so direct scanout goes on. A program under a full-screen game may draw
-// as before: its windows are covered, and what it draws is seen after the game.
+// Which monitors a request concerns that show a client's image by themselves. All
+// others go on with direct scanout: a program under a full-screen game may draw as
+// before, and so may everything on another monitor.
 //
 // This is a list of what is known to be harmless. Everything else ends direct
-// scanout first, and so does each request that reads or draws a picture the
-// monitor shows: a screenshot reads the root window, which holds the game.
+// scanout first on all monitors. A request that reads or draws the picture of one,
+// or puts a window over it, ends it there: a screenshot of the whole screen reads
+// the root window, which holds the game.
+//
+// What only covers the game, such as the shape of a window or the compositor's
+// overlay, needs no answer here. direct_tick finds it before the next picture, and
+// each request that reads pixels until then ends direct scanout by itself.
+//
+// All answers have one bit for each output.
 import core.model
 import core.windows
 import display.composite
 import display.coverage
 import display.present
+import display.scene_part
 import display.saver
+import display.dpms
+import core.xres
 import gpu.dri3
+import gpu.glx
 import graphics.draw
+import graphics.image
+import graphics.pixman
 import graphics.regions
 import graphics.render
 import graphics.shm
+import input.input
+import input.xkb
 import protocol.wire
 import backends.native.direct
+import backends.native.kms
 
 fn apart_id(c: *Client, q: []const u8, at: i64) -> u32 {
     if at + 4 > q.len { return 0 }
     return read32(q, at, c.big)
 }
 
-fn direct_touches_window(s: *Server, w: *Window) -> bool {
-    if w.id == OVERLAY_ID || w.id == SAVER_ID { return true }
-    let d = &(s.present as *PresentState).direct
-    let held: [2]*PresentJob = [d.front.job, d.next.job]
-    for job in held {
-        if job == null { continue }
-        let shown = find_window(s, job.target.window)
-        if shown == null || windows_related(w, shown) { return true }
-    }
-    return false
+fn apart_word(c: *Client, q: []const u8, at: i64) -> i32 {
+    if at + 2 > q.len { return 0 }
+    return read16(q, at, c.big) as i16 as i32
 }
 
-fn direct_touches_pixmap(s: *Server, pm: *Pixmap) -> bool {
-    // It may be the name of what a window shows.
-    if pm.backing != null { return true }
-    let d = &(s.present as *PresentState).direct
-    let held: [2]*PresentJob = [d.front.job, d.next.job]
-    for job in held { if job != null && job.pixmap == pm { return true } }
-    return false
+fn apart_size(c: *Client, q: []const u8, at: i64) -> i32 {
+    if at + 2 > q.len { return 0 }
+    return read16(q, at, c.big) as i32
+}
+
+// The window whose image one of the outputs holds. Null for a job without one, and
+// `gone` when it had one before.
+fn apart_shown(s: *Server, i: i64, gone: *bool) -> *Window {
+    let job = direct_job(s.present as *PresentState, i)
+    gone[0] = false
+    if job == null { return null }
+    let w = find_window(s, job.target.window)
+    gone[0] = w == null
+    return w
+}
+
+fn direct_touches_window(s: *Server, w: *Window) -> u32 {
+    if w.id == SAVER_ID { return DIRECT_ALL }
+    var found: u32
+    for i in 0..s.output_count * 2 {
+        var gone: bool
+        let shown = apart_shown(s, i, &gone)
+        if gone || (shown != null && windows_related(w, shown)) { found |= 1u32 << (i / 2) }
+    }
+    return found
+}
+
+// The pixmap may be the image itself, or a name of what the window shows.
+fn direct_touches_pixmap(s: *Server, pm: *Pixmap) -> u32 {
+    let state = s.present as *PresentState
+    var found: u32
+    for i in 0..s.output_count * 2 {
+        let job = direct_job(state, i)
+        if job == null { continue }
+        var touched = job.pixmap == pm
+        if pm.backing != null {
+            var gone: bool
+            var at = apart_shown(s, i, &gone)
+            touched = touched || gone
+            while at != null && !touched {
+                touched = (pm.image != null && pm.image == at.image) || (pm.surface.pixels != null && pm.surface.pixels == at.pixels) ||
+                    pm.backing.window == at
+                at = at.meta.parent
+            }
+        }
+        if touched { found |= 1u32 << (i / 2) }
+    }
+    return found
 }
 
 // An ID that does not exist ends in an error and touches nothing.
-fn direct_touches(s: *Server, id: u32) -> bool {
+fn direct_touches(s: *Server, id: u32) -> u32 {
     let w = find_window(s, id)
     if w != null { return direct_touches_window(s, w) }
     let pm = pixmap_lookup(s, id)
-    return pm != null && direct_touches_pixmap(s, pm)
+    if pm == null { return 0 }
+    return direct_touches_pixmap(s, pm)
 }
 
-fn direct_touches_picture(s: *Server, id: u32) -> bool {
+// The outputs that hold an image and lie in a part of the screen.
+fn direct_under(s: *Server, box: *const PxBox) -> u32 {
+    let owner = s.native_ctx as *Kms
+    if owner == null { return DIRECT_ALL }
+    var found: u32
+    for i in 0..kms_count(owner) {
+        let k = kms_at(owner, i)
+        if !direct_held(direct_on(s, k)) { continue }
+        let area = kms_area(s, k)
+        if boxes_meet(&area, box) { found |= 1u32 << i }
+    }
+    return found
+}
+
+// The same for reading a part of a drawable.
+fn direct_reads(s: *Server, id: u32, x: i32, y: i32, width: i32, height: i32) -> u32 {
+    let touched = direct_touches(s, id)
+    let w = find_window(s, id)
+    if touched == 0 || w == null { return touched }
+    var left: i64
+    var top: i64
+    window_origin(w, &left, &top)
+    let box = PxBox { x1: left as i32 + x, y1: top as i32 + y, x2: left as i32 + x + width, y2: top as i32 + y + height }
+    return touched & direct_under(s, &box)
+}
+
+// A window that comes, goes or changes its place. The overlay is not above any
+// image, or that would not be shown by itself, and neither is what lies in it.
+fn direct_covered(s: *Server, w: *Window) -> u32 {
+    if window_in_overlay(w) { return 0 }
+    let box = window_box(w)
+    return direct_touches_window(s, w) | direct_under(s, &box)
+}
+
+fn direct_configured(s: *Server, c: *Client, w: *Window, q: []const u8) -> u32 {
+    let mask = apart_size(c, q, 8)
+    if window_in_overlay(w) { return 0 }
+    var at = w[0]
+    var pos: i64 = 12
+    for i in 0..5 {
+        if (mask & (1i32 << i)) == 0 { continue }
+        let value = apart_id(c, q, pos)
+        pos += 4
+        match i {
+            0 => { at.x = value as i16 }
+            1 => { at.y = value as i16 }
+            2 => { at.width = value as u16 }
+            3 => { at.height = value as u16 }
+            _ => { at.border = value as u16 }
+        }
+    }
+    let box = window_box(&at)
+    return direct_covered(s, w) | direct_under(s, &box)
+}
+
+fn direct_reparented(s: *Server, c: *Client, w: *Window, q: []const u8) -> u32 {
+    let parent = find_window(s, apart_id(c, q, 8))
+    if parent == null { return 0 }
+    var at = w[0]
+    at.meta.parent = parent
+    at.x = apart_word(c, q, 12) as i16
+    at.y = apart_word(c, q, 14) as i16
+    let box = window_box(&at)
+    return direct_covered(s, w) | direct_under(s, &box)
+}
+
+fn direct_touches_picture(s: *Server, id: u32) -> u32 {
     let p = render_picture(s, id)
-    if p == null { return false }
-    if p.alpha != null || (p.window != null && direct_touches_window(s, p.window)) { return true }
-    return p.pixmap != null && direct_touches_pixmap(s, p.pixmap)
+    if p == null { return 0 }
+    if p.alpha != null { return DIRECT_ALL }
+    var found: u32
+    if p.window != null { found = direct_touches_window(s, p.window) }
+    if p.pixmap != null { found |= direct_touches_pixmap(s, p.pixmap) }
+    return found
 }
 
-fn request_apart(s: *Server, c: *Client, q: []const u8) -> bool {
+fn request_window(s: *Server, c: *Client, q: []const u8) -> u32 {
+    // A new one is not mapped, and who asks for its state changes nothing.
+    if q[0] == 1 || q[0] == 3 || q[0] == 6 { return 0 }
+    let w = find_window(s, apart_id(c, q, 4))
+    if w == null { return 0 }
     match q[0] {
-        // Fonts, pixmaps and graphics contexts, colors, cursors.
-        45, 46, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 84, 85, 88, 91, 92, 93, 94, 95, 96 => { return true }
-        62, 63 => { return !direct_touches(s, apart_id(c, q, 4)) && !direct_touches(s, apart_id(c, q, 8)) }
-        61, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77 => { return !direct_touches(s, apart_id(c, q, 4)) }
-        SHM_OPCODE => { return q[1] <= 7 && ((q[1] != 3 && q[1] != 4) || !direct_touches(s, apart_id(c, q, 4))) }
-        RENDER_OPCODE => { return render_apart(s, c, q) }
-        DAMAGE_OPCODE => { return q[1] <= 3 }
+        // Gravity, planes, events and the cursor, which direct_tick looks at.
+        2 => { if (apart_id(c, q, 8) & ~0x7ff0u32) == 0 { return 0 } return direct_touches_window(s, w) }
+        // What is not there does not uncover anything.
+        4, 10 => { if !w.mapped { return direct_touches_window(s, w) } return direct_covered(s, w) }
+        5, 8, 9, 11 => { return direct_covered(s, w) }
+        7 => { return direct_reparented(s, c, w, q) }
+        12 => { return direct_configured(s, c, w, q) }
+        _ => { return DIRECT_ALL }
+    }
+}
+
+fn request_touches(s: *Server, c: *Client, q: []const u8) -> u32 {
+    if q[0] < 13 { return request_window(s, c, q) }
+    match q[0] {
+        // Fonts, pixmaps and graphics contexts, colors, cursors, bells.
+        45, 46, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 84, 85, 88, 91, 92, 93, 94, 95, 96, 104 => { return 0 }
+        62, 63 => {
+            return direct_touches(s, apart_id(c, q, 8)) |
+                direct_reads(s, apart_id(c, q, 4), apart_word(c, q, 16), apart_word(c, q, 18), apart_size(c, q, 24), apart_size(c, q, 26))
+        }
+        73 => { return direct_reads(s, apart_id(c, q, 4), apart_word(c, q, 8), apart_word(c, q, 10), apart_size(c, q, 12), apart_size(c, q, 14)) }
+        61, 64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77 => { return direct_touches(s, apart_id(c, q, 4)) }
+        // The clock of the screen saver. A game sets it back all the time.
+        115 => { if q[1] == 0 && !s.saver.active { return 0 } return DIRECT_ALL }
+        // Long requests, input for tests, places of monitors, events, free names,
+        // the keyboard, and who uses what.
+        128, 129, 131, 135, 136, XKB_OP, XRES_OPCODE, GUARDED_KEY, START_CLICK => { return 0 }
+        SAVER_OPCODE => { if q[1] == 3 || q[1] == 4 { return DIRECT_ALL } return 0 }
+        DPMS_OPCODE => { if q[1] >= 3 && q[1] <= 6 { return DIRECT_ALL } return 0 }
+        // Reading the state of monitors.
+        130 => {
+            match q[1] {
+                0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 32, 33, 36, 37, 41, 42 => { return 0 }
+                _ => { return DIRECT_ALL }
+            }
+        }
+        // Names and contexts. The server does not draw for GLX.
+        GLX_OPCODE => { return 0 }
+        SHM_OPCODE => {
+            if q[1] == 4 { return direct_reads(s, apart_id(c, q, 4), apart_word(c, q, 8), apart_word(c, q, 10), apart_size(c, q, 12), apart_size(c, q, 14)) }
+            if q[1] > 7 { return DIRECT_ALL }
+            if q[1] == 3 { return direct_touches(s, apart_id(c, q, 4)) }
+            return 0
+        }
+        RENDER_OPCODE => { return render_touches(s, c, q) }
+        DAMAGE_OPCODE => { if q[1] <= 3 { return 0 } return DIRECT_ALL }
+        COMPOSITE_OPCODE => { return compositor_touches(s, c, q) }
         // New images and fences. A game makes more of them as soon as its images go to
         // the monitor. Only 3 and 8 hand out a pixmap that is there already.
-        DRI3_OPCODE => { return (q[1] != 3 && q[1] != 8) || !direct_touches(s, apart_id(c, q, 4)) }
-        // Making and joining regions.
-        FIXES_OPCODE => { return q[1] == 0 || q[1] == 5 || (q[1] >= 10 && q[1] <= 19) }
-        _ => { return false }
+        DRI3_OPCODE => { if q[1] != 3 && q[1] != 8 { return 0 } return direct_touches(s, apart_id(c, q, 4)) }
+        // All but the change of a window's shape.
+        SHAPE_OPCODE => {
+            if q[1] == 0 || q[1] > 4 { return 0 }
+            return direct_touches(s, apart_id(c, q, 8))
+        }
+        FIXES_OPCODE => { if q[1] != 21 { return 0 } return direct_touches(s, apart_id(c, q, 4)) }
+        _ => { return DIRECT_ALL }
     }
 }
 
-fn render_apart(s: *Server, c: *Client, q: []const u8) -> bool {
+fn compositor_touches(s: *Server, c: *Client, q: []const u8) -> u32 {
+    let w = find_window(s, apart_id(c, q, 4))
     match q[1] {
-        0, 1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 22, 28, 29, 30, 33, 34, 35, 36 => { return true }
-        8 => {
-            return !direct_touches_picture(s, apart_id(c, q, 8)) && !direct_touches_picture(s, apart_id(c, q, 12)) &&
-                !direct_touches_picture(s, apart_id(c, q, 16))
-        }
-        10, 11, 12, 13, 23, 24, 25 => { return !direct_touches_picture(s, apart_id(c, q, 8)) && !direct_touches_picture(s, apart_id(c, q, 12)) }
-        26 => { return !direct_touches_picture(s, apart_id(c, q, 8)) }
-        _ => { return false }
+        0, 5 => { return 0 }
+        1, 3 => { if w == null { return 0 } return direct_covered(s, w) }
+        6 => { if w == null { return 0 } return direct_touches_window(s, w) }
+        _ => { return DIRECT_ALL }
     }
+}
+
+fn render_touches(s: *Server, c: *Client, q: []const u8) -> u32 {
+    match q[1] {
+        0, 1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 22, 28, 29, 30, 33, 34, 35, 36 => { return 0 }
+        8 => {
+            return direct_touches_picture(s, apart_id(c, q, 8)) | direct_touches_picture(s, apart_id(c, q, 12)) |
+                direct_touches_picture(s, apart_id(c, q, 16))
+        }
+        10, 11, 12, 13, 23, 24, 25 => { return direct_touches_picture(s, apart_id(c, q, 8)) | direct_touches_picture(s, apart_id(c, q, 12)) }
+        26 => { return direct_touches_picture(s, apart_id(c, q, 8)) }
+        _ => { return DIRECT_ALL }
+    }
+}
+
+// A client goes, with its windows and its frames. Its other windows are not above
+// any image.
+fn direct_disconnects(s: *Server, slot: i64) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    var which: u32
+    for i in 0..s.output_count * 2 {
+        let job = direct_job(state, i)
+        if job == null { continue }
+        var gone: bool
+        var at = apart_shown(s, i, &gone)
+        var its = gone || job.slot == slot
+        while at != null && at.id != ROOT { its = its || at.owner == slot; at = at.meta.parent }
+        if its { which |= 1u32 << (i / 2) }
+    }
+    direct_leave_on(s, which)
 }
