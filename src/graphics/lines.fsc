@@ -7,6 +7,7 @@ import graphics.draw
 import graphics.paint
 import graphics.pixman
 import graphics.rows
+import protocol.wire
 
 // The slope has this many bits behind the point. With the rounding upwards in
 // line_make the steps are exact for sides below 2^19 pixels.
@@ -67,7 +68,24 @@ fn line_columns(l: *const Line, steps: LineSteps, left: i64, right: i64) -> Line
     return line_within(l, steps, l.x, l.sx, left, right, !l.steep)
 }
 
+fn if_steep(steep: bool, a: i64, b: i64) -> i64 {
+    if steep { return a }
+    return b
+}
+
 fn line_paint(p: *Paint, l: *const Line, count: i64) {
+    if count <= 0 { return }
+    let one = p.first
+    if one.from == null && one.next == null && one.count != 0 {
+        // Most lines lie inside.
+        let x = l.x + l.sx * if_steep(l.steep, l.minor, l.major)
+        let y = l.y + l.sy * if_steep(l.steep, l.major, l.minor)
+        if min_i64(l.x, x) >= p.bounds.left && max_i64(l.x, x) < p.bounds.right &&
+            min_i64(l.y, y) >= p.bounds.top && max_i64(l.y, y) < p.bounds.bottom {
+            line_dashes(p, one, l, LineSteps { to: count })
+            return
+        }
+    }
     var steps = line_rows(l, LineSteps { to: count }, p.bounds.top, p.bounds.bottom)
     if steps.from >= steps.to { return }
     steps = line_columns(l, steps, p.bounds.left, p.bounds.right)
@@ -111,6 +129,7 @@ fn line_boxes(p: *Paint, part: *PaintPart, l: *const Line, all: LineSteps, top: 
 fn line_dashes(p: *Paint, part: *PaintPart, l: *const Line, steps: LineSteps) {
     if !part_open(p, part) { return }
     let style = p.gc.values[5]
+    if l.minor != 0 && p.solid { line_sloped(p, part, l, steps, style); return }
     if style == 0 { line_draw(p, part, l, steps.from, steps.to, false); return }
     var at = steps.from
     var dash = dash_at(p.gc, l.offset + at)
@@ -131,38 +150,51 @@ fn line_draw(p: *Paint, part: *PaintPart, l: *const Line, from: i64, to: i64, od
         paint_area(p, part, DrawBox { left: min_i64(a, c), top: min_i64(b, d), right: max_i64(a, c) + 1, bottom: max_i64(b, d) + 1 }, odd)
         return
     }
-    if !p.solid {
-        for i in from..to {
-            let a = line_x(l, i)
-            let b = line_y(l, i)
-            paint_area(p, part, DrawBox { left: a, top: b, right: a + 1, bottom: b + 1 }, odd)
-        }
-        return
+    for i in from..to {
+        let a = line_x(l, i)
+        let b = line_y(l, i)
+        paint_area(p, part, DrawBox { left: a, top: b, right: a + 1, bottom: b + 1 }, odd)
     }
-    var ink = p.ink[0]
-    if odd { ink = p.ink[1] }
+}
+
+// One colour, or the two of a dashed line.
+fn line_sloped(p: *Paint, part: *PaintPart, l: *const Line, steps: LineSteps, style: u32) {
     var step = l.sx
     var turn = l.sy * part.pitch
     if l.steep { step = turn; turn = l.sx }
     // Each address comes from the step alone. A branch where the line turns
     // would be guessed wrong most of the time.
-    var at = (l.y - part.y) * part.pitch + l.x - part.x + from * step
+    let start = (l.y - part.y) * part.pitch + l.x - part.x
     let slope = l.slope
-    var far = from * slope + (1 << (LINE_BITS - 1))
     let out = part.pixels
-    if ink.keep == 0 {
-        for i in from..to {
-            out[at + (far >> LINE_BITS) * turn] = ink.flip
-            at += step
-            far += slope
+    var from = steps.from
+    var to = steps.to
+    var dash: Dash
+    if style != 0 { dash = dash_at(p.gc, l.offset + from); to = min_i64(to, from + dash.left) }
+    loop {
+        var ink = p.ink[0]
+        if dash.odd { ink = p.ink[1] }
+        var at = start + from * step
+        var far = from * slope + (1 << (LINE_BITS - 1))
+        if dash.odd && style != 2 { } // A gap.
+        else if ink.keep == 0 {
+            for i in from..to {
+                out[at + (far >> LINE_BITS) * turn] = ink.flip
+                at += step
+                far += slope
+            }
+        } else {
+            for i in from..to {
+                let dot = out + at + (far >> LINE_BITS) * turn
+                dot[0] = (dot[0] & ink.keep) ^ ink.flip
+                at += step
+                far += slope
+            }
         }
-        return
-    }
-    for i in from..to {
-        let to = out + at + (far >> LINE_BITS) * turn
-        to[0] = (to[0] & ink.keep) ^ ink.flip
-        at += step
-        far += slope
+        if to >= steps.to { return }
+        dash_next(p.gc, &dash)
+        from = to
+        to = min_i64(steps.to, from + dash.left)
     }
 }
 
@@ -199,4 +231,39 @@ fn draw_line(p: *Paint, x1: i64, y1: i64, x2: i64, y2: i64, last: bool, offset: 
     if last && p.gc.values[6] != 0 { count += 1 }
     line_paint(p, &l, count)
     return offset + l.major
+}
+
+// Single lines. Upright ones with the same rows, as in a grid, go together. Each
+// is drawn with the same colour, so their order does not matter.
+fn draw_segments(c: *Client, q: []const u8, p: *Paint) {
+    var columns: [LINE_COLUMNS]i64
+    var count: i64
+    var top: i64
+    var bottom: i64
+    let plain = p.solid && p.gc.values[5] == 0
+    for off in 12..q.len by 8 {
+        let x1 = read16(q, off, c.big) as i16 as i64
+        let y1 = read16(q, off + 2, c.big) as i16 as i64
+        let x2 = read16(q, off + 4, c.big) as i16 as i64
+        let y2 = read16(q, off + 6, c.big) as i16 as i64
+        if x1 != x2 || !plain { draw_line(p, x1, y1, x2, y2, true, 0); continue }
+        var from = min_i64(y1, y2)
+        var to = max_i64(y1, y2) + 1
+        if p.gc.values[6] == 0 { if y2 < y1 { from += 1 } else { to -= 1 } }
+        if count == LINE_COLUMNS || from != top || to != bottom {
+            segment_columns(p, &columns[0], count, top, bottom)
+            count = 0
+            top = from
+            bottom = to
+        }
+        columns[count] = x1
+        count += 1
+    }
+    segment_columns(p, &columns[0], count, top, bottom)
+}
+const LINE_COLUMNS = 128
+
+fn segment_columns(p: *Paint, columns: *i64, count: i64, top: i64, bottom: i64) {
+    if count > 3 && paint_columns(p, columns, count, top, bottom) { return }
+    for i in 0..count { paint_box(p, columns[i], top, columns[i] + 1, bottom, false) }
 }
