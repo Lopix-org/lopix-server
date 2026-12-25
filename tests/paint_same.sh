@@ -25,6 +25,6 @@ if [ "$2" != none ]; then
     sleep 1
 fi
 timeout 100 $work/test-paint_same "$4" "$5" "$host" 3000; result=$?
-if [ -n "$painter" ]; then kill $painter; wait $painter || { echo "the compositor failed"; cat /tmp/composite.log; result=1; }; fi
+if [ -n "$painter" ]; then kill $painter; wait $painter || { echo "the compositor failed"; cat /tmp/composite.log; result=1; }; tail -1 /tmp/composite.log | sed 's/^/moving: /'; fi
 kill $server; wait $server || { echo "the server failed"; cat /tmp/server.log; result=1; }
 exit $result
