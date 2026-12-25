@@ -684,6 +684,7 @@ endif
 	tail -n 24 build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_PASS' build/virgl/console.log
 	grep -q '^LOPIX_VIRGL_GLES_PASS' build/virgl/console.log
+	grep -q '^LOPIX_VIRGL_AWAY_PASS' build/virgl/console.log
 	grep -q '^Lopix display check passed' build/virgl/console.log
 	grep -q '^Guest display check rejected incorrect render expectation' build/virgl/console.log
 	grep -q '^Virtual monitor verified chart bars' build/virgl/console.log
