@@ -167,9 +167,9 @@ gpu-check: $(BINARY) build/test-gpu_check build/test-stream_cases
 	    --dev /dev --dev-bind "$(RENDER_NODE)" "$(RENDER_NODE)" --tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix \
 	    --setenv PATH /usr/bin --setenv HOME /tmp --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
 	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check --ro-bind "$(CURDIR)/build/test-stream_cases" /tmp/stream_cases \
-	    sh -c 'timeout 150 /tmp/gpu_check /tmp/lopix-server "$$0" || exit 1; for part in 1 2 3 4; do \
+	    sh -c 'timeout 150 /tmp/gpu_check /tmp/lopix-server "$$0" || exit 1; for part in 1 2 3 4 5; do \
 	        timeout 90 /tmp/stream_cases $$part card "$$0" || { echo "GPU check FAILED: the card draws other pixels than the processor"; exit 1; }; done; \
-	        echo "GPU check passed: windows, blur, shadows and text look the same as from the processor"' "$(RENDER_NODE)"
+	        echo "GPU check passed: windows, blur, shadows, text and buffers for a monitor look the same as from the processor"' "$(RENDER_NODE)"
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.

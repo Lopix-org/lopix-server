@@ -12,14 +12,19 @@ import std.testing
 import core.model
 import core.windows
 import display.composite
+import display.scanout
+import display.scanout_device
 import fake_renderer
 import gpu.dri3
+import gpu.gbm
 import graphics.draw
 import graphics.gles
 import graphics.image
+import graphics.pixman
 import graphics.regions
 import graphics.render
 import graphics.renderer
+import graphics.show
 import graphics.stream
 import picture_script
 import protocol.wire
@@ -480,7 +485,89 @@ fn traced(op: u8, data: u8, words: []const i64) {
     io_eprint(&text[0])
 }
 
-// Part 1 to 4. Then "card" and a render node, or a seed to look at one that went
+// The renderer has answered, and what the display would wait for is over.
+fn shown(p: *Pair) -> bool {
+    let r = &p.with.images.renderer
+    let until = os_clock_ns() + 3000000000
+    while r.shows[0].state == SHOW_SENT && os_clock_ns() < until { let _ = renderer_poll(p.with); os_sleep_ms(1) }
+    var ok = r.shows[0].state == SHOW_DONE && r.shows[0].ok
+    if ok && r.shows[0].fence > 0 {
+        var wait = DmaPoll { fd: r.shows[0].fence as i32, events: 1 }
+        ok = @syscall(7, &wait, 1, 3000) == 1
+    }
+    show_end(r, 0)
+    return ok
+}
+
+// What is in a monitor's buffer is what the processor paints without a renderer.
+fn monitor_same(p: *Pair, buf: *DriBuffer) -> bool {
+    var want: [64 * 48]u32
+    scanout_render_output(p.without, &want[0], 64, null, true, 0, 0, 64, 48, 0, true, null)
+    var stride: u32
+    var map: *void
+    let from = gbm_bo_map(buf.bo, 0, 0, 64, 48, 1, &stride, &map)
+    if from == null { return false }
+    defer gbm_bo_unmap(buf.bo, map)
+    for y in 0..48 {
+        let row = (from + y * stride as i64) as *u32
+        for x in 0..64 { if ((row[x] ^ want[y * 64 + x]) & 0xffffff) != 0 { return false } }
+    }
+    return true
+}
+
+// Buffers that a monitor could show, in every layout that the card has for them.
+// Nothing is shown: the picture is read back from the buffer.
+fn monitor() {
+    let p = pair_new(77)
+    if p == null { test_expect(false, "the card draws with OpenGL ES"); return }
+    defer pair_free(p)
+    let s = p.with
+    let r = &s.images.renderer
+    let state = s.dri3 as *DriState
+    if state == null { test_expect(false, "a graphics card"); return }
+    scene(p)
+    var works: ScreenWorks
+    defer screen_works_free(&works)
+    var used: i64
+    for i in 0..(state.rgb.count + 1) {
+        // The last one is what the driver takes by itself.
+        var count: i64 = 1
+        var modifier: u64
+        if i == state.rgb.count { count = 0 } else { modifier = state.rgb.ids[i] }
+        var good = true
+        // First in the size of a real monitor, where layouts have more parts.
+        for size in [1920, 64] {
+            let buf = dri3_screen_buffer(state, size, size * 9 / 16 + (size == 64) as i64 * 12, &modifier, count)
+            // Not every layout can be shown.
+            if buf == null { good = false; break }
+            let image = image_of_buffer(&s.images, -1, buf, false)
+            if image == null { dri3_drop(buf); test_expect(false, "an image for the buffer"); return }
+            defer image_drop(image)
+            image.derived = true
+            image.screen = true
+            if !show_send(r, 0, image, true, false) || !shown(p) { good = false; break }
+            if size != 64 { continue }
+            for turn in 0..40 {
+                for k in 0..6 { unpin(p); paint(p, THINGS) }
+                var region: PxRegion
+                pixman_region32_init_rect(&region, 0, 0, 64, 48)
+                defer pixman_region32_fini(&region)
+                let v = ScreenView { width: 64, height: 48 }
+                let ok = screen_paint(s, &v, &works, image, &region, ScanRect {}, 0) == 64 * 48 * 4 && show_send(r, 0, image, false, turn % 2 == 0)
+                if !ok || !shown(p) || !monitor_same(p, buf) { p.differ += 1; break }
+            }
+        }
+        if good { used += 1 }
+    }
+    io_print("Layouts of buffers for a monitor with the right picture: ")
+    io_print_i64(used)
+    io_print(" of ")
+    io_print_i64(state.rgb.count + 1)
+    io_println("")
+    test_expect(used != 0 && p.differ == 0 && !r.lost, "the card paints for a monitor what the processor paints")
+}
+
+// Part 1 to 4, and 5 for buffers that a monitor shows, only with a card. Then "card" and a render node, or a seed to look at one that went
 // wrong.
 fn main(argc: i64, argv: **u8) -> i64 {
     let steps: i64 = 1500
@@ -498,6 +585,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if part == 1 { frames() }
     if part == 2 { mixed() }
     if part == 3 { crowded() }
+    if part == 5 { monitor() }
     for seed in 1..9 { if seed % 4 + 1 == part { random(seed, steps, seed % 3 != 0, seed % 4 == 0) } }
     return test_finish()
 }
