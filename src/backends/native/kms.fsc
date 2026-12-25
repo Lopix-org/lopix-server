@@ -67,7 +67,9 @@ struct ScanBuffer {
     handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32,
     valid: bool, stride: u32, view_x: u16, view_y: u16, view_width: u16, view_height: u16,
     frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
-    painted: ScanRect, secondary: bool,
+    painted: ScanRect,
+    // The output whose gamma it is painted with.
+    output: i64,
 }
 struct Kms {
     // What the card has, and the parts of it that this output uses.
@@ -75,9 +77,14 @@ struct Kms {
     transformed: bool, color: OutputColor, hdr: hc.Hdr, crtc_mask: u32,
     // The flip under way shows a client's image, not one of `screens`.
     direct_wait: bool, flip: FlipState,
-    peer: *Kms, secondary: bool, tag: u64, scene_dirty: bool, cursor_dirty: bool,
+    // All outputs of the card, and the place of this one. Null when alone.
+    all: *KmsHeads, index: i64, tag: u64, scene_dirty: bool, cursor_dirty: bool,
     port_kind: u32, port_number: u32, known: bool, mode_count: i32,
-    fd: i64, connector: u32, previous: Crtc, assigned: bool, mode: Mode,
+    fd: i64, connector: u32, mode: Mode,
+    // The CRTC in use, 0 for none, and those that can reach the connector.
+    crtc: u32, routes: u32,
+    // The CRTC that the connector had before, to give back.
+    previous: Crtc, assigned: bool,
     available: [rr.MAX_MODES]Mode, options: rr.DisplayModes, count: i64, disabled: bool,
     // Switched off by DPMS, and a wake that failed and needs a new head.
     dark: bool, relight: bool,
@@ -86,6 +93,15 @@ struct Kms {
     screens: [2]ScanBuffer, maybe: [2]ScanBuffer, front: i64, active: bool, pending: bool, sent_ns: i64,
     staging: *u32, capacity: i64,
     poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor,
+}
+
+// The outputs of one card, in the order of Server.outputs. Zero is an output
+// that is not in use, and an output that was in use keeps its place.
+struct KmsHeads {
+    count: i64, list: [MAX_OUTPUTS]Kms,
+    crtcs: [32]u32,
+    // Connectors that the search for a new output has tried already.
+    tried: u32,
 }
 
 const KMS_PRESENT_ERROR: i64 = -1
@@ -165,59 +181,211 @@ fn mode_nearest(c: *Connector, width: u16, height: u16, millihz: i64) -> i64 {
     return chosen
 }
 
+// The outputs of the card that `k` is on. Without a list that is only `k`.
+fn kms_count(k: *Kms) -> i64 {
+    if k.all == null { return 1 }
+    return k.all.count
+}
+
+fn kms_at(k: *Kms, i: i64) -> *Kms {
+    if k.all == null { return k }
+    return &k.all.list[i]
+}
+
+fn kms_others_known(k: *Kms) -> bool {
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && o.known { return true } }
+    return false
+}
+
+fn kms_others_active(k: *Kms) -> bool {
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && o.active { return true } }
+    return false
+}
+
+fn kms_others_lit(k: *Kms) -> bool {
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k && kms_lit(o) { return true } }
+    return false
+}
+
+// The output that uses a CRTC, or null.
+fn kms_user(k: *Kms, crtc: u32) -> *Kms {
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if crtc != 0 && o.crtc == crtc { return o } }
+    return null
+}
+
+// Prepared, so it can be switched on or off.
+fn kms_ready(k: *Kms) -> bool { return k.connector != 0 }
+
+fn kms_crtc_unused(k: *Kms, id: u32, out: *Crtc) -> bool {
+    let crtc = drmModeGetCrtc(k.fd as i32, id)
+    if crtc == null { return false }
+    defer drmModeFreeCrtc(crtc)
+    if crtc.valid != 0 || crtc.fb != 0 { return false }
+    out[0] = crtc[0]
+    return true
+}
+
+// Find a CRTC for a connector: the one it has, or one that nobody uses. True
+// without a CRTC when others have all of them. kms_route can still get one.
 fn kms_crtc(k: *Kms, r: *Resources, c: *Connector) -> bool {
     let fd = k.fd as i32
+    k.crtc = 0
+    k.routes = 0
+    k.assigned = false
+    k.previous = Crtc {}
+    for i in 0..(c.encoder_count as i64) {
+        let encoder = drmModeGetEncoder(fd, c.encoders[i])
+        if encoder != null {
+            k.routes |= encoder.possible
+            drmModeFreeEncoder(encoder)
+        }
+    }
     if c.encoder != 0 {
         let encoder = drmModeGetEncoder(fd, c.encoder)
         if encoder == null { return false }
         let id = encoder.crtc
         drmModeFreeEncoder(encoder)
         if id != 0 {
-            if k.peer != null && k.peer.previous.id == id { return false }
             // Do not split a clone group which cannot be restored atomically
             // with legacy per-CRTC modesets.
             for i in 0..(r.encoder_count as i64) {
                 if r.encoders[i] == c.encoder { continue }
-                let peer = drmModeGetEncoder(fd, r.encoders[i])
-                if peer == null { return false }
-                let same = peer.crtc == id
-                drmModeFreeEncoder(peer)
+                let other = drmModeGetEncoder(fd, r.encoders[i])
+                if other == null { return false }
+                let same = other.crtc == id
+                drmModeFreeEncoder(other)
                 if same { return false }
             }
+            if kms_user(k, id) != null { return false }
             let previous = drmModeGetCrtc(fd, id)
             if previous == null { return false }
             k.previous = previous[0]
             drmModeFreeCrtc(previous)
             k.assigned = k.previous.valid != 0 && k.previous.fb != 0
-            return k.assigned || k.previous.valid == 0
+            if !k.assigned && k.previous.valid != 0 { return false }
+            k.crtc = id
+            return true
         }
     }
-    var allowed: u32
-    for i in 0..(c.encoder_count as i64) {
-        let encoder = drmModeGetEncoder(fd, c.encoders[i])
-        if encoder != null {
-            allowed |= encoder.possible
-            drmModeFreeEncoder(encoder)
-        }
+    for i in 0..min_i64(r.crtc_count as i64, 32) {
+        if (k.routes & (1u32 << i)) == 0 || kms_user(k, r.crtcs[i]) != null { continue }
+        if kms_crtc_unused(k, r.crtcs[i], &k.previous) { k.crtc = r.crtcs[i]; return true }
     }
-    for i in 0..(r.crtc_count as i64) {
-        if i >= 32 || (allowed & (1u32 << i)) == 0 { continue }
-        if k.peer != null && k.peer.previous.id == r.crtcs[i] { continue }
-        let crtc = drmModeGetCrtc(fd, r.crtcs[i])
-        if crtc == null { continue }
-        let unused = crtc.valid == 0 && crtc.fb == 0
-        if unused { k.previous = crtc[0]; k.assigned = false }
-        drmModeFreeCrtc(crtc)
-        if unused { return true }
+    return true
+}
+
+fn kms_find_mask(k: *Kms, r: *Resources) {
+    k.crtc_mask = 0
+    for i in 0..min_i64(r.crtc_count as i64, 32) {
+        if k.crtc != 0 && r.crtcs[i] == k.crtc { k.crtc_mask = 1u32 << i }
+        if k.all != null { k.all.crtcs[i] = r.crtcs[i] }
+    }
+}
+
+// What an output drives its connector with.
+struct KmsRoute { crtc: u32, mask: u32, way: AtomicHead }
+
+fn kms_route_of(k: *Kms) -> KmsRoute { return KmsRoute { crtc: k.crtc, mask: k.crtc_mask, way: k.way } }
+
+fn kms_route_put(k: *Kms, route: KmsRoute) {
+    k.crtc = route.crtc
+    k.crtc_mask = route.mask
+    k.way = route.way
+}
+
+// Can this output go on with another CRTC? Only atomic control can move a lit
+// one without a dark moment. HDR stays on the plane that was checked for it.
+fn kms_movable(k: *Kms, live: bool) -> bool {
+    return !k.color.hdr && !k.dark && (!k.active || (live && kms_atomic(k)))
+}
+
+// One step of the search: a CRTC that is free, else one of an output that is
+// off, else one whose user can move to another. `plan` has a place in `crtcs`
+// for each output, -1 for none.
+fn kms_route_step(k: *Kms, live: bool, seen: *u32, plan: *i64) -> bool {
+    let heads = k.all
+    for pass in 0..3 {
+        for i in 0..32 {
+            let bit = 1u32 << i
+            if (k.routes & bit) == 0 || (seen[0] & bit) != 0 || heads.crtcs[i] == 0 { continue }
+            let user = kms_user(k, heads.crtcs[i])
+            var unused: Crtc
+            if pass == 0 && (user != null || !kms_crtc_unused(k, heads.crtcs[i], &unused)) { continue }
+            if pass == 1 && (user == null || user == k || !user.disabled || user.color.hdr) { continue }
+            if pass == 2 && (user == null || user == k || user.disabled) { continue }
+            seen[0] |= bit
+            if pass == 1 { plan[user.index] = -1 }
+            if pass == 2 && (!kms_movable(user, live) || !kms_route_step(user, live, seen, plan)) { continue }
+            plan[k.index] = i
+            return true
+        }
     }
     return false
+}
+
+// Get a CRTC for an output that has none. `live` allows to move outputs that
+// are on. The caller then sets all outputs that have changed in one commit.
+fn kms_route(k: *Kms, live: bool) -> bool {
+    if k.crtc != 0 { return true }
+    if k.all == null { return false }
+    var plan: [MAX_OUTPUTS]i64
+    var old: [MAX_OUTPUTS]KmsRoute
+    for i in 0..MAX_OUTPUTS {
+        let o = &k.all.list[i]
+        old[i] = kms_route_of(o)
+        plan[i] = -2
+    }
+    var seen: u32
+    if !kms_route_step(k, live, &seen, &plan[0]) { return false }
+    // First take, then give. A plane goes along with its CRTC.
+    for i in 0..MAX_OUTPUTS {
+        if plan[i] != -2 { kms_route_put(&k.all.list[i], KmsRoute { way: AtomicHead { connector: old[i].way.connector } }) }
+    }
+    for i in 0..MAX_OUTPUTS {
+        if plan[i] < 0 { continue }
+        let o = &k.all.list[i]
+        o.crtc = k.all.crtcs[plan[i]]
+        o.crtc_mask = 1u32 << plan[i]
+        for j in 0..MAX_OUTPUTS { if old[j].crtc == o.crtc { o.way.plane = old[j].way.plane } }
+    }
+    for i in 0..MAX_OUTPUTS {
+        let o = &k.all.list[i]
+        if plan[i] < 0 || !kms_atomic(o) || o.way.connector == null { continue }
+        if !atomic_claim(o) {
+            for j in 0..MAX_OUTPUTS { kms_route_put(&k.all.list[j], old[j]) }
+            return false
+        }
+    }
+    return true
 }
 
 // The first slot is the startup timing and bounds single-output roots.
 // Never generate hardware timings from a client's modeline. Keep complete
 // DRM mode records privately and give unchanged timings stable XIDs.
-// Both outputs number their modes in the ID range of the server.
+// The outputs number their modes in the ID range of the server. The first has
+// the lower half, and the others have equal parts of the upper half.
 const SECOND_MODES: u32 = 0x40000
+const LATER_MODES: u32 = 0x2000
+
+fn kms_first_mode(index: i64) -> u32 {
+    if index == 0 { return 0x10000 }
+    return SECOND_MODES + (index - 1) as u32 * LATER_MODES
+}
+
+// The next ID that no mode has. After many monitors the range starts again.
+fn kms_mode_id(k: *Kms, old: *rr.DisplayModes) -> u32 {
+    let list = &k.options
+    let first = kms_first_mode(k.index)
+    var end = first + LATER_MODES
+    if k.index == 0 { end = SECOND_MODES }
+    while true {
+        if list.next_id < first || list.next_id >= end { list.next_id = first }
+        let id = list.next_id
+        list.next_id += 1
+        if rr.mode_index(list, id) < 0 && rr.mode_index(old, id) < 0 { return id }
+    }
+    return 0
+}
 
 fn kms_add_mode(k: *Kms, source: *Mode, old: *rr.DisplayModes, percent: u16, physical_id: u32) -> i64 {
     var timing = kms_timing(source)
@@ -233,12 +401,8 @@ fn kms_add_mode(k: *Kms, source: *Mode, old: *rr.DisplayModes, percent: u16, phy
             let prior = &old.entries[i]
             if prior.linked && rr.mode_same(prior, &entry) { entry.id = prior.id; break }
         }
-    } else if !k.secondary && k.count == 0 { entry.id = rr.MODE_ID }
-    if entry.id == 0 {
-        if (!k.secondary && list.next_id >= SECOND_MODES) || list.next_id > ID_MASK { return -1 }
-        entry.id = list.next_id
-        list.next_id += 1
-    }
+    } else if k.index == 0 && k.count == 0 { entry.id = rr.MODE_ID }
+    if entry.id == 0 { entry.id = kms_mode_id(k, old) }
     let index = k.count
     k.available[index] = source[0]
     list.entries[index] = entry
@@ -250,9 +414,8 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
     if startup < 0 || startup >= c.count as i64 || c.modes == null ||
        !usable_timing(&c.modes[startup]) { return false }
     let list = &k.options
-    list[0] = rr.DisplayModes { native: true, next_id: 0x10000 }
+    list[0] = rr.DisplayModes { native: true, next_id: kms_first_mode(k.index) }
     k.count = 0
-    if k.secondary { list.next_id = SECOND_MODES }
     if old.native { list.next_id = old.next_id }
     let max = &c.modes[startup]
     if kms_add_mode(k, max, old, 0, 0) != 0 { return false }
@@ -284,7 +447,7 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
     }
     var restored = requested < 0
     for pass in 0..2 {
-        if pass == 1 && !k.secondary && (k.peer == null || !k.peer.known) { break }
+        if pass == 1 && k.index == 0 && !kms_others_known(k) { break }
         for i in 0..(c.count as i64) {
             let m = &c.modes[i]
             if !usable_timing(m) { continue }
@@ -337,32 +500,35 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
     var matched: bool
     var failed: bool
     for i in 0..(r.connector_count as i64) {
+        if !k.known && k.all != null && i < 32 && (k.all.tried & (1u32 << i)) != 0 { continue }
+        // Asking a port for its monitor takes time. Leave those of the others.
+        let port = drmModeGetConnectorCurrent(k.fd as i32, r.connectors[i])
+        if port == null { failed = true; continue }
+        let mine = kms_own_port(k, port)
+        drmModeFreeConnector(port)
+        if !mine { continue }
         let c = drmModeGetConnector(k.fd as i32, r.connectors[i])
         if c == null { failed = true; continue }
-        // DRM object IDs can change across seat acquisition. Match ports
-        // by connector type and instance, never by enumeration position.
-        if (k.known && (k.port_kind != c.kind || k.port_number != c.number)) ||
-           (k.peer != null && k.peer.known && k.peer.port_kind == c.kind && k.peer.port_number == c.number) {
-            drmModeFreeConnector(c)
-            continue
-        }
+        if !kms_own_port(k, c) { drmModeFreeConnector(c); continue }
         matched = true
         if c.connection == 2 {
             disconnected += 1
             // fbcon may still be driving this now-disconnected port on
             // VT return. Only disable a freshly resolved exclusive CRTC.
-            if k.known && k.peer != null && k.peer.known && c.encoder != 0 &&
-               kms_crtc(k, r, c) && k.assigned {
-                if kms_atomic(k) { atomic_drop(k.card, c.id, k.previous.id) }
-                else { drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) }
+            if k.known && kms_others_known(k) && c.encoder != 0 {
+                if kms_crtc(k, r, c) && k.assigned {
+                    if kms_atomic(k) { atomic_drop(k.card, c.id, k.crtc) }
+                    else { drmModeSetCrtc(k.fd as i32, k.crtc, 0, 0, 0, null, 0, null) }
+                }
                 k.assigned = false
                 k.previous = Crtc {}
+                k.crtc = 0
             }
         }
         var index = mode_nearest(c, width, height, millihz)
-        if index < 0 && k.secondary && !old.native { index = mode_nearest(c, 0, 0, millihz) }
+        if index < 0 && k.index > 0 && !old.native { index = mode_nearest(c, 0, 0, millihz) }
         var catalogued = index >= 0 && kms_catalog(k, c, index, old)
-        if !catalogued && old.native && k.peer != null && k.peer.known {
+        if !catalogued && old.native && kms_others_known(k) {
             // A replacement display may lack either the startup timing
             // or the active mode. Expose its own list, initially blank.
             var inactive = old[0]
@@ -370,12 +536,13 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
             index = mode_nearest(c, 0, 0, millihz)
             catalogued = index >= 0 && kms_catalog(k, c, index, &inactive)
         }
-        let ok = catalogued && kms_crtc(k, r, c)
+        // The very first output needs a CRTC. Others can wait for one.
+        let ok = catalogued && kms_crtc(k, r, c) && (k.crtc != 0 || old.native || k.index > 0)
+        if !ok { k.crtc = 0 }
         if ok {
+            if k.all != null && i < 32 { k.all.tried |= 1u32 << i }
             k.connector = c.id
-            for j in 0..(r.crtc_count as i64) {
-                if j < 32 && r.crtcs[j] == k.previous.id { k.crtc_mask = 1u32 << j }
-            }
+            kms_find_mask(k, r)
             k.port_kind = c.kind
             k.port_number = c.number
             k.known = true
@@ -387,6 +554,18 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
     k.unplugged = (disconnected > 0 && (k.known || disconnected == r.connector_count)) ||
         (k.known && !matched && !failed)
     return false
+}
+
+// DRM object IDs can change across seat acquisition. Match ports by connector
+// type and instance, never by enumeration position. An output without a port
+// can have each one that no other output has.
+fn kms_own_port(k: *Kms, c: *Connector) -> bool {
+    if k.known { return k.port_kind == c.kind && k.port_number == c.number }
+    for i in 0..kms_count(k) {
+        let o = kms_at(k, i)
+        if o != k && o.known && o.port_kind == c.kind && o.port_number == c.number { return false }
+    }
+    return true
 }
 
 // Once a second port is discovered the root can grow beyond the first
@@ -465,7 +644,7 @@ fn kms_set(list: []const AtomicSet) -> i64 {
 
 // Ask for a page flip with an event.
 fn kms_flip(k: *Kms, fb: u32) -> i64 {
-    if !kms_atomic(k) { return drmModePageFlip(k.fd as i32, k.previous.id, fb, 1, k.tag as *void) as i64 }
+    if !kms_atomic(k) { return drmModePageFlip(k.fd as i32, k.crtc, fb, 1, k.tag as *void) as i64 }
     let error = atomic_flip(k, fb)
     if error != ATOMIC_UNSURE { return error }
     // It may be on its way to the screen, so it counts as sent until the
@@ -480,18 +659,19 @@ fn kms_modeset(k: *Kms, fb: u32, m: *Mode) -> bool {
         if fb == 0 { return hc.hdr_set(&k.hdr, null, 0, 0, 0) }
         return kms_connected(k) && hc.hdr_set(&k.hdr, m as *void, fb, m.width, m.height)
     }
-    if fb == 0 { return drmModeSetCrtc(k.fd as i32, k.previous.id, 0, 0, 0, null, 0, null) == 0 }
-    return drmModeSetCrtc(k.fd as i32, k.previous.id, fb, 0, 0, &k.connector, 1, m) == 0
+    if k.crtc == 0 { return fb == 0 }
+    if fb == 0 { return drmModeSetCrtc(k.fd as i32, k.crtc, 0, 0, 0, null, 0, null) == 0 }
+    return drmModeSetCrtc(k.fd as i32, k.crtc, fb, 0, 0, &k.connector, 1, m) == 0
 }
 
 fn kms_color_open(k: *Kms, spec: *const u8) -> bool {
     if spec == null { return true }
     k.transformed = true
     if !color_parse(&k.color, spec) { return false }
-    var reserved: u32
-    if k.peer != null { reserved = k.peer.hdr.plane }
+    var planes: [MAX_OUTPUTS]u32
+    for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k { planes[i] = o.hdr.plane } }
     if k.color.hdr && (k.crtc_mask == 0 ||
-        !hc.hdr_open(&k.hdr, k.fd as i32, k.connector, k.previous.id, k.previous.fb, k.crtc_mask, reserved)) {
+        !hc.hdr_open(&k.hdr, k.fd as i32, k.connector, k.crtc, k.previous.fb, k.crtc_mask, planes[..])) {
         io_eprintln("HDR10 requires compatible SDR state, EDID and atomic driver")
         return false
     }
@@ -507,7 +687,18 @@ fn kms_give_up(k: *Kms, restore: bool) -> bool {
     if restore && k.assigned {
         return drmModeSetCrtc(k.fd as i32, old.id, old.fb, old.x, old.y, &k.connector, 1, &old.mode) == 0
     }
-    return drmModeSetCrtc(k.fd as i32, old.id, 0, 0, 0, null, 0, null) == 0
+    return k.crtc == 0 || drmModeSetCrtc(k.fd as i32, k.crtc, 0, 0, 0, null, 0, null) == 0
+}
+
+// Old calls: free each CRTC that its output has not had from the start, before
+// the outputs get back what they had.
+fn kms_free_routes(heads: *KmsHeads) {
+    for i in 0..heads.count {
+        let k = &heads.list[i]
+        if k.fd < 0 || !k.active || k.crtc == 0 || k.crtc == k.previous.id || drmIsMaster(k.fd as i32) != 1 { continue }
+        flip_drain(k)
+        if kms_modeset(k, 0, null) { flip_replaced(k); k.crtc = 0 }
+    }
 }
 
 // Only the card owner closes the seat device. Preserve port identity and
@@ -539,7 +730,8 @@ fn kms_retire(k: *Kms, restore: bool) {
     color_free(&k.color)
     for i in 0..2 { kms_free_buffer(k, &k.screens[i]); kms_free_buffer(k, &k.maybe[i]) }
     if k.staging != null { heap_free(k.staging as *u8) }
-    let next = Kms { fd: k.fd, card: k.card, peer: k.peer, secondary: k.secondary, clock: k.clock,
+    if k.way.connector != null { k.way.connector.held = false }
+    let next = Kms { fd: k.fd, card: k.card, all: k.all, index: k.index, clock: k.clock,
         cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag,
         flip: FlipState { gone: k.flip.gone, image_shown: k.flip.image_shown, own_shown: k.flip.own_shown } }
     k[0] = next
@@ -557,9 +749,9 @@ fn kms_prepare_head(k: *Kms, s: *Server, width: u16, height: u16, old: *rr.Displ
     var h = height
     if old.native { w = old.entries[0].width; h = old.entries[0].height }
     if !kms_choose(k, w, h, s.requested_millihz, old) { return false }
-    var spec = s.native_color
-    if k.secondary { spec = s.native_color2 }
-    let colored = kms_color_open(k, spec)
+    // Without a way to the monitor it is there, but off.
+    if k.options.current >= 0 && !kms_route(k, false) { k.options.current = -1 }
+    let colored = kms_color_open(k, s.outputs[k.index].color)
     if colored && kms_atomic(k) && !atomic_claim(k) { k.card.refused = true }
     if !colored || (kms_atomic(k) && k.card.refused) ||
        !kms_buffer(k, &k.screens[0], &k.mode) || !kms_buffer(k, &k.screens[1], &k.mode) {
@@ -602,22 +794,49 @@ fn kms_activate(k: *Kms, s: *Server) -> bool {
     return true
 }
 
-// Can both outputs be on at the same time, as they are prepared? Only atomic
-// control can tell without trying.
-fn kms_fits(a: *Kms, b: *Kms) -> bool {
-    if !kms_atomic(a) { return true }
-    let both: [2]AtomicSet = [kms_wanted(a), kms_wanted(b)]
-    return !atomic_refusal(atomic_set(both[..], true))
+// The settings of all prepared outputs. With `more` only outputs before it and
+// `more` itself keep what they have, the later ones count as off.
+fn kms_wanted_all(heads: *KmsHeads, out: *AtomicSet, more: i64) -> i64 {
+    var n: i64
+    for i in 0..heads.count {
+        let k = &heads.list[i]
+        if !kms_ready(k) { continue }
+        out[n] = kms_wanted(k)
+        if i > more { out[n] = AtomicSet { k: k } }
+        n += 1
+    }
+    return n
 }
 
-// Both outputs in the same moment.
-fn kms_activate_both(a: *Kms, b: *Kms, s: *Server) -> bool {
-    if !kms_first_picture(a, s) || !kms_first_picture(b, s) { return false }
-    let both: [2]AtomicSet = [kms_wanted(a), kms_wanted(b)]
-    let error = kms_set(both[..])
-    if error != 0 { a.card.refused = atomic_refusal(error); return false }
-    kms_activated(a)
-    kms_activated(b)
+// Leave on what can be on at the same time, as prepared. Only atomic control
+// can tell without trying. An output with a requested color is not given up.
+fn kms_fit(heads: *KmsHeads, s: *Server) {
+    var list: [MAX_OUTPUTS]AtomicSet
+    let all = kms_wanted_all(heads, &list[0], heads.count)
+    if all < 2 || !kms_atomic(list[0].k) || !atomic_refusal(atomic_set(list[..all], true)) { return }
+    var lit: i64
+    for i in 0..heads.count {
+        let k = &heads.list[i]
+        if !kms_ready(k) || k.disabled { continue }
+        lit += 1
+        if lit == 1 || s.outputs[i].color != null { continue }
+        let n = kms_wanted_all(heads, &list[0], i)
+        if !atomic_refusal(atomic_set(list[..n], true)) { continue }
+        // RandR can still switch it on when another one is off.
+        k.options.current = -1
+        k.disabled = true
+    }
+}
+
+// All prepared outputs in the same moment.
+fn kms_activate_all(heads: *KmsHeads, s: *Server) -> bool {
+    var list: [MAX_OUTPUTS]AtomicSet
+    let n = kms_wanted_all(heads, &list[0], heads.count)
+    if n == 0 { return true }
+    for want in list[..n] { if !kms_first_picture(want.k, s) { return false } }
+    let error = kms_set(list[..n])
+    if error != 0 { list[0].k.card.refused = atomic_refusal(error); return false }
+    for want in list[..n] { kms_activated(want.k) }
     return true
 }
 
@@ -640,8 +859,7 @@ fn kms_darken(k: *Kms) -> bool {
 // Nothing scans out a dark head's buffers. Paint the front one first, so the
 // picture from before the switch-off is never shown again.
 fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
-    var list = &s.monitor.list
-    if k.secondary { list = &s.monitor2.list }
+    let list = &s.outputs[k.index].monitor.list
     let front = &k.screens[k.front]
     let view = rr.mode_active(&k.options)
     let root = &s.windows[0]
@@ -673,16 +891,25 @@ fn kms_lighten(k: *Kms, s: *Server) {
     k.poll_ns = 0
 }
 
-// Atomic control lights two dark outputs in the same moment. When that fails
+// Atomic control lights all dark outputs in the same moment. When that fails
 // each one is tried alone.
-fn kms_lighten_both(a: *Kms, b: *Kms, s: *Server) {
-    if b == null { kms_lighten(a, s); return }
-    if kms_atomic(a) && a.dark && b.dark {
-        for i in 0..2 { kms_buffer_invalidate(&a.screens[i]); kms_buffer_invalidate(&b.screens[i]) }
-        let both: [2]AtomicSet = [kms_wanted(a), kms_wanted(b)]
-        if kms_repaint_front(a, s) && kms_repaint_front(b, s) && kms_set(both[..]) == 0 {
+fn kms_lighten_all(owner: *Kms, s: *Server) {
+    var list: [MAX_OUTPUTS]AtomicSet
+    var n: i64
+    var ready = true
+    for i in 0..kms_count(owner) {
+        let k = kms_at(owner, i)
+        if !k.dark { continue }
+        list[n] = kms_wanted(k)
+        n += 1
+        for j in 0..2 { kms_buffer_invalidate(&k.screens[j]) }
+        ready = ready && kms_atomic(k)
+    }
+    if n > 1 && ready {
+        for want in list[..n] { ready = ready && kms_repaint_front(want.k, s) }
+        if ready && kms_set(list[..n]) == 0 {
             let now = os_clock_ns() as u64 / 1000
-            for want in both {
+            for want in list[..n] {
                 want.k.dark = false
                 want.k.scene_dirty = true
                 var timing = kms_timing(&want.k.mode)
@@ -691,19 +918,24 @@ fn kms_lighten_both(a: *Kms, b: *Kms, s: *Server) {
             return
         }
     }
-    kms_lighten(a, s)
-    kms_lighten(b, s)
+    for want in list[..n] { kms_lighten(want.k, s) }
 }
 
-fn kms_darken_both(a: *Kms, b: *Kms) -> bool {
-    if kms_atomic(a) && kms_lit(a) && kms_lit(b) {
-        let both: [2]AtomicSet = [AtomicSet { k: a }, AtomicSet { k: b }]
-        if drmIsMaster(a.fd as i32) != 1 || !flip_set_all(both[..]) { return false }
-        kms_darkened(a)
-        kms_darkened(b)
+fn kms_darken_all(owner: *Kms) -> bool {
+    var list: [MAX_OUTPUTS]AtomicSet
+    var n: i64
+    for i in 0..kms_count(owner) {
+        let k = kms_at(owner, i)
+        if kms_lit(k) { list[n] = AtomicSet { k: k }; n += 1 }
+    }
+    if n == 0 { return true }
+    if !kms_atomic(list[0].k) {
+        for want in list[..n] { if !kms_darken(want.k) { return false } }
         return true
     }
-    return kms_darken(a) && (b == null || kms_darken(b))
+    if drmIsMaster(owner.fd as i32) != 1 || !flip_set_all(list[..n]) { return false }
+    for want in list[..n] { kms_darkened(want.k) }
+    return true
 }
 
 fn kms_power(s: *Server, on: bool) -> bool {
@@ -711,11 +943,11 @@ fn kms_power(s: *Server, on: bool) -> bool {
     if k == null { return false }
     if !on {
         direct_leave(s)
-        let dark = kms_darken_both(k, k.peer)
+        let dark = kms_darken_all(k)
         direct_advance(s, os_clock_ns())
         if dark { return true }
     }
-    kms_lighten_both(k, k.peer, s)
+    kms_lighten_all(k, s)
     return on
 }
 
@@ -729,12 +961,12 @@ fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
         if kind == 2 {
             if n < 32 { return false }
             let tag = read32(events, pos + 8, false) as u64 | (read32(events, pos + 12, false) as u64 << 32)
-            var k = owner
-            if !k.pending || k.tag != tag { k = owner.peer }
-            if k == null || !k.pending || k.tag != tag { pos += n; continue }
+            var k: *Kms
+            for i in 0..kms_count(owner) { let o = kms_at(owner, i); if o.pending && o.tag == tag { k = o } }
+            if k == null { pos += n; continue }
             // drm_event_vblank. Older kernels leave crtc_id at zero.
             let crtc = read32(events, pos + 28, false)
-            if crtc != 0 && crtc != k.previous.id { pos += n; continue }
+            if crtc != 0 && crtc != k.crtc { pos += n; continue }
             let sec = read32(events, pos + 16, false)
             let usec = read32(events, pos + 20, false)
             let sequence = read32(events, pos + 24, false)
@@ -789,6 +1021,15 @@ fn kms_connected(k: *Kms) -> bool {
     return true
 }
 
+// The description of the connected monitor, 0 bytes without one.
+fn kms_edid(k: *Kms, out: []u8) -> i64 {
+    if k.card == null { return 0 }
+    let c = drmModeGetConnectorCurrent(k.fd as i32, k.connector)
+    if c == null { return 0 }
+    defer drmModeFreeConnector(c)
+    return card_edid(k.card, c.property_count, c.properties, c.values, out)
+}
+
 fn kms_buffer_invalidate(buf: *ScanBuffer) {
     buf.valid = false
     buf.painted = ScanRect {}
@@ -797,8 +1038,7 @@ fn kms_buffer_invalidate(buf: *ScanBuffer) {
 // A partial cursor repaint is only safe when this exact buffer already holds
 // the current scene for the same viewport, gamma, saver and stride.
 fn kms_gamma(s: *Server, buf: *ScanBuffer) -> *mon.OutputGamma {
-    if buf.secondary { return &s.monitor2.correction }
-    return &s.monitor.correction
+    return &s.outputs[buf.output].monitor.correction
 }
 
 fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16) -> bool {
@@ -832,7 +1072,7 @@ fn kms_record_scene(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16
 fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     let stride = buf.pitch as i64 / 4
     let count = m.width as i64 * m.height as i64
-    buf.secondary = k.secondary
+    buf.output = k.index
     let correct = kms_gamma(s, buf).active || k.transformed
     // Avoid rereading a write-combined DRM mapping for every corrected
     // pixel. Fall back to in-place conversion if staging is unavailable.
@@ -901,15 +1141,14 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
     return false
 }
 
-// Distribute damage before either head can acknowledge it. A blocked
+// Distribute damage before any head can acknowledge it. A blocked
 // head retains both kinds of work until its own flip is accepted.
 fn kms_latch_damage(k: *Kms, s: *Server) {
     let cursor = k.cursor != null && k.cursor.native_dirty
-    k.scene_dirty = k.scene_dirty || s.repaint
-    k.cursor_dirty = k.cursor_dirty || cursor
-    if k.peer != null {
-        k.peer.scene_dirty = k.peer.scene_dirty || s.repaint
-        k.peer.cursor_dirty = k.peer.cursor_dirty || cursor
+    for i in 0..kms_count(k) {
+        let o = kms_at(k, i)
+        o.scene_dirty = o.scene_dirty || s.repaint
+        o.cursor_dirty = o.cursor_dirty || cursor
     }
     s.repaint = false
     if k.cursor != null { k.cursor.native_dirty = false }
@@ -920,8 +1159,7 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let dirty = k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty)
     let scene = k.scene_dirty || s.repaint
     if !scene && !dirty { return KMS_PRESENT_IDLE }
-    var list = &s.monitor.list
-    if k.secondary { list = &s.monitor2.list }
+    let list = &s.outputs[k.index].monitor.list
     let x = list.x
     let y = list.y
     let buf = &k.screens[1 - k.front]
@@ -949,20 +1187,42 @@ fn kms_commit_present(k: *Kms, s: *Server) {
 fn kms_painted(k: *Kms, s: *Server) {
     k.scene_dirty = false
     k.cursor_dirty = false
-    if k.peer == null {
+    if k.all == null {
         s.repaint = false
         if k.cursor != null { k.cursor.native_dirty = false }
     }
 }
 
-fn kms_select(s: *Server, slot: i64, x: u16, y: u16) -> bool {
-    return kms_select_head(s.native_ctx as *Kms, s, slot, x, y)
+fn kms_select(s: *Server, output: i64, slot: i64, x: u16, y: u16) -> bool {
+    let owner = s.native_ctx as *Kms
+    if owner == null || output < 0 || output >= kms_count(owner) { return false }
+    return kms_select_head(kms_at(owner, output), s, slot, x, y)
 }
 
-fn kms_select2(s: *Server, slot: i64, x: u16, y: u16) -> bool {
-    let owner = s.native_ctx as *Kms
-    if owner == null { return false }
-    return kms_select_head(owner.peer, s, slot, x, y)
+// Show a buffer on an output. One without a CRTC gets one first, and the
+// outputs that have to make room move in the same commit.
+fn kms_switch_on(k: *Kms, fb: u32, m: *Mode) -> bool {
+    if k.crtc != 0 || k.all == null { return k.crtc != 0 && flip_set(k, fb, m) }
+    var old: [MAX_OUTPUTS]KmsRoute
+    for i in 0..MAX_OUTPUTS { old[i] = kms_route_of(&k.all.list[i]) }
+    if !kms_route(k, true) { return false }
+    var list: [MAX_OUTPUTS]AtomicSet
+    list[0] = AtomicSet { k: k, fb: fb, mode: m }
+    var n: i64 = 1
+    for i in 0..k.all.count {
+        let o = &k.all.list[i]
+        if o != k && kms_lit(o) && o.crtc != old[i].crtc { list[n] = kms_wanted(o); n += 1 }
+    }
+    if !flip_set_all(list[..n]) {
+        if !k.flip.gone { for i in 0..MAX_OUTPUTS { kms_route_put(&k.all.list[i], old[i]) } }
+        return false
+    }
+    for want in list[1..n] {
+        want.k.scene_dirty = true
+        var timing = kms_timing(&want.k.mode)
+        frame_attach(want.k.clock, &timing, os_clock_ns() as u64 / 1000)
+    }
+    return true
 }
 
 fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
@@ -983,7 +1243,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     }
     let m = &k.available[slot]
     let view = &k.options.entries[slot]
-    if !s.dual && (view.width as u32 + x as u32 > k.available[0].width as u32 ||
+    if s.output_count == 1 && (view.width as u32 + x as u32 > k.available[0].width as u32 ||
        view.height as u32 + y as u32 > k.available[0].height as u32) { return false }
     // The output buffer must have the exact mode size. Presenting a
     // smaller viewport of a large BO can cause a second scale on virtio.
@@ -1001,7 +1261,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     var ready = true
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
     else { kms_paint(k, s, back, x, y, m) }
-    if !ready || !flip_set(k, back.id, m) {
+    if !ready || !kms_switch_on(k, back.id, m) {
         if resize && k.flip.gone { k.maybe = pair }
         else if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }
         else { kms_buffer_invalidate(back) }
@@ -1023,11 +1283,12 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     return true
 }
 
-// Preserve head parity and never recycle a tag after a rejection or timeout.
+// No two heads share a tag, and a tag is never used again after a rejection or
+// timeout.
 fn kms_next_tag(k: *Kms) -> bool {
-    if k.tag == 0 && k.secondary { k.tag = 1 }
-    if k.tag >= 0xfffffffffffffffeu64 { return false }
-    k.tag += 2
+    if k.tag == 0 { k.tag = k.index as u64 }
+    if k.tag > 0xffffffffffffffffu64 - MAX_OUTPUTS as u64 { return false }
+    k.tag += MAX_OUTPUTS as u64
     return true
 }
 
