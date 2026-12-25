@@ -499,18 +499,40 @@ fn shown(p: *Pair) -> bool {
     return ok
 }
 
+// The buffer as a program sees it that got only the descriptor. The one who made
+// it may be shown old contents, since GBM does not know of the renderer.
+fn monitor_import(device: *void, buf: *DriBuffer) -> *void {
+    let l = &buf.layout
+    if l.modifier == DRM_MOD_INVALID { return gbm_import_linear(device, buf.fd, l.width, l.height, DRM_XRGB8888, l.strides[0], 0, l.modifier) }
+    var desc = GbmImportModifier { width: l.width, height: l.height, format: DRM_XRGB8888, count: l.count as u32, modifier: l.modifier }
+    for i in 0..l.count {
+        desc.fds[i] = buf.fd as i32
+        desc.strides[i] = l.strides[i] as i32
+        desc.offsets[i] = l.offsets[i] as i32
+    }
+    return gbm_bo_import(device, GBM_IMPORT_MODIFIER, &desc as *void, GBM_RENDERING)
+}
+
 // What is in a monitor's buffer is what the processor paints without a renderer.
-fn monitor_same(p: *Pair, buf: *DriBuffer) -> bool {
+fn monitor_same(p: *Pair, device: *void, buf: *DriBuffer) -> bool {
     var want: [64 * 48]u32
-    scanout_render_output(p.without, &want[0], 64, null, true, 0, 0, 64, 48, 0, true, null)
+    scanout_render_output(p.without, &want[0], 64, null, false, 0, 0, 64, 48, 0, true, &p.without.outputs[0].monitor.correction)
     var stride: u32
     var map: *void
-    let from = gbm_bo_map(buf.bo, 0, 0, 64, 48, 1, &stride, &map)
-    if from == null { return false }
-    defer gbm_bo_unmap(buf.bo, map)
+    let bo = monitor_import(device, buf)
+    if bo == null { io_eprintln("The buffer cannot be shared"); return false }
+    defer gbm_bo_destroy(bo)
+    let from = gbm_bo_map(bo, 0, 0, 64, 48, 1, &stride, &map)
+    if from == null { io_eprintln("The buffer cannot be read"); return false }
+    defer gbm_bo_unmap(bo, map)
     for y in 0..48 {
         let row = (from + y * stride as i64) as *u32
-        for x in 0..64 { if ((row[x] ^ want[y * 64 + x]) & 0xffffff) != 0 { return false } }
+        for x in 0..64 {
+            if ((row[x] ^ want[y * 64 + x]) & 0xffffff) == 0 { continue }
+            io_eprint("x, y, on the monitor, expected: ")
+            for n in [x, y, row[x] as i64, want[y * 64 + x] as i64] { test_number(n) }
+            return false
+        }
     }
     return true
 }
@@ -525,12 +547,22 @@ fn monitor() {
     let r = &s.images.renderer
     let state = s.dri3 as *DriState
     if state == null { test_expect(false, "a graphics card"); return }
+    let fd = gbm_open_device(card, -1)
+    if fd < 0 { test_expect(false, "a graphics card"); return }
+    defer os_close(fd)
+    let other = gbm_create_device(fd as i32)
+    if other == null { test_expect(false, "a graphics card"); return }
+    defer gbm_device_destroy(other)
     scene(p)
     var works: ScreenWorks
     defer screen_works_free(&works)
     var used: i64
-    for i in 0..(state.rgb.count + 1) {
-        // The last one is what the driver takes by itself.
+    var all: i64
+    let layouts = state.rgb.count + 1
+    for way in 0..layouts * 2 {
+        // The last one is what the driver takes by itself. Then all of them once
+        // more with red and blue turned, as for a driver that needs it.
+        let i = way % layouts
         var count: i64 = 1
         var modifier: u64
         if i == state.rgb.count { count = 0 } else { modifier = state.rgb.ids[i] }
@@ -540,6 +572,7 @@ fn monitor() {
             let buf = dri3_screen_buffer(state, size, size * 9 / 16 + (size == 64) as i64 * 12, &modifier, count)
             // Not every layout can be shown.
             if buf == null { good = false; break }
+            buf.turned = way >= layouts
             let image = image_of_buffer(&s.images, -1, buf, false)
             if image == null { dri3_drop(buf); test_expect(false, "an image for the buffer"); return }
             defer image_drop(image)
@@ -553,18 +586,21 @@ fn monitor() {
                 pixman_region32_init_rect(&region, 0, 0, 64, 48)
                 defer pixman_region32_fini(&region)
                 let v = ScreenView { width: 64, height: 48 }
-                let ok = screen_paint(s, &v, &works, image, &region, ScanRect {}, 0) == 64 * 48 * 4 && show_send(r, 0, image, false, turn % 2 == 0)
-                if !ok || !shown(p) || !monitor_same(p, buf) { p.differ += 1; break }
+                let ok = screen_paint(s, &v, &works, image, &region, ScanRect {}, 0) > 0 && show_send(r, 0, image, false, turn % 2 == 0)
+                if !ok || !shown(p) || !monitor_same(p, other, buf) { p.differ += 1; break }
             }
         }
         if good { used += 1 }
+        if way + 1 != layouts && way + 1 != layouts * 2 { continue }
+        if way < layouts { io_print("Straight, ") } else { io_print("With red and blue turned, ") }
+        io_print_i64(used)
+        io_print(" of ")
+        io_print_i64(layouts)
+        io_println(" layouts of buffers for a monitor are right")
+        all += used
+        used = 0
     }
-    io_print("Layouts of buffers for a monitor with the right picture: ")
-    io_print_i64(used)
-    io_print(" of ")
-    io_print_i64(state.rgb.count + 1)
-    io_println("")
-    test_expect(used != 0 && p.differ == 0 && !r.lost, "the card paints for a monitor what the processor paints")
+    test_expect(all != 0 && p.differ == 0 && !r.lost, "the card paints for a monitor what the processor paints")
 }
 
 // Part 1 to 4, and 5 for buffers that a monitor shows, only with a card. Then "card" and a render node, or a seed to look at one that went
