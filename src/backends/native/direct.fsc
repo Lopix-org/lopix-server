@@ -42,6 +42,10 @@ const DIRECT_IDLE_NS: i64 = 250000000
 // After a lost event, copy for this long. It doubles up to 64 times.
 const DIRECT_BAR_NS: i64 = 2000000000
 const DIRECT_GOOD = 60
+// A stay that others end before this time was not worth its two changes. After the
+// second one in a row the frames are copied for this long, then for 2, 4 and at most
+// 8 times as long.
+const DIRECT_SHORT_NS: i64 = 1000000000
 
 // What direct_try did with a job.
 const DIRECT_NO = 0
@@ -67,8 +71,20 @@ struct DirectState {
     // The event of `next` was lost. The window has its pixels.
     lost: bool,
     expires: i64, barred: i64, losses: i64, good: i64,
+    // The last look at the time, the begin of this stay, and how many short ones
+    // came one after the other.
+    now: i64, since: i64, short: i64,
     ops: DirectOps,
     kind: DirectKind,
+}
+
+// Whether images may go to the monitor, as the options and the hardware have it. Not
+// by default with the old calls, which cannot test an image, and not when the
+// programs draw on another card than the one that has the monitor.
+fn direct_choose(s: *Server, k: *Kms) {
+    let state = s.dri3 as *DriState
+    s.direct_enabled = s.direct_wish == DIRECT_ALWAYS || (s.direct_wish == DIRECT_AUTO && s.atomic_kms &&
+        k.fd >= 0 && state != null && state.device != null && plate_same_card(state, k))
 }
 
 fn direct_size(buf: *DriBuffer, w: *Window) -> bool {
@@ -322,7 +338,7 @@ fn direct_lost(s: *Server, now: i64) {
     d.lost = true
     d.leaving = true
     d.good = 0
-    d.barred = now + (DIRECT_BAR_NS << min_i64(d.losses, 6))
+    d.barred = max_i64(d.barred, now + (DIRECT_BAR_NS << min_i64(d.losses, 6)))
     d.losses += 1
 }
 
@@ -335,6 +351,21 @@ fn direct_leave(s: *Server) {
     d.leaving = true
     if d.front.job != null { direct_save(s, d.front.job) }
     s.repaint = true
+}
+
+// The same, because of something that others did. When that comes again and again, as
+// from a recorder that reads the screen, every change would cost a refresh, so the
+// frames are copied for a while.
+fn direct_disturbed(s: *Server) {
+    let state = s.present as *PresentState
+    if state == null { return }
+    let d = &state.direct
+    if d.leaving || !direct_held(d) { return }
+    if d.now - d.since < DIRECT_SHORT_NS {
+        if d.short > 0 { d.barred = max_i64(d.barred, d.now + (DIRECT_SHORT_NS << min_i64(d.short - 1, 3))) }
+        d.short += 1
+    } else { d.short = 0 }
+    direct_leave(s)
 }
 
 // Requests that neither read nor change windows, images or the picture. All
@@ -361,9 +392,11 @@ fn direct_tick(s: *Server, now: i64) -> i64 {
     var frame = &d.next
     if frame.job == null { frame = &d.front }
     let idle = d.next.job == null && now >= d.expires
-    if idle || k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty && !pointer_fits(k, s, now)) ||
-       frame.job.steps.cancelled || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
-        direct_leave(s)
+    // Nobody disturbed it when its program only stopped or closed the window.
+    if idle || frame.job.steps.cancelled { direct_leave(s); return -1 }
+    if k.cursor_dirty || (k.cursor != null && k.cursor.native_dirty && !pointer_fits(k, s, now)) ||
+       !direct_scene(s, k, find_window(s, frame.job.target.window)) {
+        direct_disturbed(s)
         return -1
     }
     // Something changed under the window. Requests that touch the window itself
@@ -477,6 +510,7 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     k.direct_wait = true
     k.pointer.drawn = false
     k.sent_ns = now
+    if d.front.job == null || d.leaving { d.since = now }
     d.next = DirectFrame { job: job, id: id }
     // This image covers all that changed before it.
     d.leaving = false
