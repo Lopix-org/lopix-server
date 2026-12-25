@@ -1,0 +1,123 @@
+// Diskless guest: a Present job waits for a timeline of a real kernel, on the
+// render node of virtio-gpu. Another thread signals the point later. The
+// server must sleep until then, wake by the kernel and signal the release.
+import boot as machine
+import core.slots
+import std.io
+import std.mem
+import std.os
+import std.sync
+import core.model
+import core.windows
+import display.present
+import gpu.dri3
+import gpu.gbm
+import gpu.ready
+import gpu.timeline
+import graphics.draw
+import protocol.dispatch
+import protocol.wire
+
+const DELAY_MS = 60
+
+fn fail(stage: *const u8) -> bool { io_eprintln(stage); return false }
+
+fn load(path: *const u8) -> bool {
+    let module = os_open(path, 0, 0)
+    if module < 0 { return false }
+    defer os_close(module)
+    return @syscall(313, module, "", 0) == 0
+}
+
+struct Producer { line: *Timeline, point: u64 }
+fn produce(p: *Producer) {
+    os_sleep_ms(DELAY_MS)
+    timeline_signal(p.line, p.point)
+}
+
+fn new_line(dri: *DriState, id: u32, slot: i64) -> *Timeline {
+    var handle: u32
+    var object: i32
+    let fd = dri.fd as i32
+    if drmSyncobjCreate(fd, 0, &handle) != 0 { return null }
+    defer drmSyncobjDestroy(fd, handle)
+    if drmSyncobjHandleToFD(fd, handle, &object) != 0 { return null }
+    defer os_close(object as i64)
+    if timeline_import(&dri.timelines, fd, id, slot, object) != 0 { return null }
+    return timeline_find(&dri.timelines, id)
+}
+
+fn frame(s: *Server, dri: *DriState, w: *Window, acquire: *Timeline, release: *Timeline, point: u64) -> bool {
+    let c = &s.clients[0]
+    var q: [88]u8
+    q[0] = PRESENT_OPCODE
+    q[1] = 5
+    q[2] = 22
+    write32(q[..], 4, w.id, false)
+    write32(q[..], 8, c.base + 2, false)
+    write32(q[..], 32, acquire.id, false)
+    write32(q[..], 36, release.id, false)
+    present_write64(q[..], 40, point, false)
+    present_write64(q[..], 48, point, false)
+    dispatch_request(s, c, q[..])
+    let state = s.present as *PresentState
+    if state.count != 1 || c.out_len != 0 { return fail("PresentPixmapSynced not queued") }
+    // Past its target time the job waits for the acquire point only.
+    os_sleep_ms(20)
+    let now = os_clock_ns()
+    let next = present_poll_ns(s, now)
+    if state.count != 1 || acquire.waits != 1 || next - now < 900000000 { return fail("the server must sleep, not poll") }
+    var producer = Producer { line: acquire, point: point }
+    let begin = os_clock_ns()
+    var thread = thread_spawn(produce, &producer)
+    var look = DmaPoll { fd: dri.ready.ep as i32, events: 1 }
+    let woken = @syscall(7, &look, 1, 1000)
+    let slept = (os_clock_ns() - begin) / 1000
+    if !thread_join(&thread) { return fail("producer thread") }
+    io_print("Woken by the kernel after us ")
+    io_print_i64(slept)
+    io_println("")
+    if woken != 1 || slept < DELAY_MS * 1000 || slept > 500000 { return fail("no wake for the acquire point") }
+    if timeline_ready(release, point) { return fail("released too early") }
+    ready_drain(&dri.ready)
+    present_poll_ns(s, os_clock_ns())
+    return (state.count == 0 && acquire.waits == 0 && timeline_ready(release, point)) || fail("the frame must be done and its image released")
+}
+
+fn exercise(dri: *DriState) -> bool {
+    let s = server_new(8, 4)
+    if s == null { return fail("server allocation") }
+    s.dri3 = dri as *void
+    defer { s.dri3 = null; server_free(s) }
+    let c = client_open(s, 0)
+    c.active = true
+    let w = &s.windows[1]
+    s.window_top = 2
+    w[0] = Window { id: c.base + 1, parent: ROOT, mapped: true, width: 8, height: 4, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    win_insert(w.meta.parent, w, null)
+    if draw_allocate_pixmap(s, c, c.base + 2, 8, 4, 24, null) == null { return fail("pixmap") }
+    let acquire = new_line(dri, c.base + 3, 0)
+    let release = new_line(dri, c.base + 4, 0)
+    if acquire == null || release == null { return fail("timelines") }
+    let ok = frame(s, dri, w, acquire, release, 1) && frame(s, dri, w, acquire, release, 2)
+    timeline_disconnect(&dri.timelines, 0)
+    return ok
+}
+
+fn run() -> bool {
+    if !load("/virtio_dma_buf.ko") || !load("/virtio-gpu.ko") { return fail("load virtio-gpu") }
+    let path = "/dev/dri/renderD128"
+    var dri: DriState
+    dri.fd = os_open(path, 0x80002, 0)
+    if dri.fd < 0 { return fail("open the render node") }
+    defer os_close(dri.fd)
+    dri.timelines.available = timeline_probe(dri.fd as i32, path)
+    if !dri.timelines.available || !ready_open(&dri.ready) { return fail("no timelines") }
+    defer ready_close(&dri.ready)
+    ready_probe(&dri.ready, dri.fd as i32)
+    if !dri.ready.points { return fail("the kernel offers no wakes") }
+    return exercise(&dri)
+}
+
+fn main() -> i64 { return machine.boot(run, "TIMELINE") }
