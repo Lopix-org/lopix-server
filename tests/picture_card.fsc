@@ -16,6 +16,7 @@ import display.lend
 import display.present
 import display.scanout
 import gpu.dri3
+import gpu.cpu_wait
 import gpu.gbm
 import graphics.draw
 import graphics.image
@@ -429,12 +430,88 @@ fn copies(seed: i64, turned: bool) {
 
 fn proofs() -> *AimProofs { return (server.dri3 as *DriState).aims as *AimProofs }
 
+fn buffer_reads() {
+    let s = server
+    let c = reader()
+    defer server_disconnect(s, 5)
+    let id = c.base + 5
+    let buf = far_pixmap(c, id)
+    if buf == null { test_expect(false, "a linear pixmap"); return }
+    buf.state.metrics = &s.metrics
+    defer plates.memory.metrics = null
+    (buf.mapping as *u32)[0] = 0x123456
+    let maps = s.metrics.cpu_map_reads
+    let gpu = s.metrics.read_gpu_bytes
+    for i in 0..2 {
+        let a = asks(c, id, 0, 0, 8, 8, i == 1)
+        test_expect(take(c, &a) && pixels(c, &a)[0] == 0x123456, "the device gives back the pixmap")
+        // take dispatches directly. Finish the reply as run_batch does.
+        if c.taken_at != 0 { output_taken(c, c.passed) }
+    }
+    test_expect(s.metrics.read_gpu_bytes == gpu + 2 * 8 * 8 * 4 && s.metrics.cpu_map_reads == maps, "neither reply opens the buffer again")
+
+    // A partial plane mask needs the processor. Hold that read and the
+    // following request until the buffer is readable, even across a grab.
+    let saved = buf.fd
+    buf.fd = @syscall(290, 0, 0x80800)
+    var q: [24]u8
+    q[0] = 73
+    q[1] = 2
+    write16(q[..], 2, 5, false)
+    write32(q[..], 4, id, false)
+    write32(q[..], 12, plates.wide(1, 1) as u32, false)
+    write32(q[..], 16, 0xff, false)
+    q[20] = 127
+    write16(q[..], 22, 1, false)
+    let old = c.input
+    c.input = &q[0]
+    c.start = 0
+    c.in_len = q[..].len
+    c.out_len = 0
+    c.fd = buf.fd
+    let seq = c.seq
+    var budget = BatchBudget { started: true, deadline_ns: os_clock_ns() + 10000000000 }
+    let wait = &plates.memory.cpu[c.slot]
+    let _ = run_batch(s, c, &budget)
+    test_expect(c.start == 0 && c.seq == seq && wait.wake_ns > 0 && wait.wake_ns <= wait.target_ns && wake_deadlines(s, -1) == wait.wake_ns, "wait before dispatch")
+    s.grab = 0
+    var one: u64 = 1
+    let _ = @syscall(1, buf.fd, &one, 8)
+    let _ = run_batch(s, c, &budget)
+    test_expect(c.start == 0 && wake_deadlines(s, -1) == -1, "no alarm under a grab")
+    s.grab = -1
+    let writes = s.metrics.cpu_map_writes
+    let _ = run_batch(s, c, &budget)
+    test_expect(c.seq == seq + 2 && c.out_len == 36 && read32(c.output[0..36], 32, false) == 0x56, "the two requests run in order")
+    test_expect(s.metrics.cpu_map_reads == maps + 1 && s.metrics.cpu_map_writes == writes && wait.wake_ns == 0, "one read-only map")
+    c.input = old
+    c.start = 0
+    c.in_len = 0
+    c.fd = -1
+    let _ = @syscall(0, buf.fd, &one, 8)
+    wait.target_ns = 1
+    test_expect(!cpu_waits(s, c, 73, 2, q[..20]) && wait.wake_ns == 0 && plates.memory.expired == buf, "one last nonblocking check")
+    dri3_finish(s)
+    os_close(buf.fd)
+    buf.fd = saved
+
+    let a = asks(c, id, 0, 0, 8, 8, false)
+    test_expect(begun(c, &a), "another read has started")
+    drain()
+    ask(s, c, 54, 0, [id as i64][..])
+    let other = far_pixmap(c, id)
+    if other == null { test_expect(false, "reuse the pixmap name"); return }
+    (other.mapping as *u32)[0] = 0x654321
+    test_expect(take(c, &a) && pixels(c, &a)[0] == 0x654321, "the old answer never stands for another buffer")
+}
+
 fn aims() {
     if !plates.start(1, true) { test_expect(false, "a server"); return }
     plates.furnish()
     let s = server
     s.images.recovery.rest_ns = 1000000
     s.dri3 = &plates.memory as *void
+    buffer_reads()
     for seed in 1..3 { copies(seed, false) }
     test_expect(proofs().count == 1 && proofs().list[0].state == AIM_PLAIN, "one layout is known")
 

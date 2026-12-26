@@ -1,0 +1,63 @@
+// The explicitly named linear pixmaps of a core or SHM drawing request.
+// Check before dispatch, while the request is still first in its client's
+// input. No image or descriptor is kept across turns. A grab, a new name
+// or an earlier renderer job is checked again just as for any other request.
+import std.math
+import std.os
+import core.model
+import core.windows
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.read
+import graphics.render_gate
+import graphics.shm
+import protocol.wire
+
+struct CpuWait { wake_ns: i64, target_ns: i64, source_ns: i64 }
+
+fn cpu_buffer(s: *Server, id: u32) -> *DriBuffer {
+    if !pixmap_hinted(s, id) && find_window(s, id) != null { return null }
+    let pm = pixmap_lookup(s, id)
+    if pm == null || pm.dma == null { return null }
+    let buf = pm.dma as *DriBuffer
+    if buf.mapping == null || buf.failed || buf.pixels != null { return null }
+    return buf
+}
+
+// Leave Present's one-shot read watch alone. A short timer also works for
+// POLLOUT and ends at the same limit as dma_sync. The map rechecks readiness
+// and keeps both cache sync calls, including on the last, nonblocking try.
+fn cpu_busy(buf: *DriBuffer, write: bool, end: *i64, wait: *CpuWait) -> bool {
+    if buf == null { return false }
+    var p = DmaPoll { fd: buf.fd as i32, events: 1 }
+    if write { p.events = 4 }
+    let rc = @syscall(7, &p, 1, 0)
+    if rc != 0 && rc != -4 { return false }
+    let now = os_clock_ns()
+    if end[0] == 0 { end[0] = now + DMA_WAIT_MS * 1000000 }
+    if now >= end[0] { buf.state.expired = buf; return false }
+    wait.wake_ns = min_i64(now + 2000000, end[0])
+    return true
+}
+
+fn cpu_waits(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
+    let state = s.dri3 as *DriState
+    let wait = &state.cpu[c.slot]
+    let copy = op == 62 || op == 63
+    let shm = op == SHM_OPCODE && (minor == 3 || minor == 4)
+    if s.images.buffers != null && ((op >= 62 && op <= 73) || shm) && q.len >= 8 && (!copy || q.len >= 12) &&
+        !read_taken(s, c) {
+        var at: i64 = 4
+        if copy { at = 8 }
+        let target = cpu_buffer(s, read32(q, at, c.big))
+        if cpu_busy(target, op != 73 && !(shm && minor == 4), &wait.target_ns, wait) { return true }
+        if copy && state.expired == null {
+            let source = cpu_buffer(s, read32(q, 4, c.big))
+            if source != null && source != target && !gate_draws(s, c, op, minor, q) &&
+                cpu_busy(source, false, &wait.source_ns, wait) { return true }
+        }
+    }
+    wait[0] = CpuWait {}
+    return false
+}
