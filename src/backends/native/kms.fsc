@@ -1163,31 +1163,42 @@ fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u1
     buf.painted = pointer_rect(k, s, time_ms, x as i64, y as i64, w as i64, h as i64)
 }
 
+// Ordinary memory for so many pixels, or null. The memory of the card is slow to
+// read, so colors are corrected on the way there and not in place.
+fn kms_staging(k: *Kms, count: i64) -> *u32 {
+    if (k.staging == null || k.capacity < count) && count > 0 && count <= MAX_SCREEN_PIXELS {
+        let next = heap_alloc_zeroed(count * 4) as *u32
+        if next == null { return null }
+        if k.staging != null { heap_free(k.staging as *u8) }
+        k.staging = next
+        k.capacity = count
+    }
+    if k.capacity < count { return null }
+    return k.staging
+}
+
 fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     let stride = buf.pitch as i64 / 4
     let count = m.width as i64 * m.height as i64
     buf.output = k.index
     let correct = kms_gamma(s, buf).active || k.transformed
-    // Avoid rereading a write-combined DRM mapping for every corrected
-    // pixel. Fall back to in-place conversion if staging is unavailable.
-    if k.staging != null && (!correct || k.capacity < count) {
+    if k.staging != null && !correct {
         heap_free(k.staging as *u8)
         k.staging = null
         k.capacity = 0
     }
-    if correct && k.staging == null && count > 0 && count <= MAX_SCREEN_PIXELS {
-        k.staging = heap_alloc_zeroed(count * 4) as *u32
-        if k.staging != null { k.capacity = count }
-    }
+    // Without memory the colors are corrected in place.
+    var staging: *u32
+    if correct { staging = kms_staging(k, count) }
     let time = now_ms()
     if k.transformed {
-        var src = k.staging
+        var src = staging
         var pitch = m.width as i64
         if src == null { src = buf.pixels; pitch = stride }
         scanout_render_output(s, src, pitch, null, !k.pointer.bare, x, y, m.width, m.height, time, true, kms_gamma(s, buf))
         color_rows(&k.color, buf.pixels, stride, src, pitch, m.width as i64, m.height as i64)
     } else {
-        scanout_render_output(s, buf.pixels, stride, k.staging, !k.pointer.bare, x, y, m.width, m.height, time, true, kms_gamma(s, buf))
+        scanout_render_output(s, buf.pixels, stride, staging, !k.pointer.bare, x, y, m.width, m.height, time, true, kms_gamma(s, buf))
     }
     metrics_screen_frame(&s.metrics)
     metrics_screen_cpu(&s.metrics, m.width as i64, m.height as i64)
@@ -1202,19 +1213,28 @@ fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, 
     let bottom = min_i64(rect.y + rect.height, y as i64 + m.height as i64)
     if right <= left || bottom <= top { return }
     let stride = buf.pitch as i64 / 4
-    metrics_screen_cpu(&s.metrics, right - left, bottom - top)
+    let w = right - left
+    let h = bottom - top
+    metrics_screen_cpu(&s.metrics, w, h)
     let dst = buf.pixels + (top - y as i64) * stride + (left - x as i64)
-    scanout_render_output(s, dst, stride, null, !k.pointer.bare, left as u16, top as u16,
-        (right - left) as u16, (bottom - top) as u16, time_ms, true, kms_gamma(s, buf))
-    if k.transformed { color_rows(&k.color, dst, stride, dst, stride, right - left, bottom - top) }
+    var staging: *u32
+    if kms_gamma(s, buf).active || k.transformed { staging = kms_staging(k, w * h) }
+    if k.transformed {
+        var src = staging
+        var pitch = w
+        if src == null { src = dst; pitch = stride }
+        scanout_render_output(s, src, pitch, null, !k.pointer.bare, left as u16, top as u16, w as u16, h as u16, time_ms, true, kms_gamma(s, buf))
+        color_rows(&k.color, dst, stride, src, pitch, w, h)
+        return
+    }
+    scanout_render_output(s, dst, stride, staging, !k.pointer.bare, left as u16, top as u16, w as u16, h as u16, time_ms, true, kms_gamma(s, buf))
 }
 
 // Paint what this buffer lacks, and the pointer where it was and where it is. The
 // pointer is in the region as a whole, so no part of an older image stays. Idle
 // when the whole output has to be painted. `view` is a scaled one or null.
 fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, view: *rr.ScreenMode) -> i64 {
-    // The pointer alone is also painted in corrected colors.
-    if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(k, s))) { return KMS_PRESENT_IDLE }
+    if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { return KMS_PRESENT_IDLE }
     let time = now_ms()
     let next = pointer_rect(k, s, time, x as i64, y as i64, w as i64, h as i64)
     var region: PxRegion
@@ -1284,7 +1304,7 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
     if k.cursor != null { k.cursor.native_dirty = false }
     s.scene.heads = lit > 1
     s.scene.on = false
-    for i in 0..kms_count(k) { let o = kms_at(k, i); s.scene.on = s.scene.on || o.plates.state == PLATES_READY || (kms_lit(o) && lacks_fits(o, s)) }
+    for i in 0..kms_count(k) { let o = kms_at(k, i); s.scene.on = s.scene.on || o.plates.state == PLATES_READY || (kms_lit(o) && lacks_fits(s)) }
 }
 
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
@@ -1305,7 +1325,7 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let area = kms_area(s, k)
     if area.x2 > s.windows[0].width as i32 || area.y2 > s.windows[0].height as i32 { return KMS_PRESENT_ERROR }
     // kms_latch_damage tells the buffers what they lack.
-    return kms_paint_target(k, s, buf, x, y, &k.mode, view, scene && ((one && s.repaint) || !lacks_fits(k, s)))
+    return kms_paint_target(k, s, buf, x, y, &k.mode, view, scene && ((one && s.repaint) || !lacks_fits(s)))
 }
 
 fn kms_commit_present(k: *Kms, s: *Server) {

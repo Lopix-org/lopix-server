@@ -127,7 +127,7 @@ test-plates: build/test-plate_cases build/drm-stand-in.so
 .PHONY: test-parts
 build/test-parts_cases: tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
 test-parts: build/test-parts_cases build/drm-stand-in.so
-	@echo "build/test-parts_cases"; list=; for part in 1 2 3 4 5 6 7 8 9 a; do \
+	@echo "build/test-parts_cases"; list=; for part in 1 2 3 4 5 6 7 8 9 a b c d; do \
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-parts_cases $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
