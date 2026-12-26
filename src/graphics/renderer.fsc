@@ -85,6 +85,8 @@ const RENDER_NO = 2
 // when it first sees it and frees all of it on release. It uses `next` and
 // `after` from then on.
 struct DeviceCopy { id: u64, width: i64, height: i64, depth: u8, bytes: i64, data: *void, next: *DeviceCopy, after: u64,
+    // As a spare this agrees with that serial outside the last update.
+    matches: u64, difference: PxBox,
     // Commands of the stream that use it, and whether its image has let go.
     users: i64, gone: bool,
     // Its renderer has ended. Only the memory is left to free.
@@ -102,6 +104,8 @@ struct RenderInput { copy: *DeviceCopy, buffer: *DriBuffer, load: *const u32, pi
 // there is. A copy takes each pixel from dx, dy to the left and above.
 struct RenderCommand {
     id: u64, kind: u8, source: RenderInput, base: RenderInput, output: RenderInput,
+    // Null restores the whole base. A known spare may need no repair at all.
+    repair: *const PxBox, repairs: i64,
     boxes: *const PxBox, count: i64, dx: i64, dy: i64, pixel: u32,
     // Where the pixels of a RENDER_SAVE go, one box after the other in rows
     // without a gap. Without boxes it is the whole image.
@@ -150,6 +154,7 @@ struct RenderJob {
     serial: u64,
     command: RenderCommand, sent_ns: i64, account: *Account,
     source: *Image, target: *Image, region: PxRegion, save_bytes: i64,
+    repair: PxRegion,
     // The contents go here and not to the image.
     shadow: *u32,
     drawable: u32, x: i32, y: i32, done: fn(*Server, *RenderJob, bool), data: *void,
@@ -444,11 +449,35 @@ fn renderer_submit(s: *Server, ask: *const RenderAsk) -> i64 {
     var count: i32
     job.command.boxes = pixman_region32_rectangles(&job.region, &count)
     job.command.count = count as i64
+    if target.spare != null && command.output.copy == target.spare { renderer_repair(job) }
     account.uses += 1
     account.jobs += 1
     r.pending += 1
     renderer_send(r, job)
     return RENDER_SENT
+}
+
+// The old front becomes the spare only on success. A write from elsewhere
+// changes the serial, eviction loses the history, and a failed job leaves its
+// output unknown. Keep all coordinates in the clipped target's storage.
+fn renderer_repair(job: *RenderJob) {
+    let c = &job.command
+    let spare = c.output.copy
+    let known = spare.matches != 0 && spare.matches == job.target.serial
+    spare.matches = 0
+    if !known || c.base.copy == null || c.base.load != null || c.count > IMAGE_BOXES { return }
+    let b = spare.difference
+    pixman_region32_init_rect(&job.repair, b.x1, b.y1, (b.x2 - b.x1) as u32, (b.y2 - b.y1) as u32)
+    var count: i32
+    if pixman_region32_subtract(&job.repair, &job.repair, &job.region) != 0 {
+        let boxes = pixman_region32_rectangles(&job.repair, &count)
+        if count <= IMAGE_BOXES {
+            c.repair = boxes
+            c.repairs = count as i64
+            return
+        }
+    }
+    pixman_region32_fini(&job.repair)
 }
 
 // Take a result. One that nobody waits for changes nothing.
@@ -506,6 +535,8 @@ fn renderer_take(all: *Images, result: *const RenderResult) {
         if job.command.output.copy == target.spare {
             target.spare = target.copy
             target.copy = job.command.output.copy
+            target.spare.matches = target.serial
+            target.spare.difference = job.region.extents
         }
         target.device = target.serial
         target.drawn_ns = os_clock_ns()
@@ -533,7 +564,8 @@ fn renderer_count(r: *Renderer, job: *RenderJob) {
             r.copied_bytes += (box.x2 as i64 - box.x1 as i64) * (box.y2 as i64 - box.y1 as i64) * 4
         }
     }
-    if c.base.copy != null && c.base.copy != c.output.copy { r.copied_bytes += job.target.width * job.target.height * 4 }
+    if c.repair != null { r.copied_bytes += stream_bytes(&job.repair) }
+    else if c.base.copy != null && c.base.copy != c.output.copy { r.copied_bytes += job.target.width * job.target.height * 4 }
 }
 
 // The contents of an image have come back. They can be older than what the
@@ -743,6 +775,7 @@ fn renderer_fetch(r: *Renderer, image: *Image) -> bool {
 
 // Give back all that a job holds.
 fn renderer_free(job: *RenderJob) {
+    if job.command.repair != null { pixman_region32_fini(&job.repair) }
     if job.memory != null {
         memory_drop(job.memory)
         pixman_region32_fini(&job.region)
