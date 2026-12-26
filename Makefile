@@ -123,6 +123,14 @@ test-plates: build/test-plate_cases build/drm-stand-in.so
 	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
+# Outputs that the processor paints in parts, compared with whole pictures.
+.PHONY: test-parts
+build/test-parts_cases: tests/plate_cases.fsc tests/drm_stand_state.fsc tests/card_stage.fsc tests/picture_script.fsc
+test-parts: build/test-parts_cases build/drm-stand-in.so
+	@echo "build/test-parts_cases"; list=; for part in 1 2 3 4 5 6 7; do \
+	    $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-parts_cases $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+
 # Pictures that clients read: with the renderer, and of a game that the monitor
 # shows by itself.
 .PHONY: test-picture
@@ -349,7 +357,7 @@ test-software: input-devices
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
-test-software: test-power-kms test-flip-script test-atomic test-heads test-plates test-picture
+test-software: test-power-kms test-flip-script test-atomic test-heads test-plates test-parts test-picture
 test-software: check $(UNIT_BINS) $(BINARY) build/test-live build/test-wire_client build/test-layout_live build/test-layout_split_live build/test-groups_live build/test-refresh_live build/test-two_outputs_live build/test-nested_repeat build/test-nested_sdl build/test-allow_events_live build/test-replay_live build/test-xi_keys_live build/test-accessx_live build/test-xi_pointer_live build/test-xi_replay_live $(MODE_CLIENTS)
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 59.94
 	@$(SOFTWARE_SESSION) timeout 10 build/test-refresh_live 144

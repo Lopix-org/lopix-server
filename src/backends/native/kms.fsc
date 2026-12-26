@@ -19,6 +19,7 @@ import display.output_color
 import backends.native.hdr as hc
 import backends.native.direct
 import backends.native.flip
+import backends.native.lacks
 import backends.native.plates
 import backends.native.pointer
 import core.metrics
@@ -76,6 +77,8 @@ struct ScanBuffer {
     valid: bool, stride: u32, view_x: u16, view_y: u16, view_width: u16, view_height: u16,
     frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
     painted: ScanRect,
+    // What a valid buffer lacks beside the pointer.
+    lacks: Lacks,
     // The output whose gamma it is painted with.
     output: i64,
 }
@@ -122,6 +125,8 @@ const KMS_PRESENT_ERROR: i64 = -1
 const KMS_PRESENT_IDLE: i64 = 0
 const KMS_PRESENT_FULL: i64 = 1
 const KMS_PRESENT_CURSOR: i64 = 2
+// What the buffer lacked, and the pointer.
+const KMS_PRESENT_PARTS: i64 = 3
 
 // libdrm numbers Unknown through None from 1 to 6. RENDER and RandR
 // use the same ordering from 0 to 5. Never retain a pointer into libdrm.
@@ -863,6 +868,7 @@ fn kms_wanted(k: *Kms) -> AtomicSet {
 fn kms_activated(k: *Kms) {
     k.active = true
     k.scene_dirty = true
+    lacks_all(k)
 }
 
 fn kms_activate(k: *Kms, s: *Server) -> bool {
@@ -1119,10 +1125,11 @@ fn kms_edid(k: *Kms, out: []u8) -> i64 {
 fn kms_buffer_invalidate(buf: *ScanBuffer) {
     buf.valid = false
     buf.painted = ScanRect {}
+    buf.lacks = Lacks {}
 }
 
-// A partial cursor repaint is only safe when this exact buffer already holds
-// the current scene for the same viewport, gamma, saver and stride.
+// A part can only be painted when this exact buffer already holds the scene, but
+// for what it lacks, for the same viewport, gamma, saver and stride.
 fn kms_gamma(s: *Server, buf: *ScanBuffer) -> *mon.OutputGamma {
     return &s.outputs[buf.output].monitor.correction
 }
@@ -1142,6 +1149,7 @@ fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16) 
 
 fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, time_ms: u32) {
     buf.valid = true
+    buf.lacks = Lacks { late: s.images.renderer.on }
     buf.stride = buf.pitch
     buf.view_x = x
     buf.view_y = y
@@ -1201,34 +1209,44 @@ fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, 
     if k.transformed { color_rows(&k.color, dst, stride, dst, stride, right - left, bottom - top) }
 }
 
-fn kms_paint_cursor(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
+// Paint what this buffer lacks, and the pointer where it was and where it is. The
+// pointer is in the region as a whole, so no part of an older image stays. Idle
+// when the whole output has to be painted.
+fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) -> i64 {
+    // The pointer alone is also painted in corrected colors.
+    if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(k, s))) { return KMS_PRESENT_IDLE }
     let time = now_ms()
-    let old = buf.painted
     let next = pointer_rect(k, s, time, x as i64, y as i64, m.width as i64, m.height as i64)
-    let old_empty = old.width <= 0 || old.height <= 0
-    let next_empty = next.width <= 0 || next.height <= 0
-    let same = old.x == next.x && old.y == next.y && old.width == next.width && old.height == next.height
+    var region: PxRegion
+    pixman_region32_init(&region)
+    defer pixman_region32_fini(&region)
+    if !lacks_region(&buf.lacks, buf.painted, next, &region) { return KMS_PRESENT_IDLE }
+    var action = KMS_PRESENT_CURSOR
+    if buf.lacks.count != 0 { action = KMS_PRESENT_PARTS }
     metrics_screen_frame(&s.metrics)
-    if !old_empty { kms_paint_cursor_rect(k, s, buf, x, y, m, old, time) }
-    if !same && !next_empty { kms_paint_cursor_rect(k, s, buf, x, y, m, next, time) }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&region, &count)
+    for i in 0..count as i64 {
+        let b = boxes[i]
+        kms_paint_cursor_rect(k, s, buf, x, y, m, ScanRect { x: b.x1 as i64, y: b.y1 as i64,
+            width: b.x2 as i64 - b.x1 as i64, height: b.y2 as i64 - b.y1 as i64 }, time)
+    }
     buf.painted = next
+    buf.lacks.count = 0
+    return action
 }
 
-// Paint the next buffer with either the clipped cursor footprints or a full
-// frame. A non-cursor scene repaint invalidates the other buffer; a cursor
-// catch-up full paint keeps it only if that buffer already matches the scene.
-fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
-                    m: *Mode, scene_change: bool) -> bool {
-    if !scene_change && kms_scene_same(s, buf, x, y, m.width, m.height) {
-        kms_paint_cursor(k, s, buf, x, y, m)
-        return true
+// Paint the next buffer, in parts when it is known what it lacks. With `whole`
+// nothing is, and the other buffer is not right any more either.
+fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode, whole: bool) -> i64 {
+    if !whole && kms_scene_same(s, buf, x, y, m.width, m.height) {
+        let action = kms_paint_parts(k, s, buf, x, y, m)
+        if action != KMS_PRESENT_IDLE { return action }
     }
     kms_paint(k, s, buf, x, y, m)
     let other = &k.screens[k.front]
-    if scene_change || !kms_scene_same(s, other, x, y, m.width, m.height) {
-        kms_buffer_invalidate(other)
-    }
-    return false
+    if whole || !kms_scene_same(s, other, x, y, m.width, m.height) { kms_buffer_invalidate(other) }
+    return KMS_PRESENT_FULL
 }
 
 // Distribute damage before any head can acknowledge it. A blocked
@@ -1242,6 +1260,7 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
         let o = kms_at(k, i)
         lit += kms_lit(o) as i64
         var drawn = pointer_latch(o, s, cursor)
+        lacks_damage(o, s)
         if direct_hides(s, o) {
             o.scene_dirty = false
             o.cursor_dirty = o.cursor_dirty || (drawn && pointer_spot(o, s).here)
@@ -1256,7 +1275,7 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
     if k.cursor != null { k.cursor.native_dirty = false }
     s.scene.heads = lit > 1
     s.scene.on = false
-    for i in 0..kms_count(k) { s.scene.on = s.scene.on || kms_at(k, i).plates.state == PLATES_READY }
+    for i in 0..kms_count(k) { let o = kms_at(k, i); s.scene.on = s.scene.on || o.plates.state == PLATES_READY || (kms_lit(o) && lacks_fits(o, s)) }
 }
 
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
@@ -1281,9 +1300,8 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     }
     if x as u32 + k.mode.width as u32 > s.windows[0].width as u32 ||
        y as u32 + k.mode.height as u32 > s.windows[0].height as u32 { return KMS_PRESENT_ERROR }
-    let cursor_only = kms_paint_target(k, s, buf, x, y, &k.mode, scene)
-    if cursor_only { return KMS_PRESENT_CURSOR }
-    return KMS_PRESENT_FULL
+    // kms_latch_damage tells the buffers what they lack.
+    return kms_paint_target(k, s, buf, x, y, &k.mode, scene && ((one && s.repaint) || !lacks_fits(k, s)))
 }
 
 fn kms_commit_present(k: *Kms, s: *Server) {
@@ -1332,6 +1350,7 @@ fn kms_switch_on(k: *Kms, s: *Server, fb: u32, m: *Mode) -> bool {
     }
     for want in list[1..n] {
         want.k.scene_dirty = true
+        lacks_all(want.k)
         var timing = kms_timing(&want.k.mode)
         frame_attach(want.k.clock, &timing, os_clock_ns() as u64 / 1000)
     }
