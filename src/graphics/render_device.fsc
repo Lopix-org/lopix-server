@@ -87,7 +87,7 @@ struct Brush {
     r: *Renderer, target: *Picture, image: *Image, op: u8,
     // Where drawing may go at all.
     clip: PxRegion,
-    first: *RenderDraw, last: *RenderDraw, count: i64,
+    first: *RenderDraw, last: *RenderDraw, count: i64, bytes: i64,
 }
 
 fn brush_start(s: *Server, b: *Brush, target: *Picture, op: u8) -> bool {
@@ -106,7 +106,8 @@ fn brush_start(s: *Server, b: *Brush, target: *Picture, op: u8) -> bool {
 // Sends what was collected, or nothing at all when a part of it is missing.
 fn brush_end(b: *Brush, ok: bool) -> bool {
     pixman_region32_fini(&b.clip)
-    var good = ok && !b.r.lost
+    // Loading an input may have used more of the stream in the meantime.
+    var good = ok && !b.r.lost && (b.bytes == 0 || b.bytes <= STREAM_BUSY_BYTES - b.r.stream.bytes)
     let w = b.target.window
     if good && w != null && (w.store_x != 0 || w.store_y != 0) { good = brush_place(b, w.store_x, w.store_y) }
     var d = b.first
@@ -194,7 +195,7 @@ fn device_input(s: *Server, b: *Brush, d: *RenderDraw, input: *DrawInput, p: *Pi
         input.color = color_word(&p.source.solid)
         return true
     }
-    if p.source != null { return input_aid(s, d, input, p, x, y) }
+    if p.source != null { return input_aid(s, b, d, input, p, x, y) }
     if p.window != null && !draw_fill_window(s, p.window) { return false }
     let image = device_image(p)
     if image == null || !stream_reads(image) { return false }
@@ -205,7 +206,7 @@ fn device_input(s: *Server, b: *Brush, d: *RenderDraw, input: *DrawInput, p: *Pi
         let e = d.region.extents
         if p.transformed || e.x1 as i64 + x < 0 || e.y1 as i64 + y < 0 || e.x2 as i64 + x > p.window.width as i64 || e.y2 as i64 + y > p.window.height as i64 {
             if image.memory != image.serial { return false }
-            return input_aid(s, d, input, p, x, y)
+            return input_aid(s, b, d, input, p, x, y)
         }
         left = p.window.store_x
         up = p.window.store_y
@@ -213,7 +214,7 @@ fn device_input(s: *Server, b: *Brush, d: *RenderDraw, input: *DrawInput, p: *Pi
     if p.transformed && !input_moves(d, input, p, x, y) {
         // Pixman needs it in main memory.
         if image.memory != image.serial { return false }
-        return input_aid(s, d, input, p, x, y)
+        return input_aid(s, b, d, input, p, x, y)
     }
     if !stream_sync(b.r, image) { return false }
     input.format = pixel_format(p.format)
@@ -251,12 +252,12 @@ fn input_moves(d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -
 }
 
 // Pixman draws what the command reads.
-fn input_aid(s: *Server, d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -> bool {
+fn input_aid(s: *Server, b: *Brush, d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64, y: i64) -> bool {
     let box = d.region.extents
     let width = box.x2 as i64 - box.x1 as i64
     let height = box.y2 as i64 - box.y1 as i64
     if width <= 0 || height <= 0 { return true }
-    if width * height > AID_LIMIT || !input_words(d, input, box, false) { return false }
+    if width * height > AID_LIMIT || !input_words(b, d, input, box, false) { return false }
     // Its clip is in the region of the command already.
     var plain = p[0]
     plain.clip = null
@@ -280,7 +281,7 @@ fn input_aid(s: *Server, d: *RenderDraw, input: *DrawInput, p: *Picture, x: i64,
 }
 
 // Room for pixels of this box that go with the command: words, or bytes.
-fn input_words(d: *RenderDraw, input: *DrawInput, box: PxBox, bytes: bool) -> bool {
+fn input_words(b: *Brush, d: *RenderDraw, input: *DrawInput, box: PxBox, bytes: bool) -> bool {
     let width = box.x2 as i64 - box.x1 as i64
     let height = box.y2 as i64 - box.y1 as i64
     let r = &d.target.all.renderer
@@ -291,10 +292,11 @@ fn input_words(d: *RenderDraw, input: *DrawInput, box: PxBox, bytes: bool) -> bo
     input.stride = width * 4
     if bytes { input.kind = INPUT_BYTES; input.format = PIXEL_A8; input.stride = pad4(width) }
     let size = input.stride * height
-    if size <= 0 || size > DRAW_PIXEL_LIMIT * 4 { return false }
+    if size <= 0 || size > DRAW_PIXEL_LIMIT * 4 || size > STREAM_BUSY_BYTES - r.stream.bytes - b.bytes { return false }
     let pixels = heap_alloc_zeroed(size)
     if pixels == null { return false }
     input.pixels = pixels
+    b.bytes += size
     d.bytes += size
     input.width = width
     input.height = height
@@ -375,15 +377,15 @@ fn device_shapes(s: *Server, op: u8, source: *Picture, target: *Picture, traps: 
         let d = brush_draw(&b, around.x1 as i64, around.y1 as i64, around.x2 as i64 - around.x1 as i64, around.y2 as i64 - around.y1 as i64, &none)
         if d == null { ok = none; continue }
         brush_add(&b, d)
-        ok = device_input(s, &b, d, &d.source, source, x as i64, y as i64) && shapes_mask(d, traps, mask, batch, data)
+        ok = device_input(s, &b, d, &d.source, source, x as i64, y as i64) && shapes_mask(&b, d, traps, mask, batch, data)
     }
     return brush_end(&b, ok)
 }
 
-fn shapes_mask(d: *RenderDraw, traps: bool, format: u32, count: i64, data: *i32) -> bool {
+fn shapes_mask(b: *Brush, d: *RenderDraw, traps: bool, format: u32, count: i64, data: *i32) -> bool {
     let box = d.region.extents
     if box.x1 == box.x2 { return true }
-    if !input_words(d, &d.mask, box, true) { return false }
+    if !input_words(b, d, &d.mask, box, true) { return false }
     let to = pixman_image_create_bits(PX_A8, d.mask.width as i32, d.mask.height as i32, d.mask.pixels as *u32, d.mask.stride as i32)
     let white = PxColor { red: 65535, green: 65535, blue: 65535, alpha: 65535 }
     let all = pixman_image_create_solid_fill(&white)
@@ -436,7 +438,7 @@ fn device_text(s: *Server, op: u8, source: *Picture, target: *Picture, run: *con
     if d == null { return brush_end(&b, none) }
     brush_add(&b, d)
     let box = PxBox { x1: run.left as i32, y1: run.top as i32, x2: run.right as i32, y2: run.bottom as i32 }
-    let ok = device_input(s, &b, d, &d.source, source, run.source_x - run.x0, run.source_y - run.y0) && input_words(d, &d.mask, box, bytes)
+    let ok = device_input(s, &b, d, &d.source, source, run.source_x - run.x0, run.source_y - run.y0) && input_words(&b, d, &d.mask, box, bytes)
     if ok {
         d.mask.component = !bytes
         if format == RF_RGB { d.mask.format = PIXEL_RGB }
@@ -469,7 +471,7 @@ fn device_glyph(s: *Server, run: *GlyphRun, g: *RenderGlyph, left: i64, top: i64
     brush_add(run.brush, d)
     if !device_input(s, run.brush, d, &d.source, run.from, run.source_x - run.x0, run.source_y - run.y0) { return false }
     let box = PxBox { x1: left as i32, y1: top as i32, x2: left as i32 + g.width as i32, y2: top as i32 + g.height as i32 }
-    if !input_words(d, &d.mask, box, !words) { return false }
+    if !input_words(run.brush, d, &d.mask, box, !words) { return false }
     var format = PX_A8
     if words { format = PX_ARGB; d.mask.component = true }
     let to = pixman_image_create_bits(format, g.width as i32, g.height as i32, d.mask.pixels as *u32, d.mask.stride as i32)
