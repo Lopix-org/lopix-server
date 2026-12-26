@@ -61,7 +61,7 @@ build/test-metrics_cases: tests/metrics_report.fsc
 build/test-visible_cases build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
 build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
-build/test-paint_cases: tests/damage_visibility.fsc
+build/test-paint_cases: tests/damage_visibility.fsc tests/fake_renderer.fsc
 build/test-scanout_cases: tests/scanout_schedule.fsc
 build/test-nested_repeat: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
