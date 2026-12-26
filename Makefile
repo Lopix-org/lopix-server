@@ -164,6 +164,13 @@ async-grab: $(BINARY) build/test-async_grab_live
 
 test-software: async-grab
 
+# Who hears of crossings when a grab starts and ends, beside Xvfb.
+.PHONY: grab-crossing
+grab-crossing: $(BINARY) build/test-grab_crossing_live
+	@echo "build/test-grab_crossing_live"; $(SOFTWARE_SESSION) timeout 45 build/test-grab_crossing_live
+
+test-software: grab-crossing
+
 # What the server writes when it crashes.
 .PHONY: crash-live
 crash-live: $(BINARY) build/test-crash_live
