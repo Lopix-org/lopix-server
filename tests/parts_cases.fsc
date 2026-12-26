@@ -11,6 +11,7 @@ import backends.native.direct
 import backends.native.flip
 import backends.native.kms
 import backends.native.lacks
+import backends.native.scale
 import card_stage
 import core.model
 import core.slots
@@ -21,6 +22,7 @@ import display.modes as rr
 import display.scanout
 import drm_stand_state as fake
 import graphics.draw
+import graphics.pixman
 import graphics.render
 import picture_script
 import plate_cases as plates
@@ -308,8 +310,10 @@ fn monitors() {
 
 // Small changes of all kinds, against whole pictures. The numbers are the same in
 // each run.
-fn many(outputs: i64, atomic: bool, seed: i64) {
+// The first outputs may have scaled views.
+fn many(outputs: i64, atomic: bool, seed: i64, views: []const i64) {
     if !open(outputs, atomic) { return }
+    for i in 0..views.len { test_expect(view(i, views[i]), "a scaled view") }
     let s = server
     let c = &s.clients[0]
     let b = c.base as i64
@@ -344,6 +348,123 @@ fn many(outputs: i64, atomic: bool, seed: i64) {
     release()
 }
 
+// ---- Scaled views ----
+
+// The entry of an output's list for a scaled view of its first mode.
+fn slot_of(i: i64, percent: i64) -> i64 {
+    let list = &server.outputs[i].monitor.list
+    for n in 0..list.entries[..].len { if list.entries[n].scale as i64 == percent { return n } }
+    return -1
+}
+
+fn view(i: i64, percent: i64) -> bool {
+    let list = &server.outputs[i].monitor.list
+    let slot = slot_of(i, percent)
+    if slot < 0 || !kms_select(server, i, slot, list.x, list.y) { return false }
+    // As RandR does it.
+    list.current = slot
+    server.repaint = true
+    return both("a scaled view")
+}
+
+// The most that a place of so many logical pixels writes: the pixels of the monitor,
+// and those that the filter mixes with them. And the two corners.
+fn grown(size: i64, percent: i64) -> i64 {
+    let n = size * percent / 100 + 2 * percent / 100 + 5
+    return n * n * 4
+}
+
+fn scaled() {
+    if !open(1, true) { return }
+    let s = server
+    let c = &s.clients[0]
+    let w = c.base as i64 + 60
+    ask(s, c, 1, 24, [w, ROOT as i64, wide(4, 4), wide(70, 40), 0, VISUAL as i64, 0][..])
+    ask(s, c, 8, 0, [w][..])
+    for percent in [125, 150, 175, 200][..] {
+        test_expect(view(0, percent), "a scaled view")
+        let kept = heap_alloc(WHOLE)
+        defer heap_free(kept)
+        for i in 0..20 {
+            let start = written()
+            plates.point(6 + i * 4 % 60, 6 + i * 7 % 30)
+            test_expect(plates.rest() && plates.differs(0) == 0, "the pointer in a scaled view")
+            // The memory of the filter may hold anything.
+            mem_set_bytes(k0().staging as *u8, 0x5a, k0().capacity * 4)
+            test_expect(written() - start <= 2 * grown(24, percent) + 8, "it costs its places")
+        }
+        test_expect(both("after the pointer"), "after the pointer")
+        for i in 0..20 {
+            let start = written()
+            fill(s, c, w as u32, 0x102030 + i * 0x070503, wide(20 + i % 2 * 30, 10), wide(8, 8))
+            test_expect(plates.rest() && plates.differs(0) == 0, "a change in a scaled view")
+            if i >= 2 { test_expect(written() - start <= 2 * grown(8, percent) + grown(24, percent) + 8, "it costs its place") }
+        }
+        test_expect(both("after small changes"), "after small changes")
+        let start = written()
+        s.repaint = true
+        test_expect(plates.rest() && written() - start == WHOLE, "an unknown change filters everything")
+    }
+    release()
+}
+
+// Noise in the root window, and any places of it, in the sizes of real monitors: the
+// filter gives the same bytes for a place as for the whole.
+fn places(wide_: i64, high: i64, percent: i64, seed: i64) {
+    var m = Mode { width: wide_ as u16, height: high as u16 }
+    var entry = rr.ScreenMode { scale: percent as u16, width: logical_extent(wide_ as u16, percent as u16), height: logical_extent(high as u16, percent as u16) }
+    let w = entry.width as i64
+    let h = entry.height as i64
+    let s = server_new((w + 7) as u16, (h + 5) as u16)
+    if s == null { test_expect(false, "a server"); return }
+    defer server_free(s)
+    var root: Surface
+    test_expect(draw_surface(s, ROOT, &root) == 0, "a root window")
+    let bytes = wide_ * high * 4
+    var k: Kms
+    defer { if k.staging != null { heap_free(k.staging as *u8) } }
+    let store = heap_alloc_zeroed(bytes * 2)
+    if store == null { test_expect(false, "memory"); return }
+    defer heap_free(store)
+    var bufs: [2]ScanBuffer
+    for i in 0..2 { bufs[i] = ScanBuffer { pixels: (store + i * bytes) as *u32, pitch: wide_ as u32 * 4, size: bytes as u64 } }
+    var d = plates.Dice { state: seed as u64 }
+    for i in 0..(w + 7) * (h + 5) { root.pixels[i] = plates.roll(&d, 1 << 24) as u32 }
+    test_expect(scale_paint(&k, s, &bufs[0], 7, 5, &entry, &m), "a whole picture")
+    var good = true
+    for round in 0..12 {
+        var region: PxRegion
+        pixman_region32_init(&region)
+        for i in 0..1 + plates.roll(&d, 4) {
+            // Often at an edge.
+            var x = plates.roll(&d, w)
+            var y = plates.roll(&d, h)
+            if plates.roll(&d, 4) == 0 { x = 0 }
+            if plates.roll(&d, 4) == 0 { y = 0 }
+            var x2 = min_i64(w, x + 1 + plates.roll(&d, 70))
+            var y2 = min_i64(h, y + 1 + plates.roll(&d, 40))
+            if plates.roll(&d, 4) == 0 { x2 = w }
+            if plates.roll(&d, 4) == 0 { y2 = h }
+            for row in y..y2 { for col in x..x2 { root.pixels[(row + 5) * (w + 7) + col + 7] = plates.roll(&d, 1 << 24) as u32 } }
+            let _ = pixman_region32_union_rect(&region, &region, (x + 7) as i32, (y + 5) as i32, (x2 - x) as u32, (y2 - y) as u32)
+        }
+        good = scale_parts(&k, s, &bufs[0], 7, 5, &entry, &m, &region, 0) && good
+        pixman_region32_fini(&region)
+        good = scale_paint(&k, s, &bufs[1], 7, 5, &entry, &m) && good
+        if mem_cmp_bytes(store, store + bytes, bytes) != 0 { good = false }
+    }
+    test_expect(good, "a place is filtered as in the whole picture")
+}
+
+fn filters() {
+    for percent in [125, 150, 175, 200][..] {
+        places(160, 100, percent, percent)
+        places(1366, 768, percent, percent + 1)
+        places(2560, 1440, percent, percent + 2)
+        places(1080, 1921, percent, percent + 3)
+    }
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc != 2 || !stage_open() { return 1 }
     plates.memory.ready.ep = -1
@@ -351,14 +472,18 @@ fn main(argc: i64, argv: **u8) -> i64 {
     buffers_apart = true
     card_wide = plates.WIDE as u16
     card_high = plates.HIGH as u16
+    var none: [1]i64
     match argv[1][0] {
         49 => { small(); blurred(); stalled(); monitors() }
         50 => { events(true) }
         51 => { events(false) }
-        52 => { many(1, true, 61) }
-        53 => { many(1, false, 62) }
-        54 => { many(3, true, 63) }
-        _ => { many(2, false, 64) }
+        52 => { many(1, true, 61, none[..0]) }
+        53 => { many(1, false, 62, none[..0]) }
+        54 => { many(3, true, 63, none[..0]) }
+        56 => { scaled(); filters() }
+        57 => { many(1, true, 65, [150][..]) }
+        97 => { many(3, false, 66, [125, 200, 175][..]) }
+        _ => { many(2, false, 64, none[..0]) }
     }
     return test_finish()
 }

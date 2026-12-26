@@ -1,5 +1,6 @@
 // RandR exposes a logical viewport. The paired private DRM record and
 // the clock, totals and Present rate all retain the physical timing.
+import std.math
 import std.mem
 import core.metrics
 import core.model
@@ -35,41 +36,145 @@ fn scale_step(src: u16, dst: u16) -> i32 {
     return ((src as i64 * 65536 + dst as i64 / 2) / dst as i64) as i32
 }
 
-fn scale_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
-               view: *rr.ScreenMode, m: *Mode) -> bool {
+// The two pictures of the filter: the logical one in ordinary memory, and the
+// one of the monitor. The colors of a profile come after the filter, and then
+// that one is in ordinary memory too, behind the first.
+struct ScaleJob { src: *void, dst: *void, filtered: *u32, pitch: i64 }
+
+fn scale_open(k: *Kms, buf: *ScanBuffer, view: *rr.ScreenMode, m: *Mode, job: *ScaleJob) -> bool {
     let w = view.width
     let h = view.height
     let count = w as i64 * h as i64
     if count == 0 || count > MAX_SCREEN_PIXELS || w > m.width || h > m.height ||
        buf.pixels == null || !kms_buffer_valid(buf, m.width as u32, m.height as u32) { return false }
-    if (k.staging == null || k.capacity < count) && count > 0 && count <= MAX_SCREEN_PIXELS {
-        let next = heap_alloc(count * 4) as *u32
+    var need = count
+    if k.transformed { need += m.width as i64 * m.height as i64 }
+    if (k.staging == null || k.capacity < need) && need > 0 && need <= 2 * MAX_SCREEN_PIXELS {
+        let next = heap_alloc(need * 4) as *u32
         if next == null { return false }
         if k.staging != null { heap_free(k.staging as *u8) }
         k.staging = next
-        k.capacity = count
+        k.capacity = need
     }
-    let src = pixman_image_create_bits(PX_RGB, w as i32, h as i32, k.staging, w as i32 * 4)
-    if src == null { return false }
-    defer pixman_image_unref(src)
-    let dst = pixman_image_create_bits(PX_RGB, m.width as i32, m.height as i32, buf.pixels, buf.pitch as i32)
-    if dst == null { return false }
-    defer pixman_image_unref(dst)
+    if k.capacity < need { return false }
+    job.filtered = buf.pixels
+    job.pitch = buf.pitch as i64 / 4
+    if k.transformed { job.filtered = k.staging + count; job.pitch = m.width as i64 }
+    job.src = pixman_image_create_bits(PX_RGB, w as i32, h as i32, k.staging, w as i32 * 4)
+    job.dst = pixman_image_create_bits(PX_RGB, m.width as i32, m.height as i32, job.filtered, (job.pitch * 4) as i32)
+    if job.src == null || job.dst == null { return false }
     let matrix: [9]i32 = [scale_step(w, m.width),0,0, 0,scale_step(h, m.height),0, 0,0,65536]
-    pixman_image_set_repeat(src, 2) // PIXMAN_REPEAT_PAD
-    if pixman_image_set_transform(src, &matrix[0]) == 0 ||
-       pixman_image_set_filter(src, 4, null, 0) == 0 { return false } // PIXMAN_FILTER_BILINEAR
-    // Include the cursor in logical space. Identity cursor damage rectangles
-    // cannot be reused on filtered buffers, even at the same physical size.
+    pixman_image_set_repeat(job.src, 2) // PIXMAN_REPEAT_PAD
+    return pixman_image_set_transform(job.src, &matrix[0]) != 0 &&
+        pixman_image_set_filter(job.src, 4, null, 0) != 0 // PIXMAN_FILTER_BILINEAR
+}
+
+fn scale_close(job: *ScaleJob) {
+    if job.src != null { let _ = pixman_image_unref(job.src) }
+    if job.dst != null { let _ = pixman_image_unref(job.dst) }
+}
+
+fn scale_filter(k: *Kms, job: *ScaleJob, m: *Mode) {
+    pixman_image_composite32(1, job.src, null, job.dst, 0,0, 0,0, 0,0, m.width as i32, m.height as i32)
+}
+
+// The whole output. The caller records what is in the buffer now.
+fn scale_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
+               view: *rr.ScreenMode, m: *Mode) -> bool {
+    return scale_paint_at(k, s, buf, x, y, view, m, now_ms())
+}
+
+fn scale_paint_at(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16,
+                  view: *rr.ScreenMode, m: *Mode, time_ms: u32) -> bool {
+    var job: ScaleJob
+    defer scale_close(&job)
+    if !scale_open(k, buf, view, m, &job) { return false }
     kms_buffer_invalidate(buf)
     metrics_screen_frame(&s.metrics)
     metrics_screen_cpu(&s.metrics, m.width as i64, m.height as i64)
     buf.output = k.index
-    scanout_render_output(s, k.staging, w as i64, null, true, x, y, w, h, now_ms(), true, kms_gamma(s, buf))
-    pixman_image_composite32(1, src, null, dst, 0,0, 0,0, 0,0, m.width as i32, m.height as i32)
-    if k.transformed {
-        let stride = buf.pitch as i64 / 4
-        color_rows(&k.color, buf.pixels, stride, buf.pixels, stride, m.width as i64, m.height as i64)
+    // The cursor is in logical space and goes through the filter.
+    scanout_render_output(s, k.staging, view.width as i64, null, !k.pointer.bare, x, y, view.width, view.height, time_ms, true, kms_gamma(s, buf))
+    scale_filter(k, &job, m)
+    if k.transformed { color_rows(&k.color, buf.pixels, buf.pitch as i64 / 4, job.filtered, job.pitch, m.width as i64, m.height as i64) }
+    return true
+}
+
+// The pixels of the monitor from `a` up to `b` that a tap of the filter takes from
+// the logical pixels there. A tap reaches one pixel to each side, and there is one
+// more for the rounding of the step.
+fn scale_reach(a: i32, b: i32, src: u16, dst: u16, from: *i32, to: *i32) {
+    from[0] = max_i64(0, (a as i64 - 1) * dst as i64 / src as i64 - 1) as i32
+    to[0] = min_i64(dst as i64, (b as i64 + 1) * dst as i64 / src as i64 + 2) as i32
+}
+
+// The logical pixels that those of the monitor from `a` up to `b` are made of.
+fn scale_taps(a: i32, b: i32, src: u16, dst: u16, from: *i32, to: *i32) {
+    from[0] = max_i64(0, a as i64 * src as i64 / dst as i64 - 1) as i32
+    to[0] = min_i64(src as i64, b as i64 * src as i64 / dst as i64 + 2) as i32
+}
+
+fn scale_join(region: *PxRegion, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+    return pixman_region32_union_rect(region, region, x1, y1, (x2 - x1) as u32, (y2 - y1) as u32) != 0
+}
+
+// Only what a change of these places in the root window reaches, byte for byte as
+// scale_paint does it. False with the buffer untouched when that cannot be done.
+fn scale_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, view: *rr.ScreenMode, m: *Mode,
+               region: *PxRegion, time_ms: u32) -> bool {
+    var count: i32
+    var boxes = pixman_region32_rectangles(region, &count)
+    if count == 0 { return true }
+    var job: ScaleJob
+    defer scale_close(&job)
+    if !scale_open(k, buf, view, m, &job) { return false }
+    var places: PxRegion
+    var taps: PxRegion
+    pixman_region32_init(&places)
+    pixman_region32_init(&taps)
+    defer pixman_region32_fini(&places)
+    defer pixman_region32_fini(&taps)
+    var at: PxBox
+    for i in 0..count as i64 {
+        let b = &boxes[i]
+        scale_reach(b.x1 - x as i32, b.x2 - x as i32, view.width, m.width, &at.x1, &at.x2)
+        scale_reach(b.y1 - y as i32, b.y2 - y as i32, view.height, m.height, &at.y1, &at.y2)
+        if !scale_join(&places, at.x1, at.y1, at.x2, at.y2) { return false }
+    }
+    // Pixman chooses one of its filters by the box around all it has to paint, and
+    // nobody promises that all round the same. With two corners that box is the whole
+    // output, so it is the filter of a whole picture.
+    let w = m.width as i32
+    let h = m.height as i32
+    if !scale_join(&places, 0, 0, 1, 1) || !scale_join(&places, w - 1, h - 1, w, h) { return false }
+    boxes = pixman_region32_rectangles(&places, &count)
+    for i in 0..count as i64 {
+        let b = &boxes[i]
+        scale_taps(b.x1, b.x2, view.width, m.width, &at.x1, &at.x2)
+        scale_taps(b.y1, b.y2, view.height, m.height, &at.y1, &at.y2)
+        if !scale_join(&taps, at.x1, at.y1, at.x2, at.y2) { return false }
+    }
+    if pixman_image_set_clip_region32(job.dst, &places) == 0 { return false }
+    // Everything that a tap takes is painted anew. The staging memory may hold the
+    // picture of any time.
+    boxes = pixman_region32_rectangles(&taps, &count)
+    for i in 0..count as i64 {
+        let b = &boxes[i]
+        scanout_render_output(s, k.staging + b.y1 as i64 * view.width as i64 + b.x1 as i64, view.width as i64, null, !k.pointer.bare,
+            x + b.x1 as u16, y + b.y1 as u16, (b.x2 - b.x1) as u16, (b.y2 - b.y1) as u16, time_ms, true, kms_gamma(s, buf))
+    }
+    scale_filter(k, &job, m)
+    let stride = buf.pitch as i64 / 4
+    boxes = pixman_region32_rectangles(&places, &count)
+    for i in 0..count as i64 {
+        let b = &boxes[i]
+        let wide = b.x2 as i64 - b.x1 as i64
+        let high = b.y2 as i64 - b.y1 as i64
+        metrics_screen_cpu(&s.metrics, wide, high)
+        if k.transformed {
+            color_rows(&k.color, buf.pixels + b.y1 as i64 * stride + b.x1 as i64, stride,
+                job.filtered + b.y1 as i64 * job.pitch + b.x1 as i64, job.pitch, wide, high)
+        }
     }
     return true
 }
