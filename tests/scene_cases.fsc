@@ -1,0 +1,354 @@
+// The parts of the screen that drawing asks for, and what observers hear of it.
+// After every request the parts alone have to make the last picture the same as a
+// whole new one, and the damage has to cover all that changed in the window.
+import std.math
+import std.mem
+import std.testing
+import core.model
+import core.slots
+import core.windows
+import display.composite
+import display.scanout
+import display.scene_part
+import graphics.draw
+import graphics.pixman
+import graphics.render
+import picture_script
+import protocol.dispatch
+import protocol.wire
+
+const WIDE = 320
+const HIGH = 200
+const PIXELS = WIDE * HIGH
+
+struct Screen { kept: [PIXELS]u32, whole: [PIXELS]u32, before: [PIXELS]u32, painted: i64 }
+struct Dice { state: u64 }
+
+fn wide(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y & 0xffff) << 16 }
+
+fn roll(d: *Dice, sides: i64) -> i64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    return (d.state >> 33) as i64 % sides
+}
+
+fn scene_pixels(s: *Server) -> i64 {
+    var sum: i64
+    for i in 0..s.scene.count { sum += box_pixels(&s.scene.boxes[i]) }
+    return sum
+}
+
+// Paints what is asked for and forgets it. Whether the picture is right then.
+fn shown(s: *Server, at: *Screen) -> bool {
+    if s.repaint { scanout_paint(s, &at.kept[0], WIDE, false) }
+    else {
+        at.painted += scene_pixels(s)
+        for i in 0..s.scene.count {
+            let b = s.scene.boxes[i]
+            let x = max_i64(0, b.x1 as i64)
+            let y = max_i64(0, b.y1 as i64)
+            let w = min_i64(WIDE, b.x2 as i64) - x
+            let h = min_i64(HIGH, b.y2 as i64) - y
+            if w > 0 && h > 0 { scanout_view(s, &at.kept[y * WIDE + x], WIDE, false, x as u16, y as u16, w as u16, h as u16) }
+        }
+    }
+    s.repaint = false
+    s.scene.count = 0
+    scanout_paint(s, &at.whole[0], WIDE, false)
+    return mem_cmp_bytes((&at.kept[0]) as *u8, (&at.whole[0]) as *u8, PIXELS * 4) == 0
+}
+
+fn watch(s: *Server, obs: *Client, id: i64, drawable: i64) { ask(s, obs, DAMAGE_OPCODE, 1, [id, drawable, 3][..]) }
+fn repair(s: *Server, obs: *Client, id: i64) { ask(s, obs, DAMAGE_OPCODE, 3, [id, 0, 0][..]) }
+
+fn pending(s: *Server, id: i64) -> *PxRegion { return &damage_find(s, id as u32).pending }
+
+fn pending_is(s: *Server, id: i64, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+    let b = pending(s, id).extents
+    if x1 == x2 { return b.x1 == b.x2 }
+    return b.x1 == x1 && b.y1 == y1 && b.x2 == x2 && b.y2 == y2
+}
+
+fn look(w: *Window, out: *u32) {
+    for y in 0..w.height as i64 { for x in 0..w.width as i64 { out[y * w.width as i64 + x] = draw_window_pixel(w, x, y) } }
+}
+
+// Whether each pixel of the window that is not the same any more is damaged.
+fn covered(s: *Server, w: *Window, before: *const u32, id: i64) -> bool {
+    let region = pending(s, id)
+    for y in 0..w.height as i64 {
+        for x in 0..w.width as i64 {
+            if draw_window_pixel(w, x, y) == before[y * w.width as i64 + x] { continue }
+            let box = PxBox { x1: x as i32, y1: y as i32, x2: x as i32 + 1, y2: y as i32 + 1 }
+            if pixman_region32_contains_rectangle(region, &box) == 0 { return false }
+        }
+    }
+    return true
+}
+
+// A set of glyphs in this format: 65 is 6x5, 66 has nothing to draw, 67 is 3x9 and
+// goes back a little.
+fn glyphs(s: *Server, c: *Client, id: i64, format: u32) {
+    ask(s, c, RENDER_OPCODE, 17, [id, format as i64][..])
+    var words: [80]i64
+    words[0] = id
+    words[1] = 3
+    words[2] = 65
+    words[3] = 66
+    words[4] = 67
+    words[5] = wide(6, 5)
+    words[6] = wide(1, 4)
+    words[7] = wide(9, 1)
+    words[8] = 0
+    words[9] = 0
+    words[10] = wide(30, 0)
+    words[11] = wide(3, 9)
+    words[12] = wide(-2, 9)
+    words[13] = wide(-5, 2)
+    var size: i64 = 2 * 5 + 9
+    if format == RF_ARGB { size = 6 * 5 + 3 * 9 }
+    for i in 0..size { words[14 + i] = 0x80ff40c0 + i * 0x01020304 }
+    ask(s, c, RENDER_OPCODE, 20, words[..14 + size])
+    test_expect(!c.request_error, "glyphs")
+}
+
+fn text(s: *Server, c: *Client, op: u8, source: i64, target: i64, format: u32, set: i64, x: i64, y: i64, letters: i64) {
+    ask(s, c, RENDER_OPCODE, 23, [op as i64, source, target, format as i64, set, 0, 4, wide(x, y), letters][..])
+}
+
+struct Stage { s: *Server, c: *Client, obs: *Client, base: i64, w: i64, child: i64, hidden: i64, inside: i64, at: *Screen }
+
+// A window with a border and one inside it, one that only a compositor shows, and
+// pictures of all.
+fn stage_open(t: *Stage, manual: bool) -> bool {
+    let s = server_new(WIDE as u16, HIGH as u16)
+    let at = heap_alloc_zeroed(sizeof(Screen)) as *Screen
+    if s == null || at == null { test_expect(false, "stage"); if s != null { server_free(s) } heap_free(at as *u8); return false }
+    s.nested = true
+    let c = person(s, 0)
+    let obs = person(s, 1)
+    context(s, c)
+    let b = c.base as i64
+    t[0] = Stage { s: s, c: c, obs: obs, base: b, w: b + 1, child: b + 2, hidden: b + 3, inside: b + 5, at: at }
+    ask(s, obs, DAMAGE_OPCODE, 0, [1, 1][..])
+    ask(s, c, 1, 24, [t.w, ROOT as i64, wide(7, 5), wide(300, 180), 2 | 1 << 16, VISUAL as i64, 2, 0x203040][..])
+    ask(s, c, 1, 24, [t.child, t.w, wide(200, 90), wide(90, 60), 1 | 1 << 16, VISUAL as i64, 2, 0x504030][..])
+    ask(s, c, 1, 24, [t.hidden, ROOT as i64, wide(100, 60), wide(120, 90), 1 << 16, VISUAL as i64, 2, 0x602010][..])
+    ask(s, c, 1, 24, [t.inside, t.hidden, wide(-3, -4), wide(40, 30), 1 | 1 << 16, VISUAL as i64, 2, 0x106020][..])
+    for id in [t.w, t.child, t.hidden, t.inside] { ask(s, c, 8, 0, [id][..]) }
+    ask(s, obs, COMPOSITE_OPCODE, 1, [t.hidden, manual as i64][..])
+    ask(s, obs, COMPOSITE_OPCODE, 6, [t.hidden, obs.base as i64 + 9][..])
+    pixmap(s, c, (b + 4) as u32, 300, 180)
+    ask(s, c, RENDER_OPCODE, 4, [b + 10, t.w, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 11, t.child, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 12, t.hidden, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 13, b + 4, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 14, t.w, RF_RGB as i64, 256, 1][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 15, t.inside, RF_RGB as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 33, [b + 20, 0x4000c000, 0xffff2000][..])
+    glyphs(s, c, b + 30, RF_A8)
+    glyphs(s, c, b + 31, RF_ARGB)
+    for i in 0..4 { watch(s, obs, obs.base as i64 + 20 + i, [t.w, t.child, t.hidden, t.inside][i]) }
+    watch(s, obs, obs.base as i64 + 24, b + 4)
+    watch(s, obs, obs.base as i64 + 25, obs.base as i64 + 9)
+    test_expect(shown(s, at), "a first picture")
+    return true
+}
+
+fn stage_close(t: *Stage) { server_free(t.s); heap_free(t.at as *u8) }
+
+// ---- Text ----
+
+fn text_places() {
+    var t: Stage
+    if !stage_open(&t, true) { return }
+    defer stage_close(&t)
+    let s = t.s
+    let c = t.c
+    let b = t.base
+    let see = t.obs.base as i64 + 20
+    let brush = b + 20
+    let set = b + 30
+    for format in [0u32, RF_A8] {
+        for i in 0..6 { repair(s, t.obs, see + i) }
+        text(s, c, 3, brush, b + 10, format, set, 50, 40, 0x41424141)
+        // Three letters of 6x5 and a gap of 30: from 49 to 49 + 9 + 9 + 30 + 6.
+        test_expect(!s.repaint && s.scene.count == 1 && scene_pixels(s) == 54 * 7, "text asks for its own box")
+        test_expect(pending_is(s, see, 49, 36, 103, 43), "text damages its own box")
+        test_expect(shown(s, t.at), "text is shown")
+        text(s, c, 3, brush, b + 10, format, set, -3, 2, 0x43434343)
+        test_expect(shown(s, t.at) && pending_is(s, see, 0, 0, 103, 43), "text over the corner")
+        repair(s, t.obs, see)
+        text(s, c, 3, brush, b + 10, format, set, 50, 40, 0x42424242)
+        text(s, c, 3, brush, b + 10, format, set, 2000, 40, 0x41414141)
+        test_expect(!s.repaint && s.scene.count == 0 && pending_is(s, see, 0, 0, 0, 0), "nothing drawn, nothing to do")
+        // A window that only the compositor shows, and its name.
+        text(s, c, 3, brush, b + 12, format, set, 50, 60, 0x41414141)
+        test_expect(!s.repaint && s.scene.count == 0 && pending_is(s, see + 2, 49, 56, 82, 64) && pending_is(s, see + 5, 49, 56, 82, 64), "both names of a storage")
+        repair(s, t.obs, see + 2)
+        repair(s, t.obs, see + 5)
+        text(s, c, 3, brush, b + 15, format, set, 20, 20, 0x41414141)
+        test_expect(pending_is(s, see + 3, 19, 16, 40, 24) && pending_is(s, see + 5, 17, 13, 38, 21), "a window in the storage")
+        text(s, c, 3, brush, b + 13, format, set, 50, 40, 0x41414141)
+        test_expect(!s.repaint && pending_is(s, see + 4, 49, 36, 82, 44), "text in a pixmap")
+    }
+    // Kinds of masks beside each other.
+    repair(s, t.obs, see)
+    ask(s, c, RENDER_OPCODE, 23, [3, brush, b + 10, 0, set, 0, 1, wide(20, 20), 0x41, 0xff, 0, @bswap32((b + 31) as u32) as i64, 1, wide(50, 10), 0x43][..])
+    test_expect(!c.request_error && shown(s, t.at) && pending_is(s, see, 19, 16, 84, 31), "two sets of glyphs")
+    // A picture with an alpha map says nothing about where.
+    ask(s, c, 53, 8, [b + 40, ROOT as i64, wide(300, 180)][..])
+    ask(s, c, RENDER_OPCODE, 4, [b + 41, b + 40, RF_A8 as i64, 0][..])
+    ask(s, c, RENDER_OPCODE, 5, [b + 10, 2, b + 41][..])
+    repair(s, t.obs, see)
+    text(s, c, 3, brush, b + 10, 0, set, 50, 40, 0x41414141)
+    test_expect(s.repaint && pending_is(s, see, 0, 0, 300, 180), "an alpha map keeps the whole window")
+    ask(s, c, RENDER_OPCODE, 5, [b + 10, 2, 0][..])
+    // The window's storage is a background that is seen.
+    test_expect(shown(s, t.at), "after the alpha map")
+    ask(s, t.obs, 2, 0, [t.child, 1, t.obs.base as i64 + 9][..])
+    let _ = shown(s, t.at)
+    text(s, c, 3, brush, b + 12, 0, set, 50, 60, 0x41414141)
+    test_expect(s.repaint, "a background elsewhere asks for everything")
+}
+
+// So far to the right that the places do not fit in the numbers of pixman.
+fn text_far() {
+    var t: Stage
+    if !stage_open(&t, true) { return }
+    defer stage_close(&t)
+    let s = t.s
+    let c = t.c
+    let b = t.base
+    ask(s, c, RENDER_OPCODE, 20, [b + 30, 1, 70, wide(1, 1), 0, wide(32767, 0), 0xff][..])
+    let RUNS = 520
+    let SIZE = 28 + RUNS * 264
+    let q = heap_alloc_zeroed(SIZE)
+    if q == null { return }
+    defer heap_free(q)
+    let out = q[0..SIZE]
+    out[0] = RENDER_OPCODE
+    out[1] = 23
+    out[4] = 3
+    write32(out, 8, (b + 20) as u32, false)
+    write32(out, 12, (b + 10) as u32, false)
+    write32(out, 20, (b + 30) as u32, false)
+    for i in 0..RUNS {
+        let at = 28 + i * 264
+        out[at] = 254
+        for k in 0..254 { out[at + 8 + k] = 70 }
+    }
+    c.request_error = false
+    repair(s, t.obs, t.obs.base as i64 + 20)
+    dispatch_request(s, c, out)
+    test_expect(!c.request_error && s.repaint && pending_is(s, t.obs.base as i64 + 20, 0, 0, 300, 180), "too far out, so the whole window")
+}
+
+// ---- Rectangles far apart ----
+
+fn corners() {
+    var t: Stage
+    if !stage_open(&t, true) { return }
+    defer stage_close(&t)
+    let s = t.s
+    let c = t.c
+    let gc = t.base + GC as i64
+    ask(s, c, 56, 0, [gc, 4, 0x99aabb][..])
+    ask(s, c, 70, 0, [t.w, gc, wide(1, 1), wide(12, 10), wide(286, 168), wide(12, 10)][..])
+    test_expect(!s.repaint && s.scene.count == 2 && scene_pixels(s) == 240, "two corners are two parts")
+    let middle = PxBox { x1: 100, x2: 200, y2: HIGH as i32 }
+    for i in 0..s.scene.count { test_expect(!boxes_meet(&middle, &s.scene.boxes[i]), "an output between them has nothing to do") }
+    test_expect(shown(s, t.at), "two corners are shown")
+    ask(s, c, 70, 0, [t.w, gc, wide(1, 1), wide(12, 10), wide(20, 5), wide(12, 10), wide(9, 30), wide(3, 3)][..])
+    test_expect(s.scene.count == 1 && shown(s, t.at), "small ones side by side are one")
+    // Off the window, and cut at its edge.
+    ask(s, c, 70, 0, [t.w, gc, wide(-9, -5), wide(12, 10), wide(295, 170), wide(500, 500), wide(400, 1), wide(9, 9)][..])
+    test_expect(s.scene.count == 2 && scene_pixels(s) == 3 * 5 + 5 * 10 && shown(s, t.at), "cut at the window")
+    // Too many for one by one.
+    var many: [42]i64
+    many[0] = t.w
+    many[1] = gc
+    for i in 0..20 { many[2 + i * 2] = wide(i * 14, i * 8); many[3 + i * 2] = wide(5, 5) }
+    ask(s, c, 70, 0, many[..])
+    test_expect(s.scene.count == 1 && scene_pixels(s) == (19 * 14 + 5) * (19 * 8 + 5) && shown(s, t.at), "many become the box around them")
+    ask(s, c, RENDER_OPCODE, 26, [3, t.base + 10, 0x1000, 0xffff0000, wide(1, 1), wide(12, 10), wide(286, 168), wide(12, 10)][..])
+    test_expect(s.scene.count == 2 && scene_pixels(s) == 240 && shown(s, t.at), "the same with RENDER")
+    // Only the outer ones are far apart.
+    var parts: SceneParts
+    for i in 0..SCENE_PARTS { scene_add(&parts, PxBox { x1: i as i32 * 10, x2: i as i32 * 10 + 5, y2: 5 }) }
+    scene_add(&parts, PxBox { x1: 9000, y1: 9000, x2: 9005, y2: 9005 })
+    var sum: i64
+    for i in 0..parts.count { sum += box_pixels(&parts.boxes[i]) }
+    test_expect(parts.count == SCENE_PARTS && sum == 9 * 25 + 25, "too many cost no more than the gap between two")
+}
+
+// ---- Everything in any order ----
+
+fn mixed(seed: u64, manual: bool) {
+    var t: Stage
+    if !stage_open(&t, manual) { return }
+    defer stage_close(&t)
+    let s = t.s
+    let c = t.c
+    let b = t.base
+    let gc = b + GC as i64
+    var d = Dice { state: seed }
+    let places: [4]i64 = [t.w, t.child, t.hidden, t.inside]
+    var parts: i64
+    for step in 0..250 {
+        let which = roll(&d, 4)
+        let id = places[which]
+        let w = find_window(s, id as u32)
+        let see = t.obs.base as i64 + 20 + which
+        repair(s, t.obs, see)
+        look(w, &t.at.before[0])
+        ask(s, c, 56, 0, [gc, 4, roll(&d, 1 << 24)][..])
+        let width = w.width as i64
+        let height = w.height as i64
+        let picture = [b + 10, b + 11, b + 12, b + 15][which]
+        match roll(&d, 8) {
+            0, 1, 2, 3 => {
+                var words: [44]i64
+                let count = 1 + roll(&d, 20)
+                for i in 0..count {
+                    words[4 + i * 2] = wide(roll(&d, width + 20) - 10, roll(&d, height + 20) - 10)
+                    words[5 + i * 2] = wide(roll(&d, 25), roll(&d, 25))
+                }
+                if roll(&d, 2) == 0 {
+                    words[2] = id
+                    words[3] = gc
+                    ask(s, c, 70, 0, words[2..4 + count * 2])
+                } else {
+                    words[0] = 3
+                    words[1] = picture
+                    words[2] = roll(&d, 1 << 32)
+                    words[3] = roll(&d, 1 << 32)
+                    ask(s, c, RENDER_OPCODE, 26, words[..4 + count * 2])
+                }
+            }
+            4, 5, 6 => {
+                var letters: i64
+                for i in 0..4 { letters = letters << 8 | (65 + roll(&d, 3)) }
+                var onto = picture
+                if which == 0 && roll(&d, 3) == 0 { onto = b + 14 }
+                let op: [5]u8 = [3, 1, 12, 5, 0]
+                text(s, c, op[roll(&d, 5)], b + 20, onto, [0u32, RF_A8, RF_ARGB, RF_A1][roll(&d, 4)], b + 30 + roll(&d, 2),
+                    roll(&d, width + 60) - 30, roll(&d, height + 30) - 15, letters)
+            }
+            _ => { ask(s, c, 12, 0, [id, 3, roll(&d, 60) - 10, roll(&d, 40) - 10][..]) }
+        }
+        if c.request_error { test_expect(false, "a request of the mix"); return }
+        if !s.repaint && s.scene.count != 0 { parts += 1 }
+        if !covered(s, w, &t.at.before[0], see) { test_expect(false, "damage covers what changed"); return }
+        // Now and then several requests come before the next picture.
+        if roll(&d, 4) != 0 && !shown(s, t.at) { test_expect(false, "the parts make the same picture as the whole"); return }
+    }
+    test_expect(parts > 40 && shown(s, t.at), "mixed drawing")
+}
+
+fn main() -> i64 {
+    text_places()
+    text_far()
+    corners()
+    for i in 0..12 { mixed(i as u64 * 977 + 5, i % 2 == 0) }
+    return test_finish()
+}

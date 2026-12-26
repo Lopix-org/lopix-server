@@ -13,6 +13,10 @@ import display.composite
 import display.coverage
 
 const SCENE_PARTS = 8
+// So many rectangles of one change are looked at one by one.
+const SCENE_RECTS = 16
+// Painting less than this is not worth a second walk through the windows.
+const SCENE_NEAR = 4096
 struct SceneParts {
     // An output keeps its picture and needs no more than parts.
     on: bool,
@@ -31,26 +35,64 @@ fn scene_dirty(s: *Server) -> bool { return s.repaint || s.scene.count != 0 }
 
 fn boxes_meet(a: *const PxBox, b: *const PxBox) -> bool { return a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2 }
 
-// Boxes may overlap. When there are too many, one box around all replaces them.
+fn box_around(a: *const PxBox, b: *const PxBox) -> PxBox {
+    return PxBox { x1: min_i64(a.x1 as i64, b.x1 as i64) as i32, y1: min_i64(a.y1 as i64, b.y1 as i64) as i32,
+        x2: max_i64(a.x2 as i64, b.x2 as i64) as i32, y2: max_i64(a.y2 as i64, b.y2 as i64) as i32 }
+}
+
+// How many pixels are painted too much when one box replaces these two.
+fn box_growth(a: *const PxBox, b: *const PxBox) -> i64 {
+    let both = box_around(a, b)
+    return box_pixels(&both) - box_pixels(a) - box_pixels(b)
+}
+
+fn scene_take(scene: *SceneParts, at: i64) {
+    scene.count -= 1
+    scene.boxes[at] = scene.boxes[scene.count]
+}
+
+// Boxes may overlap. Two become one when that is no more to paint, and when there are
+// too many the two for which it is the least.
 fn scene_add(scene: *SceneParts, box: PxBox) {
     if box.x1 >= box.x2 || box.y1 >= box.y2 { return }
-    var all = box
-    for i in 0..scene.count {
-        let b = &scene.boxes[i]
-        if b.x1 <= box.x1 && b.y1 <= box.y1 && b.x2 >= box.x2 && b.y2 >= box.y2 { return }
-        if b.x1 >= box.x1 && b.y1 >= box.y1 && b.x2 <= box.x2 && b.y2 <= box.y2 { b[0] = box; return }
-        all.x1 = min_i64(all.x1 as i64, b.x1 as i64) as i32
-        all.y1 = min_i64(all.y1 as i64, b.y1 as i64) as i32
-        all.x2 = max_i64(all.x2 as i64, b.x2 as i64) as i32
-        all.y2 = max_i64(all.y2 as i64, b.y2 as i64) as i32
+    var more = box
+    loop {
+        var at: i64
+        while at < scene.count {
+            let b = &scene.boxes[at]
+            if b.x1 <= more.x1 && b.y1 <= more.y1 && b.x2 >= more.x2 && b.y2 >= more.y2 { return }
+            if box_growth(b, &more) > 0 { at += 1; continue }
+            more = box_around(b, &more)
+            scene_take(scene, at)
+            at = 0
+        }
+        if scene.count < SCENE_PARTS { break }
+        // `last` is the new one when it stays SCENE_PARTS.
+        var first: i64
+        var last = SCENE_PARTS
+        var least = box_growth(&scene.boxes[0], &more)
+        for i in 0..SCENE_PARTS {
+            for j in i + 1..SCENE_PARTS + 1 {
+                var other = &more
+                if j < SCENE_PARTS { other = &scene.boxes[j] }
+                let growth = box_growth(&scene.boxes[i], other)
+                if growth < least { least = growth; first = i; last = j }
+            }
+        }
+        if last == SCENE_PARTS { more = box_around(&scene.boxes[first], &more); scene_take(scene, first) }
+        else { scene.boxes[first] = box_around(&scene.boxes[first], &scene.boxes[last]); scene_take(scene, last) }
     }
-    if scene.count == SCENE_PARTS { scene.boxes[0] = all; scene.count = 1; return }
-    scene.boxes[scene.count] = box
+    scene.boxes[scene.count] = more
     scene.count += 1
 }
 
-// The window a request draws into and the rectangle it stays in.
-fn scene_target(s: *Server, c: *Client, q: []const u8, box: *PxBox) -> *Window {
+// What a request draws in its window: a few boxes, or the one around more of them.
+struct SceneDraw { count: i64, boxes: [SCENE_RECTS]PxBox }
+
+// The window a request draws into and the rectangles it stays in.
+fn scene_target(s: *Server, c: *Client, q: []const u8, draw: *SceneDraw) -> *Window {
+    let box = &draw.boxes[0]
+    draw.count = 1
     var pos: i64
     var size: i64
     var id: u32
@@ -72,10 +114,17 @@ fn scene_target(s: *Server, c: *Client, q: []const u8, box: *PxBox) -> *Window {
             id = read32(q, 4, c.big)
         }
         RENDER_OPCODE => {
-            if q[1] != 8 && q[1] != 26 { return null }
+            let text = q[1] >= 23 && q[1] <= 25
+            if q[1] != 8 && q[1] != 26 && !text { return null }
             let p = render_request_target_picture(s, c, q)
             // Drawing through an alpha map also changes the map.
             if p == null || p.window == null || p.alpha != null { return null }
+            if text {
+                let around = text_box(s, p)
+                if around == null { return null }
+                box[0] = around[0]
+                return p.window
+            }
             pos = 28
             size = 32
             if q[1] == 26 { rects = 20 }
@@ -85,14 +134,14 @@ fn scene_target(s: *Server, c: *Client, q: []const u8, box: *PxBox) -> *Window {
     }
     if rects != 0 {
         if rects + 8 > q.len { return null }
-        box[0] = PxBox { x1: 32767, y1: 32767, x2: -32768, y2: -32768 }
+        let few = (q.len - rects) / 8 <= SCENE_RECTS
+        draw.count = 0
         for at in rects..q.len - 7 by 8 {
             let x = render_i16(c, q, at)
             let y = render_i16(c, q, at + 2)
-            if x < box.x1 { box.x1 = x }
-            if y < box.y1 { box.y1 = y }
-            box.x2 = max_i64(box.x2 as i64, x as i64 + read16(q, at + 4, c.big) as i64) as i32
-            box.y2 = max_i64(box.y2 as i64, y as i64 + read16(q, at + 6, c.big) as i64) as i32
+            let part = PxBox { x1: x, y1: y, x2: x + read16(q, at + 4, c.big) as i32, y2: y + read16(q, at + 6, c.big) as i32 }
+            if few || draw.count == 0 { draw.boxes[draw.count] = part; draw.count += 1 }
+            else { box[0] = box_around(box, &part) }
         }
         return find_window(s, id)
     }
@@ -112,10 +161,10 @@ fn scene_target(s: *Server, c: *Client, q: []const u8, box: *PxBox) -> *Window {
 // place is not certain: the caller asks for the whole screen then.
 fn scene_note(s: *Server, c: *Client, q: []const u8) -> bool {
     if !scene_parts(s) || s.repaint { return false }
-    var box: PxBox
-    let w = scene_target(s, c, q, &box)
+    var draw: SceneDraw
+    let w = scene_target(s, c, q, &draw)
     if w == null || composite_manual_hidden(w) { return false }
-    return scene_show(s, w, box)
+    return scene_show(s, w, &draw.boxes[0], draw.count)
 }
 
 // With several outputs a window that comes, goes or moves is noted by its old and
@@ -139,7 +188,10 @@ fn scene_moved(s: *Server, c: *Client, q: []const u8) -> bool {
 // The same for a region of a window that the renderer has drawn.
 fn scene_region(s: *Server, w: *Window, region: *const PxRegion) -> bool {
     if !scene_parts(s) || s.repaint || w == null || composite_manual_hidden(w) { return false }
-    return scene_show(s, w, pixman_region32_extents(region)[0])
+    var count: i32
+    let boxes = pixman_region32_rectangles(region, &count)
+    if count as i64 > SCENE_RECTS { return scene_show(s, w, pixman_region32_extents(region), 1) }
+    return scene_show(s, w, boxes, count as i64)
 }
 
 // The storage of a window on the way up may be a background elsewhere.
@@ -153,25 +205,31 @@ fn scene_elsewhere(w: *Window) -> bool {
     return false
 }
 
-fn scene_show(s: *Server, w: *Window, part: PxBox) -> bool {
-    var box = part
-    box.x1 = max_i64(0, box.x1 as i64) as i32
-    box.y1 = max_i64(0, box.y1 as i64) as i32
-    box.x2 = min_i64(w.width as i64, box.x2 as i64) as i32
-    box.y2 = min_i64(w.height as i64, box.y2 as i64) as i32
+// Rectangles far apart stay so when most of the box around them is something else.
+fn scene_show(s: *Server, w: *Window, boxes: *const PxBox, count: i64) -> bool {
     if scene_elsewhere(w) { return false }
+    var dx: i32
+    var dy: i32
     var at = w
     while at != null {
         if at.id == ROOT { break }
-        let dx = at.x as i32 + at.border as i32
-        let dy = at.y as i32 + at.border as i32
-        box.x1 += dx
-        box.y1 += dy
-        box.x2 += dx
-        box.y2 += dy
+        dx += at.x as i32 + at.border as i32
+        dy += at.y as i32 + at.border as i32
         at = at.meta.parent
     }
     if at == null { return false }
-    scene_add(&s.scene, box)
+    var parts: SceneParts
+    for i in 0..count {
+        let b = &boxes[i]
+        scene_add(&parts, PxBox { x1: max_i64(0, b.x1 as i64) as i32 + dx, y1: max_i64(0, b.y1 as i64) as i32 + dy,
+            x2: min_i64(w.width as i64, b.x2 as i64) as i32 + dx, y2: min_i64(w.height as i64, b.y2 as i64) as i32 + dy })
+    }
+    if parts.count > 1 {
+        var around = parts.boxes[0]
+        var pixels: i64
+        for i in 0..parts.count { around = box_around(&around, &parts.boxes[i]); pixels += box_pixels(&parts.boxes[i]) }
+        if box_pixels(&around) <= max_i64(SCENE_NEAR, 2 * pixels) { scene_add(&s.scene, around); return true }
+    }
+    for i in 0..parts.count { scene_add(&s.scene, parts.boxes[i]) }
     return true
 }
