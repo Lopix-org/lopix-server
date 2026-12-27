@@ -339,24 +339,23 @@ fn epoll_wait_until(ep: i64, events: *PollEvent, max: i64, deadline_ns: i64, pre
     return epoll_wait_ms(ep, events, max, deadline_ns)
 }
 
+fn client_deadline(s: *Server, c: *Client, current: i64) -> i64 {
+    if c.fd < 0 || c.failed { return current }
+    var best = current
+    if s.dri3 != null && may_run(s, c) {
+        let wake = (s.dri3 as *DriState).cpu[c.slot].wake_ns
+        if wake != 0 { best = deadline_earlier(best, wake) }
+    }
+    if c.wake_ns != 0 && (s.grab < 0 || s.grab == c.slot || c.impervious) {
+        best = deadline_earlier(best, c.wake_ns)
+    }
+    if !c.active { best = deadline_earlier(best, c.deadline) }
+    return best
+}
+
 fn wake_deadlines(s: *Server, current: i64) -> i64 {
     var best = current
-    for k in 0..s.live_count {
-        let i = s.live[k] as i64
-        let c = &s.clients[i]
-        if c.fd < 0 || c.failed { continue }
-        let can_run = s.grab < 0 || s.grab == i || c.impervious
-        if s.dri3 != null && may_run(s, c) {
-            let wake = (s.dri3 as *DriState).cpu[i].wake_ns
-            if wake != 0 { best = deadline_earlier(best, wake) }
-        }
-        if c.wake_ns != 0 && can_run {
-            best = deadline_earlier(best, c.wake_ns)
-        }
-        if !c.active {
-            best = deadline_earlier(best, c.deadline)
-        }
-    }
+    for k in 0..s.live_count { best = client_deadline(s, &s.clients[s.live[k] as i64], best) }
     return best
 }
 
@@ -414,7 +413,15 @@ fn flush_outputs(s: *Server) -> bool {
 
 fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     // Most clients have nothing to say in a pass.
-    if c.start == c.in_len { composite_after_requests(s); return BATCH_IDLE }
+    if c.start == c.in_len {
+        // A previous client may have written to this one. Keep its output
+        // behind the backing updates, even when it sent no requests.
+        let state = s.composite as *CompositeState
+        if c.out_len != 0 || (state != null && (state.may_wait || state.late != null)) {
+            composite_after_requests(s)
+        }
+        return BATCH_IDLE
+    }
     let priority = sync_priority(s, c.slot)
     var quota: i64 = 128
     if priority < 0 { quota = 64 }
@@ -496,6 +503,42 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     return BATCH_QUOTA
 }
 
+// Collect deadlines in the same pass as the watches. A disconnect can
+// release a grab or a SYNC wait for a client we have already visited.
+fn watch_clients(s: *Server, ep: i64, deadline: i64, poll_now: *bool) -> i64 {
+    var best = deadline
+    var changed: bool
+    lend_tick(s)
+    for k in 0..s.live_count rev {
+        let i = s.live[k] as i64
+        let c = &s.clients[i]
+        if c.fd < 0 { continue }
+        let throttled = c.out_len > MAX_OUTPUT / 2
+        flush_client(c)
+        if throttled && c.out_len <= MAX_OUTPUT / 2 { poll_now[0] = true }
+        let flags = watch_flags(s, c)
+        if c.failed {
+            server_disconnect(s, i)
+            changed = true
+            poll_now[0] = true
+            continue
+        }
+        if c.watched != flags {
+            if !watch_fd(ep, 3, c.fd, flags, client_token(c)) {
+                client_fail(c, "its socket cannot be watched")
+                server_disconnect(s, i)
+                changed = true
+                poll_now[0] = true
+                continue
+            }
+            c.watched = flags
+        }
+        best = client_deadline(s, c, best)
+    }
+    if changed { return wake_deadlines(s, deadline) }
+    return best
+}
+
 fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay, native: *NativeDisplay, fd_limit: i64) -> i64 {
     var events: [EVENT_BATCH]PollEvent
     // Set while no descriptor is left and the listeners are not watched.
@@ -557,33 +600,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         // A request, a timer, or a nested input event can enqueue output
         // for any client. Flush and rearm before sleeping, but leave idle
         // clients' epoll registrations alone.
-        lend_tick(s)
-        for k in 0..s.live_count rev {
-            let i = s.live[k] as i64
-            let c = &s.clients[i]
-            if c.fd < 0 { continue }
-            let throttled = c.out_len > MAX_OUTPUT / 2
-            flush_client(c)
-            if throttled && c.out_len <= MAX_OUTPUT / 2 { poll_now = true }
-            let flags = watch_flags(s, c)
-            if c.failed {
-                server_disconnect(s, i)
-                poll_now = true
-                continue
-            }
-            if c.watched != flags {
-                if !watch_fd(ep, 3, c.fd, flags, client_token(c)) {
-                    client_fail(c, "its socket cannot be watched")
-                    server_disconnect(s, i)
-                    poll_now = true
-                    continue
-                }
-                c.watched = flags
-            }
-        }
-        // Include wake deadlines created during the previous dispatch pass,
-        // independent of round-robin turn order or grabs.
-        deadline = wake_deadlines(s, deadline)
+        deadline = watch_clients(s, ep, deadline, &poll_now)
         deadline = deadline_earlier(deadline, freeze_deadline(s))
         deadline = deadline_earlier(deadline, gesture_deadline(s))
         deadline = deadline_earlier(deadline, accessx_deadline(s))
@@ -683,6 +700,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                 let now = clock_ns()
                 if c.wake_ns <= now {
                     input_wake(s, c)
+                    composite_after_requests(s)
                     worked = true
                     if flush_one(s, c) { poll_now = true }
                 }
