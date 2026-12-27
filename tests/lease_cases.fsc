@@ -936,6 +936,105 @@ fn lease_rotated_desktop_head() {
     clean("rotated desktop head lease test given back cleanly")
 }
 
+// Drive arbitrary (connector index -> CRTC id) pairing in DRM hardware to simulate a
+// lessee cross-routing leased connectors and CRTCs.
+fn lessee_drive_pair(con_idx: i64, crtc: u32) {
+    let ci = crtc as i64 - 1
+    let mode = blob(0, 68, false)
+    let v = &drm.values[0]
+    v[con_idx * 16 + 0] = crtc as u64
+    v[fake.S_CRTC + ci * 16 + 0] = 1
+    v[fake.S_CRTC + ci * 16 + 1] = mode
+    v[fake.S_CRTC + ci * 16 + 2] = 1
+    let pl = fake.stand_primary(ci)
+    v[pl + 0] = crtc as u64
+    v[pl + 1] = CONSOLE as u64
+    v[pl + 4] = card_wide as u64 << 16
+    v[pl + 5] = card_high as u64 << 16
+    v[pl + 8] = card_wide as u64
+    v[pl + 9] = card_high as u64
+    v[pl + 10] = 4
+}
+
+// 12. Cross-routed multi-CRTC lease and cross-index CRTC/output lease blank atomically
+// without -EINVAL deadlock, and desktop relights cleanly afterwards.
+fn lease_cross_routed_multi_crtc() {
+    wired = 3
+    prepare(true, false, false)
+    dark(2)
+    drm.crtcs = 2
+    drm.non_desktop[2] = 1
+    for i in 0..3 { drm.routes[i] = 3 }
+    test_expect(acquire(false, null) && lit(0) && lit(1) && off(2),
+        "acquired 3-connector 2-CRTC card for cross-routed lease test")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    test_expect(ask(c, 0, 0, 0, 0) == 0 && ask(c, 1, 0, 0, 0) == 0 && off(0) && off(1),
+        "disabled desktop heads so both CRTCs are free")
+
+    // (a) 2-CRTC lease [CRTC_1, CRTC_2] + [OUT_1, OUT_2], lessee swaps CON 2 <-> CRTC of head 2 and CON 3 <-> CRTC of head 1.
+    let lid1 = c.base | 1
+    var q2: [32]u8
+    q2[0] = 130
+    q2[1] = 45
+    write32(q2[..], 4, ROOT, false)
+    write32(q2[..], 8, lid1, false)
+    write16(q2[..], 12, 2, false)
+    write16(q2[..], 14, 2, false)
+    write32(q2[..], 16, crtc_id(server, state(1)), false)
+    write32(q2[..], 20, crtc_id(server, state(2)), false)
+    write32(q2[..], 24, output_id(server, state(1)), false)
+    write32(q2[..], 28, output_id(server, state(2)), false)
+    let ok1 = send_req(c, q2[..])
+    var wire_reply: [32]u8
+    var fd1: i64 = -1
+    test_expect(ok1.len == 32 && ok1[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &fd1) &&
+        head(1).leased && head(2).leased && head(1).crtc != 0 && head(2).crtc != 0 && head(1).crtc != head(2).crtc,
+        "2-CRTC lease created for cross-routing test")
+    let c1 = head(1).crtc
+    let c2 = head(2).crtc
+    lessee_drive_pair(1, c2)
+    lessee_drive_pair(2, c1)
+    test_expect(free_lease_req(c, lid1, 1).len == 0 && !head(1).leased && !head(2).leased &&
+        drm.values[1 * 16 + 0] == 0 && drm.values[2 * 16 + 0] == 0 &&
+        drm.values[fake.S_CRTC + (c1 as i64 - 1) * 16 + 0] == 0 &&
+        drm.values[fake.S_CRTC + (c2 as i64 - 1) * 16 + 0] == 0 &&
+        drm.values[fake.stand_primary(c1 as i64 - 1) + 1] == 0 &&
+        drm.values[fake.stand_primary(c2 as i64 - 1) + 1] == 0,
+        "cross-routed 2-CRTC lease blanks both connectors, CRTCs and planes atomically")
+    os_close(fd1)
+    test_expect(on(c, 0, 0) == 0 && on(c, 1, card_wide) == 0 && lit(0) && lit(1),
+        "desktop relights both heads cleanly after cross-routed lease revoke")
+
+    // (b) Cross-index lease [CRTC_0] + [OUT_1]: lessee drives CON 2 on CRTC of head 0;
+    // conflicting cross-mask lease [CRTC_1] + [OUT_0] is refused with BadAccess before KMS.
+    test_expect(ask(c, 0, 0, 0, 0) == 0 && ask(c, 1, 0, 0, 0) == 0 && off(0) && off(1),
+        "disabled desktop heads for cross-index lease test")
+    let lid2 = c.base | 2
+    let cr2 = create_lease_req(c, lid2, 0, 1)
+    var fd2: i64 = -1
+    test_expect(cr2.len == 32 && cr2[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &fd2) &&
+        head(0).leased && head(1).leased && head(0).crtc != 0,
+        "cross-index [CRTC_0, OUT_1] lease created")
+    let conflict = create_lease_req(c, c.base | 3, 1, 0)
+    test_expect(conflict.len == 32 && conflict[0] == 0 && conflict[1] == ERR_ACCESS,
+        "cross-mask overlapping [CRTC_1, OUT_0] lease rejected with BadAccess")
+    let c0 = head(0).crtc
+    lessee_drive_pair(1, c0)
+    test_expect(free_lease_req(c, lid2, 1).len == 0 && !head(0).leased && !head(1).leased &&
+        drm.values[1 * 16 + 0] == 0 &&
+        drm.values[fake.S_CRTC + (c0 as i64 - 1) * 16 + 0] == 0 &&
+        drm.values[fake.stand_primary(c0 as i64 - 1) + 1] == 0,
+        "cross-index lease blanks connector, CRTC and plane atomically")
+    os_close(fd2)
+    test_expect(on(c, 0, 0) == 0 && on(c, 1, card_wide) == 0 && lit(0) && lit(1),
+        "desktop relights cleanly after cross-index lease revoke")
+
+    os_close(peer)
+    release()
+    clean("cross-routed and cross-index lease tests given back cleanly")
+}
+
 fn main() -> i64 {
     if !stage_open() { return 1 }
     let start_fds = count_open_fds()
@@ -950,6 +1049,7 @@ fn main() -> i64 {
     lease_multi_crtc_no_steal()
     lease_lessee_hardware_cleanup()
     lease_rotated_desktop_head()
+    lease_cross_routed_multi_crtc()
     if pipe_end >= 0 { os_close(pipe_end); pipe_end = -1 }
     test_expect(count_open_fds() == start_fds, "zero leaked file descriptors across all lease cases")
     return test_finish()
