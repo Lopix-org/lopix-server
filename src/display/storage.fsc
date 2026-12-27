@@ -516,7 +516,7 @@ fn storage_frame(back: *CompositeBacking, target: *ScanOutput) -> bool {
 struct StoreChange {
     store: *CompositeBacking, top: *Window, window: *Window,
     cover: PxRegion, inner: PxRegion, x: i64, y: i64,
-    width: u16, height: u16, mapped: bool,
+    width: u16, height: u16, mapped: bool, own: bool,
 }
 
 fn storage_place_in(top: *Window, w: *Window, change: *StoreChange) {
@@ -544,9 +544,21 @@ fn storage_begin(s: *Server, w: *Window, change: *StoreChange, own: bool) {
         storage_place_in(store.window, w, change)
         return
     }
-    if own || w.meta.parent == null || !window_viewable(w.meta.parent) || composite_manual(w) { return }
+    if own {
+        if !window_viewable(w) || !redirected(w) { return }
+        change.top = w
+        change.window = w
+        change.width = w.width
+        change.height = w.height
+        change.mapped = true
+        change.own = true
+        pixman_region32_init(&change.cover)
+        let _ = storage_cover_in(w, w, true, &change.inner)
+        return
+    }
+    if w.meta.parent == null || !window_viewable(w.meta.parent) || composite_manual(w) { return }
     var top = w.meta.parent
-    while top.meta.parent != null && !composite_manual(top) { top = top.meta.parent }
+    while top.meta.parent != null && !redirected(top) { top = top.meta.parent }
     change.top = top
     change.window = w
     change.width = w.width
@@ -561,7 +573,7 @@ struct ExposeLayer {
     window: *Window, next: *Window, area: PxRegion,
 }
 
-fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, layers: *ExposeLayer, limit: i64) {
+fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, skip: *Window, layers: *ExposeLayer, limit: i64) {
     layers[0] = ExposeLayer { window: top, next: damage_inner_first(top) }
     pixman_region32_init(&layers[0].area)
     if pixman_region32_copy(&layers[0].area, area) == 0 || !shape_intersect(top, &layers[0].area) {
@@ -573,7 +585,7 @@ fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, layers: 
         let at = &layers[depth - 1]
         let c = at.next
         if c == null || at.area.extents.x1 >= at.area.extents.x2 {
-            if at.area.extents.x1 < at.area.extents.x2 { win_expose_region(s, at.window, &at.area) }
+            if at.area.extents.x1 < at.area.extents.x2 && at.window != skip { win_expose_region(s, at.window, &at.area) }
             pixman_region32_fini(&at.area)
             depth -= 1
             continue
@@ -598,6 +610,10 @@ fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, layers: 
             continue
         }
         let _ = pixman_region32_subtract(&at.area, &at.area, &part)
+        if redirected(c) {
+            pixman_region32_fini(&part)
+            continue
+        }
         pixman_region32_translate(&part, -dx, -dy)
         if !shape_intersect(c, &part) || part.extents.x1 == part.extents.x2 {
             pixman_region32_fini(&part)
@@ -605,7 +621,7 @@ fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, layers: 
         }
         let first = damage_inner_first(c)
         if first == null || depth >= limit {
-            win_expose_region(s, c, &part)
+            if c != skip { win_expose_region(s, c, &part) }
             pixman_region32_fini(&part)
             continue
         }
@@ -614,24 +630,38 @@ fn storage_expose_walk(s: *Server, top: *Window, area: *const PxRegion, layers: 
     }
 }
 
-fn storage_expose_tree(s: *Server, top: *Window, area: *const PxRegion) {
+fn storage_expose_tree(s: *Server, top: *Window, area: *const PxRegion, skip: *Window) {
     let need = window_tree_depth(top)
     if need <= 32 {
         var small: [32]ExposeLayer
-        storage_expose_walk(s, top, area, &small[0], 32)
+        storage_expose_walk(s, top, area, skip, &small[0], 32)
         return
     }
     let large = heap_alloc(MAX_WINDOWS * sizeof(ExposeLayer)) as *ExposeLayer
     if large == null { return }
     defer heap_free(large as *u8)
-    storage_expose_walk(s, top, area, large, MAX_WINDOWS)
+    storage_expose_walk(s, top, area, skip, large, MAX_WINDOWS)
 }
 
-fn storage_expose_end(s: *Server, old: *StoreChange) {
+fn storage_expose_end(s: *Server, old: *StoreChange, skip: *Window) {
     defer pixman_region32_fini(&old.cover)
     defer pixman_region32_fini(&old.inner)
     let top = old.top
     let w = old.window
+    old.top = null
+    if old.own {
+        if !window_viewable(w) { return }
+        var now_inner: PxRegion
+        let _ = storage_cover_in(w, w, true, &now_inner)
+        defer pixman_region32_fini(&now_inner)
+        var gained: PxRegion
+        pixman_region32_init(&gained)
+        defer pixman_region32_fini(&gained)
+        if pixman_region32_subtract(&gained, &now_inner, &old.inner) != 0 && gained.extents.x1 < gained.extents.x2 {
+            storage_expose_tree(s, w, &gained, skip)
+        }
+        return
+    }
     var now = StoreChange {}
     let _ = storage_cover_in(top, w, false, &now.cover)
     let _ = storage_cover_in(top, w, true, &now.inner)
@@ -642,24 +672,30 @@ fn storage_expose_end(s: *Server, old: *StoreChange) {
     pixman_region32_init(&bare)
     defer pixman_region32_fini(&bare)
     let _ = pixman_region32_subtract(&bare, &old.cover, &now.cover)
-    if old.mapped && storage_shown(w) && old.width == w.width && old.height == w.height {
+    let resized = old.width != w.width || old.height != w.height
+    var gained: PxRegion
+    pixman_region32_init(&gained)
+    defer pixman_region32_fini(&gained)
+    if !redirected(w) && old.mapped && storage_shown(w) {
         let dx = (now.x - old.x) as i32
         let dy = (now.y - old.y) as i32
         pixman_region32_translate(&old.inner, dx, dy)
-        var gained: PxRegion
-        pixman_region32_init(&gained)
         if pixman_region32_subtract(&gained, &now.inner, &old.inner) != 0 && gained.extents.x1 < gained.extents.x2 {
-            let _ = pixman_region32_union(&bare, &bare, &gained)
+            if !resized { let _ = pixman_region32_union(&bare, &bare, &gained) }
         }
-        pixman_region32_fini(&gained)
     }
-    if bare.extents.x1 < bare.extents.x2 { storage_expose_tree(s, top, &bare) }
+    if bare.extents.x1 < bare.extents.x2 { storage_expose_tree(s, top, &bare, skip) }
+    if resized && !redirected(w) && gained.extents.x1 < gained.extents.x2 {
+        pixman_region32_translate(&gained, -(now.x as i32), -(now.y as i32))
+        storage_expose_tree(s, w, &gained, w)
+    }
 }
 
-fn storage_end(s: *Server, old: *StoreChange, keep: bool) {
+fn storage_end_skip(s: *Server, old: *StoreChange, keep: bool, skip: *Window) {
     if old.top == null { return }
     let store = old.store
-    if store == null { storage_expose_end(s, old); return }
+    if store == null { storage_expose_end(s, old, skip); return }
+    old.top = null
     defer pixman_region32_fini(&old.cover)
     defer pixman_region32_fini(&old.inner)
     let w = old.window
@@ -709,6 +745,167 @@ fn storage_end(s: *Server, old: *StoreChange, keep: bool) {
     let _ = storage_paint(s, store, &bare, true)
 }
 
+// Visible outer (inner == false) or interior (inner == true) region of direct child `c`
+// before `win_gravity` shifted children of its parent by (dw, dh, dx, dy), clipped to `old_w_in`.
+fn storage_child_old(c: *Window, old_w_in: *const PxRegion, dw: i64, dh: i64, dx: i64, dy: i64, inner: bool, out: *PxRegion) -> bool {
+    if !storage_shown(c) { pixman_region32_init(out); return true }
+    shape_default(c, 0, out)
+    if inner { if !shape_intersect(c, out) { return false } }
+    else { let bounds = shape_part(c, 0); if bounds != null && pixman_region32_intersect(out, out, bounds) == 0 { return false } }
+    let cgx = gravity_delta(c.meta.win_gravity as i64, dw, dx, false)
+    let cgy = gravity_delta(c.meta.win_gravity as i64, dh, dy, true)
+    pixman_region32_translate(out, (c.x as i64 - cgx + c.border as i64) as i32, (c.y as i64 - cgy + c.border as i64) as i32)
+    if pixman_region32_intersect(out, out, old_w_in) == 0 { return false }
+    var above = c.meta.above
+    while above != null && out.extents.x1 < out.extents.x2 {
+        if storage_shown(above) {
+            let agx = gravity_delta(above.meta.win_gravity as i64, dw, dx, false)
+            let agy = gravity_delta(above.meta.win_gravity as i64, dh, dy, true)
+            var aout: PxRegion
+            shape_default(above, 0, &aout)
+            let abounds = shape_part(above, 0)
+            var ok = true
+            if abounds != null { ok = pixman_region32_intersect(&aout, &aout, abounds) != 0 }
+            if ok {
+                pixman_region32_translate(&aout, (above.x as i64 - agx + above.border as i64) as i32, (above.y as i64 - agy + above.border as i64) as i32)
+                ok = pixman_region32_subtract(out, out, &aout) != 0
+            }
+            pixman_region32_fini(&aout)
+            if !ok { return false }
+        }
+        above = above.meta.above
+    }
+    return true
+}
+
+// Sends Expose to non-storage descendants of resized window `w` after ConfigureNotify,
+// GravityNotify and Expose(w). Distinguishes gravity-moved children from unmoved siblings.
+fn storage_resize_children(s: *Server, w: *Window, old_w_in: *const PxRegion, now_w_in: *const PxRegion, dw: i64, dh: i64, dx: i64, dy: i64, moved: bool) {
+    if !window_viewable(w) || w.meta.bottom == null { return }
+    var unmoved: PxRegion
+    pixman_region32_init(&unmoved)
+    defer pixman_region32_fini(&unmoved)
+    let _ = pixman_region32_subtract(&unmoved, now_w_in, old_w_in)
+    if !moved {
+        if unmoved.extents.x1 < unmoved.extents.x2 { storage_expose_tree(s, w, &unmoved, w) }
+        return
+    }
+    var grav_bare: PxRegion
+    var grav_moved: PxRegion
+    pixman_region32_init(&grav_bare)
+    pixman_region32_init(&grav_moved)
+    defer pixman_region32_fini(&grav_bare)
+    defer pixman_region32_fini(&grav_moved)
+    var child = w.meta.bottom
+    while child != null {
+        if storage_shown(child) && child.meta.win_gravity > 0 {
+            let gx = gravity_delta(child.meta.win_gravity as i64, dw, dx, false)
+            let gy = gravity_delta(child.meta.win_gravity as i64, dh, dy, true)
+            if gx != 0 || gy != 0 {
+                var old_cov: PxRegion
+                var now_cov: PxRegion
+                var vacated: PxRegion
+                let _ = storage_child_old(child, old_w_in, dw, dh, dx, dy, false, &old_cov)
+                let _ = storage_cover_in(w, child, false, &now_cov)
+                let _ = pixman_region32_intersect(&now_cov, &now_cov, now_w_in)
+                pixman_region32_init(&vacated)
+                let _ = pixman_region32_subtract(&vacated, &old_cov, &now_cov)
+                let _ = pixman_region32_union(&grav_bare, &grav_bare, &vacated)
+                let _ = pixman_region32_union(&grav_moved, &grav_moved, &now_cov)
+                pixman_region32_fini(&old_cov)
+                pixman_region32_fini(&now_cov)
+                pixman_region32_fini(&vacated)
+            }
+        }
+        child = child.meta.above
+    }
+    let _ = pixman_region32_union(&unmoved, &unmoved, &grav_bare)
+    let _ = pixman_region32_subtract(&unmoved, &unmoved, &grav_moved)
+    if unmoved.extents.x1 < unmoved.extents.x2 { storage_expose_tree(s, w, &unmoved, w) }
+    child = w.meta.bottom
+    while child != null {
+        if storage_shown(child) && !redirected(child) && child.meta.win_gravity > 0 {
+            let gx = gravity_delta(child.meta.win_gravity as i64, dw, dx, false)
+            let gy = gravity_delta(child.meta.win_gravity as i64, dh, dy, true)
+            if gx != 0 || gy != 0 {
+                var old_in: PxRegion
+                var now_in: PxRegion
+                var gained: PxRegion
+                let _ = storage_child_old(child, old_w_in, dw, dh, dx, dy, true, &old_in)
+                let _ = storage_cover_in(w, child, true, &now_in)
+                let _ = pixman_region32_intersect(&now_in, &now_in, now_w_in)
+                pixman_region32_translate(&old_in, gx as i32, gy as i32)
+                pixman_region32_init(&gained)
+                if pixman_region32_subtract(&gained, &now_in, &old_in) != 0 && gained.extents.x1 < gained.extents.x2 {
+                    pixman_region32_translate(&gained, -(child.x as i32 + child.border as i32), -(child.y as i32 + child.border as i32))
+                    storage_expose_tree(s, child, &gained, null)
+                }
+                pixman_region32_fini(&old_in)
+                pixman_region32_fini(&now_in)
+                pixman_region32_fini(&gained)
+            }
+        }
+        child = child.meta.above
+    }
+}
+
+fn storage_resize_end(s: *Server, old: *StoreChange, own: *StoreChange, dw: i64, dh: i64, dx: i64, dy: i64, moved: bool) {
+    if old.store != null {
+        storage_end(s, old, true)
+        storage_end_skip(s, own, true, old.window)
+        return
+    }
+    var w = old.window
+    if w == null { w = own.window }
+    var old_w_in: PxRegion
+    var now_w_in: PxRegion
+    pixman_region32_init(&old_w_in)
+    pixman_region32_init(&now_w_in)
+    defer pixman_region32_fini(&old_w_in)
+    defer pixman_region32_fini(&now_w_in)
+    var have_w = false
+    if old.top != null {
+        defer pixman_region32_fini(&old.cover)
+        defer pixman_region32_fini(&old.inner)
+        let top = old.top
+        old.top = null
+        var now = StoreChange {}
+        let _ = storage_cover_in(top, w, false, &now.cover)
+        let _ = storage_cover_in(top, w, true, &now.inner)
+        defer pixman_region32_fini(&now.cover)
+        defer pixman_region32_fini(&now.inner)
+        storage_place_in(top, w, &now)
+        var bare: PxRegion
+        pixman_region32_init(&bare)
+        defer pixman_region32_fini(&bare)
+        let _ = pixman_region32_subtract(&bare, &old.cover, &now.cover)
+        if bare.extents.x1 < bare.extents.x2 { storage_expose_tree(s, top, &bare, null) }
+        if !redirected(w) && old.mapped && storage_shown(w) {
+            let _ = pixman_region32_copy(&old_w_in, &old.inner)
+            pixman_region32_translate(&old_w_in, -(old.x as i32), -(old.y as i32))
+            let _ = pixman_region32_copy(&now_w_in, &now.inner)
+            pixman_region32_translate(&now_w_in, -(now.x as i32), -(now.y as i32))
+            have_w = true
+        }
+    }
+    if own.top != null {
+        defer pixman_region32_fini(&own.cover)
+        defer pixman_region32_fini(&own.inner)
+        own.top = null
+        if window_viewable(w) {
+            let _ = pixman_region32_copy(&old_w_in, &own.inner)
+            pixman_region32_fini(&now_w_in)
+            let _ = storage_cover_in(w, w, true, &now_w_in)
+            have_w = true
+        }
+    }
+    if have_w && w != null { storage_resize_children(s, w, &old_w_in, &now_w_in, dw, dh, dx, dy, moved) }
+}
+
+fn storage_end(s: *Server, old: *StoreChange, keep: bool) {
+    storage_end_skip(s, old, keep, null)
+}
+
 // A tree in the storage has another place there.
 fn storage_shift(store: *CompositeBacking, top: *Window, dx: i64, dy: i64) {
     var at = top
@@ -725,6 +922,7 @@ fn storage_shift(store: *CompositeBacking, top: *Window, dx: i64, dy: i64) {
 fn storage_border(s: *Server, w: *Window) {
     for own in 0..2 {
         if own == 0 && (w.meta.parent == null || w.meta.parent.store == null) { continue }
+        if own == 1 && (w.store == null || w.store.window != w) { continue }
         var change: StoreChange
         storage_begin(s, w, &change, own == 1)
         if change.store == null { continue }
