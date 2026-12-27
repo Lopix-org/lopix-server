@@ -36,7 +36,7 @@ struct Gesture {
     source_to: i64, source: u32,
     scale: f64,
     // A synchronous grab has not decided. The movement adds up meanwhile.
-    waiting: bool, freeze_keyboard: bool, moved: bool, ended: bool, cancelled: bool,
+    waiting: bool, freeze_pointer: bool, freeze_keyboard: bool, moved: bool, ended: bool, cancelled: bool,
     on: u32, held: GestureStep,
     // When it began, for AllowEvents that is meant for an earlier one.
     time: u32,
@@ -131,6 +131,9 @@ fn gesture_choose(s: *Server, g: *Gesture, below: *Window) {
     let leaf = find_window(s, g.leaf)
     g.window = 0
     g.waiting = false
+    g.freeze_pointer = false
+    g.freeze_keyboard = false
+    g.late = false
     if leaf == null { return }
     if below == null && s.pointer_grab >= 0 {
         // Without gesture events in its mask nobody gets the gesture.
@@ -156,6 +159,7 @@ fn gesture_choose(s: *Server, g: *Gesture, below: *Window) {
         g.on = found.window.id
         g.window = gesture_window(s, g.to, leaf, found.window, found.owner_events, g.kind).id
         g.waiting = found.sync_pointer
+        g.freeze_pointer = found.sync_pointer
         g.freeze_keyboard = found.sync_keyboard
         g.until = clock_ns() + GESTURE_FREEZE_NS
         g.late = false
@@ -221,7 +225,11 @@ fn gesture_end(s: *Server, owner: u16, cancelled: bool) {
         gesture_packet(s, g, g.source_to, g.source, owner, 2, &last)
         g.source = 0
     }
-    if !g.waiting { gesture_finish(s, g) }
+    if !g.waiting {
+        let was_frozen = !g.late && (g.freeze_pointer || g.freeze_keyboard)
+        gesture_finish(s, g)
+        if was_frozen && s.input != null { input_drain(s) }
+    }
 }
 
 // The device is gone, and with it every reason to wait.
@@ -240,15 +248,52 @@ fn gesture_catch_up(s: *Server, g: *Gesture) {
     if g.ended { gesture_finish(s, g) }
 }
 
-// AllowEvents from the client whose grab froze the pointer. In the modes of the
-// core request: 0 and 1 thaw the pointer, 2 replays, 3 to 5 are the keyboard's.
+fn gesture_can_allow(s: *Server, slot: i64, time: u32) -> bool {
+    let g = &s.devices.gesture
+    return g.owner != 0 && g.to == slot &&
+        (g.waiting || g.freeze_pointer || g.freeze_keyboard) &&
+        input_time_valid(time, g.time, now_ms())
+}
+
+// End the freeze a gesture grab put on this device (and let a waiting gesture
+// catch up when the pointer is thawed). The caller drains queued input.
+fn gesture_thaw(s: *Server, key: bool, slot: i64) {
+    let g = &s.devices.gesture
+    if g.owner == 0 || g.to != slot { return }
+    if key {
+        g.freeze_keyboard = false
+    } else {
+        g.freeze_pointer = false
+        g.waiting = false
+    }
+}
+
+fn gesture_thawed(s: *Server) {
+    let g = &s.devices.gesture
+    if g.owner != 0 && !g.waiting { gesture_catch_up(s, g) }
+}
+
+// AllowEvents from the client whose grab froze the pointer or keyboard. In the
+// modes of the core request: 0 and 1 thaw the pointer, 2 replays, 3 and 4 thaw
+// the keyboard, 6 and 7 both.
 fn gesture_allow(s: *Server, slot: i64, mode: u8, time: u32) {
     let g = &s.devices.gesture
-    if g.owner == 0 || !g.waiting || g.to != slot || !input_time_valid(time, g.time, now_ms()) { return }
-    if mode == 3 || mode == 4 { g.freeze_keyboard = false; return }
+    if !gesture_can_allow(s, slot, time) { return }
+    if mode == 3 || mode == 4 {
+        if g.freeze_keyboard {
+            g.freeze_keyboard = false
+            if s.input != null { input_drain(s) }
+        }
+        return
+    }
     if mode == 5 { return }
     if mode >= 6 { g.freeze_keyboard = false }
+    if !g.waiting && !g.freeze_pointer {
+        if mode >= 6 && s.input != null { input_drain(s) }
+        return
+    }
     g.waiting = false
+    g.freeze_pointer = false
     if mode == 2 {
         let cancelled = g.cancelled
         var last = GestureStep { scale: 1.0 }
@@ -259,17 +304,23 @@ fn gesture_allow(s: *Server, slot: i64, mode: u8, time: u32) {
         gesture_send(s, g, 0, &last)
     }
     gesture_catch_up(s, g)
-    if !g.waiting { input_drain(s) }
+    if !g.waiting && s.input != null { input_drain(s) }
 }
 
 fn gesture_frozen(s: *Server, key: bool) -> bool {
     let g = &s.devices.gesture
-    return g.waiting && !g.late && (!key || g.freeze_keyboard)
+    if g.owner == 0 || g.late { return false }
+    if key { return g.freeze_keyboard }
+    return g.freeze_pointer
+}
+
+fn gesture_frozen_by(s: *Server, key: bool, slot: i64) -> bool {
+    return gesture_frozen(s, key) && s.devices.gesture.to == slot
 }
 
 fn gesture_deadline(s: *Server) -> i64 {
     let g = &s.devices.gesture
-    if g.owner == 0 || !g.waiting || g.late { return -1 }
+    if g.owner == 0 || g.late || (!g.freeze_pointer && !g.freeze_keyboard) { return -1 }
     return g.until
 }
 
@@ -277,7 +328,10 @@ fn gesture_deadline(s: *Server) -> i64 {
 fn gesture_expire(s: *Server) {
     let deadline = gesture_deadline(s)
     if deadline < 0 || clock_ns() < deadline { return }
-    s.devices.gesture.late = true
+    let g = &s.devices.gesture
+    g.late = true
+    g.freeze_pointer = false
+    g.freeze_keyboard = false
     input_drain(s)
 }
 
@@ -292,18 +346,21 @@ fn gesture_disconnect(s: *Server, slot: i64) {
 fn gesture_unheard(s: *Server, g: *Gesture) {
     g.window = 0
     g.waiting = false
+    g.freeze_pointer = false
+    g.freeze_keyboard = false
     if g.ended { g[0] = Gesture {} }
 }
 
 // A grab window that is no longer on the screen lets go of the pointer.
 fn gesture_unmapped(s: *Server, w: *Window) {
     let g = &s.devices.gesture
-    if g.owner != 0 && g.waiting && input_contains(w, find_window(s, g.on)) { gesture_unheard(s, g) }
+    if g.owner != 0 && (g.waiting || g.freeze_pointer || g.freeze_keyboard) &&
+       input_contains(w, find_window(s, g.on)) { gesture_unheard(s, g) }
 }
 
 fn gesture_forget_window(s: *Server, w: *Window) {
     let g = &s.devices.gesture
     if g.owner == 0 { return }
     if g.source == w.id { g.source = 0 }
-    if g.window == w.id || (g.waiting && g.on == w.id) { gesture_unheard(s, g) }
+    if g.window == w.id || ((g.waiting || g.freeze_pointer || g.freeze_keyboard) && g.on == w.id) { gesture_unheard(s, g) }
 }

@@ -3,6 +3,8 @@ import core.slots
 import core.windows
 import input.input
 import input.frozen
+import input.devices
+import input.gestures
 import input.xi
 import protocol.wire
 import std.fmt
@@ -298,6 +300,151 @@ fn second_grab(big: bool, key: bool, core: bool) {
     test_expect(input_frozen(d.state, !key), "and only that one")
 }
 
+// SyncKeyboard or SyncPointer remains thawed for the next event when the other device
+// is grabbed (core or XI2), and restores if the other grab temporarily froze it.
+fn step_other_grab(big: bool, key: bool, xi: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    let c = d.holder
+    if key {
+        test_expect(grab_keys(&d, c, 0), "sync keyboard grab")
+        allow(&d, c, 4)
+    } else {
+        test_expect(grab_pointer(&d, c, 0, 1), "sync pointer grab")
+        allow(&d, c, 1)
+    }
+    test_expect(!input_frozen(d.state, key), "stepping device is thawed before next event")
+    var grabbed: bool
+    if xi { grabbed = grab_device_xi(&d, c, !key, 1, 1) }
+    else if key { grabbed = grab_pointer(&d, c, 1, 1) }
+    else { grabbed = grab_keys(&d, c, 1) }
+    test_expect(grabbed && !input_frozen(d.state, key), "grabbing the other device keeps step thawed")
+    c.out_len = 0
+    if key {
+        tap(&d, 39)
+        test_expect(got(c, "+39") && input_frozen(d.state, true) && d.state.held_count == 1,
+            "first key passes and refreezes keyboard")
+        allow(&d, c, 3)
+        test_expect(got(c, "-39") && !input_frozen(d.state, true) && d.state.held_count == 0,
+            "AsyncKeyboard drains release")
+    } else {
+        edge(&d, 4, 3); edge(&d, 5, 3)
+        test_expect(got(c, "(3") && input_frozen(d.state, false) && d.state.held_count == 1,
+            "first button passes and refreezes pointer")
+        allow(&d, c, 0)
+        test_expect(got(c, ")3") && !input_frozen(d.state, false) && d.state.held_count == 0,
+            "AsyncPointer drains release")
+    }
+    let_go(&d, c, 32)
+    let_go(&d, c, 27)
+
+    // Grabbing the other device with other_mode=Sync freezes temporarily; ungrabbing restores step.
+    if key {
+        test_expect(grab_keys(&d, c, 0), "sync keyboard grab again")
+        allow(&d, c, 4)
+        if xi { grabbed = grab_device_xi(&d, c, false, 1, 0) } else { grabbed = grab_pointer(&d, c, 1, 0) }
+        test_expect(grabbed && input_frozen(d.state, true), "other grab temporarily freezes keyboard")
+        c.out_len = 0
+        tap(&d, 39)
+        test_expect(nothing(c) && d.state.held_count == 2, "key queued while other grab freezes")
+        let_go(&d, c, 27)
+        test_expect(got(c, "+39") && input_frozen(d.state, true) && d.state.held_count == 1,
+            "ungrabbing other device restores SyncKeyboard step")
+        allow(&d, c, 3)
+        test_expect(got(c, "-39") && d.state.held_count == 0, "release drains after refreeze")
+    } else {
+        test_expect(grab_pointer(&d, c, 0, 1), "sync pointer grab again")
+        allow(&d, c, 1)
+        if xi { grabbed = grab_device_xi(&d, c, true, 1, 0) } else { grabbed = grab_keys(&d, c, 0) }
+        test_expect(grabbed && input_frozen(d.state, false), "other grab temporarily freezes pointer")
+        c.out_len = 0
+        edge(&d, 4, 3); edge(&d, 5, 3)
+        test_expect(nothing(c) && d.state.held_count == 2, "click queued while other grab freezes")
+        let_go(&d, c, 32)
+        test_expect(got(c, "(3") && input_frozen(d.state, false) && d.state.held_count == 1,
+            "ungrabbing other device restores SyncPointer step")
+        allow(&d, c, 0)
+        test_expect(got(c, ")3") && d.state.held_count == 0, "button release drains after refreeze")
+    }
+}
+
+fn xi_version24(d: *Desk, c: *Client) {
+    var q: [8]u8
+    q[0] = 134
+    q[1] = 47
+    write16(q[..], 2, 2, c.big)
+    write16(q[..], 4, 2, c.big)
+    write16(q[..], 6, 4, c.big)
+    c.out_len = 0
+    c.seq += 1
+    test_expect(handle_xi(d.s, c, q[..]), "XIQueryVersion 2.4")
+}
+
+fn passive_gesture(d: *Desk, c: *Client, kind: u8) {
+    var q: [44]u8
+    q[0] = 134
+    q[1] = 54
+    write16(q[..], 2, 11, c.big)
+    write32(q[..], 8, ROOT, c.big)
+    write16(q[..], 20, 2, c.big)
+    write16(q[..], 22, 1, c.big)
+    write16(q[..], 24, 2, c.big)
+    q[26] = kind
+    q[27] = 0
+    q[28] = 0
+    var low = 0x38000000u32
+    var high = 0u32
+    if kind == 6 { low = 0xc0000000u32; high = 1 }
+    write32(q[..], 32, low, false)
+    write32(q[..], 36, high, false)
+    write32(q[..], 40, 0x80000000, c.big)
+    c.out_len = 0
+    c.seq += 1
+    test_expect(handle_xi(d.s, c, q[..]), "passive gesture grab")
+}
+
+// An asynchronous core or XI2 grab ends a freeze from the same client's pinch or swipe gesture grab.
+fn gesture_second_grab(big: bool, swipe: bool, xi: bool) {
+    var d: Desk
+    if !open(&d, big) { return }
+    defer server_free(d.s)
+    let c = d.holder
+    xi_version24(&d, c)
+    xi_version24(&d, d.taker)
+    let pad = device_add(d.s, DEVICE_PAD, "Pad"[..], 0, 1, 2)
+    test_expect(pad == 6, "touchpad added")
+    var gtype = 5u8
+    var gkind = GESTURE_PINCH
+    if swipe { gtype = 6; gkind = GESTURE_SWIPE }
+    passive_gesture(&d, c, gtype)
+    gesture_begin(d.s, pad, gkind, 3)
+    test_expect(input_frozen(d.state, false) && input_frozen(d.state, true), "gesture froze both devices")
+    tap(&d, 39)
+    edge(&d, 4, 3); edge(&d, 5, 3)
+    test_expect(d.state.held_count == 4, "keys and clicks wait behind gesture freeze")
+    test_expect(!grab_pointer(&d, d.taker, 1, 1) && !grab_keys(&d, d.taker, 1),
+        "another client gets GrabFrozen during gesture freeze")
+    test_expect(!grab_device_xi(&d, d.taker, false, 1, 1) && !grab_device_xi(&d, d.taker, true, 1, 1),
+        "another client gets XIGrabFrozen during gesture freeze")
+    var ok: bool
+    if xi { ok = grab_device_xi(&d, c, true, 0, 1) } else { ok = grab_keys(&d, c, 0) }
+    test_expect(ok && input_frozen(d.state, true) && input_frozen(d.state, false),
+        "sync keyboard grab leaves both frozen")
+    if xi { ok = grab_device_xi(&d, c, true, 1, 1) } else { ok = grab_keys(&d, c, 1) }
+    test_expect(ok && !input_frozen(d.state, true) && input_frozen(d.state, false) && d.state.held_count == 2,
+        "async keyboard grab frees keyboard only and drains keys")
+    if xi { ok = grab_device_xi(&d, c, false, 0, 1) } else { ok = grab_pointer(&d, c, 0, 1) }
+    test_expect(ok && input_frozen(d.state, false), "sync pointer grab leaves pointer frozen")
+    if xi { ok = grab_device_xi(&d, c, false, 1, 1) } else { ok = grab_pointer(&d, c, 1, 1) }
+    test_expect(ok && !input_frozen(d.state, false) && d.state.held_count == 0,
+        "async pointer grab frees pointer from gesture freeze and drains clicks")
+    gesture_end(d.s, pad, false)
+    let_go(&d, c, 32)
+    let_go(&d, c, 27)
+    test_expect(typing_works(&d), "typing after gesture grabs")
+}
+
 fn main() -> i64 {
     for big in [false, true] {
         handed_over(big)
@@ -308,6 +455,8 @@ fn main() -> i64 {
         nested(big)
         xinput(big)
         for one in 0..4 { second_grab(big, (one & 1) != 0, (one & 2) != 0) }
+        for one in 0..4 { step_other_grab(big, (one & 1) != 0, (one & 2) != 0) }
+        for one in 0..4 { gesture_second_grab(big, (one & 1) != 0, (one & 2) != 0) }
     }
     return test_finish()
 }
