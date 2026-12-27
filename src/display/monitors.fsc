@@ -14,7 +14,7 @@ import display.dpms
 import display.output_vrr
 
 const RANDR_MAJOR: u32 = 1
-const RANDR_MINOR: u32 = 5
+const RANDR_MINOR: u32 = 6
 const XINERAMA_MINOR: u32 = 1
 const OUTPUT_ID: u32 = 0x104
 const CRTC_ID: u32 = 0x105
@@ -45,12 +45,24 @@ const ERR_ATOM: u8 = 5
 const ERR_MATCH: u8 = 8
 const ERR_ACCESS: u8 = 10
 const ERR_ALLOC: u8 = 11
+const ERR_ID_CHOICE: u8 = 14
 const ERR_NAME: u8 = 15
 const ERR_LENGTH: u8 = 16
 const ERR_OUTPUT: u8 = ERROR_BASE
 const ERR_CRTC: u8 = ERROR_BASE + 1
 const ERR_MODE: u8 = ERROR_BASE + 2
 const ERR_PROVIDER: u8 = ERROR_BASE + 3
+const ERR_LEASE: u8 = ERROR_BASE + 4
+const MAX_LEASES: i64 = MAX_OUTPUTS
+
+struct RandrLease {
+    active: bool,
+    id: u32,
+    owner: i64,
+    lessee_id: u32,
+    crtc_mask: u32,
+    output_mask: u32,
+}
 
 struct OutProp {
     used: bool,
@@ -276,6 +288,7 @@ fn init_output(s: *Server, mon_state: *MonState) -> *MonState {
     }
     publish_edid(s, number)
     publish_vrr(s, number)
+    let _ = publish_non_desktop(s, number)
     fill_mode_info(s, mon_state.timing[..], 0, false)
     for i in 0..GAMMA_SIZE {
         let v = (i * 257) as u16
@@ -326,6 +339,174 @@ fn output_edid(s: *Server, st: *MonState, edid: []const u8) {
     if atom == 0 || p == null { return }
     p.used = false
     emit_output_property(s, st, output_id(s, st), atom, 1)
+}
+
+// Exposes whether an output belongs to a non-desktop device (e.g. VR HMD).
+fn publish_non_desktop(s: *Server, number: i64) -> u32 {
+    let output = &s.outputs[number]
+    let atom = atom_intern(s, "non-desktop"[0..11], false)
+    let kind = atom_intern(s, "INTEGER"[0..7], false)
+    if atom == 0 || kind == 0 { return 0 }
+    var p = find_out_prop(&output.monitor, atom)
+    if p == null { p = alloc_out_prop(&output.monitor, atom) }
+    if p == null { return 0 }
+    p.kind = kind
+    p.format = 32
+    p.range = true
+    p.immutable = true
+    p.nvalues = 2
+    p.values[0] = 0
+    p.values[1] = 1
+    p.cur_bytes = 4
+    p.pend_bytes = 4
+    let value = output.non_desktop as u32
+    (&p.cur[0] as *u32)[0] = value
+    (&p.pend[0] as *u32)[0] = value
+    return atom
+}
+
+fn output_non_desktop(s: *Server, st: *MonState, non_desktop: bool) {
+    let number = output_index(s, st)
+    let output = &s.outputs[number]
+    let changed = output.non_desktop != non_desktop
+    output.non_desktop = non_desktop
+    if !st.ready { return }
+    let atom = publish_non_desktop(s, number)
+    if changed && atom != 0 { emit_output_property(s, st, output_id(s, st), atom, 0) }
+}
+
+fn lease_has_id(s: *Server, id: u32) -> bool {
+    if id == 0 { return false }
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && s.leases[i].id == id { return true }
+    }
+    return false
+}
+
+fn lease_find(s: *Server, id: u32) -> *RandrLease {
+    if id == 0 { return null }
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && s.leases[i].id == id { return &s.leases[i] }
+    }
+    return null
+}
+
+fn lease_any_active(s: *Server) -> bool {
+    for i in 0..MAX_LEASES { if s.leases[i].active { return true } }
+    return false
+}
+
+fn crtc_leased(s: *Server, idx: i64) -> bool {
+    if idx < 0 || idx >= MAX_OUTPUTS { return false }
+    let bit = 1u32 << idx
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && (s.leases[i].crtc_mask & bit) != 0 { return true }
+    }
+    return false
+}
+
+fn output_leased(s: *Server, idx: i64) -> bool {
+    if idx < 0 || idx >= MAX_OUTPUTS { return false }
+    let bit = 1u32 << idx
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && (s.leases[i].output_mask & bit) != 0 { return true }
+    }
+    return false
+}
+
+fn head_leased(s: *Server, idx: i64) -> bool {
+    return crtc_leased(s, idx) || output_leased(s, idx)
+}
+
+fn lease_conflict(s: *Server, crtc_mask: u32, output_mask: u32) -> bool {
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active &&
+           ((s.leases[i].crtc_mask & crtc_mask) != 0 || (s.leases[i].output_mask & output_mask) != 0) {
+            return true
+        }
+    }
+    return false
+}
+
+fn emit_lease_notify(s: *Server, lid: u32, created: bool) {
+    let timestamp = mon_now()
+    for j in 0..s.window_top {
+        let window = &s.windows[j]
+        if window.id == 0 { continue }
+        for i in 0..window.randr_masks.count as i64 {
+            let selection = window.randr_masks.items[i]
+            let cl = &s.clients[selection.slot as i64]
+            if !cl.active || cl.failed || (selection.mask & 0x80) == 0 { continue }
+            var b: [32]u8
+            b[0] = EVENT_BASE + 1
+            b[1] = 6
+            write32(b[..], 4, timestamp, cl.big)
+            write32(b[..], 8, window.id, cl.big)
+            write32(b[..], 12, lid, cl.big)
+            if created { b[16] = 1 }
+            send_event(cl, b[..])
+        }
+    }
+}
+
+fn lease_notify_heads(s: *Server, mask: u32) {
+    if !s.outputs[0].monitor.ready { return }
+    var first = true
+    for i in 0..s.output_count {
+        if (mask & (1u32 << i)) == 0 { continue }
+        monitor_change(s, &s.outputs[i].monitor, first, true, true, true)
+        first = false
+    }
+}
+
+fn lease_release_slot(s: *Server, lease: *RandrLease, revoke: bool) {
+    if !lease.active { return }
+    let lid = lease.id
+    let lessee = lease.lessee_id
+    let cm = lease.crtc_mask
+    let om = lease.output_mask
+    lease[0] = RandrLease { owner: -1 }
+    if s.native_lease_revoke != null { s.native_lease_revoke(s, lessee, cm, om, revoke) }
+    emit_lease_notify(s, lid, false)
+    lease_notify_heads(s, cm | om)
+}
+
+// Per RandR 1.6, a lease stays active until its DRM fd is closed even if the
+// creating client disconnects; free only the client-owned XID reference.
+fn lease_disconnect(s: *Server, slot: i64) {
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && s.leases[i].owner == slot {
+            s.leases[i].id = 0
+            s.leases[i].owner = -1
+        }
+    }
+}
+
+fn lease_revoke_all(s: *Server) {
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active { lease_release_slot(s, &s.leases[i], true) }
+    }
+}
+
+fn lease_revoke_head(s: *Server, head: i64) {
+    if head < 0 || head >= MAX_OUTPUTS { return }
+    let bit = 1u32 << head
+    for i in 0..MAX_LEASES {
+        if s.leases[i].active && ((s.leases[i].crtc_mask | s.leases[i].output_mask) & bit) != 0 {
+            lease_release_slot(s, &s.leases[i], true)
+        }
+    }
+}
+
+fn lease_reap_missing(s: *Server, present: []const u32) {
+    for i in 0..MAX_LEASES {
+        if !s.leases[i].active { continue }
+        var found = false
+        for id in present {
+            if id == s.leases[i].lessee_id { found = true; break }
+        }
+        if !found { lease_release_slot(s, &s.leases[i], false) }
+    }
 }
 
 fn time_before(a: u32, b: u32) -> bool {
@@ -462,7 +643,7 @@ fn randr_select_input(s: *Server, c: *Client, q: []const u8) {
     let win = read32(q, 4, c.big)
     if !window_ok(s, c, 130, win) { return }
     let enable = read16(q, 8, c.big)
-    if (enable & ~0x7fu16) != 0 { do_randr_error(c, ERR_VALUE, enable as u32); return }
+    if (enable & ~0xffu16) != 0 { do_randr_error(c, ERR_VALUE, enable as u32); return }
     let window = find_window(s, win)
     state_init(s)
     if !slot_put(&window.randr_masks, c.slot, enable as u32) { do_randr_error(c, ERR_ALLOC, 0) }
@@ -507,6 +688,8 @@ fn monitor_select(s: *Server, slot: i64, x: u16, y: u16, rotation: u16) -> bool 
 }
 
 fn select_output(s: *Server, st: *MonState, slot: i64, x: u16, y: u16, rotation: u16) -> bool {
+    let idx = output_index(s, st)
+    if head_leased(s, idx) { return false }
     let list = &st.list
     let rot = mode_rotation(list)
     var want = rotation
@@ -516,12 +699,13 @@ fn select_output(s: *Server, st: *MonState, slot: i64, x: u16, y: u16, rotation:
     if !list.native { return true }
     if s.native_ctx == null || s.native_select == null || st.panel.connection != CONNECTED { return false }
     if list.current == slot && list.x == x && list.y == y && rot == want { return true }
-    return s.native_select(s, output_index(s, st), slot, x, y, want)
+    return s.native_select(s, idx, slot, x, y, want)
 }
 
 // Reset the startup mode after the last client. With the seat released
 // the next acquire will apply the restored selection before scanout.
 fn monitor_restore(s: *Server) -> bool {
+    if head_leased(s, 0) || s.outputs[0].non_desktop { return false }
     let list = &s.outputs[0].monitor.list
     if s.native_ctx != null && !monitor_select(s, 0, 0, 0, ROTATION_0) { return false }
     list.current = 0
@@ -681,9 +865,14 @@ fn emit_screen_change(s: *Server, st: *MonState, timestamp: u32) {
 }
 
 fn emit_output_change(s: *Server, st: *MonState, timestamp: u32) {
+    let idx = output_index(s, st)
+    let out_leased = output_leased(s, idx)
+    let cr_leased = crtc_leased(s, idx)
     let m = mode_active(&st.list)
     var rot = ROTATION_0
-    if m != null { rot = mode_rotation(&st.list) }
+    if m != null && !out_leased && !cr_leased { rot = mode_rotation(&st.list) }
+    var conn = st.panel.connection
+    if out_leased || s.outputs[idx].non_desktop { conn = DISCONNECTED }
     for j in 0..s.window_top {
         let window = &s.windows[j]
         if window.id == 0 { continue }
@@ -698,13 +887,13 @@ fn emit_output_change(s: *Server, st: *MonState, timestamp: u32) {
             write32(b[..], 8, st.config_timestamp, cl.big)
             write32(b[..], 12, window.id, cl.big)
             write32(b[..], 16, output_id(s, st), cl.big)
-            if m != null {
+            if m != null && !out_leased && !cr_leased {
                 write32(b[..], 20, crtc_id(s, st), cl.big)
                 write32(b[..], 24, m.id, cl.big)
             }
             write16(b[..], 28, rot, cl.big)
-            b[30] = st.panel.connection
-            b[31] = st.panel.subpixel
+            b[30] = conn
+            if !out_leased { b[31] = st.panel.subpixel }
             send_event(cl, b[..])
         }
     }
@@ -1008,6 +1197,7 @@ fn randr_get_output_info(s: *Server, c: *Client, q: []const u8) {
     if q.len != 12 { bad_len(c, 130); return }
     let output = read32(q, 4, c.big)
     if !known_output(s, output) { do_randr_error(c, ERR_OUTPUT, output); return }
+    let idx = output_number(output)
     let st = output_state(s, output)
     if read32(q, 8, c.big) != st.config_timestamp {
         var bad: [32]u8
@@ -1015,30 +1205,42 @@ fn randr_get_output_info(s: *Server, c: *Client, q: []const u8) {
         send_bytes(c, bad[..])
         return
     }
+    let out_leased = output_leased(s, idx)
+    let cr_leased = crtc_leased(s, idx)
+    let non_desktop = s.outputs[idx].non_desktop
     let name_len = str_len(output_name(s, st))
     var b: [64 + MAX_MODES * 4]u8
-    var pos: i64 = 40
+    var pos: i64 = 36
+    var num_crtcs: u16
+    if !out_leased && !cr_leased {
+        write32(b[..], pos, crtc_id(s, st), c.big)
+        pos += 4
+        num_crtcs = 1
+    }
+    let modes_start = pos
     for i in 0..MAX_MODES {
         let m = &st.list.entries[i]
         if !m.linked || (s.output_count > 1 && st.panel.connection == DISCONNECTED) { continue }
         write32(b[..], pos, m.id, c.big)
         pos += 4
     }
+    let num_modes = (pos - modes_start) / 4
     let total = pos + pad4(name_len)
     reply_header(c, b[..], 0, total - 32)
     write32(b[..], 8, st.timestamp, c.big)
-    if st.list.current >= 0 { write32(b[..], 12, crtc_id(s, st), c.big) }
-    if st.panel.connection == CONNECTED {
+    if !out_leased && !cr_leased && st.list.current >= 0 { write32(b[..], 12, crtc_id(s, st), c.big) }
+    if !out_leased && st.panel.connection == CONNECTED {
         write32(b[..], 16, st.panel.mmw as u32, c.big)
         write32(b[..], 20, st.panel.mmh as u32, c.big)
     }
-    b[24] = st.panel.connection
-    b[25] = st.panel.subpixel
-    write16(b[..], 26, 1, c.big)
-    write16(b[..], 28, ((pos-40)/4) as u16, c.big)
-    if pos > 40 { write16(b[..], 30, 1, c.big) }
+    var conn = st.panel.connection
+    if out_leased || non_desktop { conn = DISCONNECTED }
+    b[24] = conn
+    if !out_leased { b[25] = st.panel.subpixel }
+    write16(b[..], 26, num_crtcs, c.big)
+    write16(b[..], 28, num_modes as u16, c.big)
+    if num_modes > 0 { write16(b[..], 30, 1, c.big) }
     write16(b[..], 34, name_len as u16, c.big)
-    write32(b[..], 36, crtc_id(s, st), c.big)
     let _ = str_copy_at(b[..], pos, output_name(s, st))
     send_bytes(c, b[..total])
 }
@@ -1376,6 +1578,7 @@ fn randr_get_crtc_info(s: *Server, c: *Client, q: []const u8) {
     if q.len != 12 { bad_len(c, 130); return }
     let crtc = read32(q, 4, c.big)
     if !known_crtc(s, crtc) { do_randr_error(c, ERR_CRTC, crtc); return }
+    let idx = crtc_number(crtc)
     let st = output_state(s, crtc)
     if read32(q, 8, c.big) != st.config_timestamp {
         var bad: [32]u8
@@ -1383,12 +1586,13 @@ fn randr_get_crtc_info(s: *Server, c: *Client, q: []const u8) {
         send_bytes(c, bad[..])
         return
     }
+    let leased = head_leased(s, idx)
     var b: [40]u8
-    let m = mode_active(&st.list)
-    var total: i64 = 36
+    var m: *ScreenMode
+    if !leased { m = mode_active(&st.list) }
+    var total: i64 = 32
     var rot = ROTATION_0
     if m != null {
-        total = 40
         rot = mode_rotation(&st.list)
         write16(b[..], 12, st.list.x, c.big)
         write16(b[..], 14, st.list.y, c.big)
@@ -1396,14 +1600,18 @@ fn randr_get_crtc_info(s: *Server, c: *Client, q: []const u8) {
         write16(b[..], 18, mode_view_height(&st.list, m), c.big)
         write32(b[..], 20, m.id, c.big)
         write16(b[..], 28, 1, c.big)
-        write32(b[..], 32, output_id(s, st), c.big)
+        write32(b[..], total, output_id(s, st), c.big)
+        total += 4
+    }
+    if !leased {
+        write16(b[..], 30, 1, c.big)
+        write32(b[..], total, output_id(s, st), c.big)
+        total += 4
     }
     reply_header(c, b[..], 0, total - 32)
     write32(b[..], 8, st.timestamp, c.big)
     write16(b[..], 24, rot, c.big)
     write16(b[..], 26, ROTATION_SET, c.big)
-    write16(b[..], 30, 1, c.big)
-    write32(b[..], total-4, output_id(s, st), c.big)
     send_bytes(c, b[..total])
 }
 
@@ -1451,13 +1659,14 @@ fn randr_set_crtc_config(s: *Server, c: *Client, q: []const u8) {
     }
     if mode == 0 {
         if have_output { do_randr_error(c, ERR_MATCH, 0); return }
-        if (!st.list.virtual && !st.list.native) || !select_output(s, st, -1, 0, 0, ROTATION_0) {
+        if head_leased(s, crtc_number(crtc)) || (!st.list.virtual && !st.list.native) || !select_output(s, st, -1, 0, 0, ROTATION_0) {
             set_config_reply(c, 3, st.timestamp); return
         }
         apply_crtc(s, st, -1, 0, 0, ROTATION_0, false)
     } else {
         let m = &st.list.entries[slot]
         if !have_output || !m.linked { do_randr_error(c, ERR_MATCH, 0); return }
+        if head_leased(s, crtc_number(crtc)) { set_config_reply(c, 3, st.timestamp); return }
         let rw = s.windows[0].width as i64
         let rh = s.windows[0].height as i64
         let vw = rotated_width(m.width, m.height, rotation) as i64
@@ -1514,6 +1723,7 @@ fn randr_set_crtc_gamma(s: *Server, c: *Client, q: []const u8) {
     let n = read16(q, 8, c.big) as i64
     if q.len != 12 + pad4(6 * n) { bad_len(c, 130); return }
     if n != GAMMA_SIZE { do_randr_error(c, ERR_VALUE, n as u32); return }
+    if crtc_leased(s, crtc_number(crtc)) { do_randr_error(c, ERR_ACCESS, crtc); return }
     let st = output_state(s, crtc)
     var off: i64 = 12
     for i in 0..GAMMA_SIZE {
@@ -1548,6 +1758,7 @@ fn randr_set_crtc_transform(s: *Server, c: *Client, q: []const u8) {
     let n = read16(q, 44, c.big) as i64
     let base = 48 + pad4(n)
     if q.len < base || (q.len - base) % 4 != 0 { bad_len(c, 130); return }
+    if crtc_leased(s, crtc_number(crtc)) { do_randr_error(c, ERR_ACCESS, crtc); return }
     if !transform_identity(q, c) { do_randr_error(c, ERR_MATCH, 0); return }
     if n != 0 || q.len != base { do_randr_error(c, ERR_MATCH, 0); return }
 }
@@ -1598,6 +1809,7 @@ fn randr_set_panning(s: *Server, c: *Client, q: []const u8) {
         panning_reply(c, 2, st.timestamp)
         return
     }
+    if crtc_leased(s, crtc_number(crtc)) { panning_reply(c, 3, st.timestamp); return }
     var any: u32
     for i in 0..12 { any |= read16(q, 12 + 2 * i, c.big) as u32 }
     if any != 0 { panning_reply(c, 3, st.timestamp); return }
@@ -1611,6 +1823,9 @@ fn randr_set_output_primary(s: *Server, c: *Client, q: []const u8) {
     let output = read32(q, 8, c.big)
     if output != 0 && !known_output(s, output) { do_randr_error(c, ERR_OUTPUT, output); return }
     let st = state_init(s)
+    if output != 0 && output_leased(s, output_number(output)) {
+        do_randr_error(c, ERR_ACCESS, output); return
+    }
     if s.output_count > 1 && output != 0 && output_state(s, output).list.current < 0 {
         do_randr_error(c, ERR_MATCH, output); return
     }
@@ -1902,6 +2117,103 @@ fn randr_delete_monitor(s: *Server, c: *Client, q: []const u8) {
     do_randr_error(c, ERR_VALUE, name)
 }
 
+fn randr_create_lease(s: *Server, c: *Client, q: []const u8) {
+    if q.len < 16 { bad_len(c, 130); return }
+    let n_crtcs = read16(q, 12, c.big) as i64
+    let n_outputs = read16(q, 14, c.big) as i64
+    if q.len != 16 + 4 * (n_crtcs + n_outputs) { bad_len(c, 130); return }
+    let win = read32(q, 4, c.big)
+    if !window_ok(s, c, 130, win) { return }
+    let lid = read32(q, 8, c.big)
+    if !valid_new_id(s, c, lid) { do_randr_error(c, ERR_ID_CHOICE, lid); return }
+    state_init(s)
+    if n_crtcs == 0 || n_outputs == 0 { do_randr_error(c, ERR_VALUE, 0); return }
+    var crtc_mask: u32
+    for i in 0..n_crtcs {
+        let id = read32(q, 16 + 4 * i, c.big)
+        let idx = crtc_number(id)
+        if idx < 0 || idx >= s.output_count { do_randr_error(c, ERR_CRTC, id); return }
+        let bit = 1u32 << idx
+        if (crtc_mask & bit) != 0 { do_randr_error(c, ERR_VALUE, id); return }
+        crtc_mask |= bit
+    }
+    var output_mask: u32
+    for i in 0..n_outputs {
+        let id = read32(q, 16 + 4 * (n_crtcs + i), c.big)
+        let idx = output_number(id)
+        if idx < 0 || idx >= s.output_count { do_randr_error(c, ERR_OUTPUT, id); return }
+        let bit = 1u32 << idx
+        if (output_mask & bit) != 0 { do_randr_error(c, ERR_VALUE, id); return }
+        output_mask |= bit
+    }
+    if lease_conflict(s, crtc_mask, output_mask) && s.native_lease_poll != null {
+        s.native_lease_poll(s)
+    }
+    for i in 0..s.output_count {
+        let bit = 1u32 << i
+        if (crtc_mask & bit) != 0 && crtc_leased(s, i) {
+            do_randr_error(c, ERR_ACCESS, crtc_id(s, &s.outputs[i].monitor)); return
+        }
+        if (output_mask & bit) != 0 && output_leased(s, i) {
+            do_randr_error(c, ERR_ACCESS, output_id(s, &s.outputs[i].monitor)); return
+        }
+    }
+    if s.native_ctx == null || s.native_lease_create == null {
+        do_randr_error(c, ERR_ACCESS, lid); return
+    }
+    if c.failed || c.outgoing_count >= 64 {
+        do_randr_error(c, ERR_ALLOC, 0); return
+    }
+    var slot: *RandrLease
+    for i in 0..MAX_LEASES {
+        if !s.leases[i].active { slot = &s.leases[i]; break }
+    }
+    if slot == null { do_randr_error(c, ERR_ALLOC, 0); return }
+    var lessee_id: u32
+    var lease_fd: i64 = -1
+    let err = s.native_lease_create(s, crtc_mask, output_mask, &lessee_id, &lease_fd)
+    if err != 0 {
+        if lease_fd >= 0 { os_close(lease_fd) }
+        do_randr_error(c, err, lid)
+        return
+    }
+    if lease_fd < 0 { do_randr_error(c, ERR_ACCESS, lid); return }
+    slot[0] = RandrLease {
+        active: true, id: lid, owner: c.slot,
+        lessee_id: lessee_id, crtc_mask: crtc_mask, output_mask: output_mask,
+    }
+    let affected = crtc_mask | output_mask
+    for i in 0..s.output_count {
+        if (affected & (1u32 << i)) == 0 { continue }
+        let st = &s.outputs[i].monitor
+        st.list.current = -1
+        st.list.rotation = ROTATION_0
+        if s.output_count > 1 && s.outputs[0].monitor.primary_output == output_id(s, st) {
+            s.outputs[0].monitor.primary_output = 0
+        }
+    }
+    var reply: [32]u8
+    reply_header(c, reply[..], 1, 0)
+    send_fd(c, lease_fd)
+    send_bytes(c, reply[..])
+    emit_lease_notify(s, lid, true)
+    lease_notify_heads(s, affected)
+}
+
+fn randr_free_lease(s: *Server, c: *Client, q: []const u8) {
+    if q.len != 12 { bad_len(c, 130); return }
+    let lid = read32(q, 4, c.big)
+    let terminate = q[8] != 0
+    let lease = lease_find(s, lid)
+    if lease == null { do_randr_error(c, ERR_LEASE, lid); return }
+    if !terminate {
+        lease.id = 0
+        lease.owner = -1
+        return
+    }
+    lease_release_slot(s, lease, true)
+}
+
 fn randr_request(s: *Server, c: *Client, q: []const u8) {
     match q[1] {
         0 => { randr_query_version(s, c, q) }
@@ -1911,7 +2223,11 @@ fn randr_request(s: *Server, c: *Client, q: []const u8) {
         6 => { randr_get_screen_size_range(s, c, q) }
         7 => { randr_set_screen_size(s, c, q) }
         // The answer is what is known now. News from the ports come as events.
-        8 => { s.ports_asked = true; randr_screen_resources(s, c, q) }
+        8 => {
+            s.ports_asked = true
+            if s.native_lease_poll != null && lease_any_active(s) { s.native_lease_poll(s) }
+            randr_screen_resources(s, c, q)
+        }
         25 => { randr_screen_resources(s, c, q) }
         9 => { randr_get_output_info(s, c, q) }
         10 => { randr_list_output_properties(s, c, q) }
@@ -1940,6 +2256,8 @@ fn randr_request(s: *Server, c: *Client, q: []const u8) {
         42 => { randr_get_monitors(s, c, q) }
         43 => { randr_set_monitor(s, c, q) }
         44 => { randr_delete_monitor(s, c, q) }
+        45 => { randr_create_lease(s, c, q) }
+        46 => { randr_free_lease(s, c, q) }
         _ => { do_randr_error(c, ERR_REQUEST, 0) }
     }
 }

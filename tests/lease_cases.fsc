@@ -1,0 +1,697 @@
+// RandR 1.6 DRM leases and non-desktop outputs on the libdrm stand-in.
+// Covers non-desktop discovery, SCM_RIGHTS fd passing, atomic & legacy KMS,
+// desktop blanking & protection, FreeLease(terminate=1/0), drmModeListLessees
+// reaping, driver refusal recovery, VT switch, hotplug unplug, client
+// disconnect and scarce-CRTC routing. Run with LD_PRELOAD=build/drm-stand-in.so:
+//   make test-lease
+import std.mem
+import std.os
+import std.testing
+import protocol.wire
+import protocol.ancillary
+import backends.native.kms
+import backends.native.native_display
+import backends.native.ports
+import card_stage
+import core.model
+import core.properties
+import core.slots
+import display.modes
+import display.monitors
+import drm_stand_state as fake
+
+fn head(i: i64) -> *Kms { return &native.heads.list[i] }
+fn state(i: i64) -> *MonState { return &server.outputs[i].monitor }
+
+fn count_open_fds() -> i64 {
+    var n: i64
+    for fd in 0..256 {
+        if @syscall(72, fd, 1, 0) >= 0 { n += 1 }
+    }
+    return n
+}
+
+fn lit(i: i64) -> bool {
+    let k = head(i)
+    if k.crtc == 0 { return false }
+    return ours(k, k.crtc as i64 - 1) || (k.pending && shows(k.crtc as i64 - 1) == k.screens[1 - k.front].id)
+}
+
+fn off(i: i64) -> bool {
+    return state(i).panel.connection == CONNECTED && state(i).list.current < 0 && head(i).disabled
+}
+
+fn dark(i: i64) {
+    let v = &drm.values[0]
+    v[i * 16] = 0
+    v[fake.S_CRTC + i * 16] = 0
+    v[fake.S_CRTC + i * 16 + 1] = 0
+    v[fake.stand_primary(i)] = 0
+    v[fake.stand_primary(i) + 1] = 0
+    before = drm.values
+    for at in 0..fake.STAND_VALUES { before_data[at] = data(at) }
+}
+
+fn event(i: i64) {
+    var b: [32]u8
+    let k = head(i)
+    write32(b[..], 0, 2, false)
+    write32(b[..], 4, 32, false)
+    write32(b[..], 8, k.tag as u32, false)
+    write32(b[..], 12, (k.tag >> 32) as u32, false)
+    write32(b[..], 24, 5, false)
+    write32(b[..], 28, k.crtc, false)
+    test_expect(os_write(pipe_end, &b[0], 32) == 32, "flip event written")
+    output_event(server, &native, 1, os_clock_ns())
+}
+
+fn later(moment: i64) {
+    ports_event(&native.ports, os_clock_ns() + moment - SECOND)
+    for i in 0..20 {
+        turn(moment + i * SECOND / 10)
+        for j in 0..native.heads.count { if head(j).pending { event(j) } }
+    }
+}
+
+fn r32(b: []const u8, off: i64) -> u32 {
+    if b.len < off + 4 { return 0xffffffff }
+    return read32(b, off, false)
+}
+
+fn r16(b: []const u8, off: i64) -> u16 {
+    if b.len < off + 2 { return 0xffff }
+    return read16(b, off, false)
+}
+
+fn send_req(c: *Client, q: []u8) -> []const u8 {
+    c.out_len = 0
+    c.written = 0
+    write16(q, 2, (q.len / 4) as u16, false)
+    test_expect(handle_monitor(server, c, q), "monitor handled request")
+    if c.out_len == 0 { return c.output[0..0] }
+    return c.output[0..c.out_len]
+}
+
+fn ask(c: *Client, crtc: i64, mode: u32, x: u16, y: u16) -> u8 {
+    var q: [32]u8
+    q[0] = 130
+    q[1] = 21
+    let st = state(crtc)
+    write32(q[..], 4, crtc_id(server, st), false)
+    write32(q[..], 12, st.config_timestamp, false)
+    write16(q[..], 16, x, false)
+    write16(q[..], 18, y, false)
+    write32(q[..], 20, mode, false)
+    write16(q[..], 24, 1, false)
+    write32(q[..], 28, output_id(server, st), false)
+    var n: i64 = 32
+    if mode == 0 { n = 28 }
+    let r = send_req(c, q[..n])
+    for at in 0..r.len by 32 { if r[at] == 1 { return r[at + 1] } }
+    return 255
+}
+
+fn on(c: *Client, i: i64, x: u16) -> u8 { return ask(c, i, state(i).list.entries[0].id, x, 0) }
+
+fn read_non_desktop(c: *Client, out_idx: i64) -> i64 {
+    let atom = atom_intern(server, "non-desktop"[0..11], true)
+    if atom == 0 { return -2 }
+    var q: [28]u8
+    q[0] = 130
+    q[1] = 15
+    write32(q[..], 4, output_id(server, state(out_idx)), false)
+    write32(q[..], 8, atom, false)
+    write32(q[..], 20, 4, false)
+    let r = send_req(c, q[..])
+    if r.len != 36 || r[1] != 32 || r32(r, 16) != 1 { return -1 }
+    return r32(r, 32) as i64
+}
+
+fn get_output_info(c: *Client, out_idx: i64) -> []const u8 {
+    var q: [12]u8
+    q[0] = 130
+    q[1] = 9
+    let st = state(out_idx)
+    write32(q[..], 4, output_id(server, st), false)
+    write32(q[..], 8, st.config_timestamp, false)
+    return send_req(c, q[..])
+}
+
+fn get_crtc_info(c: *Client, crtc_idx: i64) -> []const u8 {
+    var q: [12]u8
+    q[0] = 130
+    q[1] = 20
+    let st = state(crtc_idx)
+    write32(q[..], 4, crtc_id(server, st), false)
+    write32(q[..], 8, st.config_timestamp, false)
+    return send_req(c, q[..])
+}
+
+fn create_lease_req(c: *Client, lid: u32, crtc_idx: i64, out_idx: i64) -> []const u8 {
+    var q: [24]u8
+    q[0] = 130
+    q[1] = 45
+    write32(q[..], 4, ROOT, false)
+    write32(q[..], 8, lid, false)
+    write16(q[..], 12, 1, false)
+    write16(q[..], 14, 1, false)
+    write32(q[..], 16, crtc_id(server, state(crtc_idx)), false)
+    write32(q[..], 20, output_id(server, state(out_idx)), false)
+    return send_req(c, q[..])
+}
+
+fn free_lease_req(c: *Client, lid: u32, terminate: u8) -> []const u8 {
+    var q: [12]u8
+    q[0] = 130
+    q[1] = 46
+    write32(q[..], 4, lid, false)
+    q[8] = terminate
+    return send_req(c, q[..])
+}
+
+fn set_gamma_req(c: *Client, crtc_idx: i64) -> []const u8 {
+    var q: [12 + 6 * 256]u8
+    q[0] = 130
+    q[1] = 24
+    write32(q[..], 4, crtc_id(server, state(crtc_idx)), false)
+    write16(q[..], 8, 256, false)
+    return send_req(c, q[..])
+}
+
+fn subscribe_all(c: *Client) {
+    var q: [12]u8
+    q[0] = 130
+    q[1] = 4
+    write32(q[..], 4, ROOT, false)
+    write16(q[..], 8, 0xff, false)
+    let _ = send_req(c, q[..])
+}
+
+fn has_lease_event(obs: *Client, lid: u32, created: u8) -> bool {
+    for at in 0..obs.out_len by 32 {
+        if obs.output[at] == 65 && obs.output[at + 1] == 6 &&
+           r32(obs.output[at..(at + 32)], 8) == ROOT &&
+           r32(obs.output[at..(at + 32)], 12) == lid &&
+           obs.output[at + 16] == created {
+            return true
+        }
+    }
+    return false
+}
+
+fn recv_reply_with_fd(sock_fd: i64, reply: []u8, fd_out: *i64) -> i64 {
+    fd_out[0] = -1
+    var iov = IoVector { data: reply.ptr, len: reply.len }
+    var ancillary: [272]u8
+    var msg = SocketMessage { vector: &iov, vector_count: 1, control: &ancillary[0], control_len: 272 }
+    // MSG_CMSG_CLOEXEC
+    let n = @syscall(47, sock_fd, &msg, 0x40000000)
+    if n <= 0 { return n }
+    var off: i64
+    while off + 16 <= msg.control_len {
+        let clen = read32(ancillary[..], off, false) as i64
+        if clen < 16 || off + clen > msg.control_len { break }
+        if read32(ancillary[..], off + 8, false) == 1 && read32(ancillary[..], off + 12, false) == 1 && clen >= 20 {
+            fd_out[0] = read32(ancillary[..], off + 16, false) as i64
+        }
+        off += (clen + 7) & ~7
+    }
+    return n
+}
+
+fn flush_and_recv_lease(c: *Client, peer_sock: i64, reply: []u8, fd_out: *i64) -> bool {
+    while c.written < c.out_len {
+        let sent = send_packet(c)
+        if sent <= 0 { return false }
+        c.written += sent
+    }
+    c.out_len = 0
+    c.written = 0
+    return recv_reply_with_fd(peer_sock, reply, fd_out) == 32 && fd_out[0] >= 0
+}
+
+fn lease_has_object(slot: i64, obj: u32) -> bool {
+    let l = &drm.leases[slot]
+    for i in 0..l.object_count { if l.objects[i] == obj { return true } }
+    return false
+}
+
+fn open_sock_client(slot: i64, peer_out: *i64) -> *Client {
+    var ends: [2]i32
+    test_expect(@syscall(53, 1, 0x80801, 0, &ends[0]) == 0, "socketpair for SCM_RIGHTS client")
+    let c = client_open(server, slot)
+    c.fd = ends[0] as i64
+    c.active = true
+    peer_out[0] = ends[1] as i64
+    return c
+}
+
+// 1. non-desktop=1 connector stays discovered and unlit by desktop scanout.
+fn non_desktop_discovery() {
+    for old in 0..2 {
+        wired = 2
+        prepare(true, false, false)
+        dark(1)
+        drm.non_desktop[1] = 1
+        test_expect(acquire(old == 1, null) && server.output_count == 2, "acquired with desktop + non-desktop HMD")
+        test_expect(lit(0) && !lit(1) && shows(0) != 0 && shows(1) == 0 && off(1),
+                    "desktop lit while non-desktop=1 HMD stays unlit")
+        test_expect(server.windows[0].width == card_wide && server.windows[0].height == card_high,
+                    "root size excludes non-desktop output")
+        let c = client_open(server, 0)
+        c.active = true
+        test_expect(read_non_desktop(c, 0) == 0 && read_non_desktop(c, 1) == 1,
+                    "RandR non-desktop property synced from DRM connector")
+        let info = get_output_info(c, 1)
+        test_expect(info.len >= 44 && info[1] == 0 && info[24] == DISCONNECTED &&
+                    r32(info, 12) == 0 && r16(info, 26) == 1 && r16(info, 28) > 0 &&
+                    server.outputs[1].edid_length == 256,
+                    "non-desktop=1 reports Disconnected on wire while exposing modes, CRTCs and EDID")
+        release()
+        if old == 0 { clean("non-desktop startup given back cleanly") }
+    }
+
+    // Head 0 itself is non-desktop=1 while head 1 is desktop.
+    wired = 2
+    prepare(true, false, false)
+    dark(0)
+    drm.non_desktop[0] = 1
+    test_expect(acquire(false, null) && server.output_count == 2, "acquired with head 0 non-desktop")
+    test_expect(!lit(0) && lit(1) && off(0) && server.windows[0].width == card_wide &&
+                server.windows[0].height == card_high,
+                "head 0 non-desktop stays unlit while desktop head 1 lights cleanly")
+    release()
+    clean("head 0 non-desktop given back cleanly")
+
+    // Driver without non-desktop connector property defaults to 0.
+    wired = 2
+    prepare(true, false, false)
+    drm.missing = 107
+    test_expect(acquire(false, null) && lit(0) && lit(1), "missing non-desktop property defaults to desktop")
+    let c2 = client_open(server, 0)
+    c2.active = true
+    test_expect(read_non_desktop(c2, 0) == 0 && read_non_desktop(c2, 1) == 0,
+                "absent DRM non-desktop defaults to 0 in RandR")
+    release()
+
+    // Hotplug of a non-desktop=1 headset discovers it unlit with non-desktop=1.
+    wired = 3
+    prepare(true, false, false)
+    dark(2)
+    drm.links[2].connection = 2
+    drm.non_desktop[2] = 1
+    test_expect(acquire(false, null) && server.output_count == 2 && lit(0) && lit(1), "two desktop monitors")
+    let c3 = client_open(server, 0)
+    c3.active = true
+    drm.links[2].connection = 1
+    later(4 * SECOND)
+    test_expect(server.output_count == 3 && off(2) && !lit(2) && shows(2) == 0 &&
+                read_non_desktop(c3, 2) == 1,
+                "hotplugged non-desktop=1 connector exposed unlit with non-desktop=1")
+    release()
+}
+
+// 2. Full CreateLease (SCM_RIGHTS FD) & FreeLease(terminate=1) in atomic and legacy KMS.
+fn lease_full_lifecycle() {
+    for old in 0..2 {
+        wired = 2
+        prepare(true, false, false)
+        dark(1)
+        drm.non_desktop[1] = 1
+        test_expect(acquire(old == 1, null) && lit(0) && off(1), "acquired desktop + HMD")
+        var peer: i64 = -1
+        let c = open_sock_client(0, &peer)
+        let obs = client_open(server, 1)
+        obs.active = true
+        subscribe_all(obs)
+
+        let lid1 = c.base | 1
+        let lid2 = c.base | 2
+        obs.out_len = 0
+        let cr = create_lease_req(c, lid1, 1, 1)
+        test_expect(cr.len == 32 && cr[0] == 1 && cr[1] == 1 && c.outgoing_count == 1,
+                    "CreateLease reply queued with nfd=1")
+        var wire_reply: [32]u8
+        var lease_fd: i64 = -1
+        test_expect(flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd) &&
+                    wire_reply[0] == 1 && wire_reply[1] == 1 && c.outgoing_count == 0,
+                    "SCM_RIGHTS delivered valid lease fd and closed server copy")
+        test_expect(@syscall(72, lease_fd, 1, 0) == 1, "received lease fd has FD_CLOEXEC")
+        test_expect(drm.lease_creates == 1 && drm.lease_last_flags == 0x80000 && head(1).leased,
+                    "drmModeCreateLease called with O_CLOEXEC")
+        if old == 0 {
+            test_expect(lease_has_object(0, 2) && lease_has_object(0, 32),
+                        "atomic lease includes connector/CRTC and primary plane")
+        } else {
+            test_expect(lease_has_object(0, 2) && !lease_has_object(0, 32),
+                        "legacy lease includes connector/CRTC without atomic plane")
+        }
+        test_expect(has_lease_event(obs, lid1, 1), "observer received LeaseNotify created=1")
+
+        // While leased: GetOutputInfo/GetCrtcInfo hide resources, RandR mutations blocked, desktop runs untouched.
+        let oi = get_output_info(obs, 1)
+        test_expect(oi.len >= 36 && oi[24] == DISCONNECTED && r32(oi, 12) == 0 && r16(oi, 26) == 0,
+                    "leased output reports Disconnected with 0 crtcs")
+        let ci = get_crtc_info(obs, 1)
+        test_expect(ci.len == 32 && r32(ci, 20) == 0 && r16(ci, 28) == 0 && r16(ci, 30) == 0,
+                    "leased CRTC reports disabled with 0 possible outputs")
+        test_expect(on(obs, 1, 0) == 3, "SetCrtcConfig rejected on leased CRTC")
+        let gr = set_gamma_req(obs, 1)
+        test_expect(gr.len == 32 && gr[0] == 0 && gr[1] == ERR_ACCESS, "SetCrtcGamma returns BadAccess on leased CRTC")
+        let dup = create_lease_req(obs, obs.base | 1, 1, 1)
+        test_expect(dup.len == 32 && dup[0] == 0 && dup[1] == ERR_ACCESS, "second CreateLease on leased output returns BadAccess")
+
+        // Desktop flips and DPMS off/on skip the leased head completely.
+        server.repaint = true
+        turn(0)
+        test_expect(head(0).pending && !head(1).pending && drm.leased_touch == 0,
+                    "desktop paint flips output 0 and skips leased output 1")
+        event(0)
+        test_expect(kms_power(server, false) && shows(0) == 0 && drm.leased_touch == 0,
+                    "DPMS off skips leased head")
+        test_expect(kms_power(server, true) && lit(0) && !lit(1) && drm.leased_touch == 0,
+                    "DPMS on skips leased head")
+
+        // FreeLease(terminate=1) revokes kernel lease, emits created=0, and allows RandR to light it again.
+        obs.out_len = 0
+        test_expect(free_lease_req(c, lid1, 1).len == 0 && drm.lease_revokes == 1 && !head(1).leased,
+                    "FreeLease(terminate=1) revokes DRM lease")
+        test_expect(has_lease_event(obs, lid1, 0), "observer received LeaseNotify created=0")
+        let bad_free = free_lease_req(c, lid1, 1)
+        test_expect(bad_free.len == 32 && bad_free[0] == 0 && bad_free[1] == ERR_LEASE,
+                    "repeated FreeLease returns BadRRLease")
+        os_close(lease_fd)
+        test_expect(on(obs, 1, 0) == 0 && lit(1), "output can be lit by RandR after terminate=1")
+        test_expect(ask(obs, 1, 0, 0, 0) == 0 && off(1), "output turned back off")
+
+        // Reusing lid1 creates another valid lease cleanly.
+        let cr2 = create_lease_req(c, lid1, 1, 1)
+        test_expect(cr2.len == 32 && cr2[0] == 1 && cr2[1] == 1, "reusing lid1 succeeds")
+        var lease_fd2: i64 = -1
+        test_expect(flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd2), "second lease fd received")
+        test_expect(free_lease_req(c, lid1, 1).len == 0, "second lease terminated")
+        os_close(lease_fd2)
+
+        // Ensure lid2 unused check.
+        test_expect(valid_new_id(server, c, lid2), "unused XID remains valid")
+        os_close(peer)
+        release()
+        if old == 0 { clean("full lease lifecycle given back cleanly") }
+    }
+}
+
+// 3. Leasing an actively lit desktop output cleanly blanks it and frees its buffers first.
+fn lease_active_desktop_output() {
+    for old in 0..2 {
+        wired = 2
+        pointer_planes = old == 0
+        prepare(true, false, false)
+        test_expect(acquire(old == 1, null) && lit(0) && lit(1) && shows(1) != 0, "both desktop heads lit")
+        var peer: i64 = -1
+        let c = open_sock_client(0, &peer)
+        let buffers_before = drm.dumb
+        let lid = c.base | 1
+        let cr = create_lease_req(c, lid, 1, 1)
+        test_expect(cr.len == 32 && cr[0] == 1 && cr[1] == 1, "CreateLease on lit desktop head succeeds")
+        var wire_reply: [32]u8
+        var lease_fd: i64 = -1
+        test_expect(flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd), "lease fd received for desktop head")
+        test_expect(shows(1) == 0 && head(1).disabled && head(1).leased && state(1).list.current == -1 &&
+                    drm.dumb <= buffers_before - 2 && drm.leased_touch == 0,
+                    "lit desktop head cleanly blanked and buffers freed before leasing")
+        test_expect(lit(0), "other desktop head remains lit")
+        server.repaint = true
+        turn(0)
+        test_expect(head(0).pending && !head(1).pending && drm.leased_touch == 0, "desktop continues on head 0")
+        event(0)
+        test_expect(free_lease_req(c, lid, 1).len == 0 && !head(1).leased, "lease revoked")
+        os_close(lease_fd)
+        test_expect(on(c, 1, card_wide) == 0 && lit(1), "desktop head relights cleanly after revoke")
+        os_close(peer)
+        pointer_planes = false
+        release()
+        if old == 0 { clean("active desktop lease given back cleanly") }
+    }
+}
+
+// 4. FreeLease(terminate=0) keeps kernel lease until fd closes, then drmModeListLessees reaps it.
+fn lease_detached_terminate0() {
+    wired = 2
+    prepare(true, false, false)
+    dark(1)
+    drm.non_desktop[1] = 1
+    test_expect(acquire(false, null) && lit(0) && off(1), "acquired for detached lease test")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    let obs = client_open(server, 1)
+    obs.active = true
+    subscribe_all(obs)
+
+    let lid = c.base | 1
+    let cr = create_lease_req(c, lid, 1, 1)
+    test_expect(cr.len == 32 && cr[0] == 1 && cr[1] == 1, "CreateLease succeeded")
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd), "detached lease fd received")
+
+    // Detach XID without revoking kernel lease.
+    obs.out_len = 0
+    test_expect(free_lease_req(c, lid, 0).len == 0 && drm.lease_revokes == 0,
+                "FreeLease(terminate=0) leaves kernel lease intact")
+    test_expect(valid_new_id(server, c, lid) && !lease_has_id(server, lid) &&
+                lease_any_active(server) && head(1).leased && obs.out_len == 0,
+                "XID freed immediately while head remains leased with no premature LeaseNotify")
+    let again_free = free_lease_req(c, lid, 1)
+    test_expect(again_free.len == 32 && again_free[0] == 0 && again_free[1] == ERR_LEASE,
+                "detached XID cannot be freed again")
+    test_expect(on(obs, 1, 0) == 3, "SetCrtcConfig still blocked while detached lease fd is open")
+
+    // Tick while lease_fd is still open: drmModeListLessees keeps lease active.
+    let lists_before = drm.lease_lists
+    turn(200 * 1000000)
+    test_expect(drm.lease_lists > lists_before && lease_any_active(server) && head(1).leased &&
+                !has_lease_event(obs, 0, 0),
+                "poll keeps detached lease active while lessee fd remains open")
+
+    // Close lease_fd -> next poll reaps the lease and emits LeaseNotify(lease=0, created=0).
+    os_close(lease_fd)
+    obs.out_len = 0
+    turn(400 * 1000000)
+    test_expect(drm.lease_closed >= 1 && !lease_any_active(server) && !head(1).leased &&
+                has_lease_event(obs, 0, 0),
+                "closing lessee fd reaps detached lease via drmModeListLessees and emits LeaseNotify")
+    test_expect(on(obs, 1, 0) == 0 && lit(1), "output becomes available again after detached lease closes")
+    test_expect(ask(obs, 1, 0, 0, 0) == 0 && off(1), "output off again")
+
+    // Verify kernel LEASE=1 uevent triggers immediate poll in output_tick.
+    let cr2 = create_lease_req(c, lid, 1, 1)
+    test_expect(cr2.len == 32 && cr2[0] == 1 && cr2[1] == 1, "second detached lease created")
+    var lease_fd2: i64 = -1
+    test_expect(flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd2), "second lease fd received")
+    test_expect(free_lease_req(c, lid, 0).len == 0, "second lease detached")
+    os_close(lease_fd2)
+    native.lease_ns = os_clock_ns() + 10 * SECOND
+    native.ports.major = 226
+    native.ports.minor = 0
+    var kernel = KernelAddress { family: 16, groups: 1 }
+    let uevent = "change@/drm/card0\0SUBSYSTEM=drm\0LEASE=1\0MAJOR=226\0MINOR=0\0"[..]
+    test_expect(!ports_message(&native.ports, &kernel, 12, uevent) && native.ports.lease_event,
+                "LEASE=1 uevent sets lease_event without hotplug storm")
+    obs.out_len = 0
+    turn(0)
+    test_expect(!lease_any_active(server) && !head(1).leased && has_lease_event(obs, 0, 0),
+                "LEASE=1 uevent triggers immediate lease reap")
+
+    os_close(peer)
+    release()
+    clean("detached lease given back cleanly")
+}
+
+// 5. Refused drmModeCreateLease leaves zero leaked FDs and restores lit desktop output.
+fn lease_refused_and_recovery() {
+    wired = 2
+    prepare(true, false, false)
+    test_expect(acquire(false, null) && lit(0) && lit(1), "two lit desktop heads")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    let lid = c.base | 1
+    let fds_before = count_open_fds()
+
+    drm.lease_fail = -13
+    var r = create_lease_req(c, lid, 1, 1)
+    test_expect(r.len == 32 && r[0] == 0 && r[1] == ERR_ACCESS && c.outgoing_count == 0 &&
+                !head(1).leased && lit(1) && valid_new_id(server, c, lid),
+                "EACCES returns BadAccess, restores lit output, leaks no fd")
+
+    drm.lease_fail = -12
+    r = create_lease_req(c, lid, 1, 1)
+    test_expect(r.len == 32 && r[0] == 0 && r[1] == ERR_ALLOC && c.outgoing_count == 0 &&
+                !head(1).leased && lit(1),
+                "ENOMEM returns BadAlloc and restores lit output")
+
+    drm.lease_fail = -22
+    r = create_lease_req(c, lid, 1, 1)
+    test_expect(r.len == 32 && r[0] == 0 && r[1] == ERR_VALUE && c.outgoing_count == 0 &&
+                !head(1).leased && lit(1),
+                "EINVAL returns BadValue and restores lit output")
+
+    test_expect(count_open_fds() == fds_before && drm.leased_touch == 0,
+                "refused lease creations leak zero FDs")
+
+    drm.lease_fail = 0
+    r = create_lease_req(c, lid, 1, 1)
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(r.len == 32 && r[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd),
+                "lease succeeds after transient failures clear")
+    test_expect(free_lease_req(c, lid, 1).len == 0, "cleanup revoke")
+    os_close(lease_fd)
+    os_close(peer)
+    release()
+    clean("refusal recovery given back cleanly")
+}
+
+// 6. Client disconnect, VT switch / seat pause, and hotplug removal while leased.
+fn lease_vt_hotplug_disconnect() {
+    wired = 2
+    prepare(true, false, false)
+    dark(1)
+    drm.non_desktop[1] = 1
+    test_expect(acquire(false, null) && lit(0) && off(1), "acquired for lifecycle tests")
+    let obs = client_open(server, 1)
+    obs.active = true
+    subscribe_all(obs)
+
+    // (a) Client disconnects while lessee still holds lease_fd -> XID detached, lease lives until fd close.
+    var peer1: i64 = -1
+    let c1 = open_sock_client(0, &peer1)
+    let lid1 = c1.base | 1
+    let cr1 = create_lease_req(c1, lid1, 1, 1)
+    var wire_reply: [32]u8
+    var lease_fd1: i64 = -1
+    test_expect(cr1.len == 32 && cr1[0] == 1 && flush_and_recv_lease(c1, peer1, wire_reply[..], &lease_fd1),
+                "disconnect test lease created")
+    server_disconnect(server, 0)
+    os_close(peer1)
+    test_expect(!lease_has_id(server, lid1) && lease_any_active(server) && head(1).leased,
+                "client disconnect detaches XID while live lease_fd stays active")
+    os_close(lease_fd1)
+    obs.out_len = 0
+    turn(200 * 1000000)
+    test_expect(!lease_any_active(server) && !head(1).leased && has_lease_event(obs, 0, 0),
+                "closing fd after client disconnect reaps lease cleanly")
+
+    // (b) Client disconnects BEFORE draining queued lease fd -> reset_client closes fd, poll reaps lease.
+    let c2 = client_open(server, 0)
+    c2.active = true
+    let lid2 = c2.base | 2
+    let cr2 = create_lease_req(c2, lid2, 1, 1)
+    test_expect(cr2.len == 32 && cr2[0] == 1 && c2.outgoing_count == 1 && head(1).leased,
+                "queued lease fd before drain")
+    server_disconnect(server, 0)
+    obs.out_len = 0
+    turn(400 * 1000000)
+    test_expect(!lease_any_active(server) && !head(1).leased && has_lease_event(obs, 0, 0),
+                "undrained client disconnect closes fd and reaps lease cleanly")
+
+    // (c) VT switch / seat pause revokes active leases and lets VT return lease cleanly again.
+    var peer3: i64 = -1
+    let c3 = open_sock_client(0, &peer3)
+    let lid3 = c3.base | 3
+    let cr3 = create_lease_req(c3, lid3, 1, 1)
+    var lease_fd3: i64 = -1
+    test_expect(cr3.len == 32 && cr3[0] == 1 && flush_and_recv_lease(c3, peer3, wire_reply[..], &lease_fd3),
+                "VT switch lease created")
+    let revokes_before = drm.lease_revokes
+    obs.out_len = 0
+    release_output(server, &native)
+    test_expect(drm.lease_revokes == revokes_before + 1 && !lease_any_active(server) &&
+                has_lease_event(obs, lid3, 0),
+                "seat pause / release_output revokes active lease and emits LeaseNotify(created=0)")
+    os_close(lease_fd3)
+    test_expect(acquire_output(server, &native, queue) && lit(0) && off(1) && !head(1).leased,
+                "VT return restores outputs with no stuck lease")
+
+    // (d) Hotplug unplug while leased revokes lease and cleans up cleanly; replug works.
+    let lid4 = c3.base | 4
+    let cr4 = create_lease_req(c3, lid4, 1, 1)
+    var lease_fd4: i64 = -1
+    test_expect(cr4.len == 32 && cr4[0] == 1 && flush_and_recv_lease(c3, peer3, wire_reply[..], &lease_fd4),
+                "hotplug unplug lease created")
+    let revokes_hp = drm.lease_revokes
+    obs.out_len = 0
+    drm.links[1].connection = 2
+    later(4 * SECOND)
+    test_expect(drm.lease_revokes == revokes_hp + 1 && !lease_any_active(server) &&
+                !head(1).leased && state(1).panel.connection == DISCONNECTED &&
+                has_lease_event(obs, lid4, 0),
+                "unplugging leased connector revokes lease and marks output disconnected")
+    os_close(lease_fd4)
+
+    drm.links[1].connection = 1
+    later(8 * SECOND)
+    test_expect(off(1) && !head(1).leased && read_non_desktop(obs, 1) == 1,
+                "replugged non-desktop connector returns unlit and ready to lease")
+    let lid5 = c3.base | 5
+    let cr5 = create_lease_req(c3, lid5, 1, 1)
+    var lease_fd5: i64 = -1
+    test_expect(cr5.len == 32 && cr5[0] == 1 && flush_and_recv_lease(c3, peer3, wire_reply[..], &lease_fd5),
+                "replugged connector can be leased again")
+    test_expect(free_lease_req(c3, lid5, 1).len == 0, "cleanup revoke")
+    os_close(lease_fd5)
+    os_close(peer3)
+    release()
+}
+
+// 7. Scarce CRTCs: non-desktop head cannot steal lit CRTC, can steal disabled CRTC,
+// and desktop cannot steal a leased CRTC until lease ends.
+fn lease_scarce_crtcs() {
+    wired = 3
+    prepare(true, false, false)
+    dark(2)
+    drm.crtcs = 2
+    drm.non_desktop[2] = 1
+    for i in 0..3 { drm.routes[i] = 3 }
+    test_expect(acquire(false, null) && server.output_count == 3 && lit(0) && lit(1) && off(2) && head(2).crtc == 0,
+                "two desktop outputs lit, non-desktop head 2 has no CRTC yet")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    let lid = c.base | 1
+    let busy = create_lease_req(c, lid, 2, 2)
+    test_expect(busy.len == 32 && busy[0] == 0 && busy[1] == ERR_ACCESS && lit(0) && lit(1),
+                "leasing head 2 fails while both CRTCs are lit on desktop")
+
+    // Turn off desktop output 1 -> head 2 routes its CRTC and leases cleanly.
+    test_expect(ask(c, 1, 0, 0, 0) == 0 && off(1), "desktop output 1 disabled")
+    let cr = create_lease_req(c, lid, 2, 2)
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(cr.len == 32 && cr[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd) &&
+                head(2).leased && head(2).crtc != 0,
+                "head 2 claims free CRTC and creates lease")
+    // Desktop output 1 cannot steal the leased CRTC!
+    test_expect(on(c, 1, card_wide) == 3 && off(1) && drm.leased_touch == 0,
+                "disabled desktop output cannot steal leased CRTC")
+    // Revoke lease -> desktop output 1 can reclaim the CRTC and light up again.
+    test_expect(free_lease_req(c, lid, 1).len == 0 && !head(2).leased, "scarce CRTC lease revoked")
+    os_close(lease_fd)
+    test_expect(on(c, 1, card_wide) == 0 && lit(1), "desktop output reclaims CRTC after lease ends")
+    os_close(peer)
+    release()
+    clean("scarce CRTC lease test given back cleanly")
+}
+
+fn main() -> i64 {
+    if !stage_open() { return 1 }
+    let start_fds = count_open_fds()
+    non_desktop_discovery()
+    lease_full_lifecycle()
+    lease_active_desktop_output()
+    lease_detached_terminate0()
+    lease_refused_and_recovery()
+    lease_vt_hotplug_disconnect()
+    lease_scarce_crtcs()
+    if pipe_end >= 0 { os_close(pipe_end); pipe_end = -1 }
+    test_expect(count_open_fds() == start_fds, "zero leaked file descriptors across all lease cases")
+    return test_finish()
+}

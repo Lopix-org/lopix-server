@@ -28,6 +28,7 @@ const TOKEN_INPUT: u64 = TOKEN_OWN | 5
 const TOKEN_DRM: u64 = TOKEN_OWN | 6
 const TOKEN_READY: u64 = TOKEN_OWN | 7
 const TOKEN_PORTS: u64 = TOKEN_OWN | 8
+const LEASE_POLL_NS: i64 = 100000000
 
 struct NativeDisplay {
     session: Seat, devices: NativeInput, heads: KmsHeads,
@@ -38,6 +39,8 @@ struct NativeDisplay {
     card: Card, old_way: bool,
     // How long the machine has slept so far, and the last look at that.
     slept_ns: i64, awake_ns: i64,
+    // Next monotonic time to check drmModeListLessees while leases exist.
+    lease_ns: i64,
 }
 
 // Restore what was on the screen before, on all outputs in the same moment.
@@ -72,8 +75,12 @@ fn restore_card(n: *NativeDisplay) {
 // Give the card back. Closing it proves that the display reads no image of a
 // client any more, whatever the last mode change said.
 fn release_output(s: *Server, n: *NativeDisplay) {
+    lease_revoke_all(s)
     direct_leave(s)
     s.native_ctx = null
+    s.native_lease_create = null
+    s.native_lease_revoke = null
+    s.native_lease_poll = null
     power_attach(s, null)
     let first = &n.heads.list[0]
     for i in 0..n.heads.count { s.native_flips += n.heads.list[i].flips }
@@ -120,6 +127,7 @@ fn lost_head(s: *Server, st: *MonState) {
     s.output_losses += 1
     var none: [1]u8
     output_edid(s, st, none[..0])
+    output_non_desktop(s, st, false)
     output_connector(s, st, false, 0, 0, 0)
 }
 
@@ -132,6 +140,7 @@ fn publish_head(s: *Server, k: *Kms, st: *MonState) {
     var timing = kms_timing(&k.mode)
     if k.disabled { frame_detach(k.clock) }
     else { frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000) }
+    output_non_desktop(s, st, k.non_desktop)
     output_modes(s, st, &k.options)
     output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel)
     var edid: [MAX_OUT_PROP_DATA]u8
@@ -269,14 +278,27 @@ fn light_outputs(s: *Server, n: *NativeDisplay) -> bool {
         if !kms_activate_all(heads, s) { return false }
     } else if !light_each(s, heads, initial) { return false }
     if initial {
-        root.width = width as u16
-        root.height = height as u16
-        s.pointer_x = (a.mode.width / 2) as i16
-        s.pointer_y = (a.mode.height / 2) as i16
+        if width > 0 && height > 0 {
+            root.width = width as u16
+            root.height = height as u16
+        }
+        var first_lit: i64 = -1
+        for i in 0..heads.count { if !heads.list[i].disabled { first_lit = i; break } }
+        if first_lit >= 0 {
+            let lead = &heads.list[first_lit]
+            s.pointer_x = (lead.options.x + lead.mode.width / 2) as i16
+            s.pointer_y = (lead.options.y + lead.mode.height / 2) as i16
+        } else {
+            s.pointer_x = (root.width / 2) as i16
+            s.pointer_y = (root.height / 2) as i16
+        }
     }
     s.output_count = heads.count
     s.native_ctx = a as *void
     s.native_select = kms_select
+    s.native_lease_create = kms_lease_create
+    s.native_lease_revoke = kms_lease_revoke
+    s.native_lease_poll = kms_lease_poll
     power_attach(s, kms_power)
     state_init(s)
     let now = os_clock_ns()
@@ -379,6 +401,7 @@ fn earlier_delay(a: i64, b: i64) -> i64 {
 }
 
 fn retire_head(s: *Server, k: *Kms, st: *MonState) {
+    lease_revoke_head(s, k.index)
     direct_leave_on(s, 1u32 << k.index)
     s.native_flips += k.flips
     let unplugged = k.unplugged
@@ -522,6 +545,19 @@ fn output_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
     }
     if !gone { delay = earlier_delay(delay, search_heads(s, n)) }
     if !gone { delay = earlier_delay(delay, ports_tick(&n.ports, &n.heads, s.ports_asked, now)) }
+    if !gone && lease_any_active(s) {
+        if n.ports.lease_event { n.ports.lease_event = false; n.lease_ns = 0 }
+        if now >= n.lease_ns {
+            kms_lease_poll(s)
+            n.lease_ns = now + LEASE_POLL_NS
+        }
+        if lease_any_active(s) {
+            delay = earlier_delay(delay, max_i64((n.lease_ns - now + 999999) / 1000000, 0))
+        }
+    } else {
+        n.ports.lease_event = false
+        n.lease_ns = 0
+    }
     s.ports_asked = false
     for i in 0..n.heads.count { gone = gone || n.heads.list[i].flip.gone }
     if gone { lose_device(s, n); return 0 }
