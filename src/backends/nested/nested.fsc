@@ -65,7 +65,7 @@ const HOST_XI_LEAVE = 8
 const HOST_XI_HIERARCHY_CHANGED = 11
 
 struct HostDisplay {
-    lib: *void, dpy: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
+    lib: *void, dpy: *void, visual: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
     previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
     // The host shows black, because no output is on.
     blank: bool,
@@ -76,6 +76,8 @@ struct HostDisplay {
     empty_frame_us: u64, empty_frame_valid: bool,
     width: u32, height: u32, scroll: HostScroll,
     detectable: extern fn(*void, i32, *i32) -> i32, keys: [32]u8,
+    create_image: extern fn(*void, *void, u32, i32, i32, *u8, u32, u32, i32, i32) -> *HostImage,
+    destroy_image: extern fn(*HostImage) -> i32,
     hints: extern fn(*void, u64, *i32),
     resize: extern fn(*void, u64, u32, u32) -> i32,
     pending: extern fn(*void) -> i32,
@@ -160,6 +162,8 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     let default_gc = dynlib_sym(lib, "XDefaultGC") as extern fn(*void, i32) -> *void
     let create = dynlib_sym(lib, "XCreateSimpleWindow") as extern fn(*void, u64, i32, i32, u32, u32, u32, u64, u64) -> u64
     let create_image = dynlib_sym(lib, "XCreateImage") as extern fn(*void, *void, u32, i32, i32, *u8, u32, u32, i32, i32) -> *HostImage
+    h.create_image = create_image
+    h.destroy_image = dynlib_sym(lib, "XDestroyImage") as extern fn(*HostImage) -> i32
     let title = dynlib_sym(lib, "XStoreName") as extern fn(*void, u64, *const u8) -> i32
     let select = dynlib_sym(lib, "XSelectInput") as extern fn(*void, u64, i64) -> i32
     let map = dynlib_sym(lib, "XMapWindow") as extern fn(*void, u64) -> i32
@@ -175,13 +179,14 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     h.flush = dynlib_sym(lib, "XFlush") as extern fn(*void) -> i32
     let screen = default_screen(d)
     if default_depth(d, screen) != 24 { return false }
+    h.visual = visual(d, screen)
     let width = s.windows[0].width as u32
     let height = s.windows[0].height as u32
     let count = width as i64 * height as i64
     if count < 1 || count > MAX_SCREEN_PIXELS { return false }
     // Xlib owns the XImage descriptor. Attach our storage only after
     // validating the pixel layout. Detach it again before XDestroyImage.
-    h.image = create_image(d, visual(d, screen), 24, 2, 0, null, width, height, 32, width as i32 * 4)
+    h.image = create_image(d, h.visual, 24, 2, 0, null, width, height, 32, width as i32 * 4)
     if h.image == null || h.image.bpp != 32 || h.image.order != 0 || h.image.stride != width as i32 * 4 ||
         h.image.red != 0xff0000 || h.image.green != 0xff00 || h.image.blue != 0xff { return false }
     h.pixels = heap_alloc_zeroed(count * 4) as *u32
@@ -665,6 +670,53 @@ struct HostViewport {
 // The active CRTC rectangle inside the child root framebuffer. Disabled
 // outputs have no viewport. Clamp to retained storage so every later raster
 // and XPutImage rectangle stays inside both source and destination.
+// Grow the retained host image lazily when a rotated or multi-output root
+// extends beyond the startup image dimensions.
+fn host_ensure_image(s: *Server, h: *HostDisplay) {
+    if h.dpy == null || h.image == null || h.visual == null ||
+       h.create_image == null || h.destroy_image == null { return }
+    let root = &s.windows[0]
+    let list = &s.outputs[0].monitor.list
+    var need_w = root.width as i64
+    var need_h = root.height as i64
+    if list.virtual && s.output_count == 1 {
+        let m = mode_active(list)
+        if m != null {
+            need_w = list.x as i64 + mode_view_width(list, m) as i64
+            need_h = list.y as i64 + mode_view_height(list, m) as i64
+        }
+    }
+    if need_w <= h.image.width as i64 && need_h <= h.image.height as i64 { return }
+    let width = max_i64(h.image.width as i64, need_w)
+    let height = max_i64(h.image.height as i64, need_h)
+    let count = width * height
+    if count < 1 || count > MAX_SCREEN_PIXELS { return }
+    let image = h.create_image(h.dpy, h.visual, 24, 2, 0, null, width as u32, height as u32, 32, (width * 4) as i32)
+    if image == null { return }
+    if image.bpp != 32 || image.order != 0 || image.stride != (width * 4) as i32 ||
+        image.red != 0xff0000 || image.green != 0xff00 || image.blue != 0xff {
+        h.destroy_image(image)
+        return
+    }
+    let pixels = heap_alloc_zeroed(count * 4) as *u32
+    if pixels == null {
+        h.destroy_image(image)
+        return
+    }
+    var previous: *u32
+    if count <= 16 * 1024 * 1024 { previous = heap_alloc_zeroed(count * 4) as *u32 }
+    image.data = pixels as *u8
+    h.image.data = null
+    h.destroy_image(h.image)
+    if h.pixels != null { heap_free(h.pixels as *u8) }
+    if h.previous != null { heap_free(h.previous as *u8) }
+    h.image = image
+    h.pixels = pixels
+    h.previous = previous
+    h.valid = false
+    h.painted = ScanRect {}
+}
+
 fn host_viewport(s: *Server, h: *HostDisplay) -> HostViewport {
     let root = &s.windows[0]
     let list = &s.outputs[0].monitor.list
@@ -676,8 +728,8 @@ fn host_viewport(s: *Server, h: *HostDisplay) -> HostViewport {
     if list.virtual && s.output_count == 1 {
         let m = mode_active(list)
         if m == null { return HostViewport {} }
-        width = m.width as i64
-        height = m.height as i64
+        width = mode_view_width(list, m) as i64
+        height = mode_view_height(list, m) as i64
         x = list.x as i64
         y = list.y as i64
     }
