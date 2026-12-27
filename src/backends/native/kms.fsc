@@ -75,6 +75,7 @@ extern "libdrm.so.2" fn drmModePageFlip(fd: i32, crtc: u32, fb: u32, flags: u32,
 struct ScanBuffer {
     handle: u32, id: u32, pitch: u32, size: u64, pixels: *u32,
     valid: bool, stride: u32, view_x: u16, view_y: u16, view_width: u16, view_height: u16,
+    rotation: u16,
     frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
     painted: ScanRect,
     // What a valid buffer lacks beside the pointer.
@@ -225,13 +226,16 @@ fn kms_others_lit(k: *Kms) -> bool {
 // The part of the screen that an output shows.
 fn kms_area(s: *Server, k: *Kms) -> PxBox {
     let list = &s.outputs[k.index].monitor.list
-    var w = k.mode.width as i32
-    var h = k.mode.height as i32
+    var w = k.mode.width
+    var h = k.mode.height
     let view = rr.mode_active(&k.options)
-    if view != null && view.scale != 0 { w = view.width as i32; h = view.height as i32 }
+    if view != null && view.scale != 0 { w = view.width; h = view.height }
+    let rot = rr.mode_rotation(list)
+    let lw = rr.rotated_width(w, h, rot) as i32
+    let lh = rr.rotated_height(w, h, rot) as i32
     let x = list.x as i32
     let y = list.y as i32
-    return PxBox { x1: x, y1: y, x2: x + w, y2: y + h }
+    return PxBox { x1: x, y1: y, x2: x + lw, y2: y + lh }
 }
 
 // No other output shows a part of what this one shows, as with mirrored monitors.
@@ -486,7 +490,7 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
     if startup < 0 || startup >= c.count as i64 || c.modes == null ||
        !usable_timing(&c.modes[startup]) { return false }
     let list = &k.options
-    list[0] = rr.DisplayModes { native: true, next_id: kms_first_mode(k.index) }
+    list[0] = rr.DisplayModes { native: true, next_id: kms_first_mode(k.index), rotation: rr.ROTATION_0 }
     k.count = 0
     if old.native { list.next_id = old.next_id }
     let max = &c.modes[startup]
@@ -496,7 +500,8 @@ fn kms_catalog(k: *Kms, c: *Connector, startup: i64, old: *rr.DisplayModes) -> b
     if old.native {
         list.x = old.x
         list.y = old.y
-        if old.current < 0 { list.current = -1 }
+        list.rotation = rr.mode_rotation(old)
+        if old.current < 0 { list.current = -1; list.rotation = rr.ROTATION_0 }
         else {
             // Resolve logical views through their physical XID. A nearest-rate
             // lookup could silently switch timing on return from another VT.
@@ -600,6 +605,7 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
             // or the active mode. Expose its own list, initially blank.
             var inactive = old[0]
             inactive.current = -1
+            inactive.rotation = rr.ROTATION_0
             index = mode_nearest(c, 0, 0, millihz)
             catalogued = index >= 0 && kms_catalog(k, c, index, &inactive)
         }
@@ -835,7 +841,7 @@ fn kms_prepare_head(k: *Kms, s: *Server, width: u16, height: u16, old: *rr.Displ
     if old.native { w = old.entries[0].width; h = old.entries[0].height }
     if !kms_choose(k, w, h, s.requested_millihz, old) { return false }
     // Without a way to the monitor it is there, but off.
-    if k.options.current >= 0 && !kms_route(k, false) { k.options.current = -1 }
+    if k.options.current >= 0 && !kms_route(k, false) { k.options.current = -1; k.options.rotation = rr.ROTATION_0 }
     let colored = kms_color_open(k, s.outputs[k.index].color)
     if colored && kms_atomic(k) && !atomic_claim(k) { k.card.refused = true }
     if !colored || (kms_atomic(k) && k.card.refused) ||
@@ -851,13 +857,14 @@ fn kms_first_picture(k: *Kms, s: *Server) -> bool {
     pointer_draw(k)
     if k.disabled { return true }
     renderer_paint_now(s)
+    let rot = rr.mode_rotation(&k.options)
     let view = rr.mode_active(&k.options)
     if view != null && view.scale != 0 {
-        if !scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode) { return false }
+        if !scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode, rot) { return false }
         metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
         return true
     }
-    kms_paint(k, s, &k.screens[0], k.options.x, k.options.y, &k.mode)
+    if !kms_paint(k, s, &k.screens[0], k.options.x, k.options.y, &k.mode, rot) { return false }
     metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
     return true
 }
@@ -927,6 +934,7 @@ fn kms_fit(heads: *KmsHeads, s: *Server) {
         if !atomic_refusal(atomic_set(list[..n], true)) { continue }
         // RandR can still switch it on when another one is off.
         k.options.current = -1
+        k.options.rotation = rr.ROTATION_0
         k.disabled = true
     }
 }
@@ -965,20 +973,25 @@ fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
     let list = &s.outputs[k.index].monitor.list
     let front = &k.screens[k.front]
     let view = rr.mode_active(&k.options)
+    let rot = rr.mode_rotation(list)
     let root = &s.windows[0]
     if drmIsMaster(k.fd as i32) != 1 || !kms_connected(k) { return false }
     pointer_draw(k)
     renderer_paint_now(s)
     if view != null && view.scale != 0 {
-        if list.x as u32 + view.width as u32 > root.width as u32 ||
-            list.y as u32 + view.height as u32 > root.height as u32 ||
-            !scale_paint(k, s, front, list.x, list.y, view, &k.mode) { return false }
+        let lw = rr.rotated_width(view.width, view.height, rot)
+        let lh = rr.rotated_height(view.width, view.height, rot)
+        if list.x as u32 + lw as u32 > root.width as u32 ||
+            list.y as u32 + lh as u32 > root.height as u32 ||
+            !scale_paint(k, s, front, list.x, list.y, view, &k.mode, rot) { return false }
         metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
         return true
     }
-    if list.x as u32 + k.mode.width as u32 > root.width as u32 ||
-       list.y as u32 + k.mode.height as u32 > root.height as u32 { return false }
-    kms_paint(k, s, front, list.x, list.y, &k.mode)
+    let lw = rr.rotated_width(k.mode.width, k.mode.height, rot)
+    let lh = rr.rotated_height(k.mode.width, k.mode.height, rot)
+    if list.x as u32 + lw as u32 > root.width as u32 ||
+       list.y as u32 + lh as u32 > root.height as u32 { return false }
+    if !kms_paint(k, s, front, list.x, list.y, &k.mode, rot) { return false }
     metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
     return true
 }
@@ -1161,20 +1174,20 @@ fn kms_gamma(s: *Server, buf: *ScanBuffer) -> *mon.OutputGamma {
     return &s.outputs[buf.output].monitor.correction
 }
 
-fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16) -> bool {
+fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, rot: u16) -> bool {
     if !buf.valid || buf.pixels == null { return false }
     let root = &s.windows[0]
-    if buf.view_x != x || buf.view_y != y || buf.view_width != w || buf.view_height != h { return false }
+    if buf.view_x != x || buf.view_y != y || buf.view_width != w || buf.view_height != h || buf.rotation != rot { return false }
     if buf.frame_width != root.width || buf.frame_height != root.height { return false }
     if buf.gamma != kms_gamma(s, buf).active { return false }
     if buf.saver != s.saver.active || buf.saver_window != (root.meta.saver != null) { return false }
     if buf.stride != buf.pitch || (buf.pitch & 3) != 0 { return false }
-    if buf.pitch < (w as u32) * 4 { return false }
-    if buf.size < (buf.pitch as u64) * (h as u64) { return false }
+    if buf.pitch < (m.width as u32) * 4 { return false }
+    if buf.size < (buf.pitch as u64) * (m.height as u64) { return false }
     return true
 }
 
-fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, time_ms: u32) {
+fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, rot: u16, time_ms: u32) {
     buf.valid = true
     buf.lacks = Lacks { late: s.images.renderer.on }
     buf.stride = buf.pitch
@@ -1182,12 +1195,95 @@ fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u1
     buf.view_y = y
     buf.view_width = w
     buf.view_height = h
+    buf.rotation = rot
     buf.frame_width = s.windows[0].width
     buf.frame_height = s.windows[0].height
     buf.gamma = kms_gamma(s, buf).active
     buf.saver = s.saver.active
     buf.saver_window = s.windows[0].meta.saver != null
     buf.painted = pointer_rect(k, s, time_ms, x as i64, y as i64, w as i64, h as i64)
+}
+
+// Transform ordinary-RAM pixels in place before rotating into write-combined
+// scanout memory, using a stack chunk for ICC so input and output never alias.
+fn kms_color_inplace(c: *OutputColor, pixels: *u32, pitch: i64, w: i64, h: i64) {
+    var tmp: [256]u32
+    for y in 0..h {
+        let row = pixels + y * pitch
+        var x: i64
+        while x < w {
+            let n = min_i64(256, w - x)
+            if c.icc.handle != null {
+                c.icc.convert(c.icc.handle, row + x, &tmp[0], n as u32)
+                mem_copy_bytes((row + x) as *u8, (&tmp[0]) as *const u8, n * 4)
+            } else {
+                for i in 0..n { row[x + i] = color_pixel(c, row[x + i]) }
+            }
+            x += n
+        }
+    }
+}
+
+// Write a logical-oriented rectangle [rx, rx+rw) x [ry, ry+rh) from ordinary
+// memory into a physical KMS dumb buffer with RandR rotation (0/90/180/270).
+// Every write to `dst` runs forward along physical scanlines for WC memory.
+fn kms_rotate_box(dst: *u32, dst_stride: i64, phys_w: i64, phys_h: i64,
+                  src: *const u32, src_pitch: i64, rx: i64, ry: i64, rw: i64, rh: i64, rot: u16) {
+    if rw <= 0 || rh <= 0 { return }
+    if rot == rr.ROTATION_0 {
+        for r in 0..rh {
+            mem_copy_bytes((dst + (ry + r) * dst_stride + rx) as *u8,
+                (src + r * src_pitch) as *const u8, rw * 4)
+        }
+        return
+    }
+    if rot == rr.ROTATION_180 {
+        let px0 = phys_w - rx - rw
+        let py0 = phys_h - ry - rh
+        for r in 0..rh {
+            let srow = src + (rh - 1 - r) * src_pitch
+            let drow = dst + (py0 + r) * dst_stride + px0
+            for col in 0..rw { drow[col] = srow[rw - 1 - col] }
+        }
+        return
+    }
+    var tile: [1024]u32
+    if rot == rr.ROTATION_90 {
+        for ty in 0..rh by 32 {
+            let tw = min_i64(32, rh - ty)
+            let px0 = ry + ty
+            for tx in 0..rw by 32 {
+                let th = min_i64(32, rw - tx)
+                let py0 = phys_h - rx - tx - th
+                for j in 0..tw {
+                    let srow = src + (ty + j) * src_pitch + tx
+                    for i in 0..th { tile[(th - 1 - i) * 32 + j] = srow[i] }
+                }
+                for r in 0..th {
+                    mem_copy_bytes((dst + (py0 + r) * dst_stride + px0) as *u8,
+                        (&tile[r * 32]) as *const u8, tw * 4)
+                }
+            }
+        }
+        return
+    }
+    // ROTATION_270: (lx, ly) -> (phys_w - 1 - ly, lx).
+    for ty in 0..rh by 32 {
+        let tw = min_i64(32, rh - ty)
+        let px0 = phys_w - ry - ty - tw
+        for tx in 0..rw by 32 {
+            let th = min_i64(32, rw - tx)
+            let py0 = rx + tx
+            for j in 0..tw {
+                let srow = src + (ty + j) * src_pitch + tx
+                for i in 0..th { tile[i * 32 + (tw - 1 - j)] = srow[i] }
+            }
+            for r in 0..th {
+                mem_copy_bytes((dst + (py0 + r) * dst_stride + px0) as *u8,
+                    (&tile[r * 32]) as *const u8, tw * 4)
+            }
+        }
+    }
 }
 
 // Ordinary memory for so many pixels, or null. The memory of the card is slow to
@@ -1204,21 +1300,29 @@ fn kms_staging(k: *Kms, count: i64) -> *u32 {
     return k.staging
 }
 
-fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
+fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode, rot: u16) -> bool {
     let stride = buf.pitch as i64 / 4
     let count = m.width as i64 * m.height as i64
+    let lw = rr.rotated_width(m.width, m.height, rot)
+    let lh = rr.rotated_height(m.width, m.height, rot)
     buf.output = k.index
-    let correct = kms_gamma(s, buf).active || k.transformed
+    let rotated = rot != rr.ROTATION_0
+    let correct = kms_gamma(s, buf).active || k.transformed || rotated
     if k.staging != null && !correct {
         heap_free(k.staging as *u8)
         k.staging = null
         k.capacity = 0
     }
-    // Without memory the colors are corrected in place.
+    // Without memory the unrotated colors are corrected in place.
     var staging: *u32
     if correct { staging = kms_staging(k, count) }
+    if rotated && staging == null { return false }
     let time = now_ms()
-    if k.transformed {
+    if rotated {
+        scanout_render_output(s, staging, lw as i64, null, !k.pointer.bare, x, y, lw, lh, time, true, kms_gamma(s, buf))
+        if k.transformed { kms_color_inplace(&k.color, staging, lw as i64, lw as i64, lh as i64) }
+        kms_rotate_box(buf.pixels, stride, m.width as i64, m.height as i64, staging, lw as i64, 0, 0, lw as i64, lh as i64, rot)
+    } else if k.transformed {
         var src = staging
         var pitch = m.width as i64
         if src == null { src = buf.pixels; pitch = stride }
@@ -1229,20 +1333,31 @@ fn kms_paint(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode) {
     }
     metrics_screen_frame(&s.metrics)
     metrics_screen_cpu(&s.metrics, m.width as i64, m.height as i64)
-    kms_record_scene(k, s, buf, x, y, m.width, m.height, time)
+    kms_record_scene(k, s, buf, x, y, lw, lh, rot, time)
+    return true
 }
 
 fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode,
-                         rect: ScanRect, time_ms: u32) {
+                         rot: u16, rect: ScanRect, time_ms: u32) -> bool {
+    let lw = rr.rotated_width(m.width, m.height, rot)
+    let lh = rr.rotated_height(m.width, m.height, rot)
     let left = max_i64(rect.x, x as i64)
     let top = max_i64(rect.y, y as i64)
-    let right = min_i64(rect.x + rect.width, x as i64 + m.width as i64)
-    let bottom = min_i64(rect.y + rect.height, y as i64 + m.height as i64)
-    if right <= left || bottom <= top { return }
+    let right = min_i64(rect.x + rect.width, x as i64 + lw as i64)
+    let bottom = min_i64(rect.y + rect.height, y as i64 + lh as i64)
+    if right <= left || bottom <= top { return true }
     let stride = buf.pitch as i64 / 4
     let w = right - left
     let h = bottom - top
     metrics_screen_cpu(&s.metrics, w, h)
+    if rot != rr.ROTATION_0 {
+        let staging = kms_staging(k, w * h)
+        if staging == null { return false }
+        scanout_render_output(s, staging, w, null, !k.pointer.bare, left as u16, top as u16, w as u16, h as u16, time_ms, true, kms_gamma(s, buf))
+        if k.transformed { kms_color_inplace(&k.color, staging, w, w, h) }
+        kms_rotate_box(buf.pixels, stride, m.width as i64, m.height as i64, staging, w, left - x as i64, top - y as i64, w, h, rot)
+        return true
+    }
     let dst = buf.pixels + (top - y as i64) * stride + (left - x as i64)
     var staging: *u32
     if kms_gamma(s, buf).active || k.transformed { staging = kms_staging(k, w * h) }
@@ -1252,15 +1367,16 @@ fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, 
         if src == null { src = dst; pitch = stride }
         scanout_render_output(s, src, pitch, null, !k.pointer.bare, left as u16, top as u16, w as u16, h as u16, time_ms, true, kms_gamma(s, buf))
         color_rows(&k.color, dst, stride, src, pitch, w, h)
-        return
+        return true
     }
     scanout_render_output(s, dst, stride, staging, !k.pointer.bare, left as u16, top as u16, w as u16, h as u16, time_ms, true, kms_gamma(s, buf))
+    return true
 }
 
 // Paint what this buffer lacks, and the pointer where it was and where it is. The
 // pointer is in the region as a whole, so no part of an older image stays. Idle
 // when the whole output has to be painted. `view` is a scaled one or null.
-fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, view: *rr.ScreenMode) -> i64 {
+fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, view: *rr.ScreenMode, rot: u16) -> i64 {
     if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { return KMS_PRESENT_IDLE }
     let time = now_ms()
     let next = pointer_rect(k, s, time, x as i64, y as i64, w as i64, h as i64)
@@ -1272,11 +1388,11 @@ fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16
     if buf.lacks.count != 0 { action = KMS_PRESENT_PARTS }
     var count: i32
     let boxes = pixman_region32_rectangles(&region, &count)
-    if view != null { count = 0; if !scale_parts(k, s, buf, x, y, view, m, &region, time) { return KMS_PRESENT_IDLE } }
+    if view != null { count = 0; if !scale_parts(k, s, buf, x, y, view, m, rot, &region, time) { return KMS_PRESENT_IDLE } }
     for i in 0..count as i64 {
         let b = boxes[i]
-        kms_paint_cursor_rect(k, s, buf, x, y, m, ScanRect { x: b.x1 as i64, y: b.y1 as i64,
-            width: b.x2 as i64 - b.x1 as i64, height: b.y2 as i64 - b.y1 as i64 }, time)
+        if !kms_paint_cursor_rect(k, s, buf, x, y, m, rot, ScanRect { x: b.x1 as i64, y: b.y1 as i64,
+            width: b.x2 as i64 - b.x1 as i64, height: b.y2 as i64 - b.y1 as i64 }, time) { return KMS_PRESENT_IDLE }
     }
     metrics_screen_frame(&s.metrics)
     buf.painted = next
@@ -1286,14 +1402,16 @@ fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16
 
 // Paint the next buffer, in parts when it is known what it lacks. With `whole`
 // nothing is, and the other buffer is not right any more either.
-fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode, view: *rr.ScreenMode, whole: bool) -> i64 {
+fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *Mode, view: *rr.ScreenMode, rot: u16, whole: bool) -> i64 {
     var w = m.width
     var h = m.height
     if view != null { w = view.width; h = view.height }
+    let lw = rr.rotated_width(w, h, rot)
+    let lh = rr.rotated_height(w, h, rot)
     var full_why = SCANOUT_FULL_REPAINT
     if !whole {
-        if kms_scene_same(s, buf, x, y, w, h) {
-            let action = kms_paint_parts(k, s, buf, x, y, w, h, m, view)
+        if kms_scene_same(s, buf, x, y, lw, lh, m, rot) {
+            let action = kms_paint_parts(k, s, buf, x, y, lw, lh, m, view, rot)
             if action != KMS_PRESENT_IDLE { return action }
             if buf.lacks.complex { full_why = SCANOUT_FULL_COMPLEX }
             else if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { full_why = SCANOUT_FULL_REPAINT }
@@ -1302,15 +1420,16 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
             full_why = SCANOUT_FULL_INVALID
         }
     }
-    if view == null { kms_paint(k, s, buf, x, y, m) }
-    else {
+    if view == null {
+        if !kms_paint(k, s, buf, x, y, m, rot) { return KMS_PRESENT_ERROR }
+    } else {
         let time = now_ms()
-        if !scale_paint_at(k, s, buf, x, y, view, m, time) { return KMS_PRESENT_ERROR }
-        kms_record_scene(k, s, buf, x, y, w, h, time)
+        if !scale_paint_at(k, s, buf, x, y, view, m, rot, time) { return KMS_PRESENT_ERROR }
+        kms_record_scene(k, s, buf, x, y, lw, lh, rot, time)
     }
     metrics_scanout_full(&s.metrics, full_why)
     let other = &k.screens[k.front]
-    if whole || !kms_scene_same(s, other, x, y, w, h) { kms_buffer_invalidate(other) }
+    if whole || !kms_scene_same(s, other, x, y, lw, lh, m, rot) { kms_buffer_invalidate(other) }
     return KMS_PRESENT_FULL
 }
 
@@ -1369,13 +1488,14 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let list = &s.outputs[k.index].monitor.list
     let x = list.x
     let y = list.y
+    let rot = rr.mode_rotation(list)
     let buf = &k.screens[1 - k.front]
     var view = rr.mode_active(&k.options)
     if view != null && view.scale == 0 { view = null }
     let area = kms_area(s, k)
     if area.x2 > s.windows[0].width as i32 || area.y2 > s.windows[0].height as i32 { return KMS_PRESENT_ERROR }
     // kms_latch_damage tells the buffers what they lack.
-    return kms_paint_target(k, s, buf, x, y, &k.mode, view, scene && ((one && s.repaint) || !lacks_fits(s)))
+    return kms_paint_target(k, s, buf, x, y, &k.mode, view, rot, scene && ((one && s.repaint) || !lacks_fits(s)))
 }
 
 fn kms_commit_present(k: *Kms, s: *Server) {
@@ -1395,10 +1515,10 @@ fn kms_painted(k: *Kms, s: *Server) {
     }
 }
 
-fn kms_select(s: *Server, output: i64, slot: i64, x: u16, y: u16) -> bool {
+fn kms_select(s: *Server, output: i64, slot: i64, x: u16, y: u16, rotation: u16) -> bool {
     let owner = s.native_ctx as *Kms
     if owner == null || output < 0 || output >= kms_count(owner) { return false }
-    return kms_select_head(kms_at(owner, output), s, slot, x, y)
+    return kms_select_head(kms_at(owner, output), s, slot, x, y, rotation)
 }
 
 // Show a buffer on an output. One without a CRTC gets one first, and the
@@ -1432,7 +1552,7 @@ fn kms_switch_on(k: *Kms, s: *Server, fb: u32, m: *Mode) -> bool {
     return true
 }
 
-fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
+fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16, rotation: u16) -> bool {
     direct_leave(s)
     defer direct_advance(s, os_clock_ns())
     if k == null || k.fd < 0 || !k.active || slot < -1 || slot >= k.count ||
@@ -1443,14 +1563,21 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     if slot < 0 {
         if !flip_set(k, 0, null) { return false }
         k.disabled = true
+        k.options.current = -1
+        k.options.rotation = rr.ROTATION_0
         kms_free_disabled(k)
         frame_detach(k.clock)
         return true
     }
+    if !rr.rotation_valid(rotation) { return false }
     let m = &k.available[slot]
     let view = &k.options.entries[slot]
-    if s.output_count == 1 && (view.width as u32 + x as u32 > k.available[0].width as u32 ||
-       view.height as u32 + y as u32 > k.available[0].height as u32) { return false }
+    let lw = rr.rotated_width(view.width, view.height, rotation)
+    let lh = rr.rotated_height(view.width, view.height, rotation)
+    var side = k.available[0].width
+    if k.available[0].height > side { side = k.available[0].height }
+    if s.output_count == 1 && (lw as u32 + x as u32 > side as u32 ||
+       lh as u32 + y as u32 > side as u32) { return false }
     // The output buffer must have the exact mode size. Presenting a
     // smaller viewport of a large BO can cause a second scale on virtio.
     // Keep the old pair mapped and usable until the new CRTC is active.
@@ -1467,8 +1594,8 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     var ready = true
     pointer_draw(k)
     renderer_paint_now(s)
-    if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
-    else { kms_paint(k, s, back, x, y, m) }
+    if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m, rotation) }
+    else { ready = kms_paint(k, s, back, x, y, m, rotation) }
     if ready { metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID) }
     if !ready || !kms_switch_on(k, s, back.id, m) {
         if resize && k.flip.gone { k.maybe = pair }
@@ -1488,6 +1615,9 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     k.disabled = false
     k.mode = m[0]
     k.options.current = slot
+    k.options.x = x
+    k.options.y = y
+    k.options.rotation = rotation
     var timing = kms_timing(m)
     frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
     return true
