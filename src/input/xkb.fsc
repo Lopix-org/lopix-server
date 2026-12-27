@@ -1,6 +1,8 @@
 // X Keyboard Extension, up to four groups per key. Reuse the core key
 // table so that remapped keys have the same symbols on both interfaces.
+import std.fs
 import std.mem
+import std.os
 import core.model
 import protocol.wire
 import input.input
@@ -500,7 +502,8 @@ fn xkb_compat_collect(state: *InputState, syms: *u32, mods: *u8, flags: *u8, kin
                 let group_action = layout_group_action_at(profile, key, g, j)
                 if group_action != 0 {
                     if !xkb_compat_add(syms, mods, flags, kinds, values, &count, limit,
-                        sym, 0, layout_group_action_kind(group_action), 0,
+                        sym, 0, layout_group_action_kind(group_action),
+                        layout_group_action_flags(group_action),
                         layout_group_action_value(group_action)) { return -1 }
                     continue
                 }
@@ -524,9 +527,10 @@ fn xkb_compat_write_si(b: []u8, off: i64, big: bool, sym: u32, mod: u8, kind: u8
     b[off + 7] = flag
     if kind >= LAYOUT_GROUP_SET {
         b[off + 6] = 0xff // group actions use no virtual modifier
+        b[off + 7] = 0 // SymInterpret flags
         b[off + 8] = kind // XkbSA_SetGroup, LatchGroup or LockGroup
-        b[off + 9] = 0 // relative group action, no flags
-        b[off + 10] = value // signed group_XXX
+        b[off + 9] = flag // group action flags (0 relative, 4 XkbSA_GroupAbsolute)
+        b[off + 10] = value // group_XXX (signed delta or 0-based absolute group)
         b[off + 11] = 0
         b[off + 12] = 0
         b[off + 13] = 0
@@ -795,6 +799,17 @@ fn xkb_select(c: *Client, q: []const u8) {
         else if (all & 2) != 0 { c.xkb_map = 0xffff }
     }
     pos = 16
+    if (change & 1) != 0 {
+        var nkn = (c.xkb_flags >> 8) & 7u32
+        if (clear & 1) != 0 { nkn = 0 }
+        else if (all & 1) != 0 { nkn = 7 }
+        else if (details & 1) != 0 {
+            let mask = (read16(q, pos, c.big) & 7) as u32
+            let value = (read16(q, pos + 2, c.big) & 7) as u32
+            nkn = (nkn & ~mask) | (value & mask)
+        }
+        c.xkb_flags = (c.xkb_flags & ~0x700u32) | (nkn << 8)
+    }
     if (details & 1) != 0 { pos += 4 }
     if (change & 4) != 0 {
         if (clear & 4) != 0 { c.xkb_state = 0 }
@@ -929,11 +944,6 @@ fn xkb_accept_keycodes(text: []const u8) -> bool {
     if xkb_text_is(text, "evdev+aliases(qwertz)") { return true }
     if xkb_text_is(text, "evdev+aliases(azerty)") { return true }
     return false
-}
-
-fn xkb_accept_complete(text: []const u8) -> bool {
-    if xkb_text_empty_or_percent(text) { return true }
-    return xkb_text_is(text, "complete")
 }
 
 fn xkb_span_is(ptr: *const u8, len: i64, lit: *const u8) -> bool {
@@ -1093,54 +1103,359 @@ fn xkb_accept_geometry(text: []const u8) -> bool {
     return xkb_text_is(text, "pc105")
 }
 
+const XKB_RULES_PATH: *const u8 = "/usr/share/X11/xkb/rules/evdev"
+const XKB_RULES_MAX_BYTES = 262144
+const XKB_RULES_MAX_VARS = 64
+const XKB_RULES_MAX_ENTRIES = 512
+const XKB_MAX_OPTIONS = 16
+
+const XKB_RULE_SYM: u8 = 1
+const XKB_RULE_LAYOUT_SYM: u8 = 2
+const XKB_RULE_COMPAT: u8 = 3
+const XKB_RULE_TYPES: u8 = 4
+
+struct XkbRuleVar {
+    name_off: i32, name_len: i32,
+    val_off: i32, val_len: i32,
+}
+
+struct XkbRuleEntry {
+    opt_off: i32, opt_len: i32,
+    rhs_off: i32, rhs_len: i32,
+    pat_off: i32, pat_len: i32,
+    kind: u8,
+    has_compat: bool,
+}
+
+struct XkbRulesTable {
+    data: *u8,
+    len: i64,
+    var_count: i64,
+    entry_count: i64,
+    vars: [XKB_RULES_MAX_VARS]XkbRuleVar,
+    entries: [XKB_RULES_MAX_ENTRIES]XkbRuleEntry,
+}
+
+fn xkb_rules_free(table: *XkbRulesTable) {
+    if table.data != null {
+        heap_free(table.data)
+        table.data = null
+    }
+    table.len = 0
+    table.var_count = 0
+    table.entry_count = 0
+}
+
+fn xkb_rule_space(ch: u8) -> bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+fn xkb_rule_opt_valid(p: *const u8, len: i64) -> bool {
+    if len < 3 || len > 64 { return false }
+    var colon: i64 = -1
+    for i in 0..len {
+        let ch = p[i]
+        if ch == 58 {
+            if colon >= 0 { return false }
+            colon = i
+        } else if !xkb_token_char(ch) {
+            return false
+        }
+    }
+    return colon > 0 && colon + 1 < len
+}
+
+fn xkb_rule_rhs_valid(p: *const u8, len: i64) -> bool {
+    if len <= 0 || len > 128 { return false }
+    if p[0] == 47 || p[len - 1] == 47 || p[0] == 43 || p[len - 1] == 43 { return false }
+    var prev: u8
+    var depth: i64
+    for i in 0..len {
+        let ch = p[i]
+        if ch == 46 { return false }
+        if ch == 47 {
+            if prev == 47 || depth != 0 { return false }
+        } else if ch == 43 {
+            if prev == 43 || prev == 47 || depth != 0 { return false }
+        } else if ch == 40 {
+            if depth != 0 || i == 0 || prev == 43 || prev == 47 { return false }
+            depth = 1
+        } else if ch == 41 {
+            if depth != 1 || prev == 40 { return false }
+            depth = 0
+        } else if !xkb_token_char(ch) {
+            return false
+        }
+        prev = ch
+    }
+    return depth == 0
+}
+
+fn xkb_rule_pat_valid(p: *const u8, len: i64) -> bool {
+    if len <= 0 || len > 64 { return false }
+    if len == 1 && p[0] == 42 { return true }
+    var i: i64
+    if p[0] == 36 {
+        if len < 2 { return false }
+        i = 1
+    }
+    while i < len {
+        if !xkb_token_char(p[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn xkb_rule_tokens(data: *const u8, start: i64, end: i64,
+                   offs: *i64, lens: *i64, limit: i64) -> i64 {
+    var count: i64
+    var p = start
+    while p < end {
+        while p < end && xkb_rule_space(data[p]) { p += 1 }
+        if p >= end { break }
+        let ts = p
+        while p < end && !xkb_rule_space(data[p]) { p += 1 }
+        if count >= limit { return -1 }
+        offs[count] = ts
+        lens[count] = p - ts
+        count += 1
+    }
+    return count
+}
+
+// Parse the installed evdev rules file into bounded tables for stock option
+// matching. Only system rules at /usr/share/X11/xkb/rules/evdev are read.
+fn xkb_rules_load(table: *XkbRulesTable) -> bool {
+    table[0] = XkbRulesTable {}
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK.
+    let fd = os_open(XKB_RULES_PATH, 0x80800, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE { return false }
+    let size = st.size
+    if size <= 0 || size > XKB_RULES_MAX_BYTES { return false }
+    let data = heap_alloc(size + 1)
+    if data == null { return false }
+    var pos: i64
+    while pos < size {
+        let n = os_read(fd, data + pos, size - pos)
+        if n <= 0 { heap_free(data); return false }
+        pos += n
+    }
+    var extra: u8
+    if os_read(fd, &extra, 1) != 0 { heap_free(data); return false }
+    data[pos] = 0
+    table.data = data
+    table.len = pos
+    // Normalize backslash line continuations in-place.
+    var k: i64
+    while k < pos {
+        if data[k] == 92 {
+            if k + 1 < pos && data[k + 1] == 10 {
+                data[k] = 32
+                data[k + 1] = 32
+                k += 2
+                continue
+            }
+            if k + 2 < pos && data[k + 1] == 13 && data[k + 2] == 10 {
+                data[k] = 32
+                data[k + 1] = 32
+                data[k + 2] = 32
+                k += 3
+                continue
+            }
+        }
+        k += 1
+    }
+    var section: u8
+    var line_start: i64
+    while line_start < pos {
+        var line_end = line_start
+        while line_end < pos && data[line_end] != 10 { line_end += 1 }
+        var le = line_end
+        for i in line_start..(line_end - 1) {
+            if data[i] == 47 && data[i + 1] == 47 { le = i; break }
+        }
+        var ls = line_start
+        while ls < le && xkb_rule_space(data[ls]) { ls += 1 }
+        while le > ls && xkb_rule_space(data[le - 1]) { le -= 1 }
+        line_start = line_end + 1
+        if ls >= le { continue }
+        var eq: i64 = -1
+        for i in ls..le {
+            if data[i] == 61 { eq = i; break }
+        }
+        if eq < 0 { continue }
+        if data[ls] == 33 {
+            var p = ls + 1
+            while p < eq && xkb_rule_space(data[p]) { p += 1 }
+            if p < eq && data[p] == 36 {
+                section = 0
+                let ns = p
+                while p < eq && !xkb_rule_space(data[p]) { p += 1 }
+                let nlen = p - ns
+                while p < eq && xkb_rule_space(data[p]) { p += 1 }
+                if p != eq || !xkb_rule_pat_valid(data + ns, nlen) { continue }
+                var vs = eq + 1
+                while vs < le && xkb_rule_space(data[vs]) { vs += 1 }
+                if table.var_count >= XKB_RULES_MAX_VARS as i64 {
+                    xkb_rules_free(table)
+                    return false
+                }
+                table.vars[table.var_count] = XkbRuleVar {
+                    name_off: ns as i32, name_len: nlen as i32,
+                    val_off: vs as i32, val_len: (le - vs) as i32,
+                }
+                table.var_count += 1
+                continue
+            }
+            var loffs: [4]i64
+            var llens: [4]i64
+            var roffs: [2]i64
+            var rlens: [2]i64
+            let lc = xkb_rule_tokens(data, p, eq, &loffs[0], &llens[0], 4)
+            let rc = xkb_rule_tokens(data, eq + 1, le, &roffs[0], &rlens[0], 2)
+            section = 0
+            if rc == 1 && lc == 1 && xkb_span_is(data + loffs[0], llens[0], "option") {
+                if xkb_span_is(data + roffs[0], rlens[0], "symbols") { section = XKB_RULE_SYM }
+                else if xkb_span_is(data + roffs[0], rlens[0], "compat") { section = XKB_RULE_COMPAT }
+                else if xkb_span_is(data + roffs[0], rlens[0], "types") { section = XKB_RULE_TYPES }
+            } else if rc == 1 && lc == 2 &&
+                      xkb_span_is(data + loffs[0], llens[0], "layout") &&
+                      xkb_span_is(data + loffs[1], llens[1], "option") &&
+                      xkb_span_is(data + roffs[0], rlens[0], "symbols") {
+                section = XKB_RULE_LAYOUT_SYM
+            }
+            continue
+        }
+        if section == 0 { continue }
+        var loffs: [3]i64
+        var llens: [3]i64
+        var roffs: [2]i64
+        var rlens: [2]i64
+        let lc = xkb_rule_tokens(data, ls, eq, &loffs[0], &llens[0], 3)
+        let rc = xkb_rule_tokens(data, eq + 1, le, &roffs[0], &rlens[0], 2)
+        if rc != 1 || rlens[0] < 2 || data[roffs[0]] != 43 { continue }
+        let rhs_off = roffs[0] + 1
+        let rhs_len = rlens[0] - 1
+        if !xkb_rule_rhs_valid(data + rhs_off, rhs_len) { continue }
+        var opt_off: i64
+        var opt_len: i64
+        var pat_off: i64
+        var pat_len: i64
+        if section == XKB_RULE_LAYOUT_SYM {
+            if lc != 2 { continue }
+            pat_off = loffs[0]
+            pat_len = llens[0]
+            opt_off = loffs[1]
+            opt_len = llens[1]
+            if !xkb_rule_pat_valid(data + pat_off, pat_len) { continue }
+        } else {
+            if lc != 1 { continue }
+            opt_off = loffs[0]
+            opt_len = llens[0]
+        }
+        if !xkb_rule_opt_valid(data + opt_off, opt_len) { continue }
+        if table.entry_count >= XKB_RULES_MAX_ENTRIES as i64 {
+            xkb_rules_free(table)
+            return false
+        }
+        table.entries[table.entry_count] = XkbRuleEntry {
+            opt_off: opt_off as i32, opt_len: opt_len as i32,
+            rhs_off: rhs_off as i32, rhs_len: rhs_len as i32,
+            pat_off: pat_off as i32, pat_len: pat_len as i32,
+            kind: section, has_compat: false,
+        }
+        table.entry_count += 1
+    }
+    // Cross-reference options that also require a compat rule (such as
+    // caps:shiftlock) so their symbols term cannot bypass compat rejection.
+    for i in 0..table.entry_count {
+        let ei = &table.entries[i]
+        if ei.kind != XKB_RULE_SYM && ei.kind != XKB_RULE_LAYOUT_SYM { continue }
+        for j in 0..table.entry_count {
+            let ej = &table.entries[j]
+            if ej.kind != XKB_RULE_COMPAT { continue }
+            if ei.opt_len == ej.opt_len &&
+               mem_cmp_bytes(data + ei.opt_off as i64, data + ej.opt_off as i64, ei.opt_len as i64) == 0 {
+                ei.has_compat = true
+                break
+            }
+        }
+    }
+    return table.entry_count > 0
+}
+
+fn xkb_rule_layout_matches(table: *const XkbRulesTable, pat_off: i64, pat_len: i64,
+                           layout: *const u8, layout_len: i64) -> bool {
+    if pat_len == 1 && table.data[pat_off] == 42 { return true }
+    if pat_len > 1 && table.data[pat_off] == 36 {
+        for i in 0..table.var_count {
+            let v = &table.vars[i]
+            if v.name_len as i64 != pat_len ||
+               mem_cmp_bytes(table.data + v.name_off as i64, table.data + pat_off, pat_len) != 0 {
+                continue
+            }
+            var p = v.val_off as i64
+            let end = p + v.val_len as i64
+            while p < end {
+                while p < end && xkb_rule_space(table.data[p]) { p += 1 }
+                if p >= end { break }
+                let ts = p
+                while p < end && !xkb_rule_space(table.data[p]) { p += 1 }
+                if p - ts == layout_len &&
+                   mem_cmp_bytes(table.data + ts, layout, layout_len) == 0 {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+    return pat_len == layout_len &&
+        mem_cmp_bytes(table.data + pat_off, layout, layout_len) == 0
+}
+
 fn xkb_option_base(text: []const u8, off: i64, len: i64) -> bool {
     let base = text[off..off + len]
-    let options: [18]*const u8 = ["ctrl", "compose", "altwin", "caps", "capslock", "grp", "grp_led",
-        "lv2", "lv3", "level3", "numpad", "keypad", "kpdl", "misc", "terminate",
-        "eurosign", "rupeesign", "shift"]
+    let options: [31]*const u8 = ["ctrl", "compose", "altwin", "caps", "capslock", "grp", "grp_led",
+        "group", "lv2", "lv3", "level2", "level3", "level5", "numpad", "keypad", "kpdl", "misc",
+        "terminate", "eurosign", "rupeesign", "shift", "nbsp", "parens", "fkeys", "grab",
+        "hyper", "meta", "scrolllock", "srvrkeys", "typo", "apl"]
     for option in options {
         if xkb_text_is(base, option) { return true }
     }
     return false
 }
 
-// Stock setxkbmap represents each option as a bounded symbols suffix after
-// inet(evdev). Accept only this explicit evdev/pc105 allowlist and translate
-// it to the canonical rules option name passed to libxkbcommon. Group and
-// key touch masks reject duplicate options and options which conflict.
-fn xkb_option_term(text: []const u8, start: i64, len: i64, name: *i64, touch: *u16, group: *u8) -> bool {
-    let syms: [15]*const u8 = ["ctrl(nocaps)", "ctrl(swapcaps)",
-        "capslock(escape)", "capslock(swapescape)", "capslock(none)", "capslock(ctrl_modifier)",
-        "compose(menu)", "compose(ralt)", "level3(ralt_switch)", "altwin(swap_alt_win)",
-        "group(alt_shift_toggle)", "group(ctrl_shift_toggle)", "group(win_space_toggle)",
-        "group(caps_toggle)", "group(menu_toggle)"]
-    let touches: [15]u16 = [1, 3, 1, 5, 1, 1, 8, 16, 16, 240,
-        560, 514, 448, 1, 8]
-    let groups: [15]u8 = [1, 1, 2, 2, 2, 2, 4, 4, 8, 16,
-        32, 32, 32, 32, 32]
-    for i in 0..15 {
-        if xkb_span_is(text.ptr + start, len, syms[i]) {
-            name[0] = i
-            touch[0] = touches[i]
-            group[0] = groups[i]
-            return true
+fn xkb_option_conflicts(existing: *const u8, opt: *const u8, opt_len: i64) -> bool {
+    var colon: i64 = -1
+    for i in 0..opt_len {
+        if opt[i] == 58 { colon = i; break }
+    }
+    if colon <= 0 { return true }
+    let total = str_len(existing)
+    if total == 0 { return false }
+    var pos: i64
+    while pos < total {
+        var end = pos
+        while end < total && existing[end] != 44 { end += 1 }
+        let elen = end - pos
+        if elen == opt_len && mem_cmp_bytes(existing + pos, opt, opt_len) == 0 { return true }
+        var ecolon: i64 = -1
+        for i in pos..end {
+            if existing[i] == 58 { ecolon = i - pos; break }
         }
+        if ecolon == colon && mem_cmp_bytes(existing + pos, opt, colon) == 0 { return true }
+        pos = end + 1
     }
     return false
 }
 
-fn xkb_option_name(index: i64) -> *const u8 {
-    let names: [15]*const u8 = ["ctrl:nocaps", "ctrl:swapcaps",
-        "caps:escape", "caps:swapescape", "caps:none", "caps:ctrl_modifier",
-        "compose:menu", "compose:ralt", "lv3:ralt_switch", "altwin:swap_alt_win",
-        "grp:alt_shift_toggle", "grp:ctrl_shift_toggle", "grp:win_space_toggle",
-        "grp:caps_toggle", "grp:menu_toggle"]
-    return names[index]
-}
-
-fn xkb_option_append(result: *LayoutList, option: *const u8) -> bool {
+fn xkb_option_append_span(result: *LayoutList, opt: *const u8, n: i64) -> bool {
+    if n <= 0 || n > 64 { return false }
     let used = str_len(&result.options[0])
-    let n = str_len(option)
     var pos = used
     if used > 0 {
         if pos + 1 >= 256 { return false }
@@ -1148,15 +1463,66 @@ fn xkb_option_append(result: *LayoutList, option: *const u8) -> bool {
         pos += 1
     }
     if pos + n >= 256 { return false }
-    mem_copy_bytes(&result.options[pos], option, n)
+    mem_copy_bytes(&result.options[pos], opt, n)
     result.options[pos + n] = 0
     return true
 }
 
-fn xkb_parse_symbols(text: []const u8, result: *LayoutList) -> bool {
+fn xkb_match_sym_rule(rules: *const XkbRulesTable, text: []const u8, pos: i64) -> i64 {
+    var best: i64 = -1
+    var best_len: i64
+    for i in 0..rules.entry_count {
+        let e = &rules.entries[i]
+        if e.kind != XKB_RULE_SYM { continue }
+        let rlen = e.rhs_len as i64
+        if pos + rlen > text.len { continue }
+        if pos + rlen < text.len && text[pos + rlen] != 43 { continue }
+        if mem_cmp_bytes(text.ptr + pos, rules.data + e.rhs_off as i64, rlen) != 0 { continue }
+        // Prefer the longest match (multi-term rules such as
+        // ctrl:swapcaps_and_switch_layout) and break ties by last entry so
+        // canonical names win over deprecated aliases earlier in evdev.
+        if rlen >= best_len {
+            best = i
+            best_len = rlen
+        }
+    }
+    return best
+}
+
+fn xkb_match_layout_sym_rule(rules: *const XkbRulesTable, text: []const u8,
+                             pos: i64, len: i64) -> i64 {
+    var best: i64 = -1
+    for i in 0..rules.entry_count {
+        let e = &rules.entries[i]
+        if e.kind != XKB_RULE_LAYOUT_SYM { continue }
+        if e.rhs_len as i64 != len { continue }
+        if mem_cmp_bytes(text.ptr + pos, rules.data + e.rhs_off as i64, len) == 0 {
+            best = i
+        }
+    }
+    return best
+}
+
+fn xkb_match_types_rule(rules: *const XkbRulesTable, text: []const u8,
+                        pos: i64, len: i64) -> i64 {
+    var best: i64 = -1
+    for i in 0..rules.entry_count {
+        let e = &rules.entries[i]
+        if e.kind != XKB_RULE_TYPES { continue }
+        if e.rhs_len as i64 != len { continue }
+        if mem_cmp_bytes(text.ptr + pos, rules.data + e.rhs_off as i64, len) == 0 {
+            best = i
+        }
+    }
+    return best
+}
+
+fn xkb_parse_symbols(text: []const u8, rules: *const XkbRulesTable,
+                     result: *LayoutList, opt_count_out: *i64) -> bool {
     if text.len == 0 || text.len > 255 { return false }
     if text.len < 2 || text[0] != 112 || text[1] != 99 { return false }
     result[0] = LayoutList {}
+    opt_count_out[0] = 0
     var pos: i64 = 2
     var has_variant: bool
     var saw_inet: bool
@@ -1232,13 +1598,32 @@ fn xkb_parse_symbols(text: []const u8, result: *LayoutList) -> bool {
         result.count += 1
     }
     if !saw_inet || result.count == 0 { return false }
-    var touched: u16
-    var groups: u8
-    var win_groups: i64
+    var opt_count: i64
+    var active_rule: [XKB_MAX_OPTIONS]i64
+    var expected_mask: [XKB_MAX_OPTIONS]u8
+    var seen_mask: [XKB_MAX_OPTIONS]u8
+    var last_group: [XKB_MAX_OPTIONS]i64
     while pos < text.len {
         if text[pos] != 43 { return false }
         pos += 1
         if pos >= text.len { return false }
+        let sym_rule = xkb_match_sym_rule(rules, text, pos)
+        if sym_rule >= 0 {
+            let e = &rules.entries[sym_rule]
+            if e.has_compat { return false }
+            let opt_ptr = rules.data + e.opt_off as i64
+            let opt_len = e.opt_len as i64
+            if opt_count >= XKB_MAX_OPTIONS as i64 { return false }
+            if xkb_option_conflicts(&result.options[0], opt_ptr, opt_len) { return false }
+            if !xkb_option_append_span(result, opt_ptr, opt_len) { return false }
+            active_rule[opt_count] = -1
+            expected_mask[opt_count] = 0
+            seen_mask[opt_count] = 0
+            last_group[opt_count] = -1
+            opt_count += 1
+            pos += e.rhs_len as i64
+            continue
+        }
         var end = pos
         while end < text.len && text[end] != 43 { end += 1 }
         var term_end = end
@@ -1247,11 +1632,6 @@ fn xkb_parse_symbols(text: []const u8, result: *LayoutList) -> bool {
             if text[i] == 58 {
                 if i == pos || i + 1 >= end { return false }
                 if i + 2 < end || text[i + 1] < 49 || text[i + 1] > 52 { return false }
-                var j = i + 1
-                while j < end {
-                    if text[j] < 48 || text[j] > 57 { return false }
-                    j += 1
-                }
                 term_end = i
                 suffix = (text[i + 1] - 48) as i64
                 break
@@ -1260,35 +1640,97 @@ fn xkb_parse_symbols(text: []const u8, result: *LayoutList) -> bool {
         for i in pos..term_end {
             if text[i] == 58 { return false }
         }
-        var option: i64
-        var touch: u16
-        var group: u8
-        if !xkb_option_term(text, pos, term_end - pos, &option, &touch, &group) { return false }
-        let win_space = option == 12
-        if win_space {
-            if result.count == 1 {
-                if suffix != 0 { return false }
-            } else {
-                if suffix != win_groups + 1 { return false }
+        let lrule = xkb_match_layout_sym_rule(rules, text, pos, term_end - pos)
+        if lrule < 0 { return false }
+        let e = &rules.entries[lrule]
+        if e.has_compat { return false }
+        var exp_mask: u8
+        for g in 0..(result.count as i64) {
+            var bs: i64
+            var bl: i64
+            if !xkb_list_span(&result.bases[0], g, &bs, &bl) { return false }
+            if xkb_rule_layout_matches(rules, e.pat_off as i64, e.pat_len as i64,
+                                       &result.bases[0] + bs, bl) {
+                exp_mask |= 1u8 << g
             }
-        } else if suffix != 0 {
-            return false
         }
-        if win_space && result.count > 1 && win_groups > 0 {
-            // The stock per-layout win_space option repeats one canonical
-            // option after the first group suffix; no second conflict check.
-            win_groups += 1
+        if exp_mask == 0 { return false }
+        var group_idx: i64
+        if result.count == 1 {
+            if suffix != 0 { return false }
+            group_idx = 0
         } else {
-            if (touched & touch) != 0 || (groups & group) != 0 { return false }
-            touched |= touch
-            groups |= group
-            if !xkb_option_append(result, xkb_option_name(option)) { return false }
-            if win_space && result.count > 1 { win_groups = 1 }
+            if suffix == 0 || suffix > result.count as i64 { return false }
+            group_idx = suffix - 1
+        }
+        let gbit = (1u8 << group_idx) as u8
+        if (exp_mask & gbit) == 0 { return false }
+        var slot: i64 = -1
+        for i in 0..opt_count {
+            if active_rule[i] == lrule { slot = i; break }
+        }
+        if slot >= 0 {
+            if result.count == 1 || (seen_mask[slot] & gbit) != 0 ||
+               group_idx <= last_group[slot] { return false }
+            seen_mask[slot] |= gbit
+            last_group[slot] = group_idx
+        } else {
+            let opt_ptr = rules.data + e.opt_off as i64
+            let opt_len = e.opt_len as i64
+            if opt_count >= XKB_MAX_OPTIONS as i64 { return false }
+            if xkb_option_conflicts(&result.options[0], opt_ptr, opt_len) { return false }
+            if !xkb_option_append_span(result, opt_ptr, opt_len) { return false }
+            active_rule[opt_count] = lrule
+            expected_mask[opt_count] = exp_mask
+            seen_mask[opt_count] = gbit
+            last_group[opt_count] = group_idx
+            opt_count += 1
         }
         pos = end
     }
-    if win_groups != 0 && win_groups != result.count as i64 { return false }
+    for i in 0..opt_count {
+        if active_rule[i] >= 0 && seen_mask[i] != expected_mask[i] { return false }
+    }
     if !has_variant { result.variants[0] = 0 }
+    opt_count_out[0] = opt_count
+    return true
+}
+
+fn xkb_parse_types(text: []const u8, rules: *const XkbRulesTable,
+                   result: *LayoutList, opt_count: *i64) -> bool {
+    if xkb_text_empty_or_percent(text) || xkb_text_is(text, "complete") { return true }
+    if text.len > 255 || text.len <= 9 || text[text.len - 1] == 43 { return false }
+    if mem_cmp_bytes(text.ptr, "complete+", 9) != 0 { return false }
+    var pos: i64 = 9
+    while pos < text.len {
+        var end = pos
+        while end < text.len && text[end] != 43 { end += 1 }
+        if end == pos { return false }
+        let trule = xkb_match_types_rule(rules, text, pos, end - pos)
+        if trule < 0 { return false }
+        let e = &rules.entries[trule]
+        let opt_ptr = rules.data + e.opt_off as i64
+        let opt_len = e.opt_len as i64
+        if opt_count[0] >= XKB_MAX_OPTIONS as i64 { return false }
+        if xkb_option_conflicts(&result.options[0], opt_ptr, opt_len) { return false }
+        if !xkb_option_append_span(result, opt_ptr, opt_len) { return false }
+        opt_count[0] += 1
+        pos = end + 1
+    }
+    mem_copy_bytes(&result.types_text[0], text.ptr, text.len)
+    result.types_text[text.len] = 0
+    return true
+}
+
+fn xkb_parse_kbd_specs(symbols_spec: []const u8, types_spec: []const u8,
+                       compat_spec: []const u8, parsed: *LayoutList) -> bool {
+    var rules: XkbRulesTable
+    if !xkb_rules_load(&rules) { return false }
+    defer xkb_rules_free(&rules)
+    var opt_count: i64
+    if !xkb_parse_symbols(symbols_spec, &rules, parsed, &opt_count) { return false }
+    if !xkb_parse_types(types_spec, &rules, parsed, &opt_count) { return false }
+    if !xkb_compat_valid(parsed, compat_spec) { return false }
     return true
 }
 
@@ -1306,6 +1748,22 @@ fn xkb_reload_notify(s: *Server, old_repeats: *const u8, group_changed: bool) {
         mapping[5] = 8
         mapping[6] = 248
         send_event(c, mapping[..])
+        if ((c.xkb_flags >> 8) & 7) != 0 {
+            var nkn: [32]u8
+            nkn[0] = XKB_EVENT
+            nkn[1] = 0
+            write32(nkn[..], 4, now_ms(), c.big)
+            nkn[8] = KBD
+            nkn[9] = KBD
+            nkn[10] = 8
+            nkn[11] = 255
+            nkn[12] = 8
+            nkn[13] = 255
+            nkn[14] = XKB_OP
+            nkn[15] = 23
+            write16(nkn[..], 16, 7, c.big)
+            send_event(c, nkn[..])
+        }
         if (c.xkb_map & 0xff) != 0 {
             var e: [32]u8
             e[0] = XKB_EVENT
@@ -1411,14 +1869,12 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
         send_error(c, XKB_OP, 8, 0)
         return
     }
-    if !xkb_accept_keycodes(keycodes_spec) || !xkb_accept_complete(types_spec) ||
-       !xkb_accept_geometry(geometry_spec) {
+    if !xkb_accept_keycodes(keycodes_spec) || !xkb_accept_geometry(geometry_spec) {
         send_error(c, XKB_OP, 8, 0)
         return
     }
     var parsed: LayoutList
-    if slen[4] > 255 || !xkb_parse_symbols(symbols_spec, &parsed) ||
-       !xkb_compat_valid(&parsed, compat_spec) {
+    if slen[4] > 255 || !xkb_parse_kbd_specs(symbols_spec, types_spec, compat_spec, &parsed) {
         send_error(c, XKB_OP, 8, 0)
         return
     }
@@ -1744,6 +2200,7 @@ fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransitio
         let act_kind = layout_action_kind(action)
         let group_action = xkb_key_group_action(state, code as i64, kt.group, level)
         let group_kind = layout_group_action_kind(group_action)
+        let group_flags = layout_group_action_flags(group_action)
         let group_value = layout_group_action_value(group_action)
         kt.held_mods[code] = mods
         kt.held_kind[code] = act_kind
@@ -1762,7 +2219,11 @@ fn xkb_key_transition_apply(s: *Server, state: *InputState, kt: *XkbKeyTransitio
             kt.unlock_on_release[code] = 0
         }
         if group_kind == LAYOUT_GROUP_LOCK {
-            kt.locked_group = xkb_group(state, kt.locked_group as i64 + group_value)
+            if (group_flags & 4) != 0 {
+                kt.locked_group = xkb_group(state, group_value)
+            } else {
+                kt.locked_group = xkb_group(state, kt.locked_group as i64 + group_value)
+            }
         }
         if mods == 0 { latched = 0; latched_group = 0 }
     } else {
