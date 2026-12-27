@@ -16,6 +16,7 @@ import card_stage
 import core.model
 import core.properties
 import core.slots
+import core.xres
 import display.modes
 import display.monitors
 import drm_stand_state as fake
@@ -681,6 +682,260 @@ fn lease_scarce_crtcs() {
     clean("scarce CRTC lease test given back cleanly")
 }
 
+// 8. XResQueryClientResources & XResQueryResourceBytes report "LEASE" without stack overflow.
+fn lease_xres_query_resources() {
+    wired = 2
+    prepare(true, false, false)
+    dark(1)
+    drm.non_desktop[1] = 1
+    test_expect(acquire(false, null) && lit(0) && off(1), "acquired for XRes lease query test")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    let lid = c.base | 1
+    let cr = create_lease_req(c, lid, 1, 1)
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(cr.len == 32 && cr[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd),
+        "XRes test lease created")
+
+    // XResQueryClientResources (opcode 147, minor 2)
+    var qr: [8]u8
+    qr[0] = XRES_OPCODE
+    qr[1] = 2
+    write16(qr[..], 2, 2, false)
+    write32(qr[..], 4, lid, false)
+    c.out_len = 0
+    c.written = 0
+    test_expect(handle_xres(server, c, qr[..]), "XResQueryClientResources handled")
+    let lease_atom = atom_intern(server, "LEASE"[0..5], true)
+    var found_lease = false
+    if c.out_len >= 32 && c.output[0] == 1 && lease_atom != 0 {
+        let ntypes = r32(c.output[0..c.out_len], 8) as i64
+        for i in 0..ntypes {
+            let off = 32 + i * 8
+            if off + 8 <= c.out_len &&
+               r32(c.output[0..c.out_len], off) == lease_atom &&
+               r32(c.output[0..c.out_len], off + 4) == 1 {
+                found_lease = true
+            }
+        }
+    }
+    test_expect(found_lease, "XResQueryClientResources reports LEASE kind with count 1")
+
+    // XResQueryResourceBytes (opcode 147, minor 5) for the lease XID
+    var qb: [20]u8
+    qb[0] = XRES_OPCODE
+    qb[1] = 5
+    write16(qb[..], 2, 5, false)
+    write32(qb[..], 4, lid, false)
+    write32(qb[..], 8, 1, false)
+    write32(qb[..], 12, lid, false)
+    write32(qb[..], 16, lease_atom, false)
+    c.out_len = 0
+    c.written = 0
+    test_expect(handle_xres(server, c, qb[..]) && c.out_len >= 32 && c.output[0] == 1 &&
+        r32(c.output[0..c.out_len], 8) == 1,
+        "XResQueryResourceBytes reports active LEASE XID")
+
+    test_expect(free_lease_req(c, lid, 1).len == 0, "XRes test lease revoked")
+    os_close(lease_fd)
+    os_close(peer)
+    release()
+    clean("XRes lease query test given back cleanly")
+}
+
+// 9. Multi-CRTC lease does not steal its own CRTC and rolls back routes on failure.
+fn lease_multi_crtc_no_steal() {
+    wired = 3
+    prepare(true, false, false)
+    dark(2)
+    drm.crtcs = 2
+    drm.non_desktop[2] = 1
+    for i in 0..3 { drm.routes[i] = 3 }
+    test_expect(acquire(false, null) && lit(0) && lit(1) && off(2) && head(2).crtc == 0,
+        "acquired 3-connector 2-CRTC card for multi-CRTC non-stealing test")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    // Disable head 1 -> head 0 lit (CRTC 1), head 1 disabled (CRTC 2), head 2 disabled (crtc 0).
+    test_expect(ask(c, 1, 0, 0, 0) == 0 && off(1) && head(1).crtc != 0,
+        "head 1 disabled while still holding CRTC 2")
+    let h1_crtc = head(1).crtc
+    let h1_plane = head(1).way.plane
+
+    // Request 2-CRTC lease [CRTC_1, CRTC_2] + [OUT_1, OUT_2] while only 1 CRTC is free:
+    // must fail without stealing head 1's CRTC or leaving routes mutated.
+    let lid = c.base | 1
+    var q: [32]u8
+    q[0] = 130
+    q[1] = 45
+    write32(q[..], 4, ROOT, false)
+    write32(q[..], 8, lid, false)
+    write16(q[..], 12, 2, false)
+    write16(q[..], 14, 2, false)
+    write32(q[..], 16, crtc_id(server, state(1)), false)
+    write32(q[..], 20, crtc_id(server, state(2)), false)
+    write32(q[..], 24, output_id(server, state(1)), false)
+    write32(q[..], 28, output_id(server, state(2)), false)
+    let fail = send_req(c, q[..])
+    test_expect(fail.len == 32 && fail[0] == 0 && fail[1] == ERR_ACCESS &&
+        head(1).crtc == h1_crtc && head(1).way.plane == h1_plane && head(2).crtc == 0 &&
+        !head(1).leased && !head(2).leased,
+        "multi-CRTC lease refuses instead of stealing its own CRTC and restores routes")
+
+    // Turn off head 0 too -> now 2 CRTCs are free, so leasing heads 1 and 2 together succeeds with 2 distinct CRTCs.
+    test_expect(ask(c, 0, 0, 0, 0) == 0 && off(0), "head 0 disabled so 2 CRTCs are free")
+    let ok = send_req(c, q[..])
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(ok.len == 32 && ok[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd) &&
+        head(1).leased && head(2).leased && head(1).crtc != 0 && head(2).crtc != 0 &&
+        head(1).crtc != head(2).crtc,
+        "multi-CRTC lease succeeds with two distinct CRTCs when both are free")
+    test_expect(free_lease_req(c, lid, 1).len == 0 && !head(1).leased && !head(2).leased,
+        "multi-CRTC lease revoked cleanly")
+    os_close(lease_fd)
+    os_close(peer)
+    release()
+    clean("multi-CRTC lease test given back cleanly")
+}
+
+// Simulate a lessee driving its leased connector, CRTC and primary plane in DRM hardware
+// with a valid unowned mode blob, known FB, full plane geometry, VRR and plane rotation.
+fn lessee_drive_head(idx: i64) {
+    let k = head(idx)
+    let ci = k.crtc as i64 - 1
+    let mode = blob(0, 68, false)
+    let v = &drm.values[0]
+    v[idx * 16 + 0] = k.crtc as u64
+    v[fake.S_CRTC + ci * 16 + 0] = 1
+    v[fake.S_CRTC + ci * 16 + 1] = mode
+    v[fake.S_CRTC + ci * 16 + 2] = 1
+    let pl = fake.stand_primary(ci)
+    v[pl + 0] = k.crtc as u64
+    v[pl + 1] = CONSOLE as u64
+    v[pl + 4] = card_wide as u64 << 16
+    v[pl + 5] = card_high as u64 << 16
+    v[pl + 8] = card_wide as u64
+    v[pl + 9] = card_high as u64
+    v[pl + 10] = 4
+}
+
+// 10. Lessee drives leased hardware before terminate=1, unplug, and VT switch (atomic_give_back).
+fn lease_lessee_hardware_cleanup() {
+    wired = 2
+    prepare(true, false, false)
+    dark(1)
+    drm.non_desktop[1] = 1
+    test_expect(acquire(false, null) && lit(0) && off(1), "acquired for lessee hardware cleanup test")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    var wire_reply: [32]u8
+
+    // (a) Lessee lights up CRTC+plane+VRR+rotation, then terminate=1 revokes and blanks cleanly.
+    let lid1 = c.base | 1
+    let cr1 = create_lease_req(c, lid1, 1, 1)
+    var fd1: i64 = -1
+    test_expect(cr1.len == 32 && cr1[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &fd1),
+        "lessee cleanup lease 1 created")
+    let ci1 = head(1).crtc as i64 - 1
+    lessee_drive_head(1)
+    test_expect(free_lease_req(c, lid1, 1).len == 0 && !head(1).leased &&
+        drm.values[fake.S_CRTC + ci1 * 16 + 0] == 0 &&
+        drm.values[fake.stand_primary(ci1) + 0] == 0 &&
+        drm.values[fake.stand_primary(ci1) + 1] == 0,
+        "terminate=1 detaches lessee plane/FB and blanks CRTC")
+    os_close(fd1)
+
+    // (b) Lessee lights up CRTC+plane, then connector unplugs (retire_head) cleanly without -EINVAL.
+    let lid2 = c.base | 2
+    let cr2 = create_lease_req(c, lid2, 1, 1)
+    var fd2: i64 = -1
+    test_expect(cr2.len == 32 && cr2[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &fd2),
+        "lessee cleanup lease 2 created")
+    let ci2 = head(1).crtc as i64 - 1
+    lessee_drive_head(1)
+    drm.links[1].connection = 2
+    later(4 * SECOND)
+    test_expect(!lease_any_active(server) && !head(1).leased &&
+        drm.values[fake.S_CRTC + ci2 * 16 + 0] == 0 &&
+        drm.values[fake.stand_primary(ci2) + 0] == 0 &&
+        drm.values[fake.stand_primary(ci2) + 1] == 0,
+        "unplugging lessee-driven connector detaches plane/FB and blanks CRTC cleanly")
+    os_close(fd2)
+
+    // Replug head 1, lease again, lessee lights up CRTC+plane, then VT switch (atomic_give_back) succeeds!
+    drm.links[1].connection = 1
+    later(8 * SECOND)
+    let lid3 = c.base | 3
+    let cr3 = create_lease_req(c, lid3, 1, 1)
+    var fd3: i64 = -1
+    test_expect(cr3.len == 32 && cr3[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &fd3),
+        "lessee cleanup lease 3 created")
+    lessee_drive_head(1)
+    os_close(fd3)
+    os_close(peer)
+    release()
+    clean("VT switch after lessee-driven non-desktop head gives card back cleanly")
+}
+
+// 11. Leasing a rotated (90 deg) lit desktop head: failure rollback & post-revoke relight.
+fn lease_rotated_desktop_head() {
+    wired = 2
+    prepare(true, false, false)
+    test_expect(acquire(false, null) && lit(0) && lit(1), "acquired two lit desktop heads")
+    var peer: i64 = -1
+    let c = open_sock_client(0, &peer)
+    // Enlarge RandR screen height so 90-degree rotation (card_high x card_wide) fits at (card_wide, 0).
+    var sz_q: [20]u8
+    sz_q[0] = 130
+    sz_q[1] = 7
+    write32(sz_q[..], 4, ROOT, false)
+    write16(sz_q[..], 8, (card_wide * 2) as u16, false)
+    write16(sz_q[..], 10, card_wide as u16, false)
+    write32(sz_q[..], 12, (card_wide * 2) as u32, false)
+    write32(sz_q[..], 16, card_wide as u32, false)
+    let sz_r = send_req(c, sz_q[..])
+    test_expect(sz_r.len == 0, "screen enlarged for rotated head 1")
+
+    // Rotate head 1 to 90 degrees (ROTATION_90 = 2).
+    var rot_q: [32]u8
+    rot_q[0] = 130
+    rot_q[1] = 21
+    let st1 = state(1)
+    write32(rot_q[..], 4, crtc_id(server, st1), false)
+    write32(rot_q[..], 12, st1.config_timestamp, false)
+    write16(rot_q[..], 16, card_wide as u16, false)
+    write16(rot_q[..], 18, 0, false)
+    write32(rot_q[..], 20, st1.list.entries[0].id, false)
+    write16(rot_q[..], 24, 2, false)
+    write32(rot_q[..], 28, output_id(server, st1), false)
+    let rr = send_req(c, rot_q[..])
+    test_expect(rr.len >= 32 && rr[0] == 1 && rr[1] == 0 && st1.list.rotation == 2 && lit(1),
+        "head 1 rotated to 90 degrees before lease test")
+
+    // Lease refusal restores lit rotated head cleanly.
+    let lid = c.base | 1
+    drm.lease_fail = -13
+    let fail = create_lease_req(c, lid, 1, 1)
+    test_expect(fail.len == 32 && fail[0] == 0 && fail[1] == ERR_ACCESS && lit(1) && st1.list.rotation == 2,
+        "refused lease on rotated head restores lit rotated desktop head")
+
+    // Succeeding lease resets rotation and blanks head; revoke lets desktop relight cleanly.
+    drm.lease_fail = 0
+    let cr = create_lease_req(c, lid, 1, 1)
+    var wire_reply: [32]u8
+    var lease_fd: i64 = -1
+    test_expect(cr.len == 32 && cr[0] == 1 && flush_and_recv_lease(c, peer, wire_reply[..], &lease_fd) &&
+        head(1).leased && st1.list.rotation == 1,
+        "rotated desktop head leased cleanly and rotation reset")
+    test_expect(free_lease_req(c, lid, 1).len == 0 && !head(1).leased, "rotated head lease revoked")
+    os_close(lease_fd)
+    test_expect(on(c, 1, card_wide) == 0 && lit(1), "desktop relights head 1 after rotated lease ends")
+    os_close(peer)
+    release()
+    clean("rotated desktop head lease test given back cleanly")
+}
+
 fn main() -> i64 {
     if !stage_open() { return 1 }
     let start_fds = count_open_fds()
@@ -691,6 +946,10 @@ fn main() -> i64 {
     lease_refused_and_recovery()
     lease_vt_hotplug_disconnect()
     lease_scarce_crtcs()
+    lease_xres_query_resources()
+    lease_multi_crtc_no_steal()
+    lease_lessee_hardware_cleanup()
+    lease_rotated_desktop_head()
     if pipe_end >= 0 { os_close(pipe_end); pipe_end = -1 }
     test_expect(count_open_fds() == start_fds, "zero leaked file descriptors across all lease cases")
     return test_finish()

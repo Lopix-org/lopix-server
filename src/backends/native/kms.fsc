@@ -390,7 +390,7 @@ fn kms_movable(k: *Kms, live: bool) -> bool {
 // One step of the search: a CRTC that is free, else one of an output that is
 // off, else one whose user can move to another. `plan` has a place in `crtcs`
 // for each output, -1 for none.
-fn kms_route_step(k: *Kms, live: bool, seen: *u32, plan: *i64) -> bool {
+fn kms_route_step(k: *Kms, live: bool, keep_mask: u32, seen: *u32, plan: *i64) -> bool {
     let heads = k.all
     for pass in 0..3 {
         for i in 0..32 {
@@ -399,11 +399,11 @@ fn kms_route_step(k: *Kms, live: bool, seen: *u32, plan: *i64) -> bool {
             let user = kms_user(k, heads.crtcs[i])
             var unused: Crtc
             if pass == 0 && (user != null || !kms_crtc_unused(k, heads.crtcs[i], &unused)) { continue }
-            if pass == 1 && (user == null || user == k || !user.disabled || user.color.hdr || user.leased) { continue }
-            if pass == 2 && (user == null || user == k || user.disabled || user.leased) { continue }
+            if pass == 1 && (user == null || user == k || !user.disabled || user.color.hdr || user.leased || (keep_mask & (1u32 << user.index)) != 0) { continue }
+            if pass == 2 && (user == null || user == k || user.disabled || user.leased || (keep_mask & (1u32 << user.index)) != 0) { continue }
             seen[0] |= bit
             if pass == 1 { plan[user.index] = -1 }
-            if pass == 2 && (!kms_movable(user, live) || !kms_route_step(user, live, seen, plan)) { continue }
+            if pass == 2 && (!kms_movable(user, live) || !kms_route_step(user, live, keep_mask, seen, plan)) { continue }
             plan[k.index] = i
             return true
         }
@@ -412,8 +412,9 @@ fn kms_route_step(k: *Kms, live: bool, seen: *u32, plan: *i64) -> bool {
 }
 
 // Get a CRTC for an output that has none. `live` allows to move outputs that
-// are on. The caller then sets all outputs that have changed in one commit.
-fn kms_route(k: *Kms, live: bool) -> bool {
+// are on. `keep_mask` protects heads whose CRTCs must not be stolen during the
+// same multi-head operation.
+fn kms_route_keeping(k: *Kms, live: bool, keep_mask: u32) -> bool {
     if k.crtc != 0 { return true }
     if k.all == null { return false }
     var plan: [MAX_OUTPUTS]i64
@@ -424,7 +425,7 @@ fn kms_route(k: *Kms, live: bool) -> bool {
         plan[i] = -2
     }
     var seen: u32
-    if !kms_route_step(k, live, &seen, &plan[0]) { return false }
+    if !kms_route_step(k, live, keep_mask, &seen, &plan[0]) { return false }
     // First take, then give. A plane goes along with its CRTC.
     for i in 0..MAX_OUTPUTS {
         if plan[i] != -2 { kms_route_put(&k.all.list[i], KmsRoute { way: AtomicHead { connector: old[i].way.connector } }) }
@@ -445,6 +446,10 @@ fn kms_route(k: *Kms, live: bool) -> bool {
         }
     }
     return true
+}
+
+fn kms_route(k: *Kms, live: bool) -> bool {
+    return kms_route_keeping(k, live, 0)
 }
 
 // The first slot is the startup timing and bounds single-output roots.
@@ -1692,29 +1697,75 @@ fn kms_lease_add_obj(objects: []u32, count: *i64, id: u32) {
 }
 
 // Create a kernel DRM lease for the requested RandR CRTC and output bitmasks.
+fn kms_lease_restore_routes(owner: *Kms, old_routes: *const KmsRoute) {
+    if owner == null || owner.all == null { return }
+    for i in 0..MAX_OUTPUTS { kms_route_put(&owner.all.list[i], old_routes[i]) }
+}
+
+fn kms_lease_relight(s: *Server, owner: *Kms, was_lit: *const bool, heads: i64) {
+    var on_list: [MAX_OUTPUTS]AtomicSet
+    var non: i64
+    for i in 0..heads {
+        if !was_lit[i] { continue }
+        let k = kms_at(owner, i)
+        k.screens[k.front].valid = false
+        if !kms_repaint_front(k, s) {
+            k.relight = true
+            k.poll_ns = 0
+            continue
+        }
+        on_list[non] = kms_wanted(k)
+        non += 1
+    }
+    if non > 0 {
+        let ok = flip_set_all(on_list[..non])
+        for i in 0..non {
+            let k = on_list[i].k
+            if !ok { k.relight = true; k.poll_ns = 0 }
+            k.scene_dirty = true
+            k.cursor_dirty = true
+            lacks_all(k)
+        }
+    }
+}
+
 // Returns 0 on success (with lessee_out and fd_out populated) or an X11 error code.
 fn kms_lease_create(s: *Server, crtc_mask: u32, output_mask: u32, lessee_out: *u32, fd_out: *i64) -> u8 {
     let owner = s.native_ctx as *Kms
     if owner == null || owner.fd < 0 || drmIsMaster(owner.fd as i32) != 1 { return mon.ERR_ACCESS }
     let heads = kms_count(owner)
     let affected = crtc_mask | output_mask
+    var old_routes: [MAX_OUTPUTS]KmsRoute
+    if owner.all != null {
+        for i in 0..MAX_OUTPUTS { old_routes[i] = kms_route_of(&owner.all.list[i]) }
+    }
     for i in 0..MAX_OUTPUTS {
         let bit = 1u32 << i
         if (affected & bit) == 0 { continue }
-        if i >= heads { return mon.ERR_ACCESS }
+        if i >= heads { kms_lease_restore_routes(owner, &old_routes[0]); return mon.ERR_ACCESS }
         let k = kms_at(owner, i)
-        if !k.active || k.leased { return mon.ERR_ACCESS }
+        if !k.active || k.leased { kms_lease_restore_routes(owner, &old_routes[0]); return mon.ERR_ACCESS }
         if (output_mask & bit) != 0 {
             if k.connector == 0 || k.unplugged || s.outputs[i].monitor.panel.connection != mon.CONNECTED || !kms_connected(k) {
                 k.poll_ns = 0
+                kms_lease_restore_routes(owner, &old_routes[0])
                 return mon.ERR_ACCESS
             }
         }
         if (crtc_mask & bit) != 0 {
-            if k.crtc == 0 && !kms_route(k, false) { return mon.ERR_ACCESS }
-            if k.crtc == 0 { return mon.ERR_ACCESS }
-            if kms_atomic(k) && k.way.plane == null && !atomic_claim(k) { return mon.ERR_ACCESS }
-            if kms_atomic(k) && k.way.plane == null { return mon.ERR_ACCESS }
+            if k.crtc == 0 && !kms_route_keeping(k, false, crtc_mask) {
+                kms_lease_restore_routes(owner, &old_routes[0])
+                return mon.ERR_ACCESS
+            }
+            if k.crtc == 0 { kms_lease_restore_routes(owner, &old_routes[0]); return mon.ERR_ACCESS }
+            if kms_atomic(k) && k.way.plane == null && !atomic_claim(k) {
+                kms_lease_restore_routes(owner, &old_routes[0])
+                return mon.ERR_ACCESS
+            }
+            if kms_atomic(k) && k.way.plane == null {
+                kms_lease_restore_routes(owner, &old_routes[0])
+                return mon.ERR_ACCESS
+            }
         }
     }
     var objects: [MAX_OUTPUTS * 3]u32
@@ -1728,7 +1779,7 @@ fn kms_lease_create(s: *Server, crtc_mask: u32, output_mask: u32, lessee_out: *u
             if kms_atomic(k) && k.way.plane != null { kms_lease_add_obj(objects[..], &nobj, k.way.plane.id) }
         }
     }
-    if nobj == 0 { return mon.ERR_VALUE }
+    if nobj == 0 { kms_lease_restore_routes(owner, &old_routes[0]); return mon.ERR_VALUE }
 
     // Cleanly blank any affected desktop heads before handing objects to the lessee.
     direct_leave_on(s, affected)
@@ -1747,32 +1798,24 @@ fn kms_lease_create(s: *Server, crtc_mask: u32, output_mask: u32, lessee_out: *u
     }
     if noff > 0 {
         if !flip_set_all(off_list[..noff]) {
+            kms_lease_restore_routes(owner, &old_routes[0])
+            kms_lease_relight(s, owner, &was_lit[0], heads)
             direct_advance(s, os_clock_ns())
             return mon.ERR_ACCESS
         }
     }
     direct_advance(s, os_clock_ns())
 
+    for i in 0..heads {
+        if (affected & (1u32 << i)) == 0 { continue }
+        let k = kms_at(owner, i)
+        if kms_atomic(k) { atomic_lease_keep(k) }
+    }
     var lessee: u32
     let fd = drmModeCreateLease(owner.fd as i32, &objects[0], nobj as i32, 0x80000, &lessee)
     if fd < 0 {
-        var on_list: [MAX_OUTPUTS]AtomicSet
-        var non: i64
-        for i in 0..heads {
-            if !was_lit[i] { continue }
-            let k = kms_at(owner, i)
-            if !k.screens[k.front].valid { let _ = kms_repaint_front(k, s) }
-            on_list[non] = kms_wanted(k)
-            non += 1
-        }
-        if non > 0 {
-            let _ = flip_set_all(on_list[..non])
-            for i in 0..non {
-                on_list[i].k.scene_dirty = true
-                on_list[i].k.cursor_dirty = true
-                lacks_all(on_list[i].k)
-            }
-        }
+        kms_lease_restore_routes(owner, &old_routes[0])
+        kms_lease_relight(s, owner, &was_lit[0], heads)
         match fd {
             -12, -23, -24 => { return mon.ERR_ALLOC }
             -22, -2 => { return mon.ERR_VALUE }
@@ -1799,12 +1842,26 @@ fn kms_lease_create(s: *Server, crtc_mask: u32, output_mask: u32, lessee_out: *u
 fn kms_lease_revoke(s: *Server, lessee_id: u32, crtc_mask: u32, output_mask: u32, revoke: bool) {
     let owner = s.native_ctx as *Kms
     if owner == null { return }
-    if revoke && owner.fd >= 0 && lessee_id != 0 && drmIsMaster(owner.fd as i32) == 1 {
+    let master = owner.fd >= 0 && drmIsMaster(owner.fd as i32) == 1
+    if revoke && master && lessee_id != 0 {
         let _ = drmModeRevokeLease(owner.fd as i32, lessee_id)
     }
     let affected = crtc_mask | output_mask
     for i in 0..kms_count(owner) {
-        if (affected & (1u32 << i)) != 0 { kms_at(owner, i).leased = mon.head_leased(s, i) }
+        if (affected & (1u32 << i)) == 0 { continue }
+        let k = kms_at(owner, i)
+        k.leased = mon.head_leased(s, i)
+        if k.leased || !master { continue }
+        if kms_atomic(k) {
+            atomic_lease_dirty(k)
+            var c: AtomicChange
+            atomic_begin(&c, k.card)
+            atomic_hide(&c, k.way.connector, k.way.crtc)
+            let _ = atomic_apply(&c, false)
+            atomic_end(&c)
+        } else if k.crtc != 0 {
+            let _ = drmModeSetCrtc(k.fd as i32, k.crtc, 0, 0, 0, null, 0, null)
+        }
     }
 }
 
