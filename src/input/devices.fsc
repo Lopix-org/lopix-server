@@ -17,18 +17,39 @@ import display.modes
 import display.monitors
 
 const DEVICE_FIRST = 6u16
-const DEVICE_LIMIT = 16
+const DEVICE_LIMIT = 48
 const DEVICE_TOUCH = 1u8
-// Makes only gestures here. Its motion, buttons and scrolling come from
-// XI_POINTER like those of every mouse, so a program does not take the mouse
-// for a touchpad.
+// Gesture-only slave (without pointer axes).
 const DEVICE_PAD = 2u8
 const DEVICE_PEN = 3u8
 const DEVICE_ERASER = 4u8
+// Physical relative pointer (mouse, trackball, trackpoint, or gestureless touchpad).
+const DEVICE_POINTER = 5u8
+// Physical touchpad with both pointer and gesture capabilities.
+const DEVICE_TOUCHPAD = 6u8
 const DEVICE_NAME = 80
 const DEVICE_BUTTONS = 3
 // Positions cover the whole root, whatever part of it the device maps to.
 const DEVICE_RANGE = 65535.0
+
+const DEVICE_CONFIG_COUNT = 8
+const DEVICE_CFG_NATURAL = 0
+const DEVICE_CFG_LEFT_HANDED = 1
+const DEVICE_CFG_TAP = 2
+const DEVICE_CFG_ACCEL_SPEED = 3
+const DEVICE_CFG_ACCEL_PROFILE = 4
+const DEVICE_CFG_DWT = 5
+const DEVICE_CFG_SCROLL_METHOD = 6
+const DEVICE_CFG_SEND_EVENTS = 7
+
+struct DeviceConfig {
+    ctx: *void,
+    dev: *void,
+    mask: u8,
+    atoms: [DEVICE_CONFIG_COUNT]u32,
+    read: fn(*void, *void, i64, []u8) -> i64,
+    write: fn(*void, *void, i64, []const u8, []u8) -> u8,
+}
 
 struct InputDevice {
     kind: u8, touches: u8, name: [DEVICE_NAME]u8,
@@ -38,6 +59,8 @@ struct InputDevice {
     x: f64, y: f64,
     // Pressure, tilt on both axes and distance of a pen, as in its valuators.
     axes: [4]f32,
+    // Backend-owned libinput configuration properties for physical pointers.
+    config: DeviceConfig,
 }
 
 struct InputDevices {
@@ -80,7 +103,67 @@ fn device_product_atom(s: *Server) -> u32 {
     return atom_intern(s, "Device Product ID"[..], false)
 }
 
-// The two properties every device of this table has.
+fn device_is_absolute(s: *Server, id: u16) -> bool {
+    let d = device_find(s, id)
+    return d != null && (d.kind == DEVICE_TOUCH || d.kind == DEVICE_PEN || d.kind == DEVICE_ERASER)
+}
+
+fn device_is_relative(s: *Server, id: u16) -> bool {
+    if id == 0 || id == XI_POINTER { return true }
+    let d = device_find(s, id)
+    return d != null && (d.kind == DEVICE_POINTER || d.kind == DEVICE_TOUCHPAD)
+}
+
+fn device_has_gesture(d: *InputDevice) -> bool {
+    return d != null && (d.kind == DEVICE_PAD || d.kind == DEVICE_TOUCHPAD)
+}
+
+fn device_config_name(prop: i64) -> *const u8 {
+    let names: [DEVICE_CONFIG_COUNT]*const u8 = [
+        "libinput Natural Scrolling Enabled",
+        "libinput Left Handed Enabled",
+        "libinput Tapping Enabled",
+        "libinput Accel Speed",
+        "libinput Accel Profile Enabled",
+        "libinput Disable While Typing Enabled",
+        "libinput Scroll Method Enabled",
+        "libinput Send Events Mode Enabled",
+    ]
+    return names[prop]
+}
+
+fn device_config_bytes(prop: i64) -> i64 {
+    let sizes: [DEVICE_CONFIG_COUNT]i64 = [1, 1, 1, 4, 2, 1, 3, 2]
+    return sizes[prop]
+}
+
+fn device_config_format(prop: i64) -> u8 {
+    if prop == DEVICE_CFG_ACCEL_SPEED { return 32 }
+    return 8
+}
+
+fn device_config_kind(s: *Server, prop: i64) -> u32 {
+    if prop == DEVICE_CFG_ACCEL_SPEED { return atom_intern(s, "FLOAT"[..], false) }
+    return 19
+}
+
+fn device_config_index(s: *Server, id: u16, atom: u32) -> i64 {
+    if atom == 0 { return -1 }
+    let d = device_find(s, id)
+    if d == null || d.config.mask == 0 { return -1 }
+    for i in 0..DEVICE_CONFIG_COUNT {
+        if (d.config.mask & (1u8 << i as u8)) != 0 && d.config.atoms[i] == atom { return i }
+    }
+    return -1
+}
+
+fn device_property_protected(s: *Server, id: u16, atom: u32) -> bool {
+    if id < DEVICE_FIRST { return false }
+    if device_is_absolute(s, id) && atom == device_matrix_atom(s) { return true }
+    return device_config_index(s, id, atom) >= 0
+}
+
+// Properties every device of this table has, plus backend libinput config properties.
 fn device_describe(s: *Server, id: u16) {
     let d = device_find(s, id)
     if d == null || s.xi == null { return }
@@ -89,10 +172,29 @@ fn device_describe(s: *Server, id: u16) {
     write32(product[..], 0, d.vendor, false)
     write32(product[..], 4, d.product, false)
     let _ = xi_property_put(s, id, device_product_atom(s), 19, 32, product[..])
-    if d.kind == DEVICE_PAD { return }
-    var matrix: [36]u8
-    for i in [0, 4, 8] { write32(matrix[..], i * 4, 0x3f800000, false) }
-    let _ = xi_property_put(s, id, device_matrix_atom(s), atom_intern(s, "FLOAT"[..], false), 32, matrix[..])
+    if d.kind == DEVICE_TOUCH || d.kind == DEVICE_PEN || d.kind == DEVICE_ERASER {
+        var matrix: [36]u8
+        for i in [0, 4, 8] { write32(matrix[..], i * 4, 0x3f800000, false) }
+        let _ = xi_property_put(s, id, device_matrix_atom(s), atom_intern(s, "FLOAT"[..], false), 32, matrix[..])
+    }
+    for i in 0..DEVICE_CONFIG_COUNT { d.config.atoms[i] = 0 }
+    if d.config.mask == 0 || d.config.read == null { return }
+    for i in 0..DEVICE_CONFIG_COUNT {
+        let bit = 1u8 << i as u8
+        if (d.config.mask & bit) == 0 { continue }
+        var buf: [4]u8
+        let want = device_config_bytes(i)
+        let got = d.config.read(d.config.ctx, d.config.dev, i, buf[..want])
+        if got != want { d.config.mask &= ~bit; continue }
+        let raw_name = device_config_name(i)
+        let atom = atom_intern(s, raw_name[0..str_len(raw_name)], false)
+        let kind = device_config_kind(s, i)
+        if atom == 0 || kind == 0 || !xi_property_put(s, id, atom, kind, device_config_format(i), buf[..want]) {
+            d.config.mask &= ~bit
+            continue
+        }
+        d.config.atoms[i] = atom
+    }
 }
 
 // A new generation of clients starts with fresh properties.
@@ -101,10 +203,43 @@ fn devices_reset(s: *Server) {
     for i in 0..DEVICE_LIMIT { device_describe(s, DEVICE_FIRST + i as u16) }
 }
 
+// Validate and apply a change to one server-owned libinput configuration property.
+// Writes the canonical little-endian property bytes into `out` and returns 0 or an X error code.
+fn device_config_change(s: *Server, id: u16, prop: i64, kind: u32, format: u8, mode: u8,
+                        data: []const u8, big: bool, out: []u8, out_len: *i64) -> u8 {
+    let d = device_find(s, id)
+    if d == null || prop < 0 || prop >= DEVICE_CONFIG_COUNT || d.config.write == null { return 8 }
+    let want_bytes = device_config_bytes(prop)
+    if mode != 0 || format != device_config_format(prop) || data.len != want_bytes ||
+       kind != device_config_kind(s, prop) { return 8 }
+    var norm: [4]u8
+    if prop == DEVICE_CFG_ACCEL_SPEED {
+        var bits = read32(data, 0, big)
+        if (bits & 0x7f800000) == 0x7f800000 { return 2 }
+        let speed = (&bits as *f32)[0] as f64
+        if !(speed >= -1.0 && speed <= 1.0) { return 2 }
+        write32(norm[..], 0, bits, false)
+    } else {
+        for i in 0..want_bytes {
+            if data[i] > 1 { return 2 }
+            norm[i] = data[i]
+        }
+        if prop == DEVICE_CFG_ACCEL_PROFILE {
+            if norm[0] as i64 + norm[1] as i64 != 1 { return 2 }
+        } else if prop == DEVICE_CFG_SCROLL_METHOD {
+            if norm[0] as i64 + norm[1] as i64 + norm[2] as i64 > 1 { return 2 }
+        }
+    }
+    let refused = d.config.write(d.config.ctx, d.config.dev, prop, norm[..want_bytes], out[..want_bytes])
+    if refused != 0 { return refused }
+    out_len[0] = want_bytes
+    return 0
+}
+
 // Check and take a new matrix. The reply is an X error code, or zero.
 fn device_matrix_change(s: *Server, id: u16, kind: u32, format: u8, mode: u8, data: []const u8, big: bool) -> u8 {
     let d = device_find(s, id)
-    if d == null || d.kind == DEVICE_PAD { return 0 }
+    if d == null || !device_is_absolute(s, id) { return 0 }
     if mode != 0 || format != 32 || data.len != 36 || kind != atom_intern(s, "FLOAT"[..], false) { return 8 }
     var next: [9]f64
     for i in 0..9 {
@@ -175,6 +310,9 @@ fn device_classes(s: *Server, b: []u8, id: u16, big: bool, minor: u16, count: *u
     let d = device_find(s, id)
     let state = s.xi as *XiState
     var off: i64
+    if d.kind == DEVICE_POINTER || d.kind == DEVICE_TOUCHPAD {
+        return xi_pointer_classes(s, b, id, big, minor, count)
+    }
     if d.kind == DEVICE_PAD {
         if minor < 4 { return 0 }
         count[0] = 1
@@ -293,15 +431,16 @@ fn device_follow(s: *Server, origin: u16) {
     s.devices.source = next
     if s.xi == null { return }
     device_changed(s, XI_MASTER_POINTER, 1)
-    if next == 0 { device_baseline(s, now_ms()) }
+    if device_is_relative(s, next) { device_baseline(s, now_ms()) }
 }
 
-// Back on the common pointer, clients know its wheel axes only from the new
+// Back on a relative pointer, clients know its wheel axes only from the new
 // classes, and many wait for a first sample. Give them one, as on Enter, so
 // that the next wheel step is not lost.
 fn device_baseline(s: *Server, time: u32) {
     if s.pointer_grab >= 0 { return }
     let state = s.xi as *XiState
+    let source = device_source(s)
     let p = pointer_window(s)
     var at = p
     while at != null {
@@ -312,7 +451,7 @@ fn device_baseline(s: *Server, time: u32) {
                 if !s.clients[e.slot].active || state.minor[e.slot] == 0 ||
                    (xi_entry_mask(e, XI_MASTER_POINTER) & 64) == 0 { continue }
                 var enter = DeviceEvent { kind: 7 }
-                xi_packet(s, &s.clients[e.slot], at, input_child(at, p), XI_MASTER_POINTER, XI_POINTER,
+                xi_packet(s, &s.clients[e.slot], at, input_child(at, p), XI_MASTER_POINTER, source,
                     6, 0, 0, time, &enter)
                 found = true
             }
@@ -322,15 +461,25 @@ fn device_baseline(s: *Server, time: u32) {
     }
 }
 
-// The first touchpad, for the gesture class of the master pointer.
+// The first gesture-capable touchpad, for the gesture class of the master pointer.
 fn device_pad(s: *Server) -> u16 {
-    for i in 0..DEVICE_LIMIT { if s.devices.list[i].kind == DEVICE_PAD { return DEVICE_FIRST + i as u16 } }
+    for i in 0..DEVICE_LIMIT {
+        if device_has_gesture(&s.devices.list[i]) { return DEVICE_FIRST + i as u16 }
+    }
     return 0
+}
+
+// The gesture source advertised on the master pointer, or 0 when none applies.
+fn device_master_pad(s: *Server) -> u16 {
+    if !device_is_relative(s, s.devices.source) { return 0 }
+    let current = device_find(s, s.devices.source)
+    if device_has_gesture(current) { return s.devices.source }
+    return device_pad(s)
 }
 
 // Gestures join or leave the classes of the master pointer.
 fn device_pad_changed(s: *Server, before: u16) {
-    if device_pad(s) == before || s.devices.source != 0 || s.xi == null { return }
+    if device_master_pad(s) == before || s.xi == null { return }
     device_changed(s, XI_MASTER_POINTER, 2)
     device_baseline(s, now_ms())
 }
@@ -374,22 +523,21 @@ fn device_hierarchy(s: *Server, changed: u16, flags: u32) {
     }
 }
 
-// Zero when the table is full. The device then stays unknown to clients.
-fn device_pad_before(s: *Server, added: u16) -> u16 {
-    let pad = device_pad(s)
-    if pad == added { return 0 }
-    return pad
+fn device_add(s: *Server, kind: u8, name: []const u8, touches: i64, vendor: u32, product: u32) -> u16 {
+    return device_add_configured(s, kind, name, touches, vendor, product, null)
 }
 
-fn device_add(s: *Server, kind: u8, name: []const u8, touches: i64, vendor: u32, product: u32) -> u16 {
+fn device_add_configured(s: *Server, kind: u8, name: []const u8, touches: i64,
+                         vendor: u32, product: u32, config: *const DeviceConfig) -> u16 {
     for i in 0..DEVICE_LIMIT {
         let d = &s.devices.list[i]
         if d.kind != 0 { continue }
+        let pad = device_master_pad(s)
         d[0] = InputDevice { kind: kind, vendor: vendor, product: product }
+        if config != null { d.config = config[0] }
         d.touches = max_i64(0, min_i64(255, touches)) as u8
         for j in 0..min_i64(name.len, DEVICE_NAME - 1) { d.name[j] = name[j] }
         let id = DEVICE_FIRST + i as u16
-        let pad = device_pad_before(s, id)
         device_describe(s, id)
         // SlaveAdded and DeviceEnabled.
         device_hierarchy(s, id, 0x44)
@@ -410,14 +558,16 @@ fn device_disown(s: *Server, id: u16) {
 fn device_remove(s: *Server, id: u16) {
     let d = device_find(s, id)
     if d == null { return }
-    let pad = device_pad(s)
+    let pad = device_master_pad(s)
     touch_drop_device(s, id)
     gesture_drop(s, id)
     device_disown(s, id)
-    if s.devices.source == id { device_follow(s, 0) }
+    let was_source = s.devices.source == id
     d.kind = 0
+    d.config = DeviceConfig {}
+    if was_source { device_follow(s, 0) }
     if s.xi != null { xi_forget_device(s, id) }
     // SlaveRemoved and DeviceDisabled.
     device_hierarchy(s, id, 0x88)
-    device_pad_changed(s, pad)
+    if !was_source { device_pad_changed(s, pad) }
 }
