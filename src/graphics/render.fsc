@@ -333,7 +333,7 @@ fn picture_clip_region(p: *Picture, region: *PxRegion, dst: bool) -> bool {
         if pixman_region32_intersect(region, region, &part) == 0 { return false }
     }
     if !dst || p.window == null { return true }
-    if p.attr[8] != 0 { storage_over(p.window) }
+    if p.attr[8] != 0 { storage_over(p.window, OVER_STORE) }
     if !has_inferiors(p.window) || p.attr[8] != 0 { return (!window_shaped(p.window) || shape_intersect(p.window, region)) && storage_cut(p.window, region) }
     var visible = visible_region(p.window)
     // Pictures have always been drawn below a screen saver too.
@@ -348,6 +348,7 @@ fn picture_clip_region(p: *Picture, region: *PxRegion, dst: bool) -> bool {
 }
 
 fn picture_clip_to_image(p: *Picture, image: *void, width: i64, height: i64, dst: bool) -> bool {
+    if dst && p.window != null && p.attr[8] != 0 { storage_over(p.window, OVER_STORE) }
     if !picture_clipped(p, dst) { return true }
     var region: PxRegion
     pixman_region32_init_rect(&region, 0, 0, width as u32, height as u32)
@@ -1302,17 +1303,22 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
     if !view_open(s, source, &src, false) || !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
     var batch = count
     if format == 0 { batch = 1 }
-    var index: i64
-    while index < count {
-        let data = shapes + words * index
-        if traps {
-            pixman_composite_trapezoids(q[4] as u32, src.color.image, dst.color.image,
-                mask, x, y, 0, 0, batch as i32, data)
-        } else {
-            pixman_composite_triangles(q[4] as u32, src.color.image, dst.color.image,
-                mask, x, y, 0, 0, batch as i32, data)
+    if q[4] == 12 && (source.clip != null || (source.alpha != null && source.alpha.clip != null)) {
+        if !render_shapes_clipped(src.color.image, dst.color.image, dst.color.surface.width, dst.color.surface.height,
+            traps, mask, x, y, count, batch, words, shapes) { render_error(c, 11, 0); return }
+    } else {
+        var index: i64
+        while index < count {
+            let data = shapes + words * index
+            if traps {
+                pixman_composite_trapezoids(q[4] as u32, src.color.image, dst.color.image,
+                    mask, x, y, 0, 0, batch as i32, data)
+            } else {
+                pixman_composite_triangles(q[4] as u32, src.color.image, dst.color.image,
+                    mask, x, y, 0, 0, batch as i32, data)
+            }
+            index += batch
         }
-        index += batch
     }
     if s.metrics.on {
         if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
@@ -1324,6 +1330,74 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
             metrics_xrender(&s.metrics, q[4], false, pixels)
         }
     }
+}
+
+fn shape_line_x_bound(x1: i64, y1: i64, x2: i64, y2: i64, y: i64, limit: i64) -> i64 {
+    let at = x1 as f64 + ((y - y1) as f64) * ((x2 - x1) as f64) / ((y2 - y1) as f64)
+    if at < -65536.0 { return -65536 }
+    let hi = (limit + 1) * 65536
+    if at > hi as f64 { return hi }
+    return at as i64
+}
+
+// Pixman's direct ADD trapezoid/triangle fast path skips the source client clip
+// when the source is opaque and the target matches the mask format. Rasterizing
+// each batch into a temporary mask first routes compositing through
+// pixman_image_composite32, which always honors source clipping.
+fn render_shapes_clipped(src: *void, dst: *void, dst_w: i64, dst_h: i64, traps: bool, mask: u32,
+    x: i32, y: i32, count: i64, batch: i64, words: i64, shapes: *const i32) -> bool {
+    let white = PxColor { red: 65535, green: 65535, blue: 65535, alpha: 65535 }
+    let all = pixman_image_create_solid_fill(&white)
+    if all == null { return false }
+    defer pixman_image_unref(all)
+    var index: i64
+    while index < count {
+        let data = shapes + words * index
+        index += batch
+        var left: i64 = 1 << 40
+        var top = left
+        var right = -left
+        var bottom = -left
+        for i in 0..batch {
+            let t = data + i * words
+            if traps {
+                if t[1] <= t[0] || t[3] == t[5] || t[7] == t[9] { continue }
+                top = min_i64(top, t[0] as i64)
+                bottom = max_i64(bottom, t[1] as i64)
+                let lx1 = shape_line_x_bound(t[2] as i64, t[3] as i64, t[4] as i64, t[5] as i64, t[0] as i64, dst_w)
+                let lx2 = shape_line_x_bound(t[2] as i64, t[3] as i64, t[4] as i64, t[5] as i64, t[1] as i64, dst_w)
+                let rx1 = shape_line_x_bound(t[6] as i64, t[7] as i64, t[8] as i64, t[9] as i64, t[0] as i64, dst_w)
+                let rx2 = shape_line_x_bound(t[6] as i64, t[7] as i64, t[8] as i64, t[9] as i64, t[1] as i64, dst_w)
+                left = min_i64(left, min_i64(min_i64(lx1, lx2), min_i64(rx1, rx2)))
+                right = max_i64(right, max_i64(max_i64(lx1, lx2), max_i64(rx1, rx2)))
+            } else {
+                for at in 0..3 {
+                    left = min_i64(left, t[at * 2] as i64)
+                    right = max_i64(right, t[at * 2] as i64)
+                    top = min_i64(top, t[at * 2 + 1] as i64)
+                    bottom = max_i64(bottom, t[at * 2 + 1] as i64)
+                }
+            }
+        }
+        if left > right || top > bottom { continue }
+        let bx1 = max_i64(0, (left >> 16) - 1)
+        let by1 = max_i64(0, (top >> 16) - 1)
+        let bx2 = min_i64(dst_w, ((right + 65535) >> 16) + 1)
+        let by2 = min_i64(dst_h, ((bottom + 65535) >> 16) + 1)
+        if bx1 >= bx2 || by1 >= by2 { continue }
+        let bw = (bx2 - bx1) as i32
+        let bh = (by2 - by1) as i32
+        let tmp = pixman_image_create_bits(mask, bw, bh, null, 0)
+        if tmp == null { return false }
+        if traps {
+            pixman_composite_trapezoids(12, all, tmp, mask, 0, 0, -bx1 as i32, -by1 as i32, batch as i32, data)
+        } else {
+            pixman_composite_triangles(12, all, tmp, mask, 0, 0, -bx1 as i32, -by1 as i32, batch as i32, data)
+        }
+        pixman_image_composite32(12, src, tmp, dst, x + bx1 as i32, y + by1 as i32, 0, 0, bx1 as i32, by1 as i32, bw, bh)
+        pixman_image_unref(tmp)
+    }
+    return true
 }
 
 fn picture_transform(s: *Server, c: *Client, q: []const u8) {

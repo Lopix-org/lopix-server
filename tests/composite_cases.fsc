@@ -1682,8 +1682,117 @@ fn overlay_hole(s: *Server, c: *Client, leaves: bool) {
     test_expect(composite_overlay(&s.windows[0]) == null, "no overlay without a compositor")
 }
 
+fn has_damage_for(c: *Client, damage_id: u32, x: i16, y: i16, w: u16, h: u16) -> bool {
+    var off: i64
+    while off + 32 <= c.out_len {
+        let ev = c.output[off..off + 32]
+        if ev[0] == DAMAGE_NOTIFY && read32(ev, 8, c.big) == damage_id &&
+            read16(ev, 16, c.big) as i16 == x && read16(ev, 18, c.big) as i16 == y &&
+            read16(ev, 20, c.big) == w && read16(ev, 22, c.big) == h { return true }
+        off += 32
+    }
+    return false
+}
+
+fn any_damage_for(c: *Client, damage_id: u32) -> bool {
+    var off: i64
+    while off + 32 <= c.out_len {
+        let ev = c.output[off..off + 32]
+        if ev[0] == DAMAGE_NOTIFY && read32(ev, 8, c.big) == damage_id { return true }
+        off += 32
+    }
+    return false
+}
+
+// Drawing over inner windows via Core IncludeInferiors must report DamageNotify
+// on auto-redirected inner windows, their NameWindowPixmap backings, and inner
+// descendants clipped by upper siblings, without notifying manually redirected
+// children or leaking IncludeInferiors state to later ClipByChildren draws.
+fn inner_damage_roundtrip(big: bool) {
+    let s = server_new(200, 140)
+    if s == null { test_expect(false, "server for inner damage"); return }
+    defer server_free(s)
+    let app = client_open(s, 0)
+    let obs = client_open(s, 1)
+    app.active = true
+    obs.active = true
+    app.big = big
+    obs.big = big
+    send_graphics_ext(s, obs, COMPOSITE_OPCODE, 0, 12, 0, 4, 0)
+    send_graphics_ext(s, obs, DAMAGE_OPCODE, 0, 12, 1, 1, 0)
+    let parent = app.base + 1
+    let child = app.base + 2
+    let grand = app.base + 3
+    let sibling = app.base + 4
+    let manual = app.base + 5
+    let pm_child = obs.base + 1
+    let pm_manual = obs.base + 2
+    let gc_id = app.base + 20
+    test_expect(dispatch_window_fields(s, app, parent, ROOT, 10, 10, 160, 100, 0, 0, 0, 0), "inner damage parent")
+    test_expect(dispatch_window_fields(s, app, child, parent, 20, 20, 60, 60, 0, 0, 0, 0), "inner damage auto child")
+    test_expect(dispatch_window_fields(s, app, grand, child, 10, 10, 30, 30, 0, 0, 0, 0), "inner damage grandchild")
+    test_expect(dispatch_window_fields(s, app, sibling, parent, 40, 20, 40, 40, 0, 0, 0, 0), "inner damage upper sibling")
+    test_expect(dispatch_window_fields(s, app, manual, parent, 100, 20, 40, 40, 0, 0, 0, 0), "inner damage manual child")
+    for id in [parent, child, grand, sibling, manual] { dispatch_map(s, app, id) }
+    dispatch_composite_redirect_mode(s, obs, child, false, true, false)
+    dispatch_composite_redirect_mode(s, obs, manual, false, true, true)
+    dispatch_composite_name(s, obs, child, pm_child)
+    dispatch_composite_name(s, obs, manual, pm_manual)
+    let d_parent = obs.base + 10
+    let d_child = obs.base + 11
+    let d_grand = obs.base + 12
+    let d_sibling = obs.base + 13
+    let d_pm_child = obs.base + 14
+    let d_manual = obs.base + 15
+    let d_pm_manual = obs.base + 16
+    watch_damage(s, obs, d_parent, parent)
+    watch_damage(s, obs, d_child, child)
+    watch_damage(s, obs, d_grand, grand)
+    watch_damage(s, obs, d_sibling, sibling)
+    watch_damage(s, obs, d_pm_child, pm_child)
+    watch_damage(s, obs, d_manual, manual)
+    watch_damage(s, obs, d_pm_manual, pm_manual)
+    // Create GC with foreground 0xaa1122 and subwindow_mode = IncludeInferiors (bit 15).
+    var q: [24]u8
+    q[0] = 55
+    write32(q[..], 4, gc_id, app.big)
+    write32(q[..], 8, parent, app.big)
+    write32(q[..], 12, 4 | (1u32 << 15), app.big)
+    write32(q[..], 16, 0xaa1122, app.big)
+    write32(q[..], 20, 1, app.big)
+    dispatch_q(s, app, q[..])
+    obs.out_len = 0
+    // Fill entire parent (160x100) with IncludeInferiors.
+    var fill: [20]u8
+    fill[0] = 70
+    write32(fill[..], 4, parent, app.big)
+    write32(fill[..], 8, gc_id, app.big)
+    write16(fill[..], 12, 0, app.big)
+    write16(fill[..], 14, 0, app.big)
+    write16(fill[..], 16, 160, app.big)
+    write16(fill[..], 18, 100, app.big)
+    dispatch_q(s, app, fill[..])
+    test_expect(has_damage_for(obs, d_parent, 0, 0, 160, 100), "parent receives IncludeInferiors damage")
+    test_expect(has_damage_for(obs, d_sibling, 0, 0, 40, 40), "upper sibling receives IncludeInferiors damage")
+    test_expect(has_damage_for(obs, d_child, 0, 0, 20, 40) && has_damage_for(obs, d_child, 0, 40, 60, 20),
+        "auto-redirected inner child receives sibling-clipped damage")
+    test_expect(has_damage_for(obs, d_pm_child, 0, 0, 20, 40) && has_damage_for(obs, d_pm_child, 0, 40, 60, 20),
+        "auto-redirected inner NameWindowPixmap receives sibling-clipped damage")
+    test_expect(has_damage_for(obs, d_grand, 0, 0, 10, 30),
+        "grandchild under auto-redirected child receives sibling-clipped damage")
+    test_expect(!any_damage_for(obs, d_manual) && !any_damage_for(obs, d_pm_manual),
+        "manually redirected inner window and pixmap receive no outer damage")
+    // Switch GC back to ClipByChildren and verify over state does not leak.
+    dispatch_change_gc(s, app, gc_id, 1u32 << 15, 0)
+    obs.out_len = 0
+    dispatch_q(s, app, fill[..])
+    test_expect(any_damage_for(obs, d_parent) && !any_damage_for(obs, d_child) &&
+        !any_damage_for(obs, d_pm_child) && !any_damage_for(obs, d_grand) && !any_damage_for(obs, d_sibling),
+        "ClipByChildren draw after IncludeInferiors does not damage inner windows")
+}
+
 fn main() -> i64 {
-    for big in [false, true] { overlay_after_another(false, big); overlay_after_another(true, big) }
+    for big in [false, true] { overlay_after_another(false, big); overlay_after_another(true, big); inner_damage_roundtrip(big) }
     graphics_roundtrip(false)
     graphics_roundtrip(true)
     repaint_roundtrip(false)

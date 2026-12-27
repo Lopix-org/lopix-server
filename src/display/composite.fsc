@@ -663,7 +663,142 @@ fn backing_refresh(s: *Server, back: *CompositeBacking) {
     pixman_region32_fini(&all)
 }
 
+struct DamageLayer {
+    window: *Window, next: *Window, x: i64, y: i64, area: PxRegion,
+}
+
+fn damage_inner_first(w: *Window) -> *Window {
+    let saver = w.meta.saver
+    if saver != null && saver.mapped && !saver.input_only { return saver }
+    return hider_first(w)
+}
+
+fn damage_inner_next(parent: *Window, w: *Window) -> *Window {
+    if w == parent.meta.saver { return hider_first(parent) }
+    return hider_next(parent, w)
+}
+
+fn window_tree_depth(top: *Window) -> i64 {
+    var deepest: i64 = 1
+    var depth: i64 = 1
+    var at = top
+    loop {
+        let child = damage_inner_first(at)
+        if child != null {
+            at = child
+            depth += 1
+            if depth > deepest { deepest = depth }
+            continue
+        }
+        while at != top {
+            let parent = at.meta.parent
+            if parent == null { return deepest }
+            let next = damage_inner_next(parent, at)
+            if next != null {
+                at = next
+                break
+            }
+            at = parent
+            depth -= 1
+        }
+        if at == top { break }
+    }
+    return deepest
+}
+
+// Drawing from outside (IncludeInferiors or a parent NameWindowPixmap) writes
+// through into visible inner windows. Walk top-to-bottom so upper siblings clip
+// lower ones, and notify both inner Damage observers and inner backing aliases.
+fn damage_inner_walk(s: *Server, top: *Window, area: *const PxRegion, only_store: *CompositeBacking,
+    match_depth: u8, layers: *DamageLayer, limit: i64) {
+    var tx: i64
+    var ty: i64
+    window_origin(top, &tx, &ty)
+    layers[0] = DamageLayer { window: top, next: damage_inner_first(top), x: tx, y: ty }
+    pixman_region32_init(&layers[0].area)
+    if pixman_region32_copy(&layers[0].area, area) == 0 || !storage_cut(top, &layers[0].area) {
+        pixman_region32_fini(&layers[0].area)
+        return
+    }
+    var depth: i64 = 1
+    while depth > 0 {
+        let at = &layers[depth - 1]
+        let c = at.next
+        if c == null || at.area.extents.x1 >= at.area.extents.x2 {
+            pixman_region32_fini(&at.area)
+            depth -= 1
+            continue
+        }
+        at.next = damage_inner_next(at.window, c)
+        let outer = window_outer(c)
+        let e = &at.area.extents
+        if outer.x1 >= e.x2 || outer.y1 >= e.y2 || outer.x2 <= e.x1 || outer.y2 <= e.y1 { continue }
+        var part: PxRegion
+        window_occupancy(outer, &part)
+        let dx = c.x as i32 + c.border as i32
+        let dy = c.y as i32 + c.border as i32
+        let bounds = shape_part(c, 0)
+        if bounds != null {
+            pixman_region32_translate(&part, -dx, -dy)
+            let ok = pixman_region32_intersect(&part, &part, bounds) != 0
+            pixman_region32_translate(&part, dx, dy)
+            if !ok { pixman_region32_fini(&part); continue }
+        }
+        if pixman_region32_intersect(&part, &part, &at.area) == 0 || part.extents.x1 == part.extents.x2 {
+            pixman_region32_fini(&part)
+            continue
+        }
+        let _ = pixman_region32_subtract(&at.area, &at.area, &part)
+        if only_store != null {
+            if c.store != only_store { pixman_region32_fini(&part); continue }
+        } else if c.depth != match_depth {
+            pixman_region32_fini(&part)
+            continue
+        }
+        pixman_region32_translate(&part, -dx, -dy)
+        if !shape_intersect(c, &part) || part.extents.x1 == part.extents.x2 {
+            pixman_region32_fini(&part)
+            continue
+        }
+        let cx = at.x + dx as i64
+        let cy = at.y + dy as i64
+        var geom = PxBox { x1: cx as i32, y1: cy as i32, x2: cx as i32 + c.width as i32, y2: cy as i32 + c.height as i32 }
+        damage_at(s, c.id, &part, &geom)
+        if only_store == null {
+            let cr = c.composite as *Redirect
+            if cr != null && cr.backing != null && cr.backing != top.store {
+                storage_drawn(s, cr.backing, c, &part)
+            }
+        }
+        let first = damage_inner_first(c)
+        if first == null || depth >= limit {
+            pixman_region32_fini(&part)
+            continue
+        }
+        layers[depth] = DamageLayer { window: c, next: first, x: cx, y: cy, area: part }
+        depth += 1
+    }
+}
+
+fn damage_inner(s: *Server, top: *Window, area: *const PxRegion, only_store: *CompositeBacking, match_depth: u8) {
+    if damage_inner_first(top) == null { return }
+    let state = s.composite as *CompositeState
+    if only_store != null && state.damage_count == 0 { return }
+    let need = window_tree_depth(top)
+    if need <= 32 {
+        var small: [32]DamageLayer
+        damage_inner_walk(s, top, area, only_store, match_depth, &small[0], 32)
+        return
+    }
+    let large = heap_alloc(MAX_WINDOWS * sizeof(DamageLayer)) as *DamageLayer
+    if large == null { return }
+    defer heap_free(large as *u8)
+    damage_inner_walk(s, top, area, only_store, match_depth, large, MAX_WINDOWS)
+}
+
 fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
+    let over = s.images.over
+    s.images.over = OVER_NONE
     if s.composite == null { return }
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
@@ -672,7 +807,7 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
     var changed: PxRegion
     if w != null {
         if w.input_only { return }
-        if s.images.over { s.images.over = false; if state.backing_count != 0 { storages_over(s, w) } }
+        if over != OVER_NONE && state.backing_count != 0 { storages_over(s, w) }
         var x: i64
         var y: i64
         window_origin(w, &x, &y)
@@ -712,11 +847,17 @@ fn damage_region(s: *Server, drawable: u32, area: *PxRegion) {
         pixman_region32_translate(&changed, -b as i32, -b as i32)
         if !damage_geometry(s, w.id, &geometry) { return }
     }
+    let top = w
     while w != null {
         if !shape_intersect(w, &changed) || changed.extents.x1 == changed.extents.x2 { return }
         let r = w.composite as *Redirect
         if r != null && r.backing != null && r.backing != source { storage_drawn(s, r.backing, drawn, &changed) }
         damage_at(s, w.id, &changed, &geometry)
+        if w == top {
+            if source != null { damage_inner(s, top, &changed, source, 0) }
+            else if over == OVER_ALL { damage_inner(s, top, &changed, null, top.depth) }
+            else if over == OVER_STORE && top.store != null { damage_inner(s, top, &changed, top.store, 0) }
+        }
         if composite_manual(w) || !w.mapped { return }
         let dx = w.x as i32 + w.border as i32
         let dy = w.y as i32 + w.border as i32
@@ -768,11 +909,15 @@ fn composite_window_changed(s: *Server, w: *Window) {
     composite_transition(s, w, window_outer(w), viewable, viewable)
 }
 
-fn composite_window_unmapped(s: *Server, w: *Window, keep: bool) {
+fn composite_window_unmapped_defer(s: *Server, w: *Window, keep: bool, defer_found: bool) {
     backing_detach(s, w, keep, keep)
     let parent = w.meta.parent
     let was = parent != null && window_viewable(parent)
-    composite_transition(s, w, window_outer(w), was, false)
+    composite_place(s, w, window_outer(w), was, false, false, !defer_found)
+}
+
+fn composite_window_unmapped(s: *Server, w: *Window, keep: bool) {
+    composite_window_unmapped_defer(s, w, keep, false)
 }
 
 // Walk newly viewable descendants iteratively while tracking absolute origins.
@@ -839,16 +984,16 @@ fn composite_window_moved(s: *Server, w: *Window, old: PxBox) {
     let viewable = window_viewable(w)
     let r = w.composite as *Redirect
     let same = r != null && r.backing != null && !w.meta.parent_relative
-    composite_place(s, w, old, viewable, viewable, same)
+    composite_place(s, w, old, viewable, viewable, same, true)
 }
 
 fn composite_transition(s: *Server, w: *Window, old: PxBox, was_viewable: bool, now_viewable: bool) {
-    composite_place(s, w, old, was_viewable, now_viewable, false)
+    composite_place(s, w, old, was_viewable, now_viewable, false, true)
 }
 
-fn composite_place(s: *Server, w: *Window, old: PxBox, was_viewable: bool, now_viewable: bool, same_pixels: bool) {
+fn composite_place(s: *Server, w: *Window, old: PxBox, was_viewable: bool, now_viewable: bool, same_pixels: bool, run_found: bool) {
     if s.composite == null || w.input_only { return }
-    storage_found(s)
+    if run_found { storage_found(s) }
     let state = s.composite as *CompositeState
     if state.damage_count == 0 && state.backing_count == 0 { return }
     let r = w.composite as *Redirect
