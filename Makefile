@@ -46,6 +46,7 @@ UNIT_NAMES += touch_cases
 UNIT_NAMES += gesture_cases
 UNIT_NAMES += barrier_cases
 UNIT_NAMES += pen_cases
+UNIT_NAMES += libinput_prop_cases
 UNIT_NAMES += console_cases
 UNIT_NAMES += record_cases
 UNIT_NAMES += scene_cases
@@ -70,9 +71,9 @@ build/test-nested_sdl: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-allow_events_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-replay_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-native_input_cases: tests/frozen_motion.fsc
-build/test-touch_cases build/test-gesture_cases build/test-barrier_cases build/test-pen_cases: tests/touch_kit.fsc
+build/test-touch_cases build/test-gesture_cases build/test-barrier_cases build/test-pen_cases build/test-libinput_prop_cases: tests/touch_kit.fsc
 build/test-devices_live: tests/input_rig.fsc
-build/test-input_server build/test-pen_cases: tests/scripted_input.fsc
+build/test-input_server build/test-pen_cases build/test-libinput_prop_cases: tests/scripted_input.fsc
 build/test-accessx_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_keys_live: tests/app_display.fsc tests/clipboard_live.fsc
 build/test-xi_pointer_live: tests/app_display.fsc tests/clipboard_live.fsc
@@ -349,7 +350,7 @@ accessx: $(BINARY) build/test-accessx_cases build/test-accessx_live
 # Touchscreens, gestures and tablets, from scripted libinput events to the
 # libraries applications use. No input device is opened.
 .PHONY: input-devices
-INPUT_CLIENTS = xi gtk qt sdl
+INPUT_CLIENTS = xi gtk qt sdl props
 input-devices: build/test-input_server build/test-devices_live
 	@set -e; for client in $(INPUT_CLIENTS); do echo "build/test-devices_live $$client"; \
 	    $(SOFTWARE_SESSION) timeout 60 build/test-devices_live $$client; done

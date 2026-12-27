@@ -1,0 +1,658 @@
+// Per-physical-pointer slaves and all 8 standard libinput XI2 configuration
+// properties, tested in both client byte orders.
+import touch_kit
+import scripted_input
+import std.testing
+import std.mem
+import core.model
+import core.properties
+import core.windows
+import backends.native.native_input
+import input.devices
+import input.input
+import input.xi
+import protocol.wire
+import protocol.setup
+
+const POINTER_BITS = 0x70u32
+const PROP_BIT = 0x1000u32
+const HIER_BIT = 0x800u32
+const CHANGE_BIT = 0x2u32
+
+var script: Script
+var native: NativeInput
+
+fn feed(line: *const u8) {
+    if script_parse(&script, line[0..str_len(line)]) { native_event(&native, &script.event as *void) }
+}
+
+struct Stage { s: *Server, a: *Client, b: *Client, wa: *Window }
+
+fn stage(big: bool) -> Stage {
+    let s = server_new(640, 480)
+    if s == null { return Stage {} }
+    let a = kit_client(s, 0, big, 4)
+    let b = kit_client(s, 1, !big, 4)
+    let wa = kit_window(s, b, 1, ROOT, 50, 50, 300)
+    script = Script {}
+    native = NativeInput { server: s }
+    script_api(&native.api)
+    return Stage { s: s, a: a, b: b, wa: wa }
+}
+
+fn prop_atom(s: *Server, name: *const u8) -> u32 {
+    return atom_intern(s, name[0..str_len(name)], false)
+}
+
+fn list_has_atom(s: *Server, c: *Client, dev: u16, target: u32) -> bool {
+    var q: [8]u8
+    write16(q[..], 4, dev, c.big)
+    kit_send(s, c, q[..], 56)
+    if c.out_len < 32 || c.output[0] != 1 { return false }
+    let count = kit_u16(c, 8) as i64
+    for i in 0..count {
+        if kit_u32(c, 32 + i * 4) == target { return true }
+    }
+    return false
+}
+
+fn list_count(s: *Server, c: *Client, dev: u16) -> i64 {
+    var q: [8]u8
+    write16(q[..], 4, dev, c.big)
+    kit_send(s, c, q[..], 56)
+    if c.out_len < 32 || c.output[0] != 1 { return -1 }
+    return kit_u16(c, 8) as i64
+}
+
+fn get_prop(s: *Server, c: *Client, dev: u16, atom: u32, del: u8) {
+    var q: [24]u8
+    write16(q[..], 4, dev, c.big)
+    q[6] = del
+    write32(q[..], 8, atom, c.big)
+    write32(q[..], 12, 0, c.big)
+    write32(q[..], 16, 0, c.big)
+    write32(q[..], 20, 16, c.big)
+    kit_send(s, c, q[..], 59)
+}
+
+fn change_prop(s: *Server, c: *Client, dev: u16, atom: u32, kind: u32, format: u8, mode: u8,
+               items: u32, payload: []const u8) {
+    var q: [64]u8
+    let total = 20 + pad4(payload.len)
+    write16(q[..], 4, dev, c.big)
+    q[6] = mode
+    q[7] = format
+    write32(q[..], 8, atom, c.big)
+    write32(q[..], 12, kind, c.big)
+    write32(q[..], 16, items, c.big)
+    for i in 0..payload.len { q[20 + i] = payload[i] }
+    kit_send(s, c, q[..total], 57)
+}
+
+fn change_bools(s: *Server, c: *Client, dev: u16, atom: u32, vals: []const u8) {
+    change_prop(s, c, dev, atom, 19, 8, 0, vals.len as u32, vals)
+}
+
+fn change_f32_bits(s: *Server, c: *Client, dev: u16, atom: u32, bits: u32) {
+    var raw: [4]u8
+    write32(raw[..], 0, bits, c.big)
+    change_prop(s, c, dev, atom, prop_atom(s, "FLOAT"), 32, 0, 1, raw[..])
+}
+
+fn change_f32(s: *Server, c: *Client, dev: u16, atom: u32, value: f32) {
+    var v = value
+    let bits = (&v as *u32)[0]
+    change_f32_bits(s, c, dev, atom, bits)
+}
+
+fn del_prop(s: *Server, c: *Client, dev: u16, atom: u32) {
+    var q: [12]u8
+    write16(q[..], 4, dev, c.big)
+    write32(q[..], 8, atom, c.big)
+    kit_send(s, c, q[..], 58)
+}
+
+fn query_dev(s: *Server, c: *Client, dev: u16) {
+    var q: [8]u8
+    write16(q[..], 4, dev, c.big)
+    kit_send(s, c, q[..], 48)
+}
+
+fn reply_has_class(c: *Client, dev: u16, kind: u16, expect_source: u16) -> bool {
+    if c.out_len < 32 || c.output[0] != 1 { return false }
+    let count = kit_u16(c, 8) as i64
+    var off = 32
+    for i in 0..count {
+        let id = kit_u16(c, off)
+        let classes = kit_u16(c, off + 6) as i64
+        let nlen = kit_u16(c, off + 8) as i64
+        off += 12 + pad4(nlen)
+        for k in 0..classes {
+            let ck = kit_u16(c, off)
+            let clen = kit_u16(c, off + 2) as i64 * 4
+            let src = kit_u16(c, off + 4)
+            if id == dev && ck == kind && (expect_source == 0 || src == expect_source) { return true }
+            off += clen
+        }
+    }
+    return false
+}
+
+fn got_prop_event(c: *Client, dev: u16, atom: u32, what: u8) -> bool {
+    var n: i64
+    loop {
+        let off = kit_event(c, n)
+        if off < 0 { return false }
+        if c.output[off] == 35 && kit_u16(c, off + 8) == 12 && kit_u16(c, off + 10) == dev &&
+           kit_u32(c, off + 16) == atom && c.output[off + 20] == what {
+            return true
+        }
+        n += 1
+    }
+}
+
+fn slave_device_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer { native_input_close(&native); server_free(s) }
+    let a = t.a
+    let b = t.b
+
+    kit_select(s, b, ROOT, 0, HIER_BIT | CHANGE_BIT)
+    kit_select(s, b, t.wa.id, 1, POINTER_BITS | CHANGE_BIT | 0x38000000u32)
+    b.out_len = 0
+
+    // Keyboard does not create a dynamic pointer slave.
+    feed("add 2 keyboard Generic Keyboard")
+    test_expect(device_find(s, 6) == null && script.devices[2].refs == 0 && b.out_len == 0,
+        "keyboard stays on fixed slave without dynamic pointer slot")
+
+    // Physical mouse gets its own slave 6.
+    feed("add 0 mouse Logitech MX")
+    let mouse = device_find(s, 6)
+    test_expect(mouse != null && mouse.kind == DEVICE_POINTER && str_equal(&mouse.name[0], "Logitech MX") &&
+        mouse.vendor == 0x046d && mouse.product == 0xc52b && script.devices[0].refs == 1,
+        "physical mouse creates dynamic slave 6 with vendor/product and retained ref")
+    test_expect(kit_u16(b, 8) == 11 && kit_u32(b, 16) == 0x44, "mouse hotplug emits HierarchyChanged")
+    b.out_len = 0
+
+    query_dev(s, a, 6)
+    test_expect(reply_has_class(a, 6, 1, 6) && reply_has_class(a, 6, 2, 6) &&
+        reply_has_class(a, 6, 3, 6) && !reply_has_class(a, 6, 9, 0),
+        "mouse slave has button, valuator and scroll classes without gesture")
+
+    // Physical touchpad gets combined pointer + gesture slave 7.
+    feed("add 1 touchpad Synaptics Pad")
+    let pad = device_find(s, 7)
+    test_expect(pad != null && pad.kind == DEVICE_TOUCHPAD && str_equal(&pad.name[0], "Synaptics Pad") &&
+        pad.vendor == 0x06cb && pad.product == 0x7e7e && script.devices[1].refs == 1,
+        "touchpad creates combined pointer+gesture slave 7")
+    query_dev(s, a, 7)
+    test_expect(reply_has_class(a, 7, 1, 7) && reply_has_class(a, 7, 2, 7) &&
+        reply_has_class(a, 7, 3, 7) && reply_has_class(a, 7, 9, 7),
+        "touchpad slave has buttons, valuators, scroll and gesture classes")
+    query_dev(s, a, XI_MASTER_POINTER)
+    test_expect(reply_has_class(a, XI_MASTER_POINTER, 9, 7), "master advertises touchpad gesture class")
+
+    // Check Device Product ID and Device Enabled on mouse and touchpad.
+    let prod_atom = prop_atom(s, "Device Product ID")
+    let enabled_atom = prop_atom(s, "Device Enabled")
+    let mat_atom = prop_atom(s, "Coordinate Transformation Matrix")
+    test_expect(!list_has_atom(s, a, 6, mat_atom) && !list_has_atom(s, a, 7, mat_atom),
+        "relative pointers do not expose Coordinate Transformation Matrix")
+    get_prop(s, a, 6, prod_atom, 0)
+    test_expect(kit_u32(a, 8) == 19 && a.output[20] == 32 && kit_u32(a, 16) == 2 &&
+        kit_u32(a, 32) == 0x046d && kit_u32(a, 36) == 0xc52b, "mouse Device Product ID reads back")
+    get_prop(s, a, 7, enabled_atom, 0)
+    test_expect(kit_u32(a, 8) == 19 && a.output[20] == 8 && kit_u32(a, 16) == 1 && a.output[32] == 1,
+        "touchpad Device Enabled is 1")
+
+    // Motion, button and scroll report the physical slave as sourceid.
+    s.pointer_x = 120
+    s.pointer_y = 120
+    b.out_len = 0
+    feed("rel 0 5 3")
+    test_expect(s.devices.source == 6 && kit_u16(b, 8) == 1 && kit_u16(b, 18) == 6 && b.output[20] == 1,
+        "mouse motion triggers SlaveSwitch to slave 6")
+    var found_motion = false
+    for idx in 0..4 {
+        let off = kit_event(b, idx)
+        if off >= 0 && kit_u16(b, off + 8) == 6 && kit_u16(b, off + 52) == 6 &&
+           b.output[off + 80 + kit_u16(b, off + 48) as i64 * 4] == 3 {
+            found_motion = true
+        }
+    }
+    test_expect(found_motion, "mouse XI_Motion carries sourceid 6 and relative axes")
+
+    // XWarpPointer does not emit a spurious SlaveSwitch away from slave 6.
+    b.out_len = 0
+    var warp = DeviceEvent { kind: 6, warp: true, x: 140, y: 140 }
+    test_expect(input_inject(s, &warp), "warp succeeds")
+    test_expect(s.devices.source == 6 && kit_u16(b, 8) == 6 && kit_u16(b, 52) == 6,
+        "warp preserves active physical mouse slave without SlaveSwitch")
+
+    // Switch to touchpad for motion + gesture.
+    b.out_len = 0
+    feed("rel 1 4 2")
+    test_expect(s.devices.source == 7 && kit_u16(b, 8) == 1 && kit_u16(b, 18) == 7 && b.output[20] == 1,
+        "touchpad motion switches master to slave 7")
+    b.out_len = 0
+    feed("pinch 1 begin 2")
+    feed("pinch 1 end 2 0 1.0")
+    let g_off = kit_event(b, 0)
+    test_expect(g_off >= 0 && kit_u16(b, g_off + 8) == 27 && kit_u16(b, g_off + 72) == 7,
+        "touchpad pinch carries combined touchpad slave 7 as sourceid")
+
+    // Stand-in without device_ref/config callbacks still creates pointer slave gracefully.
+    native_input_close(&native)
+    script = Script {}
+    native = NativeInput { server: s }
+    script_api(&native.api)
+    native.api.device_ref = null
+    native.api.device_unref = null
+    feed("add 0 mouse NoConfig Mouse")
+    let plain = device_find(s, 6)
+    test_expect(plain != null && plain.kind == DEVICE_POINTER && plain.config.mask == 0 &&
+        list_count(s, a, 6) == 2, "stand-in without config hooks exposes only Device Enabled + Product ID")
+}
+
+fn property_exposure_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer { native_input_close(&native); server_free(s) }
+    let a = t.a
+
+    feed("add 0 mouse Logitech MX")
+    feed("add 1 touchpad Synaptics Pad")
+    feed("add 2 simplemouse Basic Mouse")
+
+    let names: [8]*const u8 = [
+        "libinput Natural Scrolling Enabled",
+        "libinput Left Handed Enabled",
+        "libinput Tapping Enabled",
+        "libinput Accel Speed",
+        "libinput Accel Profile Enabled",
+        "libinput Disable While Typing Enabled",
+        "libinput Scroll Method Enabled",
+        "libinput Send Events Mode Enabled",
+    ]
+    var atoms: [8]u32
+    for i in 0..8 { atoms[i] = prop_atom(s, names[i]) }
+
+    // Mouse: 6 libinput props + Device Enabled + Device Product ID = 8.
+    test_expect(list_count(s, a, 6) == 8, "mouse lists 8 total properties")
+    test_expect(list_has_atom(s, a, 6, atoms[0]) && list_has_atom(s, a, 6, atoms[1]) &&
+        !list_has_atom(s, a, 6, atoms[2]) && list_has_atom(s, a, 6, atoms[3]) &&
+        list_has_atom(s, a, 6, atoms[4]) && !list_has_atom(s, a, 6, atoms[5]) &&
+        list_has_atom(s, a, 6, atoms[6]) && list_has_atom(s, a, 6, atoms[7]),
+        "mouse exposes 6 libinput props and omits tapping + DWT")
+
+    // Touchpad: all 8 libinput props + Device Enabled + Device Product ID = 10.
+    test_expect(list_count(s, a, 7) == 10, "touchpad lists 10 total properties")
+    for i in 0..8 {
+        test_expect(list_has_atom(s, a, 7, atoms[i]), names[i])
+    }
+
+    // Simple mouse: only natural, accel_speed, accel_profile, send_events + 2 base = 6.
+    test_expect(list_count(s, a, 8) == 6, "simplemouse lists only supported subset")
+    test_expect(list_has_atom(s, a, 8, atoms[0]) && !list_has_atom(s, a, 8, atoms[1]) &&
+        !list_has_atom(s, a, 8, atoms[2]) && list_has_atom(s, a, 8, atoms[3]) &&
+        list_has_atom(s, a, 8, atoms[4]) && !list_has_atom(s, a, 8, atoms[5]) &&
+        !list_has_atom(s, a, 8, atoms[6]) && list_has_atom(s, a, 8, atoms[7]),
+        "capability gating hides unsupported libinput properties")
+
+    // Initial values match libinput state.
+    let float_atom = prop_atom(s, "FLOAT")
+    get_prop(s, a, 7, atoms[5], 0)
+    test_expect(kit_u32(a, 8) == 19 && a.output[20] == 8 && kit_u32(a, 16) == 1 && a.output[32] == 1,
+        "touchpad DWT defaults to 1")
+    get_prop(s, a, 7, atoms[6], 0)
+    test_expect(kit_u32(a, 16) == 3 && a.output[32] == 1 && a.output[33] == 0 && a.output[34] == 0,
+        "touchpad scroll method defaults to two-finger [1,0,0]")
+    get_prop(s, a, 6, atoms[4], 0)
+    test_expect(kit_u32(a, 16) == 2 && a.output[32] == 1 && a.output[33] == 0,
+        "mouse accel profile defaults to adaptive [1,0]")
+    get_prop(s, a, 8, atoms[4], 0)
+    test_expect(kit_u32(a, 16) == 2 && a.output[32] == 0 && a.output[33] == 1,
+        "simplemouse accel profile defaults to flat [0,1]")
+    get_prop(s, a, 8, atoms[3], 0)
+    var expected_speed: f32 = 0.25
+    test_expect(kit_u32(a, 8) == float_atom && a.output[20] == 32 && kit_u32(a, 16) == 1 &&
+        kit_u32(a, 32) == (&expected_speed as *u32)[0], "simplemouse accel speed defaults to 0.25")
+}
+
+fn property_roundtrip_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer { native_input_close(&native); server_free(s) }
+    let a = t.a
+    let b = t.b
+
+    // Client B watches XI_PropertyEvent on XIAllDevices BEFORE devices arrive.
+    kit_select(s, b, ROOT, 0, PROP_BIT)
+    feed("add 0 mouse Logitech MX")
+    feed("add 1 touchpad Synaptics Pad")
+
+    let nat = prop_atom(s, "libinput Natural Scrolling Enabled")
+    let left = prop_atom(s, "libinput Left Handed Enabled")
+    let tap = prop_atom(s, "libinput Tapping Enabled")
+    let speed = prop_atom(s, "libinput Accel Speed")
+    let prof = prop_atom(s, "libinput Accel Profile Enabled")
+    let dwt = prop_atom(s, "libinput Disable While Typing Enabled")
+    let scroll = prop_atom(s, "libinput Scroll Method Enabled")
+    let send = prop_atom(s, "libinput Send Events Mode Enabled")
+    let float_atom = prop_atom(s, "FLOAT")
+
+    // 1. Natural scrolling
+    b.out_len = 0
+    change_bools(s, a, 6, nat, [1u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].natural == 1 && got_prop_event(b, 6, nat, 2),
+        "natural scrolling set to 1 updates libinput and notifies")
+    get_prop(s, a, 6, nat, 0)
+    test_expect(a.output[32] == 1, "natural scrolling reads back 1")
+    change_bools(s, a, 6, nat, [0u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].natural == 0, "natural scrolling back to 0")
+
+    // 2. Left handed
+    b.out_len = 0
+    change_bools(s, a, 6, left, [1u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].left == 1 && got_prop_event(b, 6, left, 2),
+        "left handed set to 1")
+    get_prop(s, a, 6, left, 0)
+    test_expect(a.output[32] == 1, "left handed reads back 1")
+
+    // 3. Tapping (touchpad)
+    b.out_len = 0
+    change_bools(s, a, 7, tap, [1u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].tap == 1 && got_prop_event(b, 7, tap, 2),
+        "tapping set to 1 on touchpad")
+    get_prop(s, a, 7, tap, 0)
+    test_expect(a.output[32] == 1, "tapping reads back 1")
+
+    // 4. Accel speed (test boundary values and both endiannesses)
+    let speeds: [5]f32 = [-1.0, -0.5, 0.0, 0.5, 1.0]
+    for v in speeds {
+        b.out_len = 0
+        var fv = v
+        let bits = (&fv as *u32)[0]
+        change_f32_bits(s, a, 6, speed, bits)
+        test_expect(a.out_len == 0 && script.devices[0].accel_speed == v as f64 && got_prop_event(b, 6, speed, 2),
+            "accel speed set")
+        get_prop(s, a, 6, speed, 0)
+        test_expect(kit_u32(a, 8) == float_atom && a.output[20] == 32 && kit_u32(a, 16) == 1 &&
+            kit_u32(a, 32) == bits, "accel speed reads back bit-exact")
+        // Also verify opposite-endian client reads the exact same f32 bits!
+        get_prop(s, b, 6, speed, 0)
+        test_expect(kit_u32(b, 32) == bits, "opposite-endian client reads bit-exact accel speed")
+    }
+
+    // 5. Accel profile: [0,1] -> flat (1), [1,0] -> adaptive (2)
+    b.out_len = 0
+    change_bools(s, a, 6, prof, [0u8, 1u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].accel_profile == 1 && got_prop_event(b, 6, prof, 2),
+        "accel profile flat maps to libinput FLAT=1")
+    get_prop(s, a, 6, prof, 0)
+    test_expect(kit_u32(a, 16) == 2 && a.output[32] == 0 && a.output[33] == 1, "flat reads back [0,1]")
+    change_bools(s, a, 6, prof, [1u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].accel_profile == 2,
+        "accel profile adaptive maps to libinput ADAPTIVE=2")
+    get_prop(s, a, 6, prof, 0)
+    test_expect(a.output[32] == 1 && a.output[33] == 0, "adaptive reads back [1,0]")
+
+    // 6. Disable while typing (touchpad)
+    b.out_len = 0
+    change_bools(s, a, 7, dwt, [0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].dwt == 0 && got_prop_event(b, 7, dwt, 2),
+        "DWT set to 0")
+    get_prop(s, a, 7, dwt, 0)
+    test_expect(a.output[32] == 0, "DWT reads back 0")
+
+    // 7. Scroll method (touchpad: edge, none, 2fg; mouse: on_button_down, none)
+    b.out_len = 0
+    change_bools(s, a, 7, scroll, [0u8, 1u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].scroll_method == 2 && got_prop_event(b, 7, scroll, 2),
+        "touchpad scroll method edge")
+    get_prop(s, a, 7, scroll, 0)
+    test_expect(a.output[32] == 0 && a.output[33] == 1 && a.output[34] == 0, "edge reads back [0,1,0]")
+    change_bools(s, a, 7, scroll, [0u8, 0u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].scroll_method == 0, "touchpad scroll method none")
+    change_bools(s, a, 7, scroll, [1u8, 0u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].scroll_method == 1, "touchpad scroll method 2fg")
+    change_bools(s, a, 6, scroll, [0u8, 0u8, 1u8][..])
+    test_expect(a.out_len == 0 && script.devices[0].scroll_method == 4, "mouse scroll method on_button_down")
+    get_prop(s, a, 6, scroll, 0)
+    test_expect(a.output[32] == 0 && a.output[33] == 0 && a.output[34] == 1, "on_button_down reads back [0,0,1]")
+
+    // 8. Send events mode (touchpad: disabled, disabled_on_external_mouse, both, enabled)
+    b.out_len = 0
+    change_bools(s, a, 7, send, [1u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].send_mode == 1 && got_prop_event(b, 7, send, 2),
+        "send events disabled")
+    get_prop(s, a, 7, send, 0)
+    test_expect(a.output[32] == 1 && a.output[33] == 0, "disabled reads back [1,0]")
+    change_bools(s, a, 7, send, [0u8, 1u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].send_mode == 2, "send events disabled_on_external_mouse")
+    change_bools(s, a, 7, send, [1u8, 1u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].send_mode == 3, "send events both bits")
+    change_bools(s, a, 7, send, [0u8, 0u8][..])
+    test_expect(a.out_len == 0 && script.devices[1].send_mode == 0, "send events re-enabled")
+}
+
+fn property_rejection_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer { native_input_close(&native); server_free(s) }
+    let a = t.a
+    let b = t.b
+
+    kit_select(s, b, ROOT, 0, PROP_BIT)
+    feed("add 0 mouse Logitech MX")
+    feed("add 1 touchpad Synaptics Pad")
+    feed("add 2 simplemouse Basic Mouse")
+
+    let nat = prop_atom(s, "libinput Natural Scrolling Enabled")
+    let left = prop_atom(s, "libinput Left Handed Enabled")
+    let tap = prop_atom(s, "libinput Tapping Enabled")
+    let speed = prop_atom(s, "libinput Accel Speed")
+    let prof = prop_atom(s, "libinput Accel Profile Enabled")
+    let dwt = prop_atom(s, "libinput Disable While Typing Enabled")
+    let scroll = prop_atom(s, "libinput Scroll Method Enabled")
+    let send = prop_atom(s, "libinput Send Events Mode Enabled")
+    let float_atom = prop_atom(s, "FLOAT")
+
+    b.out_len = 0
+    // Wrong type -> BadMatch (8)
+    change_prop(s, a, 6, nat, 6, 8, 0, 1, [1u8][..])
+    test_expect(kit_error(a, 8), "CARDINAL instead of INTEGER -> BadMatch")
+    var one32: [4]u8
+    write32(one32[..], 0, 0x3f000000, a.big)
+    change_prop(s, a, 6, speed, 19, 32, 0, 1, one32[..])
+    test_expect(kit_error(a, 8), "INTEGER instead of FLOAT -> BadMatch")
+
+    // Wrong format -> BadMatch (8)
+    change_prop(s, a, 6, nat, 19, 32, 0, 1, one32[..])
+    test_expect(kit_error(a, 8), "format 32 for boolean -> BadMatch")
+    change_prop(s, a, 6, speed, float_atom, 8, 0, 4, [0u8, 0u8, 0u8, 0u8][..])
+    test_expect(kit_error(a, 8), "format 8 for FLOAT -> BadMatch")
+
+    // Wrong length -> BadMatch (8)
+    change_prop(s, a, 6, nat, 19, 8, 0, 0, [0u8][..0])
+    test_expect(kit_error(a, 8), "empty boolean -> BadMatch")
+    change_bools(s, a, 6, nat, [1u8, 0u8][..])
+    test_expect(kit_error(a, 8), "2 items for 1-item boolean -> BadMatch")
+    change_bools(s, a, 6, prof, [1u8][..])
+    test_expect(kit_error(a, 8), "1 item for accel profile -> BadMatch")
+    change_bools(s, a, 6, prof, [1u8, 0u8, 0u8][..])
+    test_expect(kit_error(a, 8), "3 items for 2-item accel profile -> BadMatch")
+    change_bools(s, a, 7, scroll, [1u8, 0u8][..])
+    test_expect(kit_error(a, 8), "2 items for 3-item scroll method -> BadMatch")
+    change_bools(s, a, 7, send, [0u8][..])
+    test_expect(kit_error(a, 8), "1 item for 2-item send events -> BadMatch")
+
+    // Wrong mode (Prepend/Append) -> BadMatch (8)
+    change_prop(s, a, 6, nat, 19, 8, 1, 1, [1u8][..])
+    test_expect(kit_error(a, 8), "prepend mode -> BadMatch")
+    change_prop(s, a, 6, nat, 19, 8, 2, 1, [1u8][..])
+    test_expect(kit_error(a, 8), "append mode -> BadMatch")
+
+    // Invalid values -> BadValue (2)
+    change_bools(s, a, 6, nat, [2u8][..])
+    test_expect(kit_error(a, 2), "boolean byte 2 -> BadValue")
+    change_bools(s, a, 6, prof, [0u8, 0u8][..])
+    test_expect(kit_error(a, 2), "accel profile [0,0] -> BadValue")
+    change_bools(s, a, 6, prof, [1u8, 1u8][..])
+    test_expect(kit_error(a, 2), "accel profile [1,1] -> BadValue")
+    change_bools(s, a, 7, scroll, [1u8, 1u8, 0u8][..])
+    test_expect(kit_error(a, 2), "scroll method multiple bits -> BadValue")
+
+    // Unsupported capability modes -> BadValue (2)
+    change_bools(s, a, 8, prof, [1u8, 0u8][..])
+    test_expect(kit_error(a, 2) && script.devices[2].accel_profile == 1,
+        "adaptive on flat-only simplemouse -> BadValue")
+    change_bools(s, a, 6, scroll, [1u8, 0u8, 0u8][..])
+    test_expect(kit_error(a, 2) && script.devices[0].scroll_method == 0,
+        "two-finger scroll on mouse -> BadValue")
+    change_bools(s, a, 6, send, [0u8, 1u8][..])
+    test_expect(kit_error(a, 2) && script.devices[0].send_mode == 0,
+        "disabled-on-external-mouse on mouse -> BadValue")
+
+    // Accel speed NaN, +Inf, -Inf, > 1.0, < -1.0 -> BadValue (2)
+    change_f32_bits(s, a, 6, speed, 0x7fc00000)
+    test_expect(kit_error(a, 2), "NaN accel speed -> BadValue")
+    change_f32_bits(s, a, 6, speed, 0x7f800000)
+    test_expect(kit_error(a, 2), "+Inf accel speed -> BadValue")
+    change_f32_bits(s, a, 6, speed, 0xff800000)
+    test_expect(kit_error(a, 2), "-Inf accel speed -> BadValue")
+    change_f32(s, a, 6, speed, 1.01)
+    test_expect(kit_error(a, 2), "accel speed > 1.0 -> BadValue")
+    change_f32(s, a, 6, speed, -1.01)
+    test_expect(kit_error(a, 2), "accel speed < -1.0 -> BadValue")
+
+    // Libinput runtime failure leaves stored property untouched and emits no event.
+    script.devices[0].fail_status = 1
+    change_bools(s, a, 6, nat, [1u8][..])
+    test_expect(kit_error(a, 2) && script.devices[0].natural == 0, "LIBINPUT_CONFIG_STATUS_UNSUPPORTED -> BadValue")
+    script.devices[0].fail_status = 2
+    change_bools(s, a, 6, nat, [1u8][..])
+    test_expect(kit_error(a, 2) && script.devices[0].natural == 0, "LIBINPUT_CONFIG_STATUS_INVALID -> BadValue")
+    script.devices[0].fail_status = 0
+    get_prop(s, a, 6, nat, 0)
+    test_expect(a.output[32] == 0, "failed write did not change stored property")
+    test_expect(b.out_len == 0, "rejected writes emit no XI_PropertyEvent")
+
+    // XIDeleteProperty and XIGetProperty(delete=1) are refused with BadAccess (10).
+    let all_props: [8]u32 = [nat, left, tap, speed, prof, dwt, scroll, send]
+    for p in all_props {
+        del_prop(s, a, 7, p)
+        test_expect(kit_error(a, 10), "XIDeleteProperty on libinput prop -> BadAccess")
+    }
+    get_prop(s, a, 7, nat, 1)
+    test_expect(kit_error(a, 10), "XIGetProperty(delete=1) on libinput prop -> BadAccess")
+    get_prop(s, a, 7, nat, 0)
+    test_expect(a.output[0] == 1 && kit_u32(a, 16) == 1, "property survives refused delete")
+
+    // Ordinary client-owned properties still work normally on the same slave.
+    let custom = prop_atom(s, "CUSTOM_TEST_PROP")
+    change_bools(s, a, 6, custom, [42u8][..])
+    test_expect(a.out_len == 0 && got_prop_event(b, 6, custom, 1), "custom property can be created")
+    del_prop(s, a, 6, custom)
+    test_expect(a.out_len == 0 && got_prop_event(b, 6, custom, 0), "custom property can be deleted")
+}
+
+fn lifecycle_and_reset_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer { native_input_close(&native); server_free(s) }
+    let a = t.a
+    let b = t.b
+
+    feed("add 0 mouse Logitech MX")
+    feed("add 1 touchpad Synaptics Pad")
+    test_expect(script.devices[0].refs == 1 && script.devices[1].refs == 1, "each device holds 1 ref")
+
+    let nat = prop_atom(s, "libinput Natural Scrolling Enabled")
+    let tap = prop_atom(s, "libinput Tapping Enabled")
+    let speed = prop_atom(s, "libinput Accel Speed")
+    change_bools(s, a, 6, nat, [1u8][..])
+    change_f32(s, a, 6, speed, 0.5)
+    change_bools(s, a, 7, tap, [1u8][..])
+    test_expect(a.out_len == 0, "pre-reset writes succeeded")
+
+    // Session reset preserves hardware devices and re-describes live libinput state without leaking refs.
+    reset_session(s)
+    let a2 = kit_client(s, 0, big, 4)
+    let nat2 = prop_atom(s, "libinput Natural Scrolling Enabled")
+    let tap2 = prop_atom(s, "libinput Tapping Enabled")
+    let speed2 = prop_atom(s, "libinput Accel Speed")
+    test_expect(script.devices[0].refs == 1 && script.devices[1].refs == 1, "reset_session leaks no refs")
+    get_prop(s, a2, 6, nat2, 0)
+    test_expect(a2.output[32] == 1, "post-reset mouse natural scroll reflects live libinput state")
+    var half: f32 = 0.5
+    get_prop(s, a2, 6, speed2, 0)
+    test_expect(kit_u32(a2, 32) == (&half as *u32)[0], "post-reset accel speed reflects live libinput state")
+    get_prop(s, a2, 7, tap2, 0)
+    test_expect(a2.output[32] == 1, "post-reset touchpad tapping reflects live libinput state")
+    change_bools(s, a2, 7, tap2, [0u8][..])
+    test_expect(a2.out_len == 0 && script.devices[1].tap == 0, "post-reset property writes still work")
+
+    // Hotplug removal releases held button, removes slave, and drops refcount to 0.
+    kit_select(s, a2, ROOT, 0, HIER_BIT | CHANGE_BIT)
+    feed("button 0 272 1")
+    test_expect(s.devices.source == 6 && (s.input_state & 256) != 0, "mouse button 1 held")
+    a2.out_len = 0
+    feed("remove 0")
+    test_expect(device_find(s, 6) == null && s.devices.source == 0 && s.input_state == 0 &&
+        script.devices[0].refs == 0, "unplugging mouse releases button, resets source, drops ref")
+    test_expect(kit_u16(a2, 8) == 1 && kit_u16(a2, 18) == XI_POINTER, "SlaveSwitch returns to XI_POINTER")
+
+    // VT pause / native_input_close releases remaining slaves, held buttons, and all refs.
+    feed("button 1 272 1")
+    test_expect((s.input_state & 256) != 0, "touchpad button 1 held")
+    native_input_close(&native)
+    test_expect(device_find(s, 7) == null && s.input_state == 0 && script.devices[1].refs == 0,
+        "native_input_close cleans up touchpad slave, held button and ref")
+
+    // Table overflow: 48 physical mice fill the table; 49th falls back safely with 0 refs!
+    script = Script {}
+    native = NativeInput { server: s }
+    script_api(&native.api)
+    for i in 0..DEVICE_LIMIT {
+        var line: [32]u8
+        let prefix = "add "
+        var pos: i64
+        for ch in prefix[0..4] { line[pos] = ch; pos += 1 }
+        if i >= 10 { line[pos] = (48 + i / 10) as u8; pos += 1 }
+        line[pos] = (48 + i % 10) as u8; pos += 1
+        let suffix = " mouse M"
+        for ch in suffix[0..8] { line[pos] = ch; pos += 1 }
+        line[pos] = 0
+        feed(&line[0])
+    }
+    test_expect(device_find(s, DEVICE_FIRST + (DEVICE_LIMIT - 1) as u16) != null &&
+        script.devices[DEVICE_LIMIT - 1].refs == 1, "48th physical mouse fits dynamic table")
+    feed("add 48 mouse Overflow Mouse")
+    test_expect(script.devices[48].refs == 0, "49th physical mouse takes no ref on table overflow")
+    let px = s.pointer_x
+    feed("rel 48 5 0")
+    test_expect(s.pointer_x == px + 5 && s.devices.source == 0, "overflow mouse still moves cursor via XI_POINTER")
+    native_input_close(&native)
+    var leaked = false
+    for i in 0..49 { if script.devices[i].refs != 0 { leaked = true } }
+    test_expect(!leaked, "zero refs remain after closing 49 devices")
+}
+
+fn main() -> i64 {
+    for big in [false, true] {
+        slave_device_cases(big)
+        property_exposure_cases(big)
+        property_roundtrip_cases(big)
+        property_rejection_cases(big)
+        lifecycle_and_reset_cases(big)
+    }
+    return test_finish()
+}

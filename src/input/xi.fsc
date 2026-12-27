@@ -24,7 +24,7 @@ const XI_MASTER_POINTER = 2u16
 const XI_MASTER_KEYBOARD = 3u16
 const XI_POINTER = 4u16
 const XI_KEYBOARD = 5u16
-const XI_SLOTS = 22
+const XI_SLOTS = 54
 const XI_TOUCH_EVENTS = 0x001c0000u32
 const XI_TOUCH_OWNER = 0x00200000u32
 const XI_RAW_TOUCH = 0x01c00000u32
@@ -491,10 +491,11 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, minor: u16) -> i6
 // The master pointer has the classes of the slave that moved it last.
 fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, count: *u16) -> i64 {
     let state = s.xi as *XiState
-    if device == XI_MASTER_POINTER && s.devices.source != 0 {
+    if device == XI_MASTER_POINTER && s.devices.source != 0 && !device_is_relative(s, s.devices.source) {
         return device_classes(s, b, s.devices.source, big, minor, count)
     }
-    let source = XI_POINTER
+    var source = device
+    if device == XI_MASTER_POINTER { source = device_source(s) }
     var axes = 2
     count[0] = 3
     if minor >= 1 { count[0] = 7; axes = 4 }
@@ -504,8 +505,7 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
     write16(b, off + 4, source, big)
     write16(b, off + 6, INPUT_BUTTONS as u16, big)
     var class_mask: [32]u8
-    var class_held: bool
-    if device == XI_POINTER { class_held = true }
+    let class_held = device != XI_MASTER_POINTER
     xi_physical_mask(s, class_held, class_mask[..])
     for i in 0..4 { b[off + 8 + i] = class_mask[i] }
     for i in 0..INPUT_BUTTONS { write32(b, off + 12 + i * 4, state.labels[i], big) }
@@ -521,7 +521,7 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
         if i < 2 { write32(b, off + 36, 1000, big) }
         else {
             var value = state.scroll[i - 2]
-            if device == XI_POINTER { value = state.source_scroll[i - 2] }
+            if device != XI_MASTER_POINTER { value = state.source_scroll[i - 2] }
             xi_axis(b, off + 28, value, big)
         }
         off += 44
@@ -538,10 +538,14 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
         xi_axis(b, off + 16, 1.0, big)
         off += 24
     }
-    let pad = device_pad(s)
-    if minor >= 4 && pad != 0 && device == XI_MASTER_POINTER {
-        off += device_gesture_class(b[off..], pad, big)
-        count[0] += 1
+    if minor >= 4 {
+        var pad: u16
+        if device == XI_MASTER_POINTER { pad = device_master_pad(s) }
+        else if device_has_gesture(device_find(s, device)) { pad = device }
+        if pad != 0 {
+            off += device_gesture_class(b[off..], pad, big)
+            count[0] += 1
+        }
     }
     return off
 }
@@ -549,7 +553,7 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
 fn xi_query_devices(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
     if !xi_device(s, c, id, true) { return }
-    var reply: [16384]u8
+    var reply: [32768]u8
     var used = 32
     var count: u16
     let minor = (s.xi as *XiState).minor[c.slot]
@@ -840,6 +844,19 @@ fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
     if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
     if items > XI_MAX_PROP_BYTES { send_error(c, XI_OPCODE, 11, 0); return }
     let d = id as i64
+    let cfg = device_config_index(s, id, atom)
+    if cfg >= 0 {
+        var updated: [4]u8
+        var updated_len: i64
+        let refused = device_config_change(s, id, cfg, kind, format, mode, q[20..20 + items], c.big, updated[..], &updated_len)
+        if refused != 0 { send_error(c, XI_OPCODE, refused, atom); return }
+        let link = xi_property_lookup(state, d, atom)
+        let old = *link
+        if old == null || old.bytes != updated_len { send_error(c, XI_OPCODE, 11, 0); return }
+        mem_copy_bytes((old as *u8) + sizeof(XiProperty), &updated[0], updated_len)
+        xi_property_notify(s, id, atom, XI_PROP_MODIFIED)
+        return
+    }
     if atom == device_matrix_atom(s) {
         let refused = device_matrix_change(s, id, kind, format, mode, q[20..20 + items], c.big)
         if refused != 0 { send_error(c, XI_OPCODE, refused, atom); return }
@@ -900,7 +917,7 @@ fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
     let d = id as i64
     let link = xi_property_lookup(state, d, atom)
     if *link == null { return }
-    if id >= DEVICE_FIRST && atom == device_matrix_atom(s) { send_error(c, XI_OPCODE, 10, atom); return }
+    if device_property_protected(s, id, atom) { send_error(c, XI_OPCODE, 10, atom); return }
     xi_property_release(state, d, link)
     xi_property_notify(s, id, atom, XI_PROP_DELETED)
 }
@@ -978,6 +995,10 @@ fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
     var take = p.bytes - start
     if bound < take { take = bound }
     let after = p.bytes - start - take
+    if delete_prop && after == 0 && id >= DEVICE_FIRST && device_config_index(s, id, atom) >= 0 {
+        send_error(c, XI_OPCODE, 10, atom)
+        return
+    }
     let stride = (p.format as i64) / 8
     reply_header(c, reply[..], 0, pad4(take))
     write32(reply[..], 8, p.kind, c.big)
@@ -1062,7 +1083,7 @@ fn xi_scroll_wrap(value: f64, delta: f64) -> f64 {
 
 fn xi_scroll_pos(s: *Server, device: u16, axis: i64) -> f64 {
     let state = s.xi as *XiState
-    if device == XI_POINTER { return state.source_scroll[axis] }
+    if device != XI_MASTER_POINTER { return state.source_scroll[axis] }
     return state.scroll[axis]
 }
 
@@ -1114,7 +1135,7 @@ fn xi_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
 fn xi_legacy_scroll(s: *Server, event: *DeviceEvent, time: u32, frozen: bool) {
     let button = event.detail
     if event.kind != 4 || button < 4 || button > 7 || event.emulated { return }
-    var scroll = DeviceEvent { kind: 6, scroll_axis: XI_SCROLL_V, scroll_delta: 1.0,
+    var scroll = DeviceEvent { kind: 6, origin: event.origin, scroll_axis: XI_SCROLL_V, scroll_delta: 1.0,
                                emulated: true, raw_posted: event.raw_posted,
                                scroll_source_done: event.scroll_source_done }
     if button >= 6 { scroll.scroll_axis = XI_SCROLL_H }
@@ -1151,7 +1172,7 @@ fn xi_raw(s: *Server, event: *DeviceEvent, x: i64, y: i64, time: u32, frozen: bo
             var len = 32
             if kind == 6 {
                 write16(b[..], 22, 1, c.big)
-                if event.origin != 0 {
+                if device_is_absolute(s, event.origin) {
                     // The axes are absolute, before and after the mapping.
                     len += device_axes(s, event, event.fine_x, event.fine_y, b[..], 32, c.big)
                     let axes = len - 36
@@ -1225,7 +1246,7 @@ fn xi_packet_state(s: *Server, c: *Client, w: *Window, child: u32, device: u16, 
     write32(b[..], 36, root_y as u32 << 16, c.big)
     write32(b[..], 40, x as u32 << 16, c.big)
     write32(b[..], 44, y as u32 << 16, c.big)
-    let own = event != null && event.origin != 0
+    let own = event != null && device_is_absolute(s, event.origin)
     var fine_x = root_x as f64
     var fine_y = root_y as f64
     if own {
@@ -1331,7 +1352,7 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
             // A window can appear under a stationary pointer. Give XI 2.1
             // listeners a baseline before the first delta, even in that
             // case. No raw input, button or core motion is generated.
-            if kind == 7 && mode == 0 && source == XI_POINTER && (mask & 64) != 0 && (s.xi as *XiState).minor[i] >= 1 {
+            if kind == 7 && mode == 0 && device_is_relative(s, source) && (mask & 64) != 0 && (s.xi as *XiState).minor[i] >= 1 {
                 var enter = DeviceEvent { kind: kind }
                 xi_packet(s, c, w, child, master, source, 6, 0, mode, time, &enter)
             }
