@@ -22,6 +22,34 @@ struct Metrics {
     pointer_commits: i64,
     // Pictures that clients read, see graphics/read.fsc, and what was painted by whom.
     read_frames: i64, read_cpu_bytes: i64, read_gpu_bytes: i64,
+    // XRender Src (op 1) and Over (op 3) operations and target pixels, split CPU vs GPU.
+    xrender_src_cpu_ops: i64, xrender_src_cpu_pixels: i64,
+    xrender_src_gpu_ops: i64, xrender_src_gpu_pixels: i64,
+    xrender_over_cpu_ops: i64, xrender_over_cpu_pixels: i64,
+    xrender_over_gpu_ops: i64, xrender_over_gpu_pixels: i64,
+    // Core CopyArea (opcode 62) operations and destination pixels, split CPU vs GPU.
+    copyarea_cpu_ops: i64, copyarea_cpu_pixels: i64,
+    copyarea_gpu_ops: i64, copyarea_gpu_pixels: i64,
+    // Present copy and direct-flip pixels, plus CPU copy op count.
+    present_cpu_ops: i64, present_cpu_pixels: i64,
+    present_gpu_pixels: i64, present_flip_pixels: i64,
+    // Scanout operations and painted pixels across native and nested backends.
+    scanout_cpu_ops: i64, scanout_cpu_pixels: i64,
+    scanout_gpu_ops: i64, scanout_gpu_pixels: i64,
+    scanout_full_ops: i64, scanout_full: [3]i64,
+    // Fallback reasons: GPU draw fallbacks, CPU XRender slow paths, Present GPU fallbacks.
+    gpu_fb: [5]i64,
+    xrender_cpu_pack_ops: i64, xrender_cpu_deep_ops: i64,
+    present_gpu_fb: [2]i64,
+    // Time spent rendering per client dispatch batch (monotonic ns).
+    render_batches: i64, render_batch_ns: i64, render_batch_max_ns: i64, render_batch_yields: i64,
+    // Pending buffered client input wait before dispatch (monotonic ns).
+    input_wait_count: i64, input_wait_deferred: i64, input_wait_ns: i64, input_wait_max_ns: i64,
+    // Native keyboard and pointer event age when taken from libinput.
+    native_wait_count: i64, native_wait_ns: i64, native_wait_max_ns: i64,
+    // KMS picture flip completion timing (monotonic ns) and flip failures/fallbacks.
+    flip_complete_count: i64, flip_complete_ns: i64, flip_complete_max_ns: i64,
+    flip_lost: i64, flip_refused: i64, flip_modeset_fallback: i64,
 }
 
 // Why the processor painted: it is asked to, the renderer is not ready yet, the
@@ -32,19 +60,58 @@ const SCREEN_COLOR: u8 = 2
 const SCREEN_BUFFERS: u8 = 3
 const SCREEN_FAILED: u8 = 4
 
+// Why a GPU drawing request (XRender or CopyArea) fell back to CPU when the
+// drawing renderer was enabled.
+const GPU_FB_NONE: u8 = 0
+const GPU_FB_UNAVAILABLE: u8 = 1
+const GPU_FB_PINNED: u8 = 2
+const GPU_FB_MEMORY: u8 = 3
+const GPU_FB_UNSUPPORTED: u8 = 4
+const GPU_FB_SUBMIT: u8 = 5
+
+// Why a Present pixmap fell back from an active renderer to CPU copy.
+const PRESENT_FB_NONE: u8 = 0
+const PRESENT_FB_MEMORY: u8 = 1
+const PRESENT_FB_OTHER: u8 = 2
+
+// Why a CPU scanout operation painted the whole output/viewport instead of parts.
+const SCANOUT_FULL_REPAINT: u8 = 0
+const SCANOUT_FULL_INVALID: u8 = 1
+const SCANOUT_FULL_COMPLEX: u8 = 2
+
 fn metrics_screen_gpu(m: *Metrics, bytes: i64) {
     if !m.on { return }
     metrics_add(m, &m.screen_gpu_frames, 1)
     metrics_add(m, &m.screen_gpu_bytes, bytes)
+    metrics_add(m, &m.scanout_gpu_ops, 1)
+    if bytes > 0 { metrics_add(m, &m.scanout_gpu_pixels, bytes / 4) }
 }
 
 fn metrics_screen_cpu(m: *Metrics, width: i64, height: i64) {
-    if m.on { metrics_area(m, &m.screen_cpu_bytes, width * 4, height) }
+    if !m.on { return }
+    metrics_area(m, &m.screen_cpu_bytes, width * 4, height)
+    metrics_area(m, &m.scanout_cpu_pixels, width, height)
 }
 
 // A whole picture, or a part around the pointer.
 fn metrics_screen_frame(m: *Metrics) {
-    if m.on { metrics_add(m, &m.screen_cpu[m.screen_why], 1) }
+    if !m.on { return }
+    metrics_add(m, &m.screen_cpu[m.screen_why], 1)
+    metrics_add(m, &m.scanout_cpu_ops, 1)
+}
+
+fn metrics_scanout_cpu_op(m: *Metrics) {
+    if m.on { metrics_add(m, &m.scanout_cpu_ops, 1) }
+}
+
+fn metrics_scanout_cpu_pixels(m: *Metrics, width: i64, height: i64) {
+    if m.on { metrics_area(m, &m.scanout_cpu_pixels, width, height) }
+}
+
+fn metrics_scanout_full(m: *Metrics, why: u8) {
+    if !m.on || why >= 3 { return }
+    metrics_add(m, &m.scanout_full_ops, 1)
+    metrics_add(m, &m.scanout_full[why], 1)
 }
 
 fn metrics_pointer(m: *Metrics) {
@@ -60,6 +127,15 @@ fn metrics_add(m: *Metrics, counter: *i64, amount: i64) {
         return
     }
     counter[0] += amount
+}
+
+fn metrics_max(m: *Metrics, counter: *i64, value: i64) {
+    if value < 0 {
+        counter[0] = METRICS_MAX
+        m.overflow = true
+        return
+    }
+    if value > counter[0] { counter[0] = value }
 }
 
 fn metrics_area(m: *Metrics, counter: *i64, width: i64, rows: i64) {
@@ -103,11 +179,117 @@ fn metrics_rows(m: *Metrics, bytes: i64, rows: i64) {
     if !m.on { return }
     metrics_area(m, &m.present_cpu_bytes, bytes, rows)
     metrics_area(m, &m.cpu_copy_bytes, bytes, rows)
+    metrics_area(m, &m.present_cpu_pixels, bytes / 4, rows)
+}
+
+fn metrics_present_cpu_op(m: *Metrics) {
+    if m.on { metrics_add(m, &m.present_cpu_ops, 1) }
+}
+
+fn metrics_present_gpu_fb(m: *Metrics, why: u8) {
+    if m.on && why >= 1 && why <= 2 { metrics_add(m, &m.present_gpu_fb[why - 1], 1) }
+}
+
+fn metrics_present_flip_pixels(m: *Metrics, width: i64, height: i64) {
+    if m.on { metrics_area(m, &m.present_flip_pixels, width, height) }
 }
 
 // A frame that the renderer copied.
-fn metrics_gpu_copy(m: *Metrics) {
-    if m.on { metrics_add(m, &m.present_gpu_copies, 1) }
+fn metrics_gpu_copy(m: *Metrics, pixels: i64) {
+    if !m.on { return }
+    metrics_add(m, &m.present_gpu_copies, 1)
+    if pixels != 0 { metrics_add(m, &m.present_gpu_pixels, pixels) }
+}
+
+// XRender Src (1) or Over (3) operation and target pixels.
+fn metrics_xrender(m: *Metrics, op: u8, gpu: bool, pixels: i64) {
+    if m == null || !m.on { return }
+    if op == 1 {
+        if gpu {
+            metrics_add(m, &m.xrender_src_gpu_ops, 1)
+            if pixels != 0 { metrics_add(m, &m.xrender_src_gpu_pixels, pixels) }
+        } else {
+            metrics_add(m, &m.xrender_src_cpu_ops, 1)
+            if pixels != 0 { metrics_add(m, &m.xrender_src_cpu_pixels, pixels) }
+        }
+    } else if op == 3 {
+        if gpu {
+            metrics_add(m, &m.xrender_over_gpu_ops, 1)
+            if pixels != 0 { metrics_add(m, &m.xrender_over_gpu_pixels, pixels) }
+        } else {
+            metrics_add(m, &m.xrender_over_cpu_ops, 1)
+            if pixels != 0 { metrics_add(m, &m.xrender_over_cpu_pixels, pixels) }
+        }
+    }
+}
+
+fn metrics_xrender_pack(m: *Metrics) {
+    if m.on { metrics_add(m, &m.xrender_cpu_pack_ops, 1) }
+}
+
+fn metrics_xrender_deep(m: *Metrics) {
+    if m.on { metrics_add(m, &m.xrender_cpu_deep_ops, 1) }
+}
+
+fn metrics_copyarea(m: *Metrics, gpu: bool, pixels: i64) {
+    if !m.on { return }
+    if gpu {
+        metrics_add(m, &m.copyarea_gpu_ops, 1)
+        if pixels != 0 { metrics_add(m, &m.copyarea_gpu_pixels, pixels) }
+    } else {
+        metrics_add(m, &m.copyarea_cpu_ops, 1)
+        if pixels != 0 { metrics_add(m, &m.copyarea_cpu_pixels, pixels) }
+    }
+}
+
+fn metrics_gpu_fallback(m: *Metrics, why: u8) {
+    if m.on && why >= 1 && why <= 5 { metrics_add(m, &m.gpu_fb[why - 1], 1) }
+}
+
+fn metrics_render_batch(m: *Metrics, ns: i64, yielded: bool) {
+    if !m.on { return }
+    metrics_add(m, &m.render_batches, 1)
+    metrics_add(m, &m.render_batch_ns, ns)
+    metrics_max(m, &m.render_batch_max_ns, ns)
+    if yielded { metrics_add(m, &m.render_batch_yields, 1) }
+}
+
+fn metrics_input_wait(m: *Metrics, ns: i64) {
+    if !m.on { return }
+    metrics_add(m, &m.input_wait_count, 1)
+    metrics_add(m, &m.input_wait_ns, ns)
+    metrics_max(m, &m.input_wait_max_ns, ns)
+}
+
+fn metrics_input_deferred(m: *Metrics) {
+    if m.on { metrics_add(m, &m.input_wait_deferred, 1) }
+}
+
+fn metrics_native_wait(m: *Metrics, event_us: u64, now_ns: i64) {
+    if !m.on || event_us == 0 || now_ns <= 0 || event_us > now_ns as u64 / 1000 { return }
+    let ns = now_ns - event_us as i64 * 1000
+    metrics_add(m, &m.native_wait_count, 1)
+    metrics_add(m, &m.native_wait_ns, ns)
+    metrics_max(m, &m.native_wait_max_ns, ns)
+}
+
+fn metrics_flip_complete(m: *Metrics, ns: i64) {
+    if m == null || !m.on { return }
+    metrics_add(m, &m.flip_complete_count, 1)
+    metrics_add(m, &m.flip_complete_ns, ns)
+    metrics_max(m, &m.flip_complete_max_ns, ns)
+}
+
+fn metrics_flip_lost(m: *Metrics) {
+    if m != null && m.on { metrics_add(m, &m.flip_lost, 1) }
+}
+
+fn metrics_flip_refused(m: *Metrics) {
+    if m != null && m.on { metrics_add(m, &m.flip_refused, 1) }
+}
+
+fn metrics_flip_modeset(m: *Metrics) {
+    if m != null && m.on { metrics_add(m, &m.flip_modeset_fallback, 1) }
 }
 
 // A picture for a client that reads the screen.
@@ -180,5 +362,55 @@ fn metrics_report(m: *Metrics, images: *Images) {
     metrics_field("read_frames", m.read_frames)
     metrics_field("read_cpu_bytes", m.read_cpu_bytes)
     metrics_field("read_gpu_bytes", m.read_gpu_bytes)
+    metrics_field("xrender_src_cpu_ops", m.xrender_src_cpu_ops)
+    metrics_field("xrender_src_cpu_pixels", m.xrender_src_cpu_pixels)
+    metrics_field("xrender_src_gpu_ops", m.xrender_src_gpu_ops)
+    metrics_field("xrender_src_gpu_pixels", m.xrender_src_gpu_pixels)
+    metrics_field("xrender_over_cpu_ops", m.xrender_over_cpu_ops)
+    metrics_field("xrender_over_cpu_pixels", m.xrender_over_cpu_pixels)
+    metrics_field("xrender_over_gpu_ops", m.xrender_over_gpu_ops)
+    metrics_field("xrender_over_gpu_pixels", m.xrender_over_gpu_pixels)
+    metrics_field("copyarea_cpu_ops", m.copyarea_cpu_ops)
+    metrics_field("copyarea_cpu_pixels", m.copyarea_cpu_pixels)
+    metrics_field("copyarea_gpu_ops", m.copyarea_gpu_ops)
+    metrics_field("copyarea_gpu_pixels", m.copyarea_gpu_pixels)
+    metrics_field("present_cpu_ops", m.present_cpu_ops)
+    metrics_field("present_cpu_pixels", m.present_cpu_pixels)
+    metrics_field("present_gpu_pixels", m.present_gpu_pixels)
+    metrics_field("present_flip_pixels", m.present_flip_pixels)
+    metrics_field("scanout_cpu_ops", m.scanout_cpu_ops)
+    metrics_field("scanout_cpu_pixels", m.scanout_cpu_pixels)
+    metrics_field("scanout_gpu_ops", m.scanout_gpu_ops)
+    metrics_field("scanout_gpu_pixels", m.scanout_gpu_pixels)
+    metrics_field("scanout_full_ops", m.scanout_full_ops)
+    metrics_field("gpu_fb_unavailable", m.gpu_fb[GPU_FB_UNAVAILABLE - 1])
+    metrics_field("gpu_fb_pinned", m.gpu_fb[GPU_FB_PINNED - 1])
+    metrics_field("gpu_fb_memory", m.gpu_fb[GPU_FB_MEMORY - 1])
+    metrics_field("gpu_fb_unsupported", m.gpu_fb[GPU_FB_UNSUPPORTED - 1])
+    metrics_field("gpu_fb_submit", m.gpu_fb[GPU_FB_SUBMIT - 1])
+    metrics_field("xrender_cpu_pack_ops", m.xrender_cpu_pack_ops)
+    metrics_field("xrender_cpu_deep_ops", m.xrender_cpu_deep_ops)
+    metrics_field("present_gpu_fb_memory", m.present_gpu_fb[PRESENT_FB_MEMORY - 1])
+    metrics_field("present_gpu_fb_other", m.present_gpu_fb[PRESENT_FB_OTHER - 1])
+    metrics_field("scanout_full_repaint", m.scanout_full[SCANOUT_FULL_REPAINT])
+    metrics_field("scanout_full_invalid", m.scanout_full[SCANOUT_FULL_INVALID])
+    metrics_field("scanout_full_complex", m.scanout_full[SCANOUT_FULL_COMPLEX])
+    metrics_field("render_batches", m.render_batches)
+    metrics_field("render_batch_ns", m.render_batch_ns)
+    metrics_field("render_batch_max_ns", m.render_batch_max_ns)
+    metrics_field("render_batch_yields", m.render_batch_yields)
+    metrics_field("input_wait_count", m.input_wait_count)
+    metrics_field("input_wait_deferred", m.input_wait_deferred)
+    metrics_field("input_wait_ns", m.input_wait_ns)
+    metrics_field("input_wait_max_ns", m.input_wait_max_ns)
+    metrics_field("flip_complete_count", m.flip_complete_count)
+    metrics_field("flip_complete_ns", m.flip_complete_ns)
+    metrics_field("flip_complete_max_ns", m.flip_complete_max_ns)
+    metrics_field("flip_lost", m.flip_lost)
+    metrics_field("flip_refused", m.flip_refused)
+    metrics_field("flip_modeset_fallback", m.flip_modeset_fallback)
+    metrics_field("native_wait_count", m.native_wait_count)
+    metrics_field("native_wait_ns", m.native_wait_ns)
+    metrics_field("native_wait_max_ns", m.native_wait_max_ns)
     io_println("")
 }

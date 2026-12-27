@@ -2,6 +2,7 @@
 // and the public xcb-proto render.xml wire descriptions.
 import std.mem
 import std.math
+import core.metrics
 import core.model
 import display.storage
 import protocol.wire
@@ -402,6 +403,7 @@ fn plane_open(s: *Server, p: *Picture, v: *PicturePlane, dst: bool) -> bool {
         v.stride = d.width * 4
         bits = all as *u32
         if !draw_bulk_render(d, 0, 0, d.width, d.height, bits, d.width) { return false }
+        metrics_xrender_deep(&s.metrics)
     } else if v.kept != null {
         v.packed = v.kept.rows
         v.images = &s.images.packed
@@ -425,6 +427,7 @@ fn plane_open(s: *Server, p: *Picture, v: *PicturePlane, dst: bool) -> bool {
                 else { row[x] = pixel as u8 }
             }
         }
+        metrics_xrender_pack(&s.metrics)
         bits = packed as *u32
         if !dst && p.pixmap != null {
             v.images = &s.images.packed
@@ -472,6 +475,7 @@ fn part_open(s: *Server, p: *Picture, v: *PicturePlane, x: i64, y: i64, width: i
         v.image = pixman_image_create_bits(px_format(p.format), width as i32, height as i32, rows as *u32, v.stride as i32)
         if v.image != null {
             pixman_image_set_component_alpha(v.image, p.attr[12] as i32)
+            metrics_xrender_deep(&s.metrics)
             return true
         }
     }
@@ -613,6 +617,32 @@ fn render_i16(c: *Client, q: []const u8, off: i64) -> i32 {
     return read16(q, off, c.big) as i16 as i32
 }
 
+// Target pixels inside [0..dst_w, 0..dst_h] and any destination Picture clip.
+// Pure and only called when --metrics-v1 is enabled.
+fn render_clipped_pixels(target: *Picture, dst_w: i64, dst_h: i64, x: i64, y: i64, w: i64, h: i64) -> i64 {
+    if w <= 0 || h <= 0 || dst_w <= 0 || dst_h <= 0 { return 0 }
+    let x1 = max_i64(0, x)
+    let y1 = max_i64(0, y)
+    let x2 = min_i64(dst_w, x + w)
+    let y2 = min_i64(dst_h, y + h)
+    if x1 >= x2 || y1 >= y2 { return 0 }
+    if target.clip == null { return (x2 - x1) * (y2 - y1) }
+    var region: PxRegion
+    pixman_region32_init_rect(&region, x1 as i32, y1 as i32, (x2 - x1) as u32, (y2 - y1) as u32)
+    defer pixman_region32_fini(&region)
+    let cx = target.attr[4] as i16 as i32
+    let cy = target.attr[5] as i16 as i32
+    if cx != 0 || cy != 0 { pixman_region32_translate(&region, -cx, -cy) }
+    if pixman_region32_intersect(&region, &region, target.clip) == 0 { return 0 }
+    var count: i32
+    let boxes = pixman_region32_rectangles(&region, &count)
+    var pixels: i64
+    for i in 0..count as i64 {
+        pixels += (boxes[i].x2 as i64 - boxes[i].x1 as i64) * (boxes[i].y2 as i64 - boxes[i].y1 as i64)
+    }
+    return pixels
+}
+
 fn render_composite(s: *Server, c: *Client, q: []const u8) {
     let src_id = read32(q, 8, c.big)
     let mask_id = read32(q, 12, c.big)
@@ -626,7 +656,14 @@ fn render_composite(s: *Server, c: *Client, q: []const u8) {
     if target.source != null { render_error(c, 8, dst_id); return }
     let place: [8]i64 = [render_i16(c, q, 20) as i64, render_i16(c, q, 22) as i64, render_i16(c, q, 24) as i64, render_i16(c, q, 26) as i64,
         render_i16(c, q, 28) as i64, render_i16(c, q, 30) as i64, read16(q, 32, c.big) as i64, read16(q, 34, c.big) as i64]
-    if s.images.renderer.draws && device_composite(s, q[4], source, mask, target, &place[0]) { return }
+    var fb: u8
+    if s.images.renderer.draws {
+        fb = device_render_plan(q[4], source, mask, target)
+        if fb == GPU_FB_NONE {
+            if device_composite(s, q[4], source, mask, target, &place[0]) { return }
+            fb = GPU_FB_SUBMIT
+        }
+    }
     var src: PictureView
     var alpha: PictureView
     var dst: PictureView
@@ -642,6 +679,13 @@ fn render_composite(s: *Server, c: *Client, q: []const u8) {
     pixman_image_composite32(q[4] as u32, src.color.image, alpha.color.image, dst.color.image,
         x as i32, y as i32, render_i16(c, q, 24), render_i16(c, q, 26),
         render_i16(c, q, 28), render_i16(c, q, 30), read16(q, 32, c.big) as i32, read16(q, 34, c.big) as i32)
+    if s.metrics.on {
+        if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+        if q[4] == 1 || q[4] == 3 {
+            let pixels = render_clipped_pixels(target, dst.color.surface.width, dst.color.surface.height, place[4], place[5], place[6], place[7])
+            metrics_xrender(&s.metrics, q[4], false, pixels)
+        }
+    }
 }
 
 fn render_color(c: *Client, q: []const u8, off: i64) -> PxColor {
@@ -655,9 +699,10 @@ fn fill_plain(op: u8, target: *Picture) -> bool {
     return op == 1 && target.format == RF_A8 && target.pixmap != null && target.clip == null && target.alpha == null
 }
 
-fn fill_mask(c: *Client, q: []const u8, pm: *Pixmap, alpha: u32) {
+fn fill_mask(c: *Client, q: []const u8, pm: *Pixmap, alpha: u32, measure: bool) -> i64 {
     let d = &pm.surface
     let pitch = surface_pitch(d)
+    var pixels: i64
     for off in 20..q.len by 8 {
         let x = render_i16(c, q, off) as i64
         let y = render_i16(c, q, off + 2) as i64
@@ -665,8 +710,12 @@ fn fill_mask(c: *Client, q: []const u8, pm: *Pixmap, alpha: u32) {
         let top = max_i64(0, y)
         let right = min_i64(d.width, x + read16(q, off + 4, c.big) as i64)
         let bottom = min_i64(d.height, y + read16(q, off + 6, c.big) as i64)
-        if left < right && top < bottom { scanout_solid(d.pixels + d.at + top * pitch + left, right - left, bottom - top, pitch, alpha) }
+        if left < right && top < bottom {
+            scanout_solid(d.pixels + d.at + top * pitch + left, right - left, bottom - top, pitch, alpha)
+            if measure { pixels += (right - left) * (bottom - top) }
+        }
     }
+    return pixels
 }
 
 fn render_fill(s: *Server, c: *Client, q: []const u8) {
@@ -675,11 +724,22 @@ fn render_fill(s: *Server, c: *Client, q: []const u8) {
     if target == null { render_error(c, BAD_PICTURE, dst_id); return }
     if target.source != null { render_error(c, 8, dst_id); return }
     let color = render_color(c, q, 12)
-    if s.images.renderer.draws && device_rectangles(s, c, q, target, &color) { return }
+    var fb: u8
+    if s.images.renderer.draws {
+        fb = device_render_plan(q[4], null, null, target)
+        if fb == GPU_FB_NONE {
+            if device_rectangles(s, c, q, target, &color) { return }
+            fb = GPU_FB_SUBMIT
+        }
+    }
     if fill_plain(q[4], target) {
         if !pixmap_open(target.pixmap, true) { render_error(c, 11, 0); return }
         // Pixman takes the upper byte too.
-        fill_mask(c, q, target.pixmap, color.alpha as u32 >> 8)
+        let pixels = fill_mask(c, q, target.pixmap, color.alpha as u32 >> 8, s.metrics.on)
+        if s.metrics.on {
+            if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+            metrics_xrender(&s.metrics, q[4], false, pixels)
+        }
         return
     }
     let src = pixman_image_create_solid_fill(&color)
@@ -688,10 +748,21 @@ fn render_fill(s: *Server, c: *Client, q: []const u8) {
     var dst: PictureView
     if !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
     defer view_finish(&dst, true)
+    let count_op = s.metrics.on && (q[4] == 1 || q[4] == 3)
+    var pixels: i64
     for off in 20..q.len by 8 {
-        pixman_image_composite32(q[4] as u32, src, null, dst.color.image, 0, 0, 0, 0,
-            render_i16(c, q, off), render_i16(c, q, off + 2),
-            read16(q, off + 4, c.big) as i32, read16(q, off + 6, c.big) as i32)
+        let rx = render_i16(c, q, off)
+        let ry = render_i16(c, q, off + 2)
+        let rw = read16(q, off + 4, c.big) as i32
+        let rh = read16(q, off + 6, c.big) as i32
+        pixman_image_composite32(q[4] as u32, src, null, dst.color.image, 0, 0, 0, 0, rx, ry, rw, rh)
+        if count_op {
+            pixels += render_clipped_pixels(target, dst.color.surface.width, dst.color.surface.height, rx as i64, ry as i64, rw as i64, rh as i64)
+        }
+    }
+    if s.metrics.on {
+        if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+        if count_op { metrics_xrender(&s.metrics, q[4], false, pixels) }
     }
 }
 
@@ -934,15 +1005,20 @@ fn glyph_mask_free(mask: *GlyphMask) {
 }
 
 // Text for the renderer. The first pass over the glyphs is done.
-fn glyph_device(s: *Server, c: *Client, q: []const u8, source: *Picture, target: *Picture, format: u32, given: *const GlyphRun) -> bool {
-    if !device_renders(q[4], source, null, target) { return false }
+fn glyph_device(s: *Server, c: *Client, q: []const u8, source: *Picture, target: *Picture, format: u32, given: *const GlyphRun, fb: *u8) -> bool {
+    fb[0] = device_render_plan(q[4], source, null, target)
+    if fb[0] != GPU_FB_NONE { return false }
+    fb[0] = GPU_FB_SUBMIT
     let image = device_image(target)
     var run = given[0]
     run.left = max_i64(run.left, 0)
     run.top = max_i64(run.top, 0)
     run.right = min_i64(run.right, image.width)
     run.bottom = min_i64(run.bottom, image.height)
-    if run.left >= run.right || run.top >= run.bottom { return true }
+    if run.left >= run.right || run.top >= run.bottom {
+        if s.metrics.on && (q[4] == 1 || q[4] == 3) { metrics_xrender(&s.metrics, q[4], true, 0) }
+        return true
+    }
     var spread: PxRegion
     pixman_region32_init(&spread)
     defer pixman_region32_fini(&spread)
@@ -952,12 +1028,21 @@ fn glyph_device(s: *Server, c: *Client, q: []const u8, source: *Picture, target:
         if !glyph_walk(s, c, q, &run, true) { return false }
         run.spread = null
         // Pixman draws a gradient anew for each glyph.
-        if run.mixed || (source.source != null && source.source.kind != 33) { return run.glyphs <= LAYERS_LIMIT && device_glyphs(s, c, q, source, target, &run) }
+        if run.mixed || (source.source != null && source.source.kind != 33) {
+            if run.glyphs > LAYERS_LIMIT {
+                if s.metrics.on { fb[0] = GPU_FB_UNSUPPORTED }
+                return false
+            }
+            return device_glyphs(s, c, q, source, target, &run)
+        }
         kind = RF_A8
         if run.words { kind = RF_ARGB }
     }
     // Such masks have their own bits.
-    if kind == RF_A1 || kind == RF_RGB565 || kind == RF_A4 { return false }
+    if kind == RF_A1 || kind == RF_RGB565 || kind == RF_A4 {
+        if s.metrics.on { fb[0] = GPU_FB_UNSUPPORTED }
+        return false
+    }
     var mask: GlyphMask
     defer glyph_mask_free(&mask)
     if !glyph_mask(s, c, q, &run, kind, &mask) { return false }
@@ -1043,7 +1128,8 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     defer { if run.list != &few[0] { heap_free(run.list as *u8) } }
     if !glyph_walk(s, c, q, &run, false) { return }
     text_note(s.render as *RenderState, &run)
-    if s.images.renderer.draws && glyph_device(s, c, q, source, target, format, &run) { return }
+    var fb: u8
+    if s.images.renderer.draws && glyph_device(s, c, q, source, target, format, &run, &fb) { return }
     var src: PictureView
     var dst: PictureView
     defer view_finish(&src, false)
@@ -1055,20 +1141,35 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     run.bottom = min_i64(run.bottom, dst.color.surface.height)
     let width = run.right - run.left
     let height = run.bottom - run.top
-    if width <= 0 || height <= 0 { return }
+    if width <= 0 || height <= 0 {
+        if s.metrics.on {
+            if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+            if q[4] == 1 || q[4] == 3 { metrics_xrender(&s.metrics, q[4], false, 0) }
+        }
+        return
+    }
     run.source = src.color.image
     run.target = dst.color.image
-    if glyph_list(s.render as *RenderState, &run, q[4] as u32, format) { return }
-    if format == 0 { glyph_walk(s, c, q, &run, true); return }
-    if image_stride(width, render_depth(format)) * height > GLYPH_BYTES_LIMIT { render_error(c, 11, 0); return }
-    run.mask = pixman_image_create_bits(px_format(format), width as i32, height as i32, null, 0)
-    if run.mask == null { render_error(c, 11, 0); return }
-    defer pixman_image_unref(run.mask)
-    if render_depth(format) >= 16 { pixman_image_set_component_alpha(run.mask, 1) }
-    if !glyph_walk(s, c, q, &run, true) { return }
-    pixman_image_composite32(q[4] as u32, run.source, run.mask, run.target,
-        (run.source_x + run.left - run.x0) as i32, (run.source_y + run.top - run.y0) as i32,
-        0, 0, run.left as i32, run.top as i32, width as i32, height as i32)
+    var drawn = glyph_list(s.render as *RenderState, &run, q[4] as u32, format)
+    if !drawn && format == 0 { let _ = glyph_walk(s, c, q, &run, true); drawn = true }
+    if !drawn {
+        if image_stride(width, render_depth(format)) * height > GLYPH_BYTES_LIMIT { render_error(c, 11, 0); return }
+        run.mask = pixman_image_create_bits(px_format(format), width as i32, height as i32, null, 0)
+        if run.mask == null { render_error(c, 11, 0); return }
+        defer pixman_image_unref(run.mask)
+        if render_depth(format) >= 16 { pixman_image_set_component_alpha(run.mask, 1) }
+        if !glyph_walk(s, c, q, &run, true) { return }
+        pixman_image_composite32(q[4] as u32, run.source, run.mask, run.target,
+            (run.source_x + run.left - run.x0) as i32, (run.source_y + run.top - run.y0) as i32,
+            0, 0, run.left as i32, run.top as i32, width as i32, height as i32)
+    }
+    if s.metrics.on {
+        if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+        if q[4] == 1 || q[4] == 3 {
+            let pixels = render_clipped_pixels(target, dst.color.surface.width, dst.color.surface.height, run.left, run.top, width, height)
+            metrics_xrender(&s.metrics, q[4], false, pixels)
+        }
+    }
 }
 
 fn render_request_valid(minor: u8, len: i64) -> bool {
@@ -1186,7 +1287,14 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
     if traps { anchor = 2 }
     let x = render_i16(c, q, 20) - (shapes[anchor] >> 16)
     let y = render_i16(c, q, 22) - (shapes[anchor + 1] >> 16)
-    if s.images.renderer.draws && device_shapes(s, q[4], source, target, traps, mask, x, y, count, words, shapes, format == 0) { return }
+    var fb: u8
+    if s.images.renderer.draws {
+        fb = device_shapes_plan(q[4], source, target, count, format == 0)
+        if fb == GPU_FB_NONE {
+            if device_shapes(s, q[4], source, target, traps, mask, x, y, count, words, shapes, format == 0) { return }
+            fb = GPU_FB_SUBMIT
+        }
+    }
     var src: PictureView
     var dst: PictureView
     defer view_finish(&src, false)
@@ -1205,6 +1313,16 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
                 mask, x, y, 0, 0, batch as i32, data)
         }
         index += batch
+    }
+    if s.metrics.on {
+        if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
+        if q[4] == 1 || q[4] == 3 {
+            var around: PxBox
+            shapes_around(shapes, count, traps, &around)
+            let pixels = render_clipped_pixels(target, dst.color.surface.width, dst.color.surface.height,
+                around.x1 as i64, around.y1 as i64, around.x2 as i64 - around.x1 as i64, around.y2 as i64 - around.y1 as i64)
+            metrics_xrender(&s.metrics, q[4], false, pixels)
+        }
     }
 }
 

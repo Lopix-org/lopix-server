@@ -7,6 +7,7 @@
 // Like render_device.fsc this only draws where the pixels are already on the
 // device, or come from there.
 import std.math
+import core.metrics
 import core.model
 import core.windows
 import display.composite
@@ -52,39 +53,52 @@ fn named_storage(s: *Server, id: u32) -> bool {
 
 fn core_far(image: *const Image) -> bool { return image.memory != image.serial }
 
-// Whether the renderer does this. Changes nothing. The first four bytes of a
-// long request are not in their place yet, so `op` and `data` stand for them.
-fn core_plan(s: *Server, c: *Client, op: u8, data: u8, q: []const u8, plan: *CorePlan) -> bool {
+// The gate and the request handler share this decision. Long requests
+// have their first four bytes moved after the gate checks them.
+fn core_plan(s: *Server, c: *Client, op: u8, data: u8, q: []const u8, plan: *CorePlan) -> u8 {
     let r = &s.images.renderer
-    if !r.draws || s.images.copies == null || q.len < 12 { return false }
-    if op != 61 && op != 62 && op != 70 && op != 72 { return false }
-    if (op == 62 && q.len != 28) || (op == 61 && q.len != 16) || (op == 72 && q.len < 24) { return false }
+    if !r.on || !r.draws || r.lost || r.tired || r.resting { return GPU_FB_UNAVAILABLE }
+    if s.images.copies == null { return GPU_FB_MEMORY }
+    if q.len < 12 || (op != 61 && op != 62 && op != 70 && op != 72) { return GPU_FB_UNSUPPORTED }
+    if (op == 62 && q.len != 28) || (op == 61 && q.len != 16) || (op == 72 && q.len < 24) { return GPU_FB_UNSUPPORTED }
     var target = read32(q, 4, c.big)
     var asked: bool
     if op == 62 {
         plan.from = core_plain(s, target, &plan.source)
-        if plan.from == null || !stream_reads(plan.from) { return false }
+        if plan.from == null { return core_missing(s, target) }
+        if !stream_reads(plan.from) { return GPU_FB_UNSUPPORTED }
         asked = core_far(plan.from) || plan.from.derived || (plan.source.window == null && named_storage(s, target))
         target = read32(q, 8, c.big)
     }
     plan.image = core_plain(s, target, &plan.surface)
-    if plan.image == null || !stream_takes(plan.image, asked || device_only(plan.surface.window)) { return false }
+    if plan.image == null { return core_missing(s, target) }
+    let why = stream_target_plan(plan.image, asked || device_only(plan.surface.window))
+    if why != GPU_FB_NONE { return why }
     // Pixels from a client start in main memory. They stay there when they can.
-    if op == 72 && !core_far(plan.image) { return false }
+    if op == 72 && !core_far(plan.image) { return GPU_FB_MEMORY }
     if op == 61 {
         let w = plan.surface.window
-        return w != null && data <= 1 && window_has_background(w) && !w.meta.parent_relative && w.meta.background_pixmap == null
+        if w != null && data <= 1 && window_has_background(w) && !w.meta.parent_relative && w.meta.background_pixmap == null { return GPU_FB_NONE }
+        return GPU_FB_UNSUPPORTED
     }
     var at: i64 = 8
     if op == 62 { at = 12 }
     let gc = draw_gc(s, read32(q, at, c.big))
-    if gc == null || gc.depth != plan.surface.depth || (op == 70 && gc.values[8] != 0) { return false }
+    if gc == null || gc.depth != plan.surface.depth || (op == 70 && gc.values[8] != 0) { return GPU_FB_UNSUPPORTED }
     plan.gc = gc
     var all = DrawBox { right: plan.surface.width, bottom: plan.surface.height }
-    if !draw_replace(&plan.surface, gc, &all) { return false }
-    if op == 62 { return plan.source.depth == plan.surface.depth && (plan.source.window == null || draw_linear(&plan.source)) }
-    if op == 72 { return data == 2 && q[20] == 0 && q[21] == plan.surface.depth && plan.surface.depth >= 24 }
-    return true
+    if !draw_replace(&plan.surface, gc, &all) { return GPU_FB_UNSUPPORTED }
+    if op == 62 && (plan.source.depth != plan.surface.depth || (plan.source.window != null && !draw_linear(&plan.source))) { return GPU_FB_UNSUPPORTED }
+    if op == 72 && (data != 2 || q[20] != 0 || q[21] != plan.surface.depth || plan.surface.depth < 24) { return GPU_FB_UNSUPPORTED }
+    return GPU_FB_NONE
+}
+
+fn core_missing(s: *Server, id: u32) -> u8 {
+    if s.metrics.on {
+        let w = find_window(s, id)
+        if w != null && !w.input_only && w.image == null { return GPU_FB_MEMORY }
+    }
+    return GPU_FB_UNSUPPORTED
 }
 
 fn core_region(region: *PxRegion, box: DrawBox) {
@@ -93,9 +107,11 @@ fn core_region(region: *PxRegion, box: DrawBox) {
 }
 
 // True when the request is done.
-fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
+fn core_on_device(s: *Server, c: *Client, q: []const u8, fallback: *u8) -> bool {
     var plan: CorePlan
-    if !core_plan(s, c, q[0], q[1], q, &plan) { return false }
+    fallback[0] = core_plan(s, c, q[0], q[1], q, &plan)
+    if fallback[0] != GPU_FB_NONE { return false }
+    fallback[0] = GPU_FB_SUBMIT
     let r = &s.images.renderer
     let image = plan.image
     let wide = plan.surface.width
@@ -167,6 +183,7 @@ fn core_on_device(s: *Server, c: *Client, q: []const u8) -> bool {
     pixman_region32_translate(&region, left as i32, up as i32)
     if plan.source.window != null { left -= plan.source.window.store_x as i64; up -= plan.source.window.store_y as i64 }
     let ok = stream_copy(r, image, plan.from, &region, dx + left, dy + up)
+    if ok && s.metrics.on { metrics_copyarea(&s.metrics, true, stream_bytes(&region) / 4) }
     pixman_region32_fini(&region)
     if ok && plan.gc.values[16] != 0 { draw_copy_expose(c, q, area, valid) }
     return ok

@@ -109,7 +109,7 @@ struct Kms {
     pointer: Pointer,
     // The port was probed, or a commit failed: compare the monitor and light it.
     look: bool,
-    poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor,
+    poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor, metrics: *Metrics,
 }
 
 // The outputs of one card, in the order of Server.outputs. Zero is an output
@@ -816,7 +816,7 @@ fn kms_retire(k: *Kms, restore: bool) {
     if k.staging != null { heap_free(k.staging as *u8) }
     if k.way.connector != null { k.way.connector.held = false }
     let next = Kms { fd: k.fd, card: k.card, all: k.all, index: k.index, clock: k.clock,
-        cursor: k.cursor, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag,
+        cursor: k.cursor, metrics: k.metrics, known: k.known, port_kind: k.port_kind, port_number: k.port_number, tag: k.tag,
         plates: Plates { make: k.plates.make, told: k.plates.told, worked: k.plates.worked },
         flip: FlipState { gone: k.flip.gone, image_shown: k.flip.image_shown, own_shown: k.flip.own_shown } }
     k[0] = next
@@ -853,9 +853,12 @@ fn kms_first_picture(k: *Kms, s: *Server) -> bool {
     renderer_paint_now(s)
     let view = rr.mode_active(&k.options)
     if view != null && view.scale != 0 {
-        return scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode)
+        if !scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode) { return false }
+        metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
+        return true
     }
     kms_paint(k, s, &k.screens[0], k.options.x, k.options.y, &k.mode)
+    metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
     return true
 }
 
@@ -967,13 +970,16 @@ fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
     pointer_draw(k)
     renderer_paint_now(s)
     if view != null && view.scale != 0 {
-        return list.x as u32 + view.width as u32 <= root.width as u32 &&
-            list.y as u32 + view.height as u32 <= root.height as u32 &&
-            scale_paint(k, s, front, list.x, list.y, view, &k.mode)
+        if list.x as u32 + view.width as u32 > root.width as u32 ||
+            list.y as u32 + view.height as u32 > root.height as u32 ||
+            !scale_paint(k, s, front, list.x, list.y, view, &k.mode) { return false }
+        metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
+        return true
     }
     if list.x as u32 + k.mode.width as u32 > root.width as u32 ||
        list.y as u32 + k.mode.height as u32 > root.height as u32 { return false }
     kms_paint(k, s, front, list.x, list.y, &k.mode)
+    metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
     return true
 }
 
@@ -1053,7 +1059,7 @@ fn kms_power(s: *Server, on: bool) -> bool {
     return on
 }
 
-fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
+fn kms_events_impl(owner: *Kms, events: []const u8, received: u64, received_ns: i64) -> bool {
     var pos: i64
     while pos < events.len {
         if events.len - pos < 8 { return false }
@@ -1075,15 +1081,25 @@ fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
             if k.clock != null && usec < 1000000 {
                 frame_observe(k.clock, sequence, sec as u64 * 1000000 + usec as u64, received)
             }
-            flip_done(k)
+            flip_done_at(k, received_ns)
         }
         pos += n
     }
     return true
 }
 
+fn kms_events_at(owner: *Kms, events: []const u8, received: u64) -> bool {
+    var received_ns: i64 = 0x7fffffffffffffff
+    if received <= 0x7fffffffffffffffu64 / 1000 { received_ns = (received * 1000) as i64 }
+    return kms_events_impl(owner, events, received, received_ns)
+}
+
+fn kms_events_ns(owner: *Kms, events: []const u8, received_ns: i64) -> bool {
+    return kms_events_impl(owner, events, max_i64(0, received_ns) as u64 / 1000, received_ns)
+}
+
 fn kms_events(k: *Kms, events: []const u8) -> bool {
-    return kms_events_at(k, events, os_clock_ns() as u64 / 1000)
+    return kms_events_ns(k, events, os_clock_ns())
 }
 
 fn kms_dispatch(k: *Kms) -> bool {
@@ -1274,9 +1290,17 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
     var w = m.width
     var h = m.height
     if view != null { w = view.width; h = view.height }
-    if !whole && kms_scene_same(s, buf, x, y, w, h) {
-        let action = kms_paint_parts(k, s, buf, x, y, w, h, m, view)
-        if action != KMS_PRESENT_IDLE { return action }
+    var full_why = SCANOUT_FULL_REPAINT
+    if !whole {
+        if kms_scene_same(s, buf, x, y, w, h) {
+            let action = kms_paint_parts(k, s, buf, x, y, w, h, m, view)
+            if action != KMS_PRESENT_IDLE { return action }
+            if buf.lacks.complex { full_why = SCANOUT_FULL_COMPLEX }
+            else if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { full_why = SCANOUT_FULL_REPAINT }
+            else { full_why = SCANOUT_FULL_COMPLEX }
+        } else {
+            full_why = SCANOUT_FULL_INVALID
+        }
     }
     if view == null { kms_paint(k, s, buf, x, y, m) }
     else {
@@ -1284,6 +1308,7 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
         if !scale_paint_at(k, s, buf, x, y, view, m, time) { return KMS_PRESENT_ERROR }
         kms_record_scene(k, s, buf, x, y, w, h, time)
     }
+    metrics_scanout_full(&s.metrics, full_why)
     let other = &k.screens[k.front]
     if whole || !kms_scene_same(s, other, x, y, w, h) { kms_buffer_invalidate(other) }
     return KMS_PRESENT_FULL
@@ -1444,6 +1469,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16) -> bool {
     renderer_paint_now(s)
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m) }
     else { kms_paint(k, s, back, x, y, m) }
+    if ready { metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID) }
     if !ready || !kms_switch_on(k, s, back.id, m) {
         if resize && k.flip.gone { k.maybe = pair }
         else if resize { for i in 0..2 { kms_free_buffer(k, &pair[i]) } }

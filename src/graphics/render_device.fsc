@@ -15,6 +15,7 @@
 // Others stay in main memory, where their client put them.
 import std.math
 import std.mem
+import core.metrics
 import core.model
 import core.windows
 import display.composite
@@ -61,15 +62,25 @@ fn device_reads(p: *Picture, target: *const Image) -> bool {
     return stream_reads(image) && (target == null || !image_same_storage(image, target))
 }
 
-// Whether the renderer does this. Changes nothing.
-fn device_renders(op: u8, source: *Picture, mask: *Picture, target: *Picture) -> bool {
-    if op > 12 || target == null || target.alpha != null || target.source != null { return false }
+// Return the same decision to the gate, the renderer and its counters.
+fn device_render_plan(op: u8, source: *Picture, mask: *Picture, target: *Picture) -> u8 {
+    if op > 12 || target == null || target.alpha != null || target.source != null { return GPU_FB_UNSUPPORTED }
     let image = device_image(target)
-    if image == null || !image.all.renderer.draws { return false }
-    if source != null && !device_reads(source, image) { return false }
-    if mask != null && !device_reads(mask, image) { return false }
+    if image == null {
+        if target.window != null { return GPU_FB_MEMORY }
+        return GPU_FB_UNSUPPORTED
+    }
+    let r = &image.all.renderer
+    if !r.on || !r.draws || r.lost || r.tired || r.resting { return GPU_FB_UNAVAILABLE }
+    if source != null && !device_reads(source, image) { return GPU_FB_UNSUPPORTED }
+    if mask != null && !device_reads(mask, image) { return GPU_FB_UNSUPPORTED }
     let asked = device_asks(source) || device_asks(mask) || device_only(target.window)
-    return stream_takes(image, asked)
+    return stream_target_plan(image, asked)
+}
+
+fn device_shapes_plan(op: u8, source: *Picture, target: *Picture, count: i64, one_by_one: bool) -> u8 {
+    if !op_leaves(op) || (one_by_one && count > LAYERS_LIMIT) { return GPU_FB_UNSUPPORTED }
+    return device_render_plan(op, source, null, target)
 }
 
 // The region of a picture where it may be read, or drawn to with `dst`.
@@ -84,7 +95,7 @@ fn device_clip(p: *Picture, region: *PxRegion, dx: i32, dy: i32) -> bool {
 }
 
 struct Brush {
-    r: *Renderer, target: *Picture, image: *Image, op: u8,
+    r: *Renderer, metrics: *Metrics, target: *Picture, image: *Image, op: u8,
     // Where drawing may go at all.
     clip: PxRegion,
     first: *RenderDraw, last: *RenderDraw, count: i64, bytes: i64,
@@ -92,6 +103,7 @@ struct Brush {
 
 fn brush_start(s: *Server, b: *Brush, target: *Picture, op: u8) -> bool {
     b.r = &s.images.renderer
+    b.metrics = &s.metrics
     b.target = target
     b.op = op
     b.image = device_image(target)
@@ -110,14 +122,20 @@ fn brush_end(b: *Brush, ok: bool) -> bool {
     var good = ok && !b.r.lost && (b.bytes == 0 || b.bytes <= STREAM_BUSY_BYTES - b.r.stream.bytes)
     let w = b.target.window
     if good && w != null && (w.store_x != 0 || w.store_y != 0) { good = brush_place(b, w.store_x, w.store_y) }
+    let count_op = good && b.metrics != null && b.metrics.on && (b.op == 1 || b.op == 3)
+    var pixels: i64
     var d = b.first
     while d != null {
         let next = d.next
         d.next = null
-        if good { stream_send(b.r, d) } else { stream_free(d) }
+        if good {
+            if count_op { pixels += stream_bytes(&d.region) / 4 }
+            stream_send(b.r, d)
+        } else { stream_free(d) }
         d = next
     }
     b.first = null
+    if count_op { metrics_xrender(b.metrics, b.op, true, pixels) }
     return good
 }
 
@@ -307,7 +325,6 @@ fn input_words(b: *Brush, d: *RenderDraw, input: *DrawInput, box: PxBox, bytes: 
 }
 
 fn device_composite(s: *Server, op: u8, source: *Picture, mask: *Picture, target: *Picture, place: *const i64) -> bool {
-    if !device_renders(op, source, mask, target) { return false }
     var b: Brush
     var none: bool
     if !brush_start(s, &b, target, op) { return brush_end(&b, false) }
@@ -324,7 +341,6 @@ fn device_composite(s: *Server, op: u8, source: *Picture, mask: *Picture, target
 
 // Rectangles of one color. Those that lie over each other come one by one.
 fn device_rectangles(s: *Server, c: *Client, q: []const u8, target: *Picture, color: *const PxColor) -> bool {
-    if !device_renders(q[4], null, null, target) { return false }
     var b: Brush
     var ok = brush_start(s, &b, target, q[4])
     var d: *RenderDraw
@@ -361,8 +377,6 @@ fn op_leaves(op: u8) -> bool { return op == 2 || op == 3 || op == 4 || op == 8 |
 
 // Trapezoids or triangles: pixman makes the mask, as it does for itself.
 fn device_shapes(s: *Server, op: u8, source: *Picture, target: *Picture, traps: bool, mask: u32, x: i32, y: i32, count: i64, words: i64, shapes: *i32, one_by_one: bool) -> bool {
-    if !op_leaves(op) || !device_renders(op, source, null, target) { return false }
-    if one_by_one && count > LAYERS_LIMIT { return false }
     var b: Brush
     var ok = brush_start(s, &b, target, op)
     var batch = count
@@ -449,7 +463,16 @@ fn device_text(s: *Server, op: u8, source: *Picture, target: *Picture, run: *con
 
 // The clips of the inputs may leave nothing.
 fn brush_finish(b: *Brush, d: *RenderDraw, ok: bool) -> bool {
-    if ok && d.region.extents.x1 == d.region.extents.x2 { let _ = brush_end(b, false); return !b.r.lost }
+    if ok && d.region.extents.x1 == d.region.extents.x2 {
+        let m = b.metrics
+        let op = b.op
+        let _ = brush_end(b, false)
+        if !b.r.lost {
+            if m != null && m.on && (op == 1 || op == 3) { metrics_xrender(m, op, true, 0) }
+            return true
+        }
+        return false
+    }
     return brush_end(b, ok)
 }
 

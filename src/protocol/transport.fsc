@@ -32,8 +32,10 @@ import backends.native.direct
 import gpu.dri3
 import gpu.cpu_wait
 import graphics.gles
+import graphics.render
 import graphics.render_gate
 import graphics.renderer
+import graphics.shm
 import gpu.ready
 import backends.native.native_display
 import display.saver
@@ -280,6 +282,17 @@ fn request_light(op: u8, bytes: i64) -> bool {
     return op == 127 || ((op == 18 || (op >= 55 && op <= 60)) && bytes <= 256)
 }
 
+// Drawing and compositing requests timed in dispatch-batch render metrics.
+@inline(always)
+fn request_renders(op: u8, minor: u8) -> bool {
+    if (op >= 61 && op <= 72) || (op >= 74 && op <= 77) { return true }
+    if op == SHM_OPCODE { return minor == 3 }
+    if op == RENDER_OPCODE {
+        return minor == 8 || (minor >= 10 && minor <= 13) || (minor >= 23 && minor <= 26) || minor == 32
+    }
+    return false
+}
+
 fn deadline_earlier(current: i64, candidate: i64) -> i64 {
     if candidate < 0 { return current }
     if current < 0 || candidate < current { return candidate }
@@ -422,7 +435,13 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         // behind the backing updates, even when it sent no requests.
         let state = s.composite as *CompositeState
         if c.out_len != 0 || (state != null && (state.may_wait || state.late != null)) {
-            composite_after_requests(s)
+            if s.metrics.on && state != null && state.late != null {
+                let t0 = clock_ns()
+                composite_after_requests(s)
+                metrics_render_batch(&s.metrics, max_i64(0, clock_ns() - t0), false)
+            } else {
+                composite_after_requests(s)
+            }
         }
         return BATCH_IDLE
     }
@@ -431,29 +450,36 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     if priority < 0 { quota = 64 }
     if priority > 0 { quota = 192 }
     let slice_ns = request_slice_ns(s)
+    let measure = s.metrics.on
     var ran: bool
-    defer composite_after_requests(s)
+    var batch_rendered: bool
+    var batch_render_ns: i64
+    var outcome: i64 = BATCH_QUOTA
     for i in 0..quota {
-        if c.sync_wait || c.wake_ns != 0 { return BATCH_IDLE }
-        if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { return BATCH_IDLE }
+        if c.sync_wait || c.wake_ns != 0 { outcome = BATCH_IDLE; break }
+        if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { outcome = BATCH_IDLE; break }
         let b = c.input[c.start..c.in_len]
         if !c.active {
-            if s.reset_pending { return BATCH_IDLE }
+            if s.reset_pending { outcome = BATCH_IDLE; break }
             let n = accept_setup(s, c, b)
-            if n == 0 { return BATCH_IDLE }
+            if n == 0 { outcome = BATCH_IDLE; break }
             c.start += n
             ran = true
             continue
         }
-        if s.grab >= 0 && s.grab != c.slot && !c.impervious { return BATCH_IDLE }
-        if b.len < 4 { return BATCH_IDLE }
+        if s.grab >= 0 && s.grab != c.slot && !c.impervious { outcome = BATCH_IDLE; break }
+        if b.len < 4 { outcome = BATCH_IDLE; break }
         var len = read16(b, 2, c.big) as i64 * 4
         var skip: i64
         if len == 0 {
             if !c.large {
                 if slice_expired_with(budget, slice_ns) {
-                    if ran { return BATCH_YIELD }
-                    return BATCH_EXPIRED
+                    if ran { outcome = BATCH_YIELD } else { outcome = BATCH_EXPIRED }
+                    break
+                }
+                if measure && c.pending_input_ns != 0 {
+                    metrics_input_wait(&s.metrics, max_i64(0, clock_ns() - c.pending_input_ns))
+                    c.pending_input_ns = 0
                 }
                 c.seq += 1
                 c.minor = b[1] as u16
@@ -462,31 +488,48 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
                 ran = true
                 continue
             }
-            if b.len < 8 { return BATCH_IDLE }
+            if b.len < 8 { outcome = BATCH_IDLE; break }
             len = read32(b, 4, c.big) as i64 * 4
             if len < 8 || len > MAX_REQUEST {
                 if slice_expired_with(budget, slice_ns) {
-                    if ran { return BATCH_YIELD }
-                    return BATCH_EXPIRED
+                    if ran { outcome = BATCH_YIELD } else { outcome = BATCH_EXPIRED }
+                    break
                 }
+                c.pending_input_ns = 0
                 c.seq += 1
                 c.minor = b[1] as u16
                 send_error(c, b[0], 16, 0)
                 c.closing = true
                 c.reason = "its request is longer than the server allows"
-                return BATCH_IDLE
+                outcome = BATCH_IDLE
+                break
             }
             skip = 4
         }
-        if b.len < len { return BATCH_IDLE }
+        if b.len < len { outcome = BATCH_IDLE; break }
         if s.dri3 != null { (s.dri3 as *DriState).cpu[c.slot].wake_ns = 0 }
-        if skip == 0 { composite_before_request(s, c, b[..len]) } else { composite_after_requests(s) }
-        if renderer_blocks(s, c, b[0], b[1], b[skip..len]) { return BATCH_IDLE }
-        if slice_expired_with(budget, slice_ns) {
-            if ran { return BATCH_YIELD }
-            return BATCH_EXPIRED
+        let comp = s.composite as *CompositeState
+        if measure && comp != null && comp.late != null {
+            let t0 = clock_ns()
+            if skip == 0 { composite_before_request(s, c, b[..len]) } else { composite_after_requests(s) }
+            if comp.late == null {
+                let dt = clock_ns() - t0
+                if dt > 0 { batch_render_ns += dt }
+                batch_rendered = true
+            }
+        } else {
+            if skip == 0 { composite_before_request(s, c, b[..len]) } else { composite_after_requests(s) }
         }
-        if s.dri3 != null && cpu_waits(s, c, b[0], b[1], b[skip..len]) { return BATCH_IDLE }
+        if renderer_blocks(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
+        if slice_expired_with(budget, slice_ns) {
+            if ran { outcome = BATCH_YIELD } else { outcome = BATCH_EXPIRED }
+            break
+        }
+        if s.dri3 != null && cpu_waits(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
+        if measure && c.pending_input_ns != 0 {
+            metrics_input_wait(&s.metrics, max_i64(0, clock_ns() - c.pending_input_ns))
+            c.pending_input_ns = 0
+        }
         // Move the opcode to the extended length word to normalize in place.
         if skip != 0 {
             b[4] = b[0]
@@ -497,14 +540,43 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         c.minor = b[1] as u16
         if s.images.renderer.draws { renderer_area(s, c, b[skip..len]) }
         let answer = c.passed + c.out_len as u64
-        dispatch_request(s, c, b[skip..len])
+        if measure && request_renders(b[skip], b[skip + 1]) {
+            let t0 = clock_ns()
+            dispatch_request(s, c, b[skip..len])
+            let dt = clock_ns() - t0
+            if dt > 0 { batch_render_ns += dt }
+            batch_rendered = true
+        } else {
+            dispatch_request(s, c, b[skip..len])
+        }
         if c.taken_at != 0 { output_taken(c, answer) }
         s.images.area_of = null
         c.start += len
         ran = true
         if request_light(b[skip], len) { budget.light += 1 } else { budget.light = 0 }
     }
-    return BATCH_QUOTA
+    let comp = s.composite as *CompositeState
+    if measure && comp != null && comp.late != null {
+        let t0 = clock_ns()
+        composite_after_requests(s)
+        let dt = clock_ns() - t0
+        if dt > 0 { batch_render_ns += dt }
+        batch_rendered = true
+    } else {
+        composite_after_requests(s)
+    }
+    if measure {
+        if batch_rendered {
+            metrics_render_batch(&s.metrics, batch_render_ns, outcome == BATCH_YIELD)
+        }
+        if c.failed || c.closing {
+            c.pending_input_ns = 0
+        } else if request_waits(c) {
+            if c.pending_input_ns == 0 { c.pending_input_ns = clock_ns() }
+            metrics_input_deferred(&s.metrics)
+        }
+    }
+    return outcome
 }
 
 // Reuse storage across a burst of captures. Only an existing service pass
@@ -693,7 +765,12 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             let c = token_client(s, token)
             if c == null { continue }
-            if (events[i].flags & 1) != 0 && !c.closing { receive(c) }
+            if (events[i].flags & 1) != 0 && !c.closing {
+                receive(c)
+                if s.metrics.on && !c.failed && c.pending_input_ns == 0 && request_waits(c) {
+                    c.pending_input_ns = clock_ns()
+                }
+            }
             // Reading may be paused when the client leaves. Its requests run first.
             else if (events[i].flags & 24) != 0 && !(request_waits(c) && may_run(s, c)) { c.failed = true }
         }
@@ -756,6 +833,9 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                     next_slot = i
                 }
                 if !c.failed && flush_one(s, c) { poll_now = true }
+            } else if stopped && !c.failed && s.metrics.on && !c.closing && request_waits(c) {
+                if c.pending_input_ns == 0 { c.pending_input_ns = clock_ns() }
+                metrics_input_deferred(&s.metrics)
             }
             if s.grab != grab_before { poll_now = true }
             if !c.failed && !c.active {

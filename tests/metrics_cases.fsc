@@ -1,6 +1,8 @@
 // The counters of --metrics-v1 against areas worked out by hand. The printed
 // line and the options are checked from outside in present_metrics.fsc.
 import core.slots
+import core.clock
+import std.fmt
 import std.mem
 import std.os
 import std.testing
@@ -10,10 +12,19 @@ import core.syncproto
 import core.windows
 import display.composite
 import display.present
+import display.present_device
 import graphics.draw
+import graphics.draw_device
+import graphics.image
 import graphics.pixman
 import graphics.regions
+import graphics.render
+import graphics.render_device
+import protocol.transport
 import protocol.wire
+import backends.native.flip
+import backends.native.kms
+import backends.native.lacks
 import metrics_report
 
 fn begin(width: u16, height: u16) -> *Server {
@@ -82,7 +93,8 @@ fn known_area() {
     show(s, Shot { window: ROOT, pixmap: c.base + 2, x: 2, y: 1, extra: ROOT })
     test_expect(m.present_accepted == 1 && m.present_queue_peak == 1 && m.present_copy == 0, "accepted, not yet copied")
     let _ = present_tick(s)
-    test_expect(m.present_copy == 1 && m.present_cpu_bytes == 24 && other.out_len == 112,
+    test_expect(m.present_copy == 1 && m.present_cpu_bytes == 24 && m.present_cpu_ops == 1 &&
+        m.present_cpu_pixels == 6 && m.present_gpu_pixels == 0 && m.present_flip_pixels == 0 && other.out_len == 112,
         "two listeners and an extra target are still one frame of 24 bytes")
     let p = s.windows[0].pixels
     test_expect(p != null && p[8] == 0x100000 && p[10] == 0x100002 && p[14] == 0x100003 && p[16] == 0x100005 &&
@@ -102,7 +114,8 @@ fn known_area() {
     // Counters belong to the process, not to the X session.
     server_disconnect(s, 1)
     server_disconnect(s, 0)
-    test_expect(reset_session(s) && !s.reset_pending && m.on && m.present_accepted == 1 && m.present_cpu_bytes == 24,
+    test_expect(reset_session(s) && !s.reset_pending && m.on && m.present_accepted == 1 && m.present_cpu_bytes == 24 &&
+        m.present_cpu_ops == 1 && m.present_cpu_pixels == 6,
         "a session reset keeps the counters")
 }
 
@@ -130,14 +143,16 @@ fn clipped() {
     pixman_region32_translate(&r.data, 40, 0)
     show(s, Shot { window: ROOT, pixmap: c.base + 1, update: c.base + 2 })
     let _ = present_tick(s)
-    test_expect(m.present_cpu_bytes == 52 && m.present_copy == 3 && m.present_accepted == 3,
+    test_expect(m.present_cpu_bytes == 52 && m.present_cpu_ops == 3 && m.present_cpu_pixels == 13 &&
+        m.present_copy == 3 && m.present_accepted == 3,
         "an empty region completes as a copy of no bytes")
 
     // A counter that is off stays at zero, and the frame is the same.
     s.metrics = Metrics {}
     show(s, Shot { window: ROOT, pixmap: c.base + 1 })
     let _ = present_tick(s)
-    test_expect(m.present_accepted == 0 && m.present_cpu_bytes == 0 && s.windows[0].pixels[15] == 0x10000f, "off")
+    test_expect(m.present_accepted == 0 && m.present_cpu_bytes == 0 && m.present_cpu_ops == 0 &&
+        m.present_cpu_pixels == 0 && s.windows[0].pixels[15] == 0x10000f, "off")
 }
 
 fn waiting_and_lost() {
@@ -176,7 +191,8 @@ fn waiting_and_lost() {
     test_expect(present_poll_ns(s, now) > now && m.present_copy_failed == 0 && m.present_skip == 0, "a failed copy is tried again first")
     let _ = present_poll_ns(s, now + 100000000)
     pm.surface.pixels = pixels
-    test_expect(m.present_copy_failed == 1 && m.present_skip == 1 && m.present_copy == 1 && m.present_cpu_bytes == 64,
+    test_expect(m.present_copy_failed == 1 && m.present_skip == 1 && m.present_copy == 1 &&
+        m.present_cpu_ops == 1 && m.present_cpu_bytes == 64 && m.present_cpu_pixels == 16,
         "a failed copy is both failed and skipped, without bytes")
 }
 
@@ -239,7 +255,487 @@ fn limits() {
     m = Metrics {}
     metrics_map(&m, false)
     metrics_copied(&m, 4, 2)
-    test_expect(m.cpu_map_reads == 0 && m.cpu_copy_bytes == 0, "nothing is counted when off")
+    metrics_xrender(&m, 1, false, 10)
+    metrics_xrender(&m, 3, true, 10)
+    metrics_copyarea(&m, false, 10)
+    metrics_copyarea(&m, true, 10)
+    metrics_gpu_fallback(&m, GPU_FB_MEMORY)
+    metrics_present_gpu_fb(&m, PRESENT_FB_MEMORY)
+    metrics_present_cpu_op(&m)
+    metrics_present_flip_pixels(&m, 4, 4)
+    metrics_scanout_cpu_op(&m)
+    metrics_scanout_cpu_pixels(&m, 4, 4)
+    metrics_scanout_full(&m, SCANOUT_FULL_REPAINT)
+    metrics_render_batch(&m, 500, true)
+    metrics_input_wait(&m, 500)
+    metrics_input_deferred(&m)
+    metrics_flip_complete(&m, 500)
+    metrics_flip_lost(&m)
+    metrics_flip_refused(&m)
+    metrics_flip_modeset(&m)
+    test_expect(m.cpu_map_reads == 0 && m.cpu_copy_bytes == 0 && m.xrender_src_cpu_ops == 0 &&
+        m.xrender_over_gpu_ops == 0 && m.copyarea_cpu_ops == 0 && m.copyarea_gpu_ops == 0 &&
+        m.gpu_fb[GPU_FB_MEMORY - 1] == 0 && m.present_gpu_fb[PRESENT_FB_MEMORY - 1] == 0 &&
+        m.present_cpu_ops == 0 && m.present_flip_pixels == 0 && m.scanout_cpu_ops == 0 &&
+        m.scanout_full_ops == 0 && m.render_batches == 0 && m.input_wait_count == 0 &&
+        m.input_wait_deferred == 0 && m.flip_complete_count == 0 && m.flip_lost == 0 &&
+        m.flip_refused == 0 && m.flip_modeset_fallback == 0 && !m.overflow,
+        "nothing is counted when off")
+
+    m = Metrics { on: true, xrender_over_cpu_pixels: METRICS_MAX - 5 }
+    metrics_xrender(&m, 3, false, 10)
+    test_expect(m.xrender_over_cpu_pixels == METRICS_MAX && m.overflow, "new pixel counters saturate and flag overflow")
+    m = Metrics { on: true }
+    metrics_render_batch(&m, -1, false)
+    test_expect(m.render_batch_ns == METRICS_MAX && m.render_batch_max_ns == METRICS_MAX && m.overflow,
+        "negative timing sample flags overflow")
+    m = Metrics { on: true }
+    metrics_render_batch(&m, 120, false)
+    metrics_render_batch(&m, 80, true)
+    metrics_render_batch(&m, 250, false)
+    test_expect(m.render_batches == 3 && m.render_batch_ns == 450 && m.render_batch_max_ns == 250 &&
+        m.render_batch_yields == 1 && !m.overflow, "batch timing sum, max and yields")
+    metrics_flip_complete(&m, 15000000)
+    metrics_flip_complete(&m, 8000000)
+    metrics_flip_modeset(&m)
+    test_expect(m.flip_complete_count == 2 && m.flip_complete_ns == 23000000 &&
+        m.flip_complete_max_ns == 15000000 && m.flip_modeset_fallback == 1 && !m.overflow,
+        "flip timing sum, max and modeset fallback")
+}
+
+fn render_send(s: *Server, c: *Client, q: []u8, minor: u8) {
+    q[0] = RENDER_OPCODE
+    q[1] = minor
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.seq += 1
+    c.out_len = 0
+    c.request_error = false
+    test_expect(handle_render(s, c, q), "a Render request")
+}
+
+fn draw_send(s: *Server, c: *Client, q: []u8, op: u8) {
+    q[0] = op
+    q[1] = 0
+    write16(q, 2, (q.len / 4) as u16, c.big)
+    c.seq += 1
+    c.out_len = 0
+    c.request_error = false
+    test_expect(handle_draw(s, c, q), "a core draw request")
+}
+
+fn create_picture(s: *Server, c: *Client, id: u32, drawable: u32, format: u32, mask: u32, val: u32) {
+    var q: [24]u8
+    write32(q[..], 4, id, c.big)
+    write32(q[..], 8, drawable, c.big)
+    write32(q[..], 12, format, c.big)
+    write32(q[..], 16, mask, c.big)
+    var len: i64 = 20
+    if mask != 0 { write32(q[..], 20, val, c.big); len = 24 }
+    render_send(s, c, q[..len], 4)
+}
+
+fn xrender_metrics() {
+    let s = begin(32, 32)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let pm_src = draw_allocate_pixmap(s, c, c.base + 1, 16, 12, 32, null)
+    let pm_dst = draw_allocate_pixmap(s, c, c.base + 2, 16, 12, 32, null)
+    let pm_a8 = draw_allocate_pixmap(s, c, c.base + 3, 12, 10, 8, null)
+    if pm_src == null || pm_dst == null || pm_a8 == null { test_expect(false, "xrender pixmaps"); return }
+    create_picture(s, c, c.base + 10, c.base + 1, RF_ARGB, 0, 0)
+    create_picture(s, c, c.base + 11, c.base + 2, RF_ARGB, 0, 0)
+    create_picture(s, c, c.base + 12, c.base + 3, RF_A8, 0, 0)
+
+    // Composite Src 10x6 -> 60 pixels.
+    var comp: [36]u8
+    comp[4] = 1
+    write32(comp[..], 8, c.base + 10, c.big)
+    write32(comp[..], 16, c.base + 11, c.big)
+    write16(comp[..], 32, 10, c.big)
+    write16(comp[..], 34, 6, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(!c.request_error && m.xrender_src_cpu_ops == 1 && m.xrender_src_cpu_pixels == 60 &&
+        m.xrender_over_cpu_ops == 0 && m.xrender_src_gpu_ops == 0, "XRender Composite Src counts exact pixels")
+
+    // Composite Over 8x5 -> 40 pixels.
+    comp[4] = 3
+    write16(comp[..], 28, 2, c.big)
+    write16(comp[..], 30, 2, c.big)
+    write16(comp[..], 32, 8, c.big)
+    write16(comp[..], 34, 5, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(m.xrender_over_cpu_ops == 1 && m.xrender_over_cpu_pixels == 40, "XRender Composite Over counts exact pixels")
+
+    // Destination clip to 4x3 at (4, 3): 8x5 at (2, 2) intersects to 4x3 = 12 pixels.
+    var clip: [20]u8
+    write32(clip[..], 4, c.base + 11, c.big)
+    write16(clip[..], 12, 4, c.big)
+    write16(clip[..], 14, 3, c.big)
+    write16(clip[..], 16, 4, c.big)
+    write16(clip[..], 18, 3, c.big)
+    render_send(s, c, clip[..], 6)
+    render_send(s, c, comp[..], 8)
+    test_expect(m.xrender_over_cpu_ops == 2 && m.xrender_over_cpu_pixels == 52, "XRender clipped destination counts clipped pixels")
+
+    // Op Clear (0) is neither Src nor Over.
+    comp[4] = 0
+    render_send(s, c, comp[..], 8)
+    test_expect(m.xrender_src_cpu_ops == 1 && m.xrender_over_cpu_ops == 2, "XRender non-Src/Over ops excluded")
+
+    // FillRectangles Src on A8 uses fill_mask fast path (4x3 + 2x5 = 22 pixels).
+    var fill: [36]u8
+    fill[4] = 1
+    write32(fill[..], 8, c.base + 12, c.big)
+    write16(fill[..], 18, 65535, c.big)
+    write16(fill[..], 20, 0, c.big); write16(fill[..], 22, 0, c.big); write16(fill[..], 24, 4, c.big); write16(fill[..], 26, 3, c.big)
+    write16(fill[..], 28, 5, c.big); write16(fill[..], 30, 1, c.big); write16(fill[..], 32, 2, c.big); write16(fill[..], 34, 5, c.big)
+    render_send(s, c, fill[..], 26)
+    test_expect(m.xrender_src_cpu_ops == 2 && m.xrender_src_cpu_pixels == 82, "XRender FillRectangles fill_mask path")
+
+    // FillRectangles Over on ARGB (clipped to 4x3 at 4,3): rect (0,0,16,12) clips to 12 pixels.
+    fill[4] = 3
+    write32(fill[..], 8, c.base + 11, c.big)
+    write16(fill[..], 20, 0, c.big); write16(fill[..], 22, 0, c.big); write16(fill[..], 24, 16, c.big); write16(fill[..], 26, 12, c.big)
+    render_send(s, c, fill[..28], 26)
+    test_expect(m.xrender_over_cpu_ops == 3 && m.xrender_over_cpu_pixels == 64, "XRender FillRectangles pixman path")
+
+    // Composite with A8 mask triggers packed conversion slow path (xrender_cpu_pack_ops).
+    comp[4] = 3
+    write32(comp[..], 12, c.base + 12, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(m.xrender_cpu_pack_ops >= 1 && m.xrender_over_cpu_ops == 4, "A8 mask triggers xrender_cpu_pack_ops")
+
+    // Deep read from root window with a mapped child (IncludeInferiors) triggers xrender_cpu_deep_ops.
+    let child = &s.windows[1]
+    s.window_top = 2
+    child[0] = Window { id: c.base + 20, parent: ROOT, mapped: true, x: 2, y: 2, width: 6, height: 6, depth: 24, visual: VISUAL }
+    child.meta.parent = &s.windows[0]
+    win_insert(&s.windows[0], child, null)
+    create_picture(s, c, c.base + 13, ROOT, RF_RGB, 1u32 << 8, 1)
+    comp[4] = 1
+    write32(comp[..], 8, c.base + 13, c.big)
+    write32(comp[..], 12, 0, c.big)
+    write32(comp[..], 16, c.base + 11, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(m.xrender_cpu_deep_ops >= 1 && m.xrender_src_cpu_ops == 3, "IncludeInferiors window source triggers xrender_cpu_deep_ops")
+
+    // Error request counts nothing.
+    let before_ops = m.xrender_src_cpu_ops
+    write32(comp[..], 16, 0x9999, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(c.request_error && m.xrender_src_cpu_ops == before_ops, "errored XRender request counts nothing")
+}
+
+fn copyarea_metrics() {
+    let s = begin(32, 32)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let pm_a = draw_allocate_pixmap(s, c, c.base + 1, 16, 12, 24, null)
+    let pm_b = draw_allocate_pixmap(s, c, c.base + 2, 16, 12, 24, null)
+    if pm_a == null || pm_b == null { test_expect(false, "copyarea pixmaps"); return }
+    var gc_req: [16]u8
+    write32(gc_req[..], 4, c.base + 10, c.big)
+    write32(gc_req[..], 8, c.base + 2, c.big)
+    draw_send(s, c, gc_req[..], 55)
+
+    // Plain CopyArea 6x4 -> 24 pixels.
+    var copy: [28]u8
+    write32(copy[..], 4, c.base + 1, c.big)
+    write32(copy[..], 8, c.base + 2, c.big)
+    write32(copy[..], 12, c.base + 10, c.big)
+    write16(copy[..], 20, 2, c.big)
+    write16(copy[..], 22, 1, c.big)
+    write16(copy[..], 24, 6, c.big)
+    write16(copy[..], 26, 4, c.big)
+    draw_send(s, c, copy[..], 62)
+    test_expect(!c.request_error && m.copyarea_cpu_ops == 1 && m.copyarea_cpu_pixels == 24 &&
+        m.cpu_copy_bytes == 96 && m.copyarea_gpu_ops == 0, "plain CopyArea counts 24 pixels")
+
+    // GC clip to 3x2 inside (2,1)-(8,5): counts 6 pixels.
+    var clip: [20]u8
+    write32(clip[..], 4, c.base + 10, c.big)
+    write16(clip[..], 12, 3, c.big)
+    write16(clip[..], 14, 2, c.big)
+    write16(clip[..], 16, 3, c.big)
+    write16(clip[..], 18, 2, c.big)
+    draw_send(s, c, clip[..], 59)
+    draw_send(s, c, copy[..], 62)
+    test_expect(m.copyarea_cpu_ops == 2 && m.copyarea_cpu_pixels == 30, "clipped CopyArea counts clipped pixels")
+
+    // Self-copy in place (src == dst, same origin): 1 op, 0 pixels moved.
+    write32(copy[..], 4, c.base + 2, c.big)
+    write16(copy[..], 16, 2, c.big)
+    write16(copy[..], 18, 1, c.big)
+    draw_send(s, c, copy[..], 62)
+    test_expect(m.copyarea_cpu_ops == 3 && m.copyarea_cpu_pixels == 30, "in-place self CopyArea counts 0 pixels")
+
+    // CopyPlane (opcode 63) must not count as CopyArea.
+    var plane: [32]u8
+    write32(plane[..], 4, c.base + 1, c.big)
+    write32(plane[..], 8, c.base + 2, c.big)
+    write32(plane[..], 12, c.base + 10, c.big)
+    write16(plane[..], 24, 4, c.big)
+    write16(plane[..], 26, 4, c.big)
+    write32(plane[..], 28, 1, c.big)
+    draw_send(s, c, plane[..], 63)
+    test_expect(m.copyarea_cpu_ops == 3 && m.copyarea_cpu_pixels == 30, "CopyPlane is excluded from CopyArea counters")
+
+    // GXxor CopyArea (non-replace raster op, unclipped via new GC) counts CopyArea pixels without cpu_copy_bytes.
+    var gc_xor: [20]u8
+    write32(gc_xor[..], 4, c.base + 11, c.big)
+    write32(gc_xor[..], 8, c.base + 2, c.big)
+    write32(gc_xor[..], 12, 1, c.big)
+    write32(gc_xor[..], 16, 6, c.big)
+    draw_send(s, c, gc_xor[..], 55)
+    let bytes_before = m.cpu_copy_bytes
+    write32(copy[..], 4, c.base + 1, c.big)
+    write32(copy[..], 12, c.base + 11, c.big)
+    write16(copy[..], 16, 0, c.big)
+    write16(copy[..], 18, 0, c.big)
+    write16(copy[..], 20, 0, c.big)
+    write16(copy[..], 22, 0, c.big)
+    write16(copy[..], 24, 4, c.big)
+    write16(copy[..], 26, 3, c.big)
+    draw_send(s, c, copy[..], 62)
+    test_expect(m.copyarea_cpu_ops == 4 && m.copyarea_cpu_pixels == 42 && m.cpu_copy_bytes == bytes_before,
+        "non-replace CopyArea still counts copyarea_cpu_pixels")
+}
+
+fn gpu_fallback_metrics() {
+    let s = begin(16, 16)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let pm_a = draw_allocate_pixmap(s, c, c.base + 1, 8, 8, 32, null)
+    let pm_b = draw_allocate_pixmap(s, c, c.base + 2, 8, 8, 32, null)
+    let pm_24 = draw_allocate_pixmap(s, c, c.base + 3, 8, 8, 24, null)
+    if pm_a == null || pm_b == null || pm_24 == null { test_expect(false, "fb pixmaps"); return }
+    create_picture(s, c, c.base + 10, c.base + 1, RF_ARGB, 0, 0)
+    create_picture(s, c, c.base + 11, c.base + 2, RF_ARGB, 0, 0)
+    let pa = render_picture(s, c.base + 10)
+    let pb = render_picture(s, c.base + 11)
+
+    // Classify GPU draw fallback reasons when renderer.draws is enabled.
+    s.images.renderer.on = true
+    s.images.renderer.draws = true
+    s.images.renderer.eager = false
+    test_expect(device_render_plan(1, pa, null, pb) == GPU_FB_MEMORY, "memory-only images report GPU_FB_MEMORY")
+    pm_b.image.pin.until_ns = os_clock_ns() + 1000000000
+    test_expect(device_render_plan(1, pa, null, pb) == GPU_FB_PINNED, "pinned target reports GPU_FB_PINNED")
+    pm_b.image.pin.until_ns = 0
+    test_expect(device_render_plan(13, pa, null, pb) == GPU_FB_UNSUPPORTED, "unsupported XRender op reports GPU_FB_UNSUPPORTED")
+    s.images.renderer.lost = true
+    test_expect(device_render_plan(1, pa, null, pb) == GPU_FB_UNAVAILABLE, "lost renderer reports GPU_FB_UNAVAILABLE")
+
+    // Core CopyArea GPU fallback classification.
+    var gc_req: [16]u8
+    write32(gc_req[..], 4, c.base + 20, c.big)
+    write32(gc_req[..], 8, c.base + 3, c.big)
+    draw_send(s, c, gc_req[..], 55)
+    var plan: CorePlan
+    var copy_req: [28]u8
+    copy_req[0] = 62
+    write16(copy_req[..], 2, 7, c.big)
+    write32(copy_req[..], 4, c.base + 3, c.big)
+    write32(copy_req[..], 8, c.base + 3, c.big)
+    write32(copy_req[..], 12, c.base + 20, c.big)
+    write16(copy_req[..], 24, 4, c.big)
+    write16(copy_req[..], 26, 4, c.big)
+    test_expect(core_plan(s, c, 62, 0, copy_req[..], &plan) == GPU_FB_UNAVAILABLE, "lost renderer CopyArea reports GPU_FB_UNAVAILABLE")
+    s.images.renderer.lost = false
+    test_expect(core_plan(s, c, 62, 0, copy_req[..], &plan) == GPU_FB_MEMORY, "no device copies CopyArea reports GPU_FB_MEMORY")
+    s.images.copies = pm_24.image
+    test_expect(core_plan(s, c, 62, 0, copy_req[..], &plan) == GPU_FB_MEMORY, "memory-only CopyArea reports GPU_FB_MEMORY")
+    pm_24.image.pin.until_ns = os_clock_ns() + 1000000000
+    test_expect(core_plan(s, c, 62, 0, copy_req[..], &plan) == GPU_FB_PINNED, "pinned CopyArea reports GPU_FB_PINNED")
+    pm_24.image.pin.until_ns = 0
+    s.images.renderer.eager = true
+    var gc_xor: [20]u8
+    write32(gc_xor[..], 4, c.base + 21, c.big)
+    write32(gc_xor[..], 8, c.base + 3, c.big)
+    write32(gc_xor[..], 12, 1, c.big)
+    write32(gc_xor[..], 16, 6, c.big)
+    draw_send(s, c, gc_xor[..], 55)
+    write32(copy_req[..], 12, c.base + 21, c.big)
+    test_expect(core_plan(s, c, 62, 0, copy_req[..], &plan) == GPU_FB_UNSUPPORTED, "GXxor CopyArea reports GPU_FB_UNSUPPORTED")
+    s.images.renderer.eager = false
+    s.images.copies = null
+    s.images.renderer.lost = true
+
+    // Live dispatch with renderer.draws=true & renderer.lost=true increments gpu_fb_unavailable.
+    var comp: [36]u8
+    comp[4] = 3
+    write32(comp[..], 8, c.base + 10, c.big)
+    write32(comp[..], 16, c.base + 11, c.big)
+    write16(comp[..], 32, 4, c.big)
+    write16(comp[..], 34, 4, c.big)
+    render_send(s, c, comp[..], 8)
+    test_expect(m.gpu_fb[GPU_FB_UNAVAILABLE - 1] == 1 && m.xrender_over_cpu_ops == 1 && m.xrender_over_cpu_pixels == 16,
+        "lost GPU renderer counts gpu_fb_unavailable on CPU fallback")
+
+    // Memory-resident fallback during dispatch when !lost && !eager.
+    s.images.renderer.lost = false
+    render_send(s, c, comp[..], 8)
+    test_expect(m.gpu_fb[GPU_FB_MEMORY - 1] == 1 && m.xrender_over_cpu_ops == 2,
+        "memory-resident XRender fallback counts gpu_fb_memory")
+
+    // Present GPU fallback reasons: memory-only when !eager, then lost renderer.
+    show(s, Shot { window: ROOT, pixmap: c.base + 3 })
+    let _ = present_tick(s)
+    test_expect(m.present_cpu_ops == 1 && m.present_gpu_fb[PRESENT_FB_MEMORY - 1] == 1 &&
+        m.present_gpu_fb[PRESENT_FB_OTHER - 1] == 0, "memory-only Present fallback counts present_gpu_fb_memory")
+    s.images.renderer.lost = true
+    show(s, Shot { window: ROOT, pixmap: c.base + 3 })
+    let _ = present_tick(s)
+    test_expect(m.present_cpu_ops == 2 && m.present_gpu_fb[PRESENT_FB_OTHER - 1] == 1,
+        "lost renderer Present fallback counts present_gpu_fb_other")
+    s.images.renderer.on = false
+    s.images.renderer.draws = false
+    s.images.renderer.lost = false
+}
+
+fn batch_and_input_wait_metrics() {
+    let s = begin(16, 16)
+    if s == null { return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let m = &s.metrics
+    let cap: i64 = 4096
+    c.input = heap_alloc_zeroed(cap)
+    if c.input == null { test_expect(false, "client input buf"); return }
+    c.in_cap = cap
+
+    // 1. Non-rendering request (NoOperation, op 127) with prior arrival timestamp.
+    c.input[0] = 127
+    write16(c.input[..4], 2, 1, c.big)
+    c.start = 0
+    c.in_len = 4
+    c.pending_input_ns = clock_ns() - 500000
+    var budget = BatchBudget {}
+    let r1 = run_batch(s, c, &budget)
+    test_expect(r1 == BATCH_IDLE && m.render_batches == 0 && m.render_batch_ns == 0 &&
+        m.input_wait_count == 1 && m.input_wait_ns >= 500000 && m.input_wait_max_ns == m.input_wait_ns &&
+        m.input_wait_deferred == 0 && c.pending_input_ns == 0,
+        "NoOperation records input wait without creating a render batch")
+
+    // 2. Rendering request (ClearArea, op 61, 16 bytes) records 1 render batch + 1 input wait.
+    c.start = 0
+    c.in_len = 16
+    mem_set_bytes(c.input, 0, 16)
+    c.input[0] = 61
+    write16(c.input[..16], 2, 4, c.big)
+    write32(c.input[..16], 4, ROOT, c.big)
+    write16(c.input[..16], 12, 4, c.big)
+    write16(c.input[..16], 14, 4, c.big)
+    c.pending_input_ns = clock_ns() - 200000
+    budget = BatchBudget {}
+    let r2 = run_batch(s, c, &budget)
+    test_expect(r2 == BATCH_IDLE && m.render_batches == 1 && m.render_batch_ns >= 0 &&
+        m.render_batch_max_ns == m.render_batch_ns && m.render_batch_yields == 0 &&
+        m.input_wait_count == 2 && m.input_wait_ns >= 700000 && c.pending_input_ns == 0,
+        "ClearArea batch records render time and input wait")
+
+    // 3. Quota deferral: 130 ClearArea requests (quota=128) defers 2 requests and stamps pending_input_ns.
+    c.start = 0
+    c.in_len = 130 * 16
+    for i in 0..130 {
+        let off = i * 16
+        mem_set_bytes(c.input + off, 0, 16)
+        c.input[off] = 61
+        write16(c.input[off..off + 16], 2, 4, c.big)
+        write32(c.input[off..off + 16], 4, ROOT, c.big)
+        write16(c.input[off..off + 16], 12, 2, c.big)
+        write16(c.input[off..off + 16], 14, 2, c.big)
+    }
+    c.pending_input_ns = clock_ns()
+    budget = BatchBudget {}
+    let r3 = run_batch(s, c, &budget)
+    test_expect(r3 == BATCH_QUOTA && m.render_batches == 2 && m.input_wait_deferred == 1 &&
+        c.pending_input_ns != 0 && c.in_len - c.start == 32,
+        "quota deferral records input_wait_deferred and stamps remaining requests")
+
+    // 4. Expired budget before first request preserves pending_input_ns and increments deferred.
+    let saved_ts = c.pending_input_ns
+    budget = BatchBudget { started: true, start_ns: 1, deadline_ns: 1 }
+    let r4 = run_batch(s, c, &budget)
+    test_expect(r4 == BATCH_EXPIRED && m.input_wait_deferred == 2 && c.pending_input_ns == saved_ts &&
+        m.render_batches == 2, "expired budget preserves wait start timestamp")
+
+    // 5. Draining the deferred requests records their wait and clears pending_input_ns.
+    budget = BatchBudget {}
+    let r5 = run_batch(s, c, &budget)
+    test_expect(r5 == BATCH_IDLE && m.render_batches == 3 && m.input_wait_count == 4 &&
+        c.pending_input_ns == 0, "deferred requests record wait on completion")
+}
+
+fn scanout_and_flip_metrics() {
+    let s = begin(8, 8)
+    if s == null { return }
+    defer server_free(s)
+    let m = &s.metrics
+
+    // KMS flip completion timing (excluding pointer-only flips), lost and refused.
+    var k = Kms { fd: -1, index: 0, crtc: 7, tag: 16, pending: true, sent_ns: 1000000, metrics: m }
+    var ev: [32]u8
+    write32(ev[..], 0, 2, false)
+    write32(ev[..], 4, 32, false)
+    write32(ev[..], 8, 16, false)
+    write32(ev[..], 16, 1, false)
+    write32(ev[..], 20, 500000, false)
+    write32(ev[..], 24, 1, false)
+    write32(ev[..], 28, 7, false)
+    test_expect(kms_events_ns(&k, ev[..], 16500000) && !k.pending &&
+        m.flip_complete_count == 1 && m.flip_complete_ns == 15500000 && m.flip_complete_max_ns == 15500000,
+        "first picture flip completion records elapsed ns")
+    k.pending = true
+    k.sent_ns = 20000000
+    test_expect(kms_events_ns(&k, ev[..], 28000000) &&
+        m.flip_complete_count == 2 && m.flip_complete_ns == 23500000 && m.flip_complete_max_ns == 15500000,
+        "second flip updates sum while keeping max")
+    // Pointer-only flip excluded.
+    k.pending = true
+    k.sent_ns = 30000000
+    k.pointer.alone = true
+    flip_done_at(&k, 35000000)
+    test_expect(!k.pending && !k.pointer.alone && m.flip_complete_count == 2,
+        "pointer-only flip does not count in flip_complete_count")
+    // Lost picture flip vs lost pointer-only flip.
+    k.pending = true
+    k.sent_ns = 1000
+    test_expect(flip_watch(&k, s, 1000 + FLIP_LIMIT_NS) && m.flip_lost == 1, "lost picture flip counts flip_lost")
+    k.pending = true
+    k.sent_ns = 1000
+    k.pointer.alone = true
+    test_expect(flip_watch(&k, s, 1000 + FLIP_LIMIT_NS) && m.flip_lost == 1, "lost pointer-only flip excluded")
+    // Refused flip (passing EBUSY retry).
+    test_expect(flip_refused(&k, s, 1, -16, 1000) && m.flip_refused == 1, "refused flip counts flip_refused")
+
+    // Native CPU scanout: invalid -> full repaint -> partial -> complex overflow, plus GPU scanout.
+    var fb: [16]u32
+    var buf = ScanBuffer { pixels: &fb[0], pitch: 16, size: 64 }
+    var mode = Mode { width: 4, height: 4 }
+    test_expect(kms_paint_target(&k, s, &buf, 0, 0, &mode, null, false) == KMS_PRESENT_FULL &&
+        m.scanout_cpu_ops == 1 && m.scanout_cpu_pixels == 16 && m.scanout_full_ops == 1 &&
+        m.scanout_full[SCANOUT_FULL_INVALID] == 1, "uninitialized buffer counts scanout_full_invalid")
+    test_expect(kms_paint_target(&k, s, &buf, 0, 0, &mode, null, true) == KMS_PRESENT_FULL &&
+        m.scanout_cpu_ops == 2 && m.scanout_cpu_pixels == 32 && m.scanout_full_ops == 2 &&
+        m.scanout_full[SCANOUT_FULL_REPAINT] == 1, "whole repaint counts scanout_full_repaint")
+    lacks_add(&buf.lacks, PxBox { x1: 1, y1: 1, x2: 3, y2: 3 })
+    test_expect(kms_paint_target(&k, s, &buf, 0, 0, &mode, null, false) == KMS_PRESENT_PARTS &&
+        m.scanout_cpu_ops == 3 && m.scanout_cpu_pixels == 36 && m.scanout_full_ops == 2,
+        "partial damage counts only damaged pixels and not scanout_full")
+    buf.lacks = Lacks { all: true, complex: true }
+    test_expect(kms_paint_target(&k, s, &buf, 0, 0, &mode, null, false) == KMS_PRESENT_FULL &&
+        m.scanout_cpu_ops == 4 && m.scanout_cpu_pixels == 52 && m.scanout_full_ops == 3 &&
+        m.scanout_full[SCANOUT_FULL_COMPLEX] == 1, "complex damage overflow counts scanout_full_complex")
+    metrics_screen_gpu(m, 64)
+    test_expect(m.scanout_gpu_ops == 1 && m.scanout_gpu_pixels == 16 &&
+        m.screen_gpu_frames == 1 && m.screen_gpu_bytes == 64, "GPU scanout updates both screen_gpu and scanout_gpu")
 }
 
 fn parses(text: *const u8) -> bool {
@@ -258,6 +754,21 @@ fn reader() {
         !parses("LOPIX_METRICS_V1 a=1  b=2") && !parses("LOPIX_METRICS_V1 a=01") && !parses("LOPIX_METRICS_V1 a=1 ") &&
         !parses("LOPIX_METRICS_V1 a=9223372036854775808") && parses("LOPIX_METRICS_V1 a=9223372036854775807"),
         "broken lines are refused")
+
+    // Check the parser up to METRICS_FIELDS, leaving room for future fields.
+    var wide: StrBuf
+    strbuf_init(&wide, 2048)
+    defer strbuf_free(&wide)
+    strbuf_push_cstr(&wide, "LOPIX_METRICS_V1")
+    for i in 0..90 {
+        strbuf_push_cstr(&wide, " f_")
+        strbuf_push_i64(&wide, i)
+        strbuf_push_cstr(&wide, "=")
+        strbuf_push_i64(&wide, i * 3)
+    }
+    test_expect(metrics_parse(&r, strbuf_cstr(&wide), wide.len) && r.count == 90 &&
+        metrics_value(&r, "f_0") == 0 && metrics_value(&r, "f_89") == 267,
+        "parser accepts 90 fields")
 }
 
 fn main() -> i64 {
@@ -266,6 +777,11 @@ fn main() -> i64 {
     waiting_and_lost()
     aliased()
     limits()
+    xrender_metrics()
+    copyarea_metrics()
+    gpu_fallback_metrics()
+    batch_and_input_wait_metrics()
+    scanout_and_flip_metrics()
     reader()
     return test_finish()
 }
