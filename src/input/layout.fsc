@@ -12,6 +12,7 @@ const LAYOUT_GROUPS = 4
 const LAYOUT_ROW = LAYOUT_LEVELS * LAYOUT_GROUPS
 const LAYOUT_TYPES = 32
 const LAYOUT_ENTRIES = 31
+const LAYOUT_BOUND_CORE: u8 = 2 // in `bound`: a symbol from a core request, only the modifier map counts
 const LAYOUT_ACTION_SET: u8 = 1
 const LAYOUT_ACTION_LATCH: u8 = 2
 const LAYOUT_ACTION_LOCK: u8 = 3
@@ -123,6 +124,8 @@ struct LayoutProfile {
     group_actions: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u16,
     bound: [256 * LAYOUT_GROUPS * LAYOUT_LEVELS]u8,
     declared: [256]u8, vmod_key: [256]u8,
+    // Keys that a client changed. InputState.core has their row as it was sent.
+    changed: [256]bool,
 }
 
 struct LayoutName { base: [32]u8, variant: [32]u8 }
@@ -365,6 +368,127 @@ fn layout_core_row(p: *LayoutProfile, key: i64, symbols: *u32, dst: *u32) -> i64
         dst[3] = symbols[1]
     }
     return pos
+}
+
+// The two cases of a letter. Both are the symbol itself if it has no case.
+fn layout_cases(sym: u32, lower: *u32, upper: *u32) {
+    lower[0] = sym
+    upper[0] = sym
+    if sym < 0x100 {
+        if (sym >= 65 && sym <= 90) || (sym >= 0xc0 && sym <= 0xde && sym != 0xd7) { lower[0] = sym + 32 }
+        if (sym >= 97 && sym <= 122) || (sym >= 0xe0 && sym <= 0xfe && sym != 0xf7) { upper[0] = sym - 32 }
+        if sym == 0xff { upper[0] = 0x13be }
+        return
+    }
+    if sym >= 0xfe00 && sym < 0x01000100 { return }
+    let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return }
+    defer dynlib_close_pinned(lib)
+    let down = dynlib_sym(lib, "xkb_keysym_to_lower")
+    let up = dynlib_sym(lib, "xkb_keysym_to_upper")
+    if down == null || up == null { return }
+    lower[0] = (down as extern fn(u32) -> u32)(sym)
+    upper[0] = (up as extern fn(u32) -> u32)(sym)
+}
+
+fn layout_keypad(sym: u32) -> bool { return sym >= 0xff80 && sym <= 0xffbd }
+
+// Give a key the row of a ChangeKeyboardMapping request, by the rules of the XKB
+// specification. Types with more than the four standard ones are explicit and stay.
+// Any other group has two symbols, and its type follows from them.
+fn layout_remap(state: *InputState, key: i64, row: *const u32) {
+    let p = &state.profile
+    let symbols = &state.symbols[key * INPUT_KEYSYMS]
+    let base = key * LAYOUT_GROUPS
+    let had = p.groups[key] as i64
+    var types: [LAYOUT_GROUPS]u8
+    var levels: [LAYOUT_GROUPS]i64
+    for g in 0..LAYOUT_GROUPS {
+        levels[g] = 2
+        var from = g
+        if had == 1 { from = 0 }
+        if from < had && p.key_type[base + from] >= 4 {
+            types[g] = p.key_type[base + from]
+            levels[g] = p.types[types[g]].width as i64
+        }
+    }
+    // Two columns each for groups 1 and 2, their other levels, then groups 3 and 4.
+    var next: [LAYOUT_ROW]u32
+    var pos = 4
+    var groups: i64
+    for g in 0..LAYOUT_GROUPS {
+        for j in 0..levels[g] {
+            var column = g * 2 + j
+            if g > 1 || j > 1 { column = pos; pos += 1 }
+            next[g * LAYOUT_LEVELS + j] = row[column]
+            if row[column] != 0 { groups = g + 1 }
+        }
+    }
+    if groups > 2 && types[0] == 0 && types[1] == 0 && next[LAYOUT_LEVELS] == 0 && next[LAYOUT_LEVELS + 1] == 0 {
+        for j in 0..2 { next[LAYOUT_LEVELS + j] = next[j] }
+    }
+    for g in 0..groups {
+        let a = &next[g * LAYOUT_LEVELS]
+        var lower: u32
+        var upper: u32
+        layout_cases(a[0], &lower, &upper)
+        if a[1] == 0 && lower != upper && levels[g] > 1 { a[0] = lower; a[1] = upper }
+        if types[g] != 0 { continue }
+        if a[1] == 0 { levels[g] = 1 }
+        else if lower != upper && a[0] == lower && a[1] == upper { types[g] = 2 }
+        else if layout_keypad(a[0]) || layout_keypad(a[1]) { types[g] = 3 }
+        else { types[g] = 1 }
+    }
+    // A key with one group has its first two levels in the columns of group 2 too.
+    var same = true
+    for g in 1..groups {
+        var short = types[g] == types[0]
+        var full = short
+        for j in 0..LAYOUT_LEVELS {
+            let symbol = next[g * LAYOUT_LEVELS + j]
+            if symbol != next[j] { full = false; if j < 2 || symbol != 0 { short = false } }
+        }
+        if !full && !short { same = false }
+    }
+    if same && groups > 1 { groups = 1 }
+    // What a kept symbol does stays. For another one the modifier map decides.
+    var actions: [LAYOUT_ROW]u16
+    var group_actions: [LAYOUT_ROW]u16
+    var bound: [LAYOUT_ROW]u8
+    var width: i64
+    for g in 0..groups {
+        if levels[g] > width { width = levels[g] }
+        var from = g
+        if had == 1 { from = 0 }
+        for j in 0..LAYOUT_LEVELS {
+            let to = g * LAYOUT_LEVELS + j
+            bound[to] = LAYOUT_BOUND_CORE
+            if from >= had || j >= layout_levels(p, key, from) { continue }
+            if next[to] == 0 || next[to] != symbols[from * p.width[key] as i64 + j] { continue }
+            let old = layout_action_index(key, from, j)
+            actions[to] = p.actions[old]
+            group_actions[to] = p.group_actions[old]
+            bound[to] = p.bound[old]
+        }
+    }
+    p.groups[key] = groups as u8
+    p.width[key] = width as u8
+    for g in 0..LAYOUT_GROUPS {
+        p.key_type[base + g] = 0
+        if g < groups { p.key_type[base + g] = types[g] }
+        for j in 0..LAYOUT_LEVELS {
+            let at = g * LAYOUT_LEVELS + j
+            p.actions[layout_action_index(key, g, j)] = actions[at]
+            p.group_actions[layout_action_index(key, g, j)] = group_actions[at]
+            p.bound[layout_action_index(key, g, j)] = bound[at]
+        }
+    }
+    for j in 0..INPUT_KEYSYMS { symbols[j] = 0 }
+    for g in 0..groups {
+        for j in 0..levels[g] { symbols[g * width + j] = next[g * LAYOUT_LEVELS + j] }
+    }
+    p.changed[key] = true
+    for j in 0..INPUT_KEYSYMS { state.core[key * INPUT_KEYSYMS + j] = row[j] }
 }
 
 fn layout_vmod_name_bits(name: *const u8) -> i64 {
