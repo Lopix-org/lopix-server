@@ -104,7 +104,8 @@ struct InputState {
     held_keyboard: HeldKeyboard,
     held_compact_blocked: bool,
     step_pointer: bool, step_keyboard: bool, repeating: bool, suppress_source: bool, replay: *Window,
-    last_pointer: u32, last_keyboard: u32,
+    // Milliseconds of the clock, not cut to 32 bits, 0 for never.
+    last_pointer: i64, last_keyboard: i64,
     buttons: [INPUT_BUTTONS]u8, down: [INPUT_BUTTONS]bool,
     modifiers: [2040]u8, per_modifier: u8,
     unlock_on_release: [256]u8, held_mods: [256]u8,
@@ -470,10 +471,19 @@ fn input_controls(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
-// Timestamps use modulo 2^32 server time. Zero means CurrentTime.
-fn input_time_valid(t: u32, last: u32, now: u32) -> bool {
-    if t == 0 { return true }
-    return (last == 0 || (t - last) as i32 >= 0) && (now - t) as i32 >= 0
+fn input_now() -> i64 { return clock_ns() / 1000000 }
+
+// The time next to now that a timestamp can mean. They have 32 bits and begin again
+// after 49 days. Zero means CurrentTime.
+fn input_time_long(t: u32, now: i64) -> i64 {
+    if t == 0 { return now }
+    return now + (t - now as u32) as i32 as i64
+}
+
+// Neither in the future nor before the last one, however long ago that was.
+fn input_time_valid(t: u32, last: i64, now: i64) -> bool {
+    let time = input_time_long(t, now)
+    return t == 0 || (time <= now && (last == 0 || time >= last))
 }
 
 fn input_contains(parent: *Window, w: *Window) -> bool {
@@ -700,14 +710,15 @@ fn input_set_focus(s: *Server, c: *Client, q: []const u8) {
         if !window_viewable(w) { send_error(c, 42, 8, 0); return }
     }
     var time = read32(q, 8, c.big)
-    let now = now_ms()
-    if !input_time_valid(time, s.focus_time, now) { return }
+    let clock = input_now()
+    let now = clock as u32
+    if !input_time_valid(time, s.focus_time, clock) { return }
     if time == 0 { time = now }
     var mode: u8
     if s.keyboard_grab >= 0 { mode = 3 }
     input_focus_events(s, s.focus, id, mode, now)
     s.focus = id
-    s.focus_time = time
+    s.focus_time = input_time_long(time, clock)
     s.revert = q[1]
 }
 
@@ -831,12 +842,12 @@ fn input_start_grab(s: *Server, key: bool, owner: i64, g: *DeviceGrab, time: u32
         var from = s.focus
         if old != null { from = old.id }
         s.keyboard_grab = owner
-        state.last_keyboard = time
+        state.last_keyboard = input_time_long(time, input_now())
         input_focus_events(s, from, g.window.id, 1, time)
     } else {
         s.cursor_pending = true
         s.pointer_grab = owner
-        state.last_pointer = time
+        state.last_pointer = input_time_long(time, input_now())
         if input_active_cursor(s) != prev_cursor { s.repaint = true }
     }
     input_sync_step_state(s, state)
@@ -1855,14 +1866,15 @@ fn input_grab_request(s: *Server, c: *Client, q: []const u8) {
     g.sync_keyboard = q[mode + 1] == 0
     if passive { input_passive_request(s, c, q, &g, key, false); return }
     var time = read32(q, time_at, c.big)
-    let now = now_ms()
+    let clock = input_now()
+    let now = clock as u32
     var last = state.last_pointer
     if key { last = state.last_keyboard }
     let owner = input_owner(s, key)
     var x = s.pointer_x as i64
     var y = s.pointer_y as i64
     if owner >= 0 && owner != c.slot { input_reply(c, 1); return }
-    if !input_time_valid(time, last, now) { input_reply(c, 2); return }
+    if !input_time_valid(time, last, clock) { input_reply(c, 2); return }
     if !window_viewable(w) || (g.confine != null && (!window_viewable(g.confine) ||
         !input_confine(s, g.confine, &x, &y))) { input_reply(c, 3); return }
     if input_frozen_by_other(s, state, key, c.slot) {
@@ -1885,7 +1897,7 @@ fn input_change_grab(s: *Server, c: *Client, q: []const u8) {
         let mask = read16(q, 12, c.big)
         if cursor != 0 && !valid_cursor(s, cursor) { send_error(c, 30, 6, cursor); return }
         if (mask & 0x8003) != 0 { send_error(c, 30, 2, mask as u32); return }
-        if s.pointer_grab == c.slot && input_time_valid(read32(q, 8, c.big), state.last_pointer, now_ms()) {
+        if s.pointer_grab == c.slot && input_time_valid(read32(q, 8, c.big), state.last_pointer, input_now()) {
             state.pointer.mask = mask
             state.pointer.cursor = cursor_assign(s, state.pointer.cursor, cursor)
             s.repaint = true
@@ -1896,7 +1908,7 @@ fn input_change_grab(s: *Server, c: *Client, q: []const u8) {
     let key = q[0] == 32
     var last = state.last_pointer
     if key { last = state.last_keyboard }
-    if input_owner(s, key) == c.slot && input_time_valid(read32(q, 4, c.big), last, now_ms()) {
+    if input_owner(s, key) == c.slot && input_time_valid(read32(q, 4, c.big), last, input_now()) {
         input_stop_grab(s, key, now_ms())
         input_drain(s)
     }
@@ -1982,11 +1994,12 @@ fn input_allow(s: *Server, c: *Client, q: []const u8) {
     if mode > 7 { send_error(c, 35, 2, mode as u32); return }
     let t = read32(q, 4, c.big)
     let state = s.input as *InputState
-    let now = now_ms()
-    if s.pointer_grab == c.slot && !input_time_valid(t, state.last_pointer, now) { return }
-    if s.keyboard_grab == c.slot && !input_time_valid(t, state.last_keyboard, now) { return }
+    let clock = input_now()
+    let now = clock as u32
+    if s.pointer_grab == c.slot && !input_time_valid(t, state.last_pointer, clock) { return }
+    if s.keyboard_grab == c.slot && !input_time_valid(t, state.last_keyboard, clock) { return }
     if (gesture_frozen_by(s, false, c.slot) || gesture_frozen_by(s, true, c.slot)) &&
-       !input_time_valid(t, s.devices.gesture.time, now) { return }
+       !input_time_valid(t, input_time_long(s.devices.gesture.time, clock), clock) { return }
     if mode == 2 || mode == 5 {
         let key = mode == 5
         let grab = input_grab(state, key)
