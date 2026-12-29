@@ -33,7 +33,10 @@ const RF_ARGB: u32 = 0x204
 const RF_A4: u32 = 0x205
 const RF_RGB565: u32 = 0x206
 const PICTURE_LIMIT = 65536
-const GLYPH_SET_LIMIT = 4096
+// Glyph sets and the bytes of their glyphs, of all clients and of one. For all
+// together the bytes depend on the machine's memory, see render_init.
+const GLYPH_SET_LIMIT = 16384
+const GLYPH_SETS_EACH = 1024
 const GLYPH_BYTES_LIMIT = 64 * 1024 * 1024
 
 struct Picture {
@@ -49,19 +52,23 @@ struct RenderGlyph {
     image: *void, bytes: i64, next: *RenderGlyph,
 }
 
+// The glyphs count for the client that made the set, and when it has no name for
+// it any more, for one that still has.
 struct GlyphSet {
-    refs: i64, format: u32, buckets: [1024]*RenderGlyph,
+    refs: i64, owner: i64, bytes: i64, format: u32, buckets: [1024]*RenderGlyph,
 }
 
 struct GlyphName { owner: i64, id: u32, set: *GlyphSet }
+// What one client has of them.
+struct GlyphShare { bytes: i64, names: i64 }
 struct RenderState {
     pictures: [PICTURE_LIMIT]Picture,
     names: [GLYPH_SET_LIMIT]GlyphName,
-    glyph_bytes: i64,
+    glyph_bytes: i64, glyph_limit: i64, shares: [CLIENT_SLOTS]GlyphShare,
     // Copies that pixman keeps of glyphs drawn lately, made at the first text.
     glyph_cache: *void,
     // No entry at or past these is in use.
-    picture_top: i64, name_top: i64, picture_hints: IdHints,
+    picture_top: i64, name_top: i64, picture_hints: IdHints, name_hints: IdHints,
     // All pictures before this one are in use.
     picture_free: i64,
     // Where the text of the request that runs can be, when that is certain.
@@ -73,8 +80,12 @@ fn render_error(c: *Client, code: u8, value: u32) {
 }
 
 fn render_init(s: *Server) -> bool {
-    s.render = table_alloc(sizeof(RenderState)) as *void
-    return s.render != null
+    let state = table_alloc(sizeof(RenderState)) as *RenderState
+    s.render = state as *void
+    if state == null { return false }
+    // An eighth of the machine's memory, at least 512 MiB.
+    state.glyph_limit = s.images.owned_limit / 4
+    return true
 }
 
 fn render_picture(s: *Server, id: u32) -> *Picture {
@@ -102,8 +113,10 @@ fn picture_unused(state: *RenderState) -> *Picture {
 fn glyph_name(s: *Server, id: u32) -> *GlyphName {
     if s.render == null || id == 0 { return null }
     let state = s.render as *RenderState
+    let hint = id_hint(&state.name_hints, id)
+    if state.names[hint[0] as i64].id == id { return &state.names[hint[0] as i64] }
     for i in 0..state.name_top {
-        if state.names[i].id == id { return &state.names[i] }
+        if state.names[i].id == id { hint[0] = i as u16; return &state.names[i] }
     }
     return null
 }
@@ -136,23 +149,44 @@ fn picture_drop(s: *Server, p: *Picture) {
     }
 }
 
-fn glyph_drop(state: *RenderState, glyph: *RenderGlyph) {
+fn glyph_charge(state: *RenderState, set: *GlyphSet, bytes: i64) {
+    set.bytes += bytes
+    state.shares[set.owner].bytes += bytes
+    state.glyph_bytes += bytes
+}
+
+fn glyph_drop(state: *RenderState, set: *GlyphSet, glyph: *RenderGlyph) {
     if state.glyph_cache != null && glyph.image != null { pixman_glyph_cache_remove(state.glyph_cache, glyph, glyph) }
     if glyph.image != null { pixman_image_unref(glyph.image) }
-    state.glyph_bytes -= glyph.bytes
+    glyph_charge(state, set, -glyph.bytes)
     heap_free(glyph as *u8)
+}
+
+// A name of the set is gone. Its owner may have no other.
+fn glyph_hand_over(state: *RenderState, set: *GlyphSet) {
+    var next = set.owner
+    for i in 0..state.name_top {
+        let name = &state.names[i]
+        if name.id == 0 || name.set != set { continue }
+        if name.owner == set.owner { return }
+        next = name.owner
+    }
+    state.shares[set.owner].bytes -= set.bytes
+    set.owner = next
+    state.shares[next].bytes += set.bytes
 }
 
 fn glyph_drop_name(state: *RenderState, name: *GlyphName) {
     let set = name.set
+    state.shares[name.owner].names -= 1
     name[0] = GlyphName {}
     set.refs -= 1
-    if set.refs > 0 { return }
+    if set.refs > 0 { glyph_hand_over(state, set); return }
     for i in 0..1024 {
         var glyph = set.buckets[i]
         while glyph != null {
             let next = glyph.next
-            glyph_drop(state, glyph)
+            glyph_drop(state, set, glyph)
             glyph = next
         }
     }
@@ -772,6 +806,7 @@ fn glyph_acquire(s: *Server, c: *Client, q: []const u8) {
     let id = read32(q, 4, c.big)
     let arg = read32(q, 8, c.big)
     if !valid_new_id(s, c, id) { render_error(c, 14, id); return }
+    if state.shares[c.slot].names >= GLYPH_SETS_EACH { render_error(c, 11, 0); return }
     var slot: *GlyphName
     for i in 0..GLYPH_SET_LIMIT {
         if state.names[i].id != 0 { continue }
@@ -785,6 +820,7 @@ fn glyph_acquire(s: *Server, c: *Client, q: []const u8) {
         slot.set = heap_alloc_zeroed(sizeof(GlyphSet)) as *GlyphSet
         if slot.set == null { render_error(c, 11, 0); return }
         slot.set.format = arg
+        slot.set.owner = c.slot
     } else {
         let existing = glyph_name(s, arg)
         if existing == null { render_error(c, BAD_GLYPH_SET, arg); return }
@@ -793,6 +829,7 @@ fn glyph_acquire(s: *Server, c: *Client, q: []const u8) {
     slot.set.refs += 1
     slot.id = id
     slot.owner = c.slot
+    state.shares[c.slot].names += 1
 }
 
 fn glyph_link(set: *GlyphSet, id: u32) -> **RenderGlyph {
@@ -817,7 +854,7 @@ fn glyph_upload(state: *RenderState, c: *Client, q: []const u8, set: *GlyphSet) 
         if size > q.len { render_error(c, 16, 0); return }
     }
     if size != q.len { render_error(c, 16, 0); return }
-    if bytes > GLYPH_BYTES_LIMIT - state.glyph_bytes { render_error(c, 11, 0); return }
+    if bytes > GLYPH_BYTES_LIMIT - state.shares[set.owner].bytes || bytes > state.glyph_limit - state.glyph_bytes { render_error(c, 11, 0); return }
 
     var pos = info + n * 12
     for i in 0..n {
@@ -853,10 +890,10 @@ fn glyph_upload(state: *RenderState, c: *Client, q: []const u8, set: *GlyphSet) 
         let link = glyph_link(set, id)
         if link[0] != null {
             glyph.next = link[0].next
-            glyph_drop(state, link[0])
+            glyph_drop(state, set, link[0])
         }
         link[0] = glyph
-        state.glyph_bytes += glyph.bytes
+        glyph_charge(state, set, glyph.bytes)
     }
 }
 
@@ -873,7 +910,7 @@ fn glyph_change(s: *Server, c: *Client, q: []const u8) {
         let glyph = link[0]
         if glyph == null { render_error(c, 8, glyph_id); return }
         link[0] = glyph.next
-        glyph_drop(state, glyph)
+        glyph_drop(state, name.set, glyph)
     }
 }
 
