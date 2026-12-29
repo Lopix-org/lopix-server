@@ -1,0 +1,105 @@
+// A desktop that nobody can see. When no output shows a picture after a monitor
+// was exchanged, moved to another port or pulled, one that is connected is
+// switched on with the best mode of its monitor, and the screen gets that size.
+// No client can be expected to do it. An output that a client has switched off
+// stays off as long as its monitor and all others stay the same.
+import std.math
+import core.model
+import core.windows
+import backends.native.kms
+import backends.native.native_display
+import backends.native.ports
+import display.modes as rr
+import display.monitors
+import display.scanout
+import graphics.draw
+import graphics.image
+import protocol.wire
+
+const LONE_RETRY_NS: i64 = 1000000000
+
+// Shows its part of the screen, or did until a failure that is tried again.
+fn lone_used(k: *Kms, st: *MonState) -> bool {
+    return st.panel.connection == CONNECTED && st.list.current >= 0 && (k.active || k.look)
+}
+
+// An output has lost its picture. Look for another when all ports are known.
+fn lone_lost(n: *NativeDisplay) { if n.lone_ns == 0 { n.lone_ns = 1 } }
+
+// A monitor has come. It is the first choice.
+fn lone_came(n: *NativeDisplay, k: *Kms) {
+    if !k.disabled || k.non_desktop { return }
+    n.came = k.index + 1
+    n.lone_ns = 1
+}
+
+// Compare the open card with what the clients know, before they hear of it.
+fn lone_returned(s: *Server, n: *NativeDisplay, known: i64) {
+    for i in 0..n.heads.count {
+        let k = &n.heads.list[i]
+        let st = &s.outputs[i].monitor
+        let dark = !kms_ready(k) || k.disabled
+        if !dark { continue }
+        if i < known && st.list.current >= 0 { lone_lost(n) }
+        if kms_ready(k) && (i >= known || st.panel.connection != CONNECTED || st.list.current >= 0) { lone_came(n, k) }
+    }
+}
+
+fn lone_light(s: *Server, n: *NativeDisplay, k: *Kms) -> bool {
+    let st = &s.outputs[k.index].monitor
+    if !k.active || !k.disabled || k.leased || k.non_desktop || st.panel.connection != CONNECTED { return false }
+    let slot = kms_best_slot(k, s.requested_millihz)
+    if slot < 0 { return false }
+    let w = k.options.entries[slot].width
+    let h = k.options.entries[slot].height
+    let root = &s.windows[0]
+    let resized = root.width != w || root.height != h
+    var next: *Image
+    if resized && !draw_prepare_resize(s, root, w, h, 0, 0, &next) { return false }
+    if !select_output(s, st, slot, 0, 0, rr.ROTATION_0) {
+        if next != null { image_drop(next) }
+        return false
+    }
+    // The others have no picture. Their places were for the old screen.
+    for i in 0..s.output_count {
+        let other = &s.outputs[i].monitor
+        if other != st && other.list.current >= 0 { apply_crtc(s, other, -1, 0, 0, rr.ROTATION_0, false) }
+    }
+    if resized {
+        win_screen_commit(s, w, h, next)
+        s.outputs[0].monitor.list.mmw = mm_of(w)
+        s.outputs[0].monitor.list.mmh = mm_of(h)
+    }
+    apply_crtc(s, st, slot, 0, 0, rr.ROTATION_0, resized)
+    return true
+}
+
+// After all outputs had their turn. Returns the milliseconds until the next try.
+fn lone_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
+    // Another port may still have a better answer, or tell of a loss.
+    if n.lone_ns == 0 || n.ports.waiting > 0 || n.ports.found { return -1 }
+    if now < n.lone_ns { return (n.lone_ns - now + 999999) / 1000000 }
+    var candidate: bool
+    for i in 0..s.output_count {
+        let k = &n.heads.list[i]
+        let st = &s.outputs[i].monitor
+        if lone_used(k, st) {
+            // Keep looking while that one is only being tried again.
+            if k.active { n.lone_ns = 0; n.came = 0 }
+            return -1
+        }
+        candidate = candidate || (k.active && k.disabled && !k.leased && !k.non_desktop)
+    }
+    if candidate {
+        let came = n.came - 1
+        var lit = came >= 0 && came < s.output_count && lone_light(s, n, &n.heads.list[came])
+        for i in 0..s.output_count {
+            if lit || n.heads.list[i].flip.gone { break }
+            if i != came { lit = lone_light(s, n, &n.heads.list[i]) }
+        }
+        if !lit { n.lone_ns = now + LONE_RETRY_NS; return LONE_RETRY_NS / 1000000 }
+    }
+    n.lone_ns = 0
+    n.came = 0
+    return 0
+}

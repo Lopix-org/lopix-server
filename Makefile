@@ -117,6 +117,12 @@ test-atomic: build/test-atomic_cases build/drm-stand-in.so
 test-heads: build/test-heads_cases build/drm-stand-in.so
 	@echo "build/test-heads_cases"; $(SOFTWARE_SESSION) env LD_PRELOAD=/work/build/drm-stand-in.so timeout 30 build/test-heads_cases
 
+# Color profiles. The test makes one with Little CMS, which is optional.
+.PHONY: test-icc
+test-software: test-icc
+test-icc: $(if $(wildcard /usr/lib/liblcms2.so.2 /usr/lib64/liblcms2.so.2 /usr/lib/*/liblcms2.so.2),build/test-icc_cases)
+	@$(if $^,echo "$<"; $(SOFTWARE_SESSION) timeout 30 $<,echo "test-icc: SKIPPED, Little CMS (liblcms2.so.2) is not installed")
+
 # RandR 1.6 DRM leases and non-desktop outputs on the stand-in card.
 .PHONY: test-lease
 build/test-lease_cases: tests/drm_stand_state.fsc tests/card_stage.fsc
