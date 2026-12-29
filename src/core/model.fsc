@@ -1,5 +1,6 @@
 // Only the dispatch thread mutates these records. Window addresses stay stable
 // until teardown. Client slots are reused only after removing all references.
+import std.math
 import std.mem
 import std.io
 import std.os
@@ -59,6 +60,9 @@ const COLORMAP: u32 = 0x102
 const ARGB_VISUAL: u32 = 0x103
 const MAX_REQUEST = 16777216
 const MAX_OUTPUT = 33554432
+// One GetImage reply of each client may wait beside that much, and all of
+// them together may be as large as two of the largest drawable.
+const MAX_PICTURES = DRAW_PIXEL_LIMIT * 8
 const LARGE_BUFFER = 1024 * 1024
 // The screen is one drawable, so it can have as many pixels as one.
 const MAX_SCREEN_PIXELS = DRAW_PIXEL_LIMIT
@@ -115,6 +119,8 @@ struct Client {
     refusal: *const u8,
     input: *u8, in_cap: i64,
     output: *u8, out_cap: i64,
+    // Bytes of a GetImage reply that may wait beside MAX_OUTPUT, 0 for none.
+    picture: i64,
     outgoing_count: i64, received: [64]i64, outgoing: [64]i64, offsets: [64]i64,
 }
 
@@ -252,20 +258,37 @@ fn report_drop(c: *Client) {
     io_println(c.reason)
 }
 
+// Whether a GetImage reply of so many bytes may wait for this client.
+fn picture_fits(s: *Server, c: *Client, bytes: i64) -> bool {
+    if bytes <= MAX_OUTPUT && c.out_len <= MAX_OUTPUT - bytes { return true }
+    if bytes < 0 || bytes > MAX_PICTURES { return false }
+    var held = bytes
+    for i in 0..s.live_count {
+        let other = &s.clients[s.live[i] as i64]
+        if other != c { held += other.picture }
+    }
+    return held <= MAX_PICTURES
+}
+
+// The next answer is this GetImage reply. A client that asked for it gets it whole.
+fn picture_next(c: *Client, bytes: i64) {
+    if bytes > MAX_OUTPUT - c.out_len { c.picture = bytes }
+}
+
 // Keep copies of pending output independent of the caller and request arena.
 // Room for so many bytes at the end of what the client is to get. The caller writes
 // all of them and calls send_room_end. Null when the client has ended for it.
 fn send_room(c: *Client, bytes: i64) -> *u8 {
     if c.failed || bytes <= 0 { return null }
-    if c.out_len < 0 || c.out_len > MAX_OUTPUT || bytes > MAX_OUTPUT - c.out_len { client_fail(c, "it does not read its replies and events"); return null }
+    let limit = MAX_OUTPUT + c.picture
+    if c.out_len < 0 || c.out_len > limit || bytes > limit - c.out_len { client_fail(c, "it does not read its replies and events"); return null }
     let end = c.out_len + bytes
     if end > c.out_cap {
         var cap: i64 = 1024
-        while cap < end {
-            if cap > MAX_OUTPUT / 2 { client_fail(c, "it does not read its replies and events"); return null }
-            cap *= 2
-        }
-        if cap < 1024 || cap > MAX_OUTPUT { client_fail(c, "it does not read its replies and events"); return null }
+        while cap < end && cap < MAX_OUTPUT { cap *= 2 }
+        // Beside a picture there is room for events, in steps.
+        if cap < end { cap = min_i64(end + 4 * LARGE_BUFFER, limit) }
+        if cap < end || cap > limit { client_fail(c, "it does not read its replies and events"); return null }
         let p = heap_alloc(cap)
         if p == null { client_fail(c, "no memory for its replies and events"); return null }
         if c.output != null {
