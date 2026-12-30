@@ -91,7 +91,7 @@ struct Client {
     // The event loop reads these of every client in every pass. They stay
     // together in front and the long arrays stay behind.
     fd: i64, wake_ns: i64, in_len: i64, start: i64, out_len: i64, written: i64, received_count: i64, slot: i64,
-    watched: u32, serial: u32, active: bool, failed: bool, closing: bool, eof: bool, sync_wait: bool, shm_wait: bool, impervious: bool,
+    watched: u32, serial: u32, active: bool, failed: bool, closing: bool, eof: bool, out_blocked: bool, holding: bool, sync_wait: bool, shm_wait: bool, impervious: bool,
     large: bool, big: bool, trace: bool, request_error: bool, retained: bool, close_mode: u8,
     // Bytes that left the output for good, and where in all bytes to this client it has
     // to stop for now, plus one. 0 is nowhere. See display/lend.fsc.
@@ -122,6 +122,8 @@ struct Client {
     refusal: *const u8,
     input: *u8, in_cap: i64,
     output: *u8, out_cap: i64,
+    // Events diverted while an asynchronous reply (output_take) is in flight.
+    held_out: *u8, held_len: i64, held_cap: i64,
     // Bytes of a GetImage reply that may wait beside MAX_OUTPUT, 0 for none.
     picture: i64,
     // Overrun work units owed to other waiting clients before the next turn.
@@ -309,12 +311,28 @@ fn picture_next(c: *Client, bytes: i64) {
     if bytes > MAX_OUTPUT - c.out_len { c.picture = bytes }
 }
 
+// Count fallback reply moves in output_taken (0 on the diverted-event fast path).
+var output_taken_moves: i64
+
+fn held_alloc(cap: i64) -> *u8 {
+    if cap <= 0 || cap > MAX_OUTPUT / 2 { return null }
+    return heap_alloc(cap)
+}
+
 // Keep copies of pending output independent of the caller and request arena.
 // Room for so many bytes at the end of what the client is to get. The caller writes
 // all of them and calls send_room_end. Null when the client has ended for it.
 fn send_room(c: *Client, bytes: i64) -> *u8 {
     if c.failed || bytes <= 0 { return null }
     let limit = MAX_OUTPUT + c.picture
+    if c.written > 0 && (c.out_len > limit - bytes || c.out_len + bytes > c.out_cap) {
+        c.passed += c.written as u64
+        c.out_len -= c.written
+        for i in 0..c.outgoing_count { c.offsets[i] -= c.written }
+        if c.out_len > 0 { mem_move_bytes(c.output, c.output + c.written, c.out_len) }
+        c.written = 0
+        if c.out_len <= MAX_OUTPUT / 2 { c.picture = 0 }
+    }
     if c.out_len < 0 || c.out_len > limit || bytes > limit - c.out_len { client_fail(c, "it does not read its replies and events"); return null }
     let end = c.out_len + bytes
     if end > c.out_cap {
@@ -356,24 +374,80 @@ fn output_take(c: *Client) {
     if c.taken_at != 0 { return }
     c.seq += 1
     c.taken_at = c.passed + c.out_len as u64 + 1
+    c.holding = true
 }
 
-// The request has written its answer from here on. Events that came before it move behind.
+fn send_event_held(c: *Client, data: []const u8) -> bool {
+    if c.failed || data.len <= 0 { return true }
+    let max_hold = MAX_OUTPUT / 2
+    if c.out_len > max_hold || c.held_len > max_hold || data.len > max_hold - c.held_len ||
+       c.out_len + c.held_len + data.len > max_hold {
+        c.holding = false
+        if c.held_len > 0 {
+            let n = c.held_len
+            c.held_len = 0
+            send_bytes(c, c.held_out[0..n])
+        }
+        if c.held_out != null {
+            heap_free(c.held_out)
+            c.held_out = null
+            c.held_cap = 0
+        }
+        return false
+    }
+    let end = c.held_len + data.len
+    if end > c.held_cap {
+        var cap: i64 = 256
+        if c.held_cap > 0 { cap = c.held_cap * 2 }
+        while cap < end && cap < max_hold { cap *= 2 }
+        if cap > max_hold { cap = max_hold }
+        if cap < end { return false }
+        let p = held_alloc(cap)
+        if p == null { return false }
+        if c.held_out != null {
+            if c.held_len > 0 { mem_copy_bytes(p, c.held_out, c.held_len) }
+            heap_free(c.held_out)
+        }
+        c.held_out = p
+        c.held_cap = cap
+    }
+    mem_copy_bytes(c.held_out + c.held_len, data.ptr, data.len)
+    c.held_len += data.len
+    return true
+}
+
+// The request has written its answer from here on. Events that arrived while it
+// was pending are appended behind the reply without moving the reply itself.
 fn output_taken(c: *Client, from: u64) {
     let mark = c.taken_at - 1
     c.taken_at = 0
-    if mark < c.passed + c.written as u64 || from <= mark { return }
-    let at = (mark - c.passed) as i64
-    let events = (from - mark) as i64
-    let answer = c.out_len - at - events
-    if answer <= 0 || events <= 0 || events > MAX_OUTPUT { return }
-    let kept = heap_alloc(events)
-    if kept == null { return }
-    defer heap_free(kept)
-    mem_copy_bytes(kept, c.output + at, events)
-    mem_move_bytes(c.output + at, c.output + at + events, answer)
-    mem_copy_bytes(c.output + at + answer, kept, events)
-    for i in 0..c.outgoing_count { if c.offsets[i] >= at && c.offsets[i] < at + events { c.offsets[i] += answer } }
+    c.holding = false
+    if mark >= c.passed + c.written as u64 && from > mark {
+        let at = (mark - c.passed) as i64
+        let events = (from - mark) as i64
+        let answer = c.out_len - at - events
+        if answer > 0 && events > 0 && events <= MAX_OUTPUT {
+            let kept = heap_alloc(events)
+            if kept != null {
+                defer heap_free(kept)
+                output_taken_moves += 1
+                mem_copy_bytes(kept, c.output + at, events)
+                mem_move_bytes(c.output + at, c.output + at + events, answer)
+                mem_copy_bytes(c.output + at + answer, kept, events)
+                for i in 0..c.outgoing_count { if c.offsets[i] >= at && c.offsets[i] < at + events { c.offsets[i] += answer } }
+            }
+        }
+    }
+    if c.held_len > 0 {
+        let n = c.held_len
+        c.held_len = 0
+        send_bytes(c, c.held_out[0..n])
+    }
+    if c.held_out != null {
+        heap_free(c.held_out)
+        c.held_out = null
+        c.held_cap = 0
+    }
 }
 
 fn send_room_end(c: *Client, bytes: i64) {
@@ -422,6 +496,7 @@ fn reply_header(c: *Client, buf: []u8, detail: u8, extra_bytes: i64) {
 
 fn send_event(c: *Client, buf: []u8) {
     if (buf[0] & 127) != 11 { write16(buf, 2, c.seq, c.big) }
+    if c.holding && send_event_held(c, buf) { return }
     send_bytes(c, buf)
 }
 
@@ -429,6 +504,7 @@ fn reset_client(c: *Client, slot: i64) {
     for i in 0..c.received_count { os_close(c.received[i]) }
     for i in 0..c.outgoing_count { os_close(c.outgoing[i]) }
     if c.output != null { heap_free(c.output) }
+    if c.held_out != null { heap_free(c.held_out) }
     if c.input != null { heap_free(c.input) }
     c[0] = client_empty(slot)
 }
