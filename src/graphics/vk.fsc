@@ -14,6 +14,7 @@ import std.mem
 import std.os
 import std.sync
 import core.model
+import core.stall
 import gpu.dri3
 import gpu.gbm
 import graphics.gles_memory
@@ -88,7 +89,7 @@ struct VkRenderer {
     results: [VK_RESULTS]RenderResult, result_head: i64, result_count: i64,
     gone: *DeviceCopy, sent: u64, stop: bool,
     // 1 when the renderer works, 2 when `why` tells what is wrong.
-    state: i64, why: *const u8, ended: bool,
+    state: i64, why: *const u8, ended: bool, abandoned: bool,
     // How far the stream is, what the server has heard of it, and the command
     // that failed, if any.
     passed: u64, told: u64, failed: u64, gave_up: *const u8,
@@ -177,7 +178,7 @@ fn vk_start(s: *Server, mode: u8, software: bool) -> bool {
     }
     if mode == RENDERER_AUTO { vk_say_next(vk_why(v)) }
     else { vk_say(vk_why(v)) }
-    let _ = vk_close(v as *void)
+    if !vk_abandon_start(v) { let _ = vk_close(v as *void) }
     recover_close(&s.images)
     return false
 }
@@ -258,7 +259,23 @@ fn vk_drain(fd: i64) {
     let _ = os_read(fd, &count as *u8, 8)
 }
 
+// The worker still probing after the startup deadline owns only its
+// private context and duplicate descriptors. No command has been sent.
+// Hand it final cleanup under the lock. A late success cannot attach.
+fn vk_abandon_start(v: *VkRenderer) -> bool {
+    mutex_lock(&v.lock)
+    defer mutex_unlock(&v.lock)
+    if v.state != 0 { return false }
+    v.stop = true
+    v.left = true
+    v.abandoned = true
+    let _ = thread_detach(&v.thread)
+    return true
+}
+
 fn vk_await(v: *VkRenderer, ms: i64) -> bool {
+    let mine = stall_wait_begin(STALL_RENDERER)
+    defer stall_wait_end(mine)
     let until = os_clock_ns() + ms * 1000000
     loop {
         let state = vk_answer(v)
@@ -381,6 +398,8 @@ fn vk_leave(v: *VkRenderer) {
 }
 
 fn vk_close(ctx: *void) -> bool {
+    let mine = stall_wait_begin(STALL_RENDERER)
+    defer stall_wait_end(mine)
     let v = ctx as *VkRenderer
     let until = os_clock_ns() + VK_STOP_MS * 1000000
     while !vk_quit(v) {
@@ -396,7 +415,7 @@ fn vk_close(ctx: *void) -> bool {
 
 fn vk_thread(v: *VkRenderer) {
     var why = vk_open(v)
-    if why == null { why = vk_prove(v) }
+    if why == null && !vk_stopped(v) { why = vk_prove(v) }
     mutex_lock(&v.lock)
     v.why = why
     v.state = 1
@@ -406,6 +425,11 @@ fn vk_thread(v: *VkRenderer) {
     if why == null { vk_work(v) }
     vk_shut(v)
     mutex_lock(&v.lock)
+    if v.abandoned {
+        mutex_unlock(&v.lock)
+        vk_free(v)
+        return
+    }
     v.ended = true
     let fd = v.fd
     mutex_unlock(&v.lock)
