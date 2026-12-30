@@ -260,6 +260,7 @@ fn shm_io_thread(w: *ShmIoWork) {
             let detached = w.detached
             mutex_unlock(&w.lock)
             if detached {
+                os_close(w.wake_fd)
                 os_close(done_fd)
                 heap_free(w as *u8)
             } else {
@@ -275,9 +276,11 @@ fn shm_io_thread(w: *ShmIoWork) {
         shm_io_run(w, job)
         mutex_lock(&w.lock)
         w.begun = 0
+        if w.first != null { w.begun = clock_ns() }
         w.queued_jobs -= 1
         w.queued_bytes -= job.buf_bytes
-        let cancelled = @atomic_load(&job.cancelled, acquire) || w.stop
+        // Return even cancelled jobs to the loop to release their byte budget.
+        let cancelled = w.stop
         if !cancelled {
             job.next = w.finished
             w.finished = job
@@ -293,11 +296,13 @@ fn shm_io_start(wake_fd: i64) -> *ShmIoWork {
     let w = heap_alloc_zeroed(sizeof(ShmIoWork)) as *ShmIoWork
     if w == null { return null }
     w.ops = shm_active_ops()
-    w.wake_fd = wake_fd
+    // An abandoned worker may finish after the server has closed its own fd.
+    w.wake_fd = @syscall(72, wake_fd, 1030, 0)
+    if w.wake_fd < 0 { heap_free(w as *u8); return null }
     w.done_fd = @syscall(290, 0, 0x80800)
-    if w.done_fd < 0 { heap_free(w as *u8); return null }
+    if w.done_fd < 0 { os_close(w.wake_fd); heap_free(w as *u8); return null }
     w.thread = thread_spawn(shm_io_thread, w)
-    if !thread_valid(w.thread) { os_close(w.done_fd); heap_free(w as *u8); return null }
+    if !thread_valid(w.thread) { os_close(w.wake_fd); os_close(w.done_fd); heap_free(w as *u8); return null }
     return w
 }
 
@@ -326,10 +331,9 @@ fn shm_io_close(@consume w: *ShmIoWork) {
         if left <= 0 {
             mutex_lock(&w.lock)
             let finished = w.ended
-            if !finished { w.detached = true }
+            if !finished { let _ = thread_detach(&w.thread); w.detached = true }
             mutex_unlock(&w.lock)
             if finished { break }
-            let _ = thread_detach(&w.thread)
             return
         }
         var p = ShmIoPoll { fd: w.done_fd as i32, events: 1 }
@@ -338,6 +342,7 @@ fn shm_io_close(@consume w: *ShmIoWork) {
         let _ = os_read(w.done_fd, &count as *u8, 8)
     }
     let _ = thread_join(&w.thread)
+    os_close(w.wake_fd)
     os_close(w.done_fd)
     heap_free(w as *u8)
 }
@@ -353,19 +358,13 @@ fn shm_io_abandon(@consume w: *ShmIoWork) {
     w.finished = null
     w.queued_jobs = 0
     w.queued_bytes = 0
-    let finished = w.ended
-    if !finished { w.detached = true }
+    // Once detached, the thread may free w as soon as we drop the lock.
+    let _ = thread_detach(&w.thread)
+    w.detached = true
+    cond_notify_one(&w.more)
     mutex_unlock(&w.lock)
     while q != null { let n = q.next; shm_io_job_free(q); q = n }
     while done != null { let n = done.next; shm_io_job_free(done); done = n }
-    cond_notify_one(&w.more)
-    if finished {
-        let _ = thread_join(&w.thread)
-        os_close(w.done_fd)
-        heap_free(w as *u8)
-    } else {
-        let _ = thread_detach(&w.thread)
-    }
 }
 
 fn shm_io_submit(w: *ShmIoWork, job: *ShmIoJob) -> bool {
@@ -378,6 +377,7 @@ fn shm_io_submit(w: *ShmIoWork, job: *ShmIoJob) -> bool {
     job.next = null
     if w.first == null { w.first = job; w.last = job }
     else { w.last.next = job; w.last = job }
+    if w.queued_jobs == 0 { w.begun = clock_ns() }
     w.queued_jobs += 1
     w.queued_bytes += job.buf_bytes
     mutex_unlock(&w.lock)
@@ -410,7 +410,8 @@ fn shm_io_active(w: *ShmIoWork) -> bool {
 fn shm_io_next_deadline(w: *ShmIoWork) -> i64 {
     mutex_lock(&w.lock)
     let begun = w.begun
+    let jobs = w.queued_jobs
     mutex_unlock(&w.lock)
-    if begun == 0 { return -1 }
+    if jobs == 0 { return -1 }
     return begun + shm_io_hang_ns + 1
 }

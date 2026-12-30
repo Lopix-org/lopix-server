@@ -85,6 +85,9 @@ struct ShmState {
     abandoned: i64,
     slots: [CLIENT_SLOTS]ShmIoSlot,
     waiting: i64,
+    // Include finished buffers until dispatch consumes them. A client which
+    // stops reading or loses its turn must not free a second allocation budget.
+    staged: i64, staged_bytes: i64, retry: bool,
 }
 
 fn shm_init(s: *Server) -> bool {
@@ -112,6 +115,13 @@ fn shm_has_id(s: *Server, id: u32) -> bool {
     return id != 0 && shm_lookup(s, id) != null
 }
 
+fn shm_retire(state: *ShmState, @consume job: *ShmIoJob) {
+    state.staged -= 1
+    state.staged_bytes -= job.buf_bytes
+    state.retry = true
+    shm_io_job_free(job)
+}
+
 fn shm_slot_clear(s: *Server, slot: i64) {
     if s.shm == null || slot < 0 || slot >= CLIENT_SLOTS { return }
     let state = s.shm as *ShmState
@@ -122,7 +132,7 @@ fn shm_slot_clear(s: *Server, slot: i64) {
     } else if st.stage == SHM_SLOT_QUEUED {
         state.waiting -= 1
     } else if st.stage == SHM_SLOT_DONE {
-        if st.job != null { shm_io_job_free(st.job) }
+        if st.job != null { shm_retire(state, st.job) }
     }
     st[0] = ShmIoSlot {}
     s.clients[slot].shm_wait = false
@@ -172,6 +182,7 @@ fn shm_deadline(s: *Server) -> i64 {
     if s.shm == null { return -1 }
     let state = s.shm as *ShmState
     if state.io == null { return -1 }
+    if state.retry && state.waiting > 0 { return 0 }
     return shm_io_next_deadline(state.io)
 }
 
@@ -195,13 +206,19 @@ fn shm_tick(s: *Server) -> bool {
             s.clients[slot].shm_wait = false
             woke = true
         } else {
-            shm_io_job_free(job)
+            shm_retire(state, job)
         }
     }
     if shm_io_hung(state.io) {
+        state.staged = 0
+        state.staged_bytes = 0
         for k in 0..s.live_count {
             let slot = s.live[k] as i64
             let st = &state.slots[slot]
+            if st.stage == SHM_SLOT_DONE {
+                state.staged += 1
+                state.staged_bytes += st.job.buf_bytes
+            }
             if st.stage == SHM_SLOT_BUSY || st.stage == SHM_SLOT_QUEUED {
                 if st.stage == SHM_SLOT_BUSY && st.job != null { @atomic_store(&st.job.cancelled, true, release) }
                 st.job = null
@@ -218,17 +235,19 @@ fn shm_tick(s: *Server) -> bool {
         shm_io_abandon(old)
         let _ = log_line(2, "MIT-SHM file I/O worker hung; failing waiting request\n"[..])
     }
-    if woke && state.waiting > 0 {
+    if state.retry && state.waiting > 0 {
         for k in 0..s.live_count {
             let slot = s.live[k] as i64
             let st = &state.slots[slot]
             if st.stage == SHM_SLOT_QUEUED {
+                woke = true
                 st[0] = ShmIoSlot {}
                 state.waiting -= 1
                 s.clients[slot].shm_wait = false
             }
         }
     }
+    state.retry = false
     return woke
 }
 
@@ -265,13 +284,16 @@ fn shm_file_size(fd: i64, readonly: bool) -> i64 {
     return shm_active_ops().file_size(fd, readonly)
 }
 
-fn shm_check(seg: *ShmSegment, c: *Client, offset: i64, bytes: i64, write: bool) -> bool {
+fn shm_check(s: *Server, seg: *ShmSegment, c: *Client, offset: i64, bytes: i64, write: bool) -> bool {
     if write && seg.readonly { shm_error(c, 10, 0); return false }
     if (offset & 3) != 0 || offset > seg.bytes || bytes > seg.bytes - offset {
         shm_error(c, 2, offset as u32)
         return false
     }
     if seg.fd >= 0 {
+        // No failure of worker creation or validation may send file I/O
+        // back through the synchronous path used by standalone callers.
+        if seg.address == null && s.wake_fd >= 0 { shm_error(c, 11, 0); return false }
         if seg.memory == null && shm_file_size(seg.fd, seg.readonly) < offset + bytes { shm_error(c, 10, 0); return false }
     } else if shm_sysv_size(seg.sysv, seg.uid) != seg.bytes { shm_error(c, 10, 0); return false }
     return true
@@ -438,12 +460,16 @@ fn shm_put(c: *Client, s: *Server, seg: *ShmSegment, d: *Surface, q: []const u8)
     let layer_bytes = stride * height
     let state = s.shm as *ShmState
     let st = &state.slots[c.slot]
+    if st.minor == 3 && (st.seg_id != seg.id || st.seg_gen != seg.gen) {
+        shm_error(c, SHM_BAD_SEGMENT, st.seg_id)
+        return
+    }
     let has_staged = seg.address == null && st.minor == 3 && st.seg_id == seg.id && st.seg_gen == seg.gen &&
         (st.stage == SHM_SLOT_DONE || st.stage == SHM_SLOT_ERR)
     if has_staged {
         if st.stage == SHM_SLOT_ERR || st.job == null { shm_error(c, st.err, 0); return }
         if st.job.err != 0 { shm_error(c, st.job.err, 0); return }
-    } else if !shm_check(seg, c, offset, layer_bytes * layers, false) { return }
+    } else if !shm_check(s, seg, c, offset, layer_bytes * layers, false) { return }
     var p: Paint
     defer paint_close(&p)
     if !paint_open(&p, d, gc, DrawBox { left: max_i64(0, dx), top: max_i64(0, dy), right: min_i64(dx + sw, d.width), bottom: min_i64(dy + sh, d.height) }) {
@@ -625,6 +651,21 @@ fn shm_io_alloc(bytes: i64) -> *u8 {
 
 // Park a client before dispatch when PutImage or GetImage targets an unmapped file
 // segment, staging the file read or write on the bounded I/O worker.
+// Reserve before taking a snapshot. One legal large transfer can run alone.
+// A grab owner cannot queue behind a client whose dispatch it is excluding.
+fn shm_has_room(s: *Server, c: *Client, seg: *ShmSegment, minor: u8, bytes: i64) -> bool {
+    let state = s.shm as *ShmState
+    if state.staged == 0 || (state.staged < SHM_IO_MAX_JOBS && bytes <= SHM_IO_MAX_BYTES - state.staged_bytes) { return true }
+    let st = &state.slots[c.slot]
+    st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: minor, err: 11, seg_id: seg.id, seg_gen: seg.gen }
+    if s.grab != c.slot {
+        st.stage = SHM_SLOT_QUEUED
+        state.waiting += 1
+        c.shm_wait = true
+    }
+    return false
+}
+
 fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
     if (minor != 3 && minor != 4) || s.shm == null { return false }
     let state = s.shm as *ShmState
@@ -644,7 +685,10 @@ fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
             return false
         }
         state.io = shm_io_start(s.wake_fd)
-        if state.io == null { return false }
+        if state.io == null {
+            st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: minor, err: 11, seg_id: seg_id, seg_gen: seg.gen }
+            return false
+        }
     }
     let drawable = read32(q, 4, c.big)
     if minor == 3 {
@@ -698,6 +742,7 @@ fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
             st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: 3, err: 11, seg_id: seg_id, seg_gen: seg.gen }
             return false
         }
+        if !shm_has_room(s, c, seg, minor, buf_bytes) { return c.shm_wait }
         let job = heap_alloc_zeroed(sizeof(ShmIoJob)) as *ShmIoJob
         if job == null {
             st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: 3, err: 11, seg_id: seg_id, seg_gen: seg.gen }
@@ -729,11 +774,11 @@ fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
         }
         if !shm_io_submit(state.io, job) {
             shm_io_job_free(job)
-            st[0] = ShmIoSlot { stage: SHM_SLOT_QUEUED, minor: 3, seg_id: seg_id, seg_gen: seg.gen }
-            state.waiting += 1
-            c.shm_wait = true
-            return true
+            st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: minor, err: 11, seg_id: seg_id, seg_gen: seg.gen }
+            return false
         }
+        state.staged += 1
+        state.staged_bytes += buf_bytes
         st[0] = ShmIoSlot { stage: SHM_SLOT_BUSY, minor: 3, seg_id: seg_id, seg_gen: seg.gen, job: job }
         state.waiting += 1
         c.shm_wait = true
@@ -769,6 +814,7 @@ fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
         st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: 4, err: 11, seg_id: seg_id, seg_gen: seg.gen }
         return false
     }
+    if !shm_has_room(s, c, seg, minor, bytes) { return c.shm_wait }
     let job = heap_alloc_zeroed(sizeof(ShmIoJob)) as *ShmIoJob
     if job == null {
         st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: 4, err: 11, seg_id: seg_id, seg_gen: seg.gen }
@@ -805,11 +851,11 @@ fn shm_waits(s: *Server, c: *Client, minor: u8, q: []const u8) -> bool {
     }
     if !shm_io_submit(state.io, job) {
         shm_io_job_free(job)
-        st[0] = ShmIoSlot { stage: SHM_SLOT_QUEUED, minor: 4, seg_id: seg_id, seg_gen: seg.gen }
-        state.waiting += 1
-        c.shm_wait = true
-        return true
+        st[0] = ShmIoSlot { stage: SHM_SLOT_ERR, minor: minor, err: 11, seg_id: seg_id, seg_gen: seg.gen }
+        return false
     }
+    state.staged += 1
+    state.staged_bytes += bytes
     output_take(c)
     st[0] = ShmIoSlot {
         stage: SHM_SLOT_BUSY, minor: 4, seg_id: seg_id, seg_gen: seg.gen, job: job,
@@ -840,7 +886,7 @@ fn shm_get(s: *Server, c: *Client, seg: *ShmSegment, d: *Surface, q: []const u8)
         }
     }
     let bytes = stride * height * layers
-    if !shm_check(seg, c, offset, bytes, true) { return }
+    if !shm_check(s, seg, c, offset, bytes, true) { return }
     if bytes > 0 && !read_taken(s, c) && !shm_words(s, d, format, x, y, width, height, mask, seg, offset) {
         if stride <= 0 || stride > SHM_ROW_LIMIT { shm_error(c, 11, 0); return }
         let plan = shm_read_plan(d, format, x, y, width, height, stride)
