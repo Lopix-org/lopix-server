@@ -314,7 +314,7 @@ endif
 
 # What lopix-composite with shadows and blur makes the server draw, from a copy
 # of the source with counters. Measures, checks nothing, about a minute.
-LOPIX_COMPOSITE ?= ../lopix-composite/build/lopix-composite
+LOPIX_COMPOSITE ?= $(abspath ../lopix-composite/build/lopix-composite)
 PAINT_BLUR ?= 10
 PAINT_CASES ?= "1920 1080 1" "3840 2160 2"
 .PHONY: paint-cost
