@@ -1,0 +1,140 @@
+// Watches how long one pass of the event loop takes. All clients, the pointer and
+// the monitors share that loop, so a pass that waits for something holds up the
+// whole desktop. This is always on: it costs a look at the clock per pass, and
+// says in the log what held the loop up, so that nobody has to guess.
+//
+// Whatever still waits on the loop's thread names itself with stall_wait_begin and
+// stall_wait_end. The rest of a long pass is the server's own work, or time in
+// which the machine gave the processor to others.
+import std.math
+import std.os
+import core.clock
+
+// A pass that is longer than this counts.
+const STALL_NS: i64 = 2000000
+// The log hears of it at most this often. When it goes on, less and less often.
+const STALL_SAY_NS: i64 = 10000000000
+const STALL_SAY_MOST_NS: i64 = 600000000000
+
+const STALL_WORK: u8 = 0
+const STALL_MAP: u8 = 1
+const STALL_RENDERER: u8 = 2
+const STALL_FENCE: u8 = 3
+const STALL_KINDS = 4
+
+struct Stall {
+    // Begin of this pass, and of a wait in it.
+    begun: i64, waits: i64, kind: u8,
+    // Waiting in this pass, by kind.
+    spent: [STALL_KINDS]i64,
+    // Since the last word to the log: long passes, and the longest and what most of it
+    // was. The next word comes when `pause` is over.
+    count: i64, longest: i64, why: u8, since: i64, said: i64, pause: i64, quiet: bool,
+    // Since the start, for tests and for people who ask.
+    total: i64, worst: i64, blocked: [STALL_KINDS]i64,
+}
+
+// One loop, so one of these. Only its thread uses it.
+var loop_stall: Stall
+
+fn stall_begin(now: i64) {
+    loop_stall.begun = now
+    for i in 0..STALL_KINDS { loop_stall.spent[i] = 0 }
+}
+
+// These do not nest: the outer one has the time.
+fn stall_wait_begin(kind: u8) -> bool {
+    if loop_stall.waits != 0 { return false }
+    loop_stall.waits = clock_ns()
+    loop_stall.kind = kind
+    return true
+}
+
+fn stall_wait_end(mine: bool) {
+    if !mine { return }
+    let spent = max_i64(0, clock_ns() - loop_stall.waits)
+    loop_stall.spent[loop_stall.kind as i64] += spent
+    loop_stall.blocked[loop_stall.kind as i64] += spent
+    loop_stall.waits = 0
+}
+
+fn stall_name(kind: u8) -> *const u8 {
+    match kind {
+        STALL_MAP => { return "waiting for the graphics card to hand over a picture" }
+        STALL_RENDERER => { return "waiting for the renderer" }
+        STALL_FENCE => { return "waiting for a program to finish drawing" }
+        _ => { return "its own work, or no processor time" }
+    }
+}
+
+// The pass is over and the loop is about to sleep.
+fn stall_end(now: i64) {
+    if loop_stall.begun == 0 { return }
+    let took = now - loop_stall.begun
+    loop_stall.begun = 0
+    if took > STALL_NS {
+        var most = took
+        for i in 1..STALL_KINDS { most -= loop_stall.spent[i] }
+        var why = STALL_WORK
+        for i in 1..STALL_KINDS { if loop_stall.spent[i] > most { most = loop_stall.spent[i]; why = i as u8 } }
+        if loop_stall.count == 0 {
+            loop_stall.since = now
+            // After a long quiet time the first one is told at once again.
+            if now - loop_stall.said > 2 * loop_stall.pause { loop_stall.pause = 0 }
+        }
+        loop_stall.count += 1
+        loop_stall.total += 1
+        if took > loop_stall.longest { loop_stall.longest = took; loop_stall.why = why }
+        loop_stall.worst = max_i64(loop_stall.worst, took)
+    }
+    if loop_stall.count == 0 { return }
+    if loop_stall.said != 0 && now - loop_stall.said < loop_stall.pause { return }
+    stall_say(now)
+}
+
+fn stall_put(line: []u8, at: i64, text: *const u8) -> i64 {
+    var n = at
+    var i: i64
+    while text[i] != 0 && n < line.len { line[n] = text[i]; n += 1; i += 1 }
+    return n
+}
+
+fn stall_put_number(line: []u8, at: i64, value: i64) -> i64 {
+    var digits: [20]u8
+    var left = max_i64(0, value)
+    var count: i64
+    loop {
+        digits[count] = 48 + (left % 10) as u8
+        count += 1
+        left /= 10
+        if left == 0 { break }
+    }
+    var n = at
+    for i in 0..count { if n < line.len { line[n] = digits[count - 1 - i]; n += 1 } }
+    return n
+}
+
+// One write, so that the line stays whole beside what other threads say.
+fn stall_line(line: []u8, now: i64) -> i64 {
+    var n = stall_put(line, 0, "The event loop was held up ")
+    n = stall_put_number(line, n, loop_stall.count)
+    n = stall_put(line, n, " times in ")
+    n = stall_put_number(line, n, (now - loop_stall.since) / 1000000000)
+    n = stall_put(line, n, " s, for ")
+    n = stall_put_number(line, n, loop_stall.longest / 1000000)
+    n = stall_put(line, n, ".")
+    n = stall_put_number(line, n, loop_stall.longest / 100000 % 10)
+    n = stall_put(line, n, " ms at most: ")
+    n = stall_put(line, n, stall_name(loop_stall.why))
+    return stall_put(line, n, "\n")
+}
+
+fn stall_say(now: i64) {
+    var line: [256]u8
+    let length = stall_line(line[..], now)
+    if !loop_stall.quiet { let _ = os_write(2, &line[0], length) }
+    loop_stall.said = now
+    loop_stall.pause = min_i64(max_i64(loop_stall.pause * 2, STALL_SAY_NS), STALL_SAY_MOST_NS)
+    loop_stall.count = 0
+    loop_stall.longest = 0
+}
