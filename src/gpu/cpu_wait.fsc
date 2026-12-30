@@ -6,12 +6,14 @@ import std.math
 import std.os
 import core.model
 import core.windows
+import display.composite
 import display.fronts
 import gpu.card_work
 import gpu.dri3
 import gpu.gbm
 import graphics.draw
 import graphics.read
+import graphics.regions
 import graphics.render
 import graphics.render_gate
 import graphics.shm
@@ -21,13 +23,12 @@ import protocol.wire
 // gpu/card_work.fsc.
 struct CpuWait { wake_ns: i64, target_ns: i64, source_ns: i64, key: u64 }
 
-fn cpu_buffer(s: *Server, id: u32) -> *DriBuffer {
-    if !pixmap_hinted(s, id) && find_window(s, id) != null { return null }
-    let pm = pixmap_lookup(s, id)
-    if pm == null || pm.dma == null { return null }
-    let buf = pm.dma as *DriBuffer
-    if buf.mapping == null || buf.failed || buf.pixels != null { return null }
-    return buf
+const CPU_HOLD_LIMIT = 16
+
+struct CpuHold {
+    bufs: [CPU_HOLD_LIMIT]*DriBuffer,
+    write: [CPU_HOLD_LIMIT]bool,
+    count: i64,
 }
 
 // Leave Present's one-shot read watch alone. A short timer also works for
@@ -46,28 +47,163 @@ fn cpu_busy(buf: *DriBuffer, write: bool, end: *i64, wait: *CpuWait) -> bool {
     return true
 }
 
-// The buffer behind a pixmap that the driver has to map, or null.
-fn card_buffer(pm: *Pixmap) -> *DriBuffer {
-    if pm == null || pm.dma == null { return null }
+fn hold_add(h: *CpuHold, pm: *Pixmap, write: bool, for_card: bool) {
+    if pm == null || pm.dma == null { return }
     let buf = pm.dma as *DriBuffer
-    if !card_serves(buf) || buf.pixels != null { return null }
-    return buf
+    if buf.pixels != null || buf.failed { return }
+    if for_card {
+        if !card_serves(buf) { return }
+    } else if buf.mapping == null { return }
+    for i in 0..h.count {
+        if h.bufs[i] == buf {
+            if write { h.write[i] = true }
+            return
+        }
+    }
+    if h.count < CPU_HOLD_LIMIT {
+        h.bufs[h.count] = buf
+        h.write[h.count] = write
+        h.count += 1
+    }
 }
 
-fn card_named(s: *Server, id: u32) -> *DriBuffer {
-    if !pixmap_hinted(s, id) && find_window(s, id) != null { return null }
-    return card_buffer(pixmap_lookup(s, id))
+fn hold_window_bg(h: *CpuHold, w: *Window, for_card: bool) {
+    var at = w
+    while at != null && at.meta.parent_relative { at = at.meta.parent }
+    if at != null { hold_add(h, at.meta.background_pixmap, false, for_card) }
 }
 
-fn card_pictured(s: *Server, id: u32) -> *DriBuffer {
-    let p = render_picture(s, id)
-    if p == null { return null }
-    return card_buffer(p.pixmap)
+fn hold_window_tiles(h: *CpuHold, w: *Window, deep: bool, for_card: bool) {
+    if w == null || h.count >= CPU_HOLD_LIMIT { return }
+    hold_window_bg(h, w, for_card)
+    hold_add(h, w.meta.border_pixmap, false, for_card)
+    if !deep { return }
+    var child = w.meta.bottom
+    while child != null && h.count < CPU_HOLD_LIMIT {
+        if child.mapped && !child.input_only { hold_window_tiles(h, child, true, for_card) }
+        child = child.meta.above
+    }
+}
+
+fn hold_drawable(s: *Server, h: *CpuHold, id: u32, write: bool, deep_read: bool, for_card: bool) {
+    if id == 0 { return }
+    if !pixmap_hinted(s, id) {
+        let w = find_window(s, id)
+        if w != null {
+            if write {
+                if w.pixels == null { hold_window_bg(h, w, for_card) }
+            } else {
+                hold_window_tiles(h, w, deep_read, for_card)
+            }
+            return
+        }
+    }
+    let pm = pixmap_lookup(s, id)
+    if pm != null { hold_add(h, pm, write, for_card); return }
+    let w = find_window(s, id)
+    if w != null {
+        if write {
+            if w.pixels == null { hold_window_bg(h, w, for_card) }
+        } else {
+            hold_window_tiles(h, w, deep_read, for_card)
+        }
+    }
+}
+
+fn hold_picture(s: *Server, h: *CpuHold, p: *Picture, write: bool, for_card: bool) {
+    if p == null { return }
+    if p.pixmap != null { hold_add(h, p.pixmap, write, for_card) }
+    else if p.window != null {
+        if !write && picture_deep(p) { hold_window_tiles(h, p.window, true, for_card) }
+        else if p.window.pixels == null { hold_window_bg(h, p.window, for_card) }
+    }
+    if p.alpha != null {
+        if p.alpha.pixmap != null { hold_add(h, p.alpha.pixmap, write, for_card) }
+        else if p.alpha.window != null && p.alpha.window.pixels == null { hold_window_bg(h, p.alpha.window, for_card) }
+    }
 }
 
 fn card_word(c: *Client, q: []const u8, at: i64) -> u32 {
     if at + 4 > q.len { return 0 }
     return read32(q, at, c.big)
+}
+
+fn hold_gc_tile(s: *Server, h: *CpuHold, id: u32, for_card: bool) {
+    let gc = draw_gc(s, id)
+    if gc != null && gc.values[8] == 1 && gc.tile != null { hold_add(h, gc.tile, false, for_card) }
+}
+
+// Collect all direct and indirect DMA buffers a request will map on the processor path.
+fn cpu_collect(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8, h: *CpuHold, for_card: bool) {
+    if op == RENDER_OPCODE {
+        match minor {
+            8 => {
+                hold_picture(s, h, render_picture(s, card_word(c, q, 16)), true, for_card)
+                hold_picture(s, h, render_picture(s, card_word(c, q, 8)), false, for_card)
+                hold_picture(s, h, render_picture(s, card_word(c, q, 12)), false, for_card)
+            }
+            10, 11, 12, 13, 23, 24, 25 => {
+                hold_picture(s, h, render_picture(s, card_word(c, q, 12)), true, for_card)
+                hold_picture(s, h, render_picture(s, card_word(c, q, 8)), false, for_card)
+            }
+            26 => { hold_picture(s, h, render_picture(s, card_word(c, q, 8)), true, for_card) }
+            27 => { hold_picture(s, h, render_picture(s, card_word(c, q, 8)), false, for_card) }
+            32 => { hold_picture(s, h, render_picture(s, card_word(c, q, 4)), true, for_card) }
+            _ => {}
+        }
+        return
+    }
+    if op == 62 || op == 63 {
+        hold_drawable(s, h, card_word(c, q, 8), true, false, for_card)
+        hold_drawable(s, h, card_word(c, q, 4), false, true, for_card)
+        return
+    }
+    if op == 61 {
+        let w = find_window(s, card_word(c, q, 4))
+        if w != null { hold_window_bg(h, w, for_card) }
+        return
+    }
+    if (op >= 64 && op <= 71) || (op >= 74 && op <= 77) {
+        hold_drawable(s, h, card_word(c, q, 4), true, false, for_card)
+        if op <= 75 { hold_gc_tile(s, h, card_word(c, q, 8), for_card) }
+        return
+    }
+    if op == 72 {
+        hold_drawable(s, h, card_word(c, q, 4), true, false, for_card)
+        return
+    }
+    if op == 73 || (op == SHM_OPCODE && minor == 4) {
+        hold_drawable(s, h, card_word(c, q, 4), false, true, for_card)
+        return
+    }
+    if op == SHM_OPCODE && minor == 3 {
+        hold_drawable(s, h, card_word(c, q, 4), true, false, for_card)
+        return
+    }
+    if op == 2 || op == 4 || op == 5 || (op >= 7 && op <= 13) {
+        let w = find_window(s, card_word(c, q, 4))
+        if w != null {
+            hold_window_tiles(h, w, true, for_card)
+            if w.meta.parent != null { hold_window_tiles(h, w.meta.parent, false, for_card) }
+        }
+        if op == 7 {
+            let p = find_window(s, card_word(c, q, 8))
+            if p != null { hold_window_tiles(h, p, false, for_card) }
+        }
+        return
+    }
+    if op == COMPOSITE_OPCODE && ((minor >= 1 && minor <= 4) || minor == 6) {
+        let w = find_window(s, card_word(c, q, 4))
+        if w != null { hold_window_tiles(h, w, true, for_card) }
+        return
+    }
+    if op == SHAPE_OPCODE && minor >= 1 && minor <= 4 {
+        let w = find_window(s, card_word(c, q, 8))
+        if w != null {
+            hold_window_tiles(h, w, true, for_card)
+            if w.meta.parent != null { hold_window_tiles(h, w.meta.parent, false, for_card) }
+        }
+    }
 }
 
 fn card_busy(buf: *DriBuffer, flags: u8, wait: *CpuWait) -> bool {
@@ -80,32 +216,15 @@ fn card_busy(buf: *DriBuffer, flags: u8, wait: *CpuWait) -> bool {
 // A request that reads or draws into a picture which only the driver can map asks for
 // it here and stays where it is. All of its pictures are asked for at the same time.
 fn card_holds(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8, wait: *CpuWait) -> bool {
-    var list: [3]*DriBuffer
-    var flags: [3]u8
-    if op == RENDER_OPCODE {
-        match minor {
-            8 => { list[0] = card_pictured(s, card_word(c, q, 8)); list[1] = card_pictured(s, card_word(c, q, 12)); list[2] = card_pictured(s, card_word(c, q, 16)) }
-            10, 11, 12, 13, 23, 24, 25 => { list[0] = card_pictured(s, card_word(c, q, 8)); list[2] = card_pictured(s, card_word(c, q, 12)) }
-            26, 27 => { list[2] = card_pictured(s, card_word(c, q, 8)) }
-            32 => { list[2] = card_pictured(s, card_word(c, q, 4)) }
-            _ => { return false }
-        }
-        // pixmap_open maps for both.
-        for i in 0..3 { flags[i] = CARD_BOTH }
-    } else if op == 62 || op == 63 {
-        list[0] = card_named(s, card_word(c, q, 4))
-        list[2] = card_named(s, card_word(c, q, 8))
-        flags[0] = CARD_READ
-        flags[2] = CARD_BOTH
-        if list[0] == list[2] { list[0] = null }
-    } else if (op >= 61 && op <= 77) || (op == SHM_OPCODE && (minor == 3 || minor == 4)) {
-        list[2] = card_named(s, card_word(c, q, 4))
-        flags[2] = CARD_BOTH
-        if op == 73 || (op == SHM_OPCODE && minor == 4) { flags[2] = CARD_READ }
-    } else { return false }
-    if (list[0] == null && list[1] == null && list[2] == null) || gate_draws(s, c, op, minor, q) { return false }
+    var h: CpuHold
+    cpu_collect(s, c, op, minor, q, &h, true)
+    if h.count == 0 || gate_draws(s, c, op, minor, q) { return false }
     var held: bool
-    for i in 0..3 { if list[i] != null && card_busy(list[i], flags[i], wait) { held = true } }
+    for i in 0..h.count {
+        var flags = CARD_READ
+        if h.write[i] { flags = CARD_BOTH }
+        if card_busy(h.bufs[i], flags, wait) { held = true }
+    }
     return held
 }
 
@@ -114,18 +233,16 @@ fn cpu_waits(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
     let wait = &state.cpu[c.slot]
     if state.card != null && s.images.buffers != null && !read_taken(s, c) &&
         (card_holds(s, c, op, minor, q, wait) || (q.len >= 2 && q[0] == op && fronts_open(s, c, q, wait))) { return true }
-    let copy = op == 62 || op == 63
-    let shm = op == SHM_OPCODE && (minor == 3 || minor == 4)
-    if s.images.buffers != null && ((op >= 62 && op <= 73) || shm) && q.len >= 8 && (!copy || q.len >= 12) &&
-        !read_taken(s, c) {
-        var at: i64 = 4
-        if copy { at = 8 }
-        let target = cpu_buffer(s, read32(q, at, c.big))
-        if cpu_busy(target, op != 73 && !(shm && minor == 4), &wait.target_ns, wait) { return true }
-        if copy && state.expired == null {
-            let source = cpu_buffer(s, read32(q, 4, c.big))
-            if source != null && source != target && !gate_draws(s, c, op, minor, q) &&
-                cpu_busy(source, false, &wait.source_ns, wait) { return true }
+    if s.images.buffers != null && !read_taken(s, c) {
+        var h: CpuHold
+        cpu_collect(s, c, op, minor, q, &h, false)
+        if h.count != 0 && !gate_draws(s, c, op, minor, q) {
+            for i in 0..h.count {
+                var end = &wait.target_ns
+                if i > 0 { end = &wait.source_ns }
+                if i > 0 && state.expired != null { break }
+                if cpu_busy(h.bufs[i], h.write[i], end, wait) { return true }
+            }
         }
     }
     // Its pictures are open for it alone, until dri3_finish.
