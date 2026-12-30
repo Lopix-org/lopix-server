@@ -12,8 +12,10 @@ import backends.native.direct_apart
 import core.model
 import core.windows
 import display.composite
+import display.composite_device
 import display.present
 import display.present_job
+import display.present_skip
 import display.present_wait
 import gpu.card_work
 import gpu.cpu_wait
@@ -24,18 +26,49 @@ import graphics.pixman
 import graphics.renderer
 import graphics.shm
 
-// Whether one of them is in a window of this storage.
-fn front_inside(s: *Server, store: *CompositeBacking) -> bool {
+// The outputs holding a direct frame inside this storage, one bit each.
+fn front_output_in(s: *Server, store: *CompositeBacking) -> u32 {
     let state = s.present as *PresentState
-    if state == null { return false }
+    if state == null || store == null { return 0 }
+    var mask: u32
     for i in 0..s.output_count {
-        let job = state.direct[i].front.job
-        if job == null { continue }
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job == null || d.leaving || d.front.saved || job.steps.cancelled { continue }
         var at = find_window(s, job.target.window)
         while at != null && at.store != store { at = at.meta.parent }
-        if at != null { return true }
+        if at != null { mask |= 1u32 << i }
     }
-    return false
+    return mask
+}
+
+// Whether one of them is in a window of this storage.
+fn front_inside(s: *Server, store: *CompositeBacking) -> bool {
+    return front_output_in(s, store) != 0
+}
+
+// Whether the GPU renderer can read this direct frame directly without CPU mapping.
+fn front_gpu(s: *Server, job: *PresentJob) -> bool {
+    if job == null || job.pixmap == null || job.pixmap.dma == null { return false }
+    let buf = job.pixmap.dma as *DriBuffer
+    let r = &s.images.renderer
+    return composite_renders(s) && !buf.failed && job.pixmap.image != null && job.pixmap.image.buffer == buf && r.ops.accepts(r.ctx, buf)
+}
+
+// A copy from one front is exact only if the named picture is the whole
+// game. A frame around it or another redirected level needs the stored tree.
+fn fronts_gpu_ok(s: *Server, mask: u32, w: *Window) -> bool {
+    if w == null || w.border != 0 || w.depth != 24 || composite_manual(w) || !window_viewable(w) || !redirected(w) { return false }
+    let state = s.present as *PresentState
+    if state == null || mask == 0 { return true }
+    for i in 0..s.output_count {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let d = &state.direct[i]
+        if d.leaving { continue }
+        if d.front.job != null && (d.front.job.target.window != w.id || !front_gpu(s, d.front.job)) { return false }
+        if d.next.job != null && (d.next.job.target.window != w.id || !front_gpu(s, d.next.job)) { return false }
+    }
+    return true
 }
 
 // The frame that a monitor shows in place of this window's own pixels.
@@ -45,7 +78,7 @@ fn front_of(s: *Server, w: *Window) -> *PresentJob {
     for i in 0..s.output_count {
         let d = &state.direct[i]
         let job = d.front.job
-        if job != null && !d.leaving && !job.steps.cancelled && job.target.window == w.id { return job }
+        if job != null && !d.leaving && !d.front.saved && !job.steps.cancelled && job.target.window == w.id { return job }
     }
     return null
 }
@@ -73,23 +106,49 @@ fn front_far(s: *Server, job: *PresentJob) -> bool {
     return buf.mapping == null && r.on && r.draws && !r.lost && !buf.failed && job.pixmap.image != null && r.ops.accepts(r.ctx, buf)
 }
 
-// The outputs whose image cannot be read, one bit each. Their games have to be copied.
-fn fronts_closed(s: *Server) -> u32 {
+// The outputs in `mask` whose image cannot be read, one bit each. Their games have to
+// be copied. With `probe` an unproven driver-managed front is mapped once and kept open
+// until dri3_finish, so front_rows reuses the mapping instead of opening it twice.
+fn fronts_closed_on(s: *Server, mask: u32, probe: bool) -> u32 {
     let state = s.present as *PresentState
-    if state == null { return 0 }
+    if state == null || mask == 0 { return 0 }
     var closed: u32
     for i in 0..s.output_count {
+        if (mask & (1u32 << i)) == 0 { continue }
         let d = &state.direct[i]
         let job = d.front.job
-        if job == null || d.leaving || job.steps.cancelled || front_far(s, job) { continue }
+        if job == null || d.leaving || d.front.saved || job.steps.cancelled { continue }
         let buf = job.pixmap.dma as *DriBuffer
-        // direct_prove has read one like this.
-        if buf.mapping != null || (!buf.failed && direct_known(d, buf)) { continue }
-        let good = present_map(job)
-        dri3_finish(s)
-        if !good { closed |= 1u32 << i }
+        if buf.failed { closed |= 1u32 << i; continue }
+        if buf.mapping != null { continue }
+        if !probe {
+            if card_serves(buf) && card_failed(buf, job.opening) { closed |= 1u32 << i }
+            continue
+        }
+        // direct_prove has read one like this. Without card_work, front_rows maps it once.
+        if !card_serves(buf) && direct_known(d, buf) { continue }
+        if card_serves(buf) && card_failed(buf, job.opening) { closed |= 1u32 << i; continue }
+        if !present_map(job) { closed |= 1u32 << i }
     }
     return closed
+}
+
+// Whether any direct-scanout frame is still waiting on the card thread to save
+// its pixels into its window (or into `window`, when nonzero).
+fn fronts_saving(s: *Server, window: u32) -> bool {
+    let state = s.present as *PresentState
+    if state == null { return false }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if d.front.job != null && d.front.job.saving && (window == 0 || d.front.job.target.window == window) { return true }
+        if d.next.job != null && d.next.job.saving && (window == 0 || d.next.job.target.window == window) { return true }
+    }
+    var job = state.behind
+    while job != null {
+        if job.saving && (window == 0 || job.target.window == window) { return true }
+        job = job.after
+    }
+    return false
 }
 
 // Whether this request has to wait for the image of a game that a monitor shows: it
@@ -97,19 +156,32 @@ fn fronts_closed(s: *Server) -> u32 {
 fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
     let state = s.present as *PresentState
     if state == null || direct_ignores(q[0]) { return false }
+    if fronts_saving(s, 0) {
+        wait.wake_ns = os_clock_ns() + CARD_LOOK_NS
+        return true
+    }
     var held: bool
     var touched: u32
+    var reads: u32
     var asked: bool
     for i in 0..s.output_count {
         let d = &state.direct[i]
-        var job = d.front.job
-        if job == null { job = d.next.job }
-        if job == null || d.leaving || !card_serves(job.pixmap.dma as *DriBuffer) { continue }
-        if !asked { touched = request_touches(s, c, q); asked = true }
-        if (touched & (1u32 << i)) != 0 { if direct_fetches(s, d) { held = true } continue }
-        let reads = q[0] == 62 || q[0] == 63 || q[0] == 73 || (q[0] == SHM_OPCODE && q[1] == 4)
-        if !reads || d.front.job == null || job.steps.cancelled || front_far(s, job) { continue }
-        if present_opens(job) { direct_stays(s, d); held = true } else { direct_goes_on(s, d) }
+        if d.leaving { continue }
+        let front_card = d.front.job != null && card_serves(d.front.job.pixmap.dma as *DriBuffer)
+        let next_card = d.next.job != null && card_serves(d.next.job.pixmap.dma as *DriBuffer)
+        if !front_card && !next_card { continue }
+        if !asked {
+            touched = request_touches_plan(s, c, q, false)
+            reads = request_read_outputs(s, c, q)
+            asked = true
+        }
+        let bit = 1u32 << i
+        if (touched & bit) != 0 { if direct_fetches(s, d) { held = true } continue }
+        if (reads & bit) == 0 || !front_card || d.front.job.steps.cancelled { continue }
+        if present_opens(d.front.job) { direct_stays(s, d); held = true }
+        else if card_failed(d.front.job.pixmap.dma as *DriBuffer, d.front.job.opening) {
+            if direct_fetches(s, d) { held = true }
+        } else { direct_goes_on(s, d) }
     }
     if held { wait.wake_ns = os_clock_ns() + CARD_LOOK_NS }
     return held
@@ -123,24 +195,44 @@ fn front_busy(s: *Server, job: *PresentJob) -> bool {
     return job.read != 0 && r.on && !r.lost && r.stream.first != null && r.stream.first.command.id <= job.read
 }
 
+// Even after a flip the old image can be in use. A newer signal on the
+// same release timeline would also release that image to the game.
+fn fronts_reading(state: *PresentState, job: *PresentJob) -> bool {
+    if job.pixmap == null { return false }
+    var old = state.behind
+    while old != null {
+        if (job.release != null && job.release == old.release) || present_same_image(job, old) { return true }
+        old = old.after
+    }
+    return false
+}
+
 // The monitor is through with this frame, and all that was to be done with it. The game
-// has heard so from direct_give_back, unless the renderer still read it then.
+// has heard so from direct_give_back, unless the renderer still read it or a deferred
+// save still needs it.
 fn front_back(s: *Server, @consume job: *PresentJob) {
-    if job.read == 0 { present_free(s, job); return }
+    if job.read == 0 && !job.saving { present_free(s, job); return }
     let state = s.present as *PresentState
     job.after = state.behind
     state.behind = job
 }
 
-// Frames whose last step is done go back. Runs after each look at the renderer.
+// Frames whose last step is done go back. Runs after each look at the renderer or card thread.
 fn fronts_tick(s: *Server) {
     let state = s.present as *PresentState
-    if state == null || state.behind == null { return }
+    if state == null { return }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if d.front.job != null && d.front.job.saving { direct_save_tick(s, d.front.job, i) }
+        if d.next.job != null && d.next.job.saving { direct_save_tick(s, d.next.job, i) }
+    }
     var link = &state.behind
     while link[0] != null {
         let job = link[0]
-        if front_busy(s, job) { link = &job.after; continue }
+        if job.saving { direct_save_tick(s, job, -1) }
+        if job.saving || front_busy(s, job) { link = &job.after; continue }
         link[0] = job.after
+        job.read = 0
         present_signal(s, job)
         present_free(s, job)
     }
@@ -152,6 +244,7 @@ fn fronts_end(s: *Server) {
     while state.behind != null {
         let job = state.behind
         state.behind = job.after
+        job.saving = false
         present_signal(s, job)
         present_free(s, job)
     }

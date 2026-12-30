@@ -5,6 +5,7 @@
 import std.os
 import core.model
 import core.syncproto
+import display.fronts
 import display.present
 import gpu.card_work
 import gpu.dri3
@@ -68,6 +69,11 @@ fn present_waits(s: *Server, job: *PresentJob, now_ns: i64, until: *i64) -> bool
     }
     if job.wait != 0 && sync_fence_state(s, job.wait) == 0 {
         if sync_fence_shared(s, job.wait) { until[0] = present_recheck(job, now_ns, false) }
+        return true
+    }
+    if job.pixmap != null && fronts_saving(s, job.target.window) {
+        job.waiting.holds = true
+        until[0] = present_later(now_ns, CARD_LOOK_NS)
         return true
     }
     if job.pixmap != null && job.pixmap.dma != null {
@@ -134,24 +140,44 @@ fn present_lacks(r: *Renderer, image: *Image) -> bool {
     return image != null && image.memory != image.serial && renderer_save(r, image, false)
 }
 
-// An earlier frame for the same window has its turn but is not done.
-fn present_behind(state: *PresentState, job: *PresentJob, earlier: i64) -> bool {
-    if job.pixmap == null { return false }
-    for i in 0..earlier {
-        let other = state.queue[i]
-        if other.waiting.holds && other.target.window == job.target.window { return true }
+// Link later frames of the same window before compacting the queue.
+// Indices point forward into the part we have not moved yet, plus one
+// so zero is the end. NotifyMSC never orders the frames of a window.
+fn present_order(s: *Server, state: *PresentState) {
+    state.pass += 1
+    state.checks = state.count + PRESENT_BATCH
+    for i in 0..state.count rev {
+        let job = state.queue[i]
+        job.later = 0
+        if job.pixmap == null || job.steps.cancelled { continue }
+        if job.order == null {
+            let w = find_window(s, job.target.window)
+            if w == null { continue }
+            job.order = &w.present_count.order
+        }
+        let line = job.order
+        if line.pass != state.pass { line[0] = PresentOrder { pass: state.pass } }
+        job.later = line.next
+        line.next = i + 1
     }
-    return false
 }
 
-// An earlier frame for the same window is not later than this one, and still here.
-// This one must not go to the monitor first.
-fn present_before(state: *PresentState, job: *PresentJob, earlier: i64) -> bool {
-    for i in 0..earlier {
-        let other = state.queue[i]
-        if other.pixmap != null && other.target.window == job.target.window && other.estimated_ust <= job.estimated_ust { return true }
-    }
-    return false
+// Only earlier jobs that are still in the queue can hold up a later one.
+fn present_keep(state: *PresentState, job: *PresentJob, at: i64) {
+    state.queue[at] = job
+    let line = job.order
+    if job.pixmap == null || job.steps.cancelled || line == null { return }
+    if job.waiting.holds { line.holds = true }
+    if !line.pending || job.estimated_ust < line.earliest { line.earliest = job.estimated_ust }
+    line.pending = true
+}
+
+fn present_behind(job: *PresentJob) -> bool {
+    return job.pixmap != null && job.order != null && job.order.holds
+}
+
+fn present_before(job: *PresentJob) -> bool {
+    return job.order != null && job.order.pending && job.order.earliest <= job.estimated_ust
 }
 
 // Not every copy that fails is lost: memory may come back, a buffer may only
