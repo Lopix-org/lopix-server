@@ -6,15 +6,20 @@ import std.math
 import std.os
 import core.model
 import core.windows
+import display.fronts
+import gpu.card_work
 import gpu.dri3
 import gpu.gbm
 import graphics.draw
 import graphics.read
+import graphics.render
 import graphics.render_gate
 import graphics.shm
 import protocol.wire
 
-struct CpuWait { wake_ns: i64, target_ns: i64, source_ns: i64 }
+// `key` is the request for the thread that maps what only the driver can, see
+// gpu/card_work.fsc.
+struct CpuWait { wake_ns: i64, target_ns: i64, source_ns: i64, key: u64 }
 
 fn cpu_buffer(s: *Server, id: u32) -> *DriBuffer {
     if !pixmap_hinted(s, id) && find_window(s, id) != null { return null }
@@ -41,9 +46,74 @@ fn cpu_busy(buf: *DriBuffer, write: bool, end: *i64, wait: *CpuWait) -> bool {
     return true
 }
 
+// The buffer behind a pixmap that the driver has to map, or null.
+fn card_buffer(pm: *Pixmap) -> *DriBuffer {
+    if pm == null || pm.dma == null { return null }
+    let buf = pm.dma as *DriBuffer
+    if !card_serves(buf) || buf.pixels != null { return null }
+    return buf
+}
+
+fn card_named(s: *Server, id: u32) -> *DriBuffer {
+    if !pixmap_hinted(s, id) && find_window(s, id) != null { return null }
+    return card_buffer(pixmap_lookup(s, id))
+}
+
+fn card_pictured(s: *Server, id: u32) -> *DriBuffer {
+    let p = render_picture(s, id)
+    if p == null { return null }
+    return card_buffer(p.pixmap)
+}
+
+fn card_word(c: *Client, q: []const u8, at: i64) -> u32 {
+    if at + 4 > q.len { return 0 }
+    return read32(q, at, c.big)
+}
+
+fn card_busy(buf: *DriBuffer, flags: u8, wait: *CpuWait) -> bool {
+    if wait.key == 0 { wait.key = card_key(buf.state.card) }
+    if !card_waits(buf, flags, card_whole(buf), wait.key) { return false }
+    wait.wake_ns = os_clock_ns() + CARD_LOOK_NS
+    return true
+}
+
+// A request that reads or draws into a picture which only the driver can map asks for
+// it here and stays where it is. All of its pictures are asked for at the same time.
+fn card_holds(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8, wait: *CpuWait) -> bool {
+    var list: [3]*DriBuffer
+    var flags: [3]u8
+    if op == RENDER_OPCODE {
+        match minor {
+            8 => { list[0] = card_pictured(s, card_word(c, q, 8)); list[1] = card_pictured(s, card_word(c, q, 12)); list[2] = card_pictured(s, card_word(c, q, 16)) }
+            10, 11, 12, 13, 23, 24, 25 => { list[0] = card_pictured(s, card_word(c, q, 8)); list[2] = card_pictured(s, card_word(c, q, 12)) }
+            26, 27 => { list[2] = card_pictured(s, card_word(c, q, 8)) }
+            32 => { list[2] = card_pictured(s, card_word(c, q, 4)) }
+            _ => { return false }
+        }
+        // pixmap_open maps for both.
+        for i in 0..3 { flags[i] = CARD_BOTH }
+    } else if op == 62 || op == 63 {
+        list[0] = card_named(s, card_word(c, q, 4))
+        list[2] = card_named(s, card_word(c, q, 8))
+        flags[0] = CARD_READ
+        flags[2] = CARD_BOTH
+        if list[0] == list[2] { list[0] = null }
+    } else if (op >= 61 && op <= 77) || (op == SHM_OPCODE && (minor == 3 || minor == 4)) {
+        list[2] = card_named(s, card_word(c, q, 4))
+        flags[2] = CARD_BOTH
+        if op == 73 || (op == SHM_OPCODE && minor == 4) { flags[2] = CARD_READ }
+    } else { return false }
+    if (list[0] == null && list[1] == null && list[2] == null) || gate_draws(s, c, op, minor, q) { return false }
+    var held: bool
+    for i in 0..3 { if list[i] != null && card_busy(list[i], flags[i], wait) { held = true } }
+    return held
+}
+
 fn cpu_waits(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
     let state = s.dri3 as *DriState
     let wait = &state.cpu[c.slot]
+    if state.card != null && s.images.buffers != null && !read_taken(s, c) &&
+        (card_holds(s, c, op, minor, q, wait) || (q.len >= 2 && q[0] == op && fronts_open(s, c, q, wait))) { return true }
     let copy = op == 62 || op == 63
     let shm = op == SHM_OPCODE && (minor == 3 || minor == 4)
     if s.images.buffers != null && ((op >= 62 && op <= 73) || shm) && q.len >= 8 && (!copy || q.len >= 12) &&
@@ -58,6 +128,8 @@ fn cpu_waits(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
                 cpu_busy(source, false, &wait.source_ns, wait) { return true }
         }
     }
+    // Its pictures are open for it alone, until dri3_finish.
+    if state.card != null { state.card.key = wait.key }
     wait[0] = CpuWait {}
     return false
 }

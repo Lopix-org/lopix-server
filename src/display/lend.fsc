@@ -13,10 +13,12 @@
 // copy began go out when that copy is complete.
 import std.math
 import std.mem
+import core.clock
 import core.model
 import display.aim
 import display.composite
 import display.composite_device
+import gpu.card_work
 import gpu.dri3
 import gpu.gbm
 import graphics.draw
@@ -40,6 +42,9 @@ struct Lent {
     // This renderer was given up in the middle. It may still write there until the next
     // one begins, so all is brought up to date once more then.
     left: u64,
+    // The processor writes it through the driver: who asked, for which part, since when,
+    // and the number of the write under way.
+    key: u64, box: CardBox, since: i64, wrote: u64,
     clients: *LentTo, count: i64, cap: u32,
 }
 
@@ -181,6 +186,12 @@ fn lend_tick(s: *Server) {
 fn lend_update(s: *Server, l: *Lent) {
     let r = &s.images.renderer
     let from = l.back.image
+    if l.wrote != 0 {
+        if l.image.buffer.state.card.done < l.wrote { return }
+        l.wrote = 0
+        l.busy = false
+        for i in 0..l.count { l.clients[i].good = l.clients[i].next }
+    }
     if l.busy {
         let good = !r.lost && r.stream.epoch == l.epoch
         if good && r.stream.first != null && r.stream.first.command.id <= l.last { return }
@@ -193,7 +204,8 @@ fn lend_update(s: *Server, l: *Lent) {
     if from.serial != l.serial { l.serial = from.serial; lend_whole(l) }
     if l.missing.extents.x1 == l.missing.extents.x2 { return }
     let buf = l.image.buffer
-    if composite_renders(s) && !buf.failed && (image_far(from) || (from.device == from.serial && !r.eager)) {
+    // What the thread has mapped already is filled first.
+    if l.key == 0 && composite_renders(s) && !buf.failed && (image_far(from) || (from.device == from.serial && !r.eager)) {
         let known = aim_known(s, buf)
         if known == AIM_PROVING { return }
         if aim_fits(buf, known) && lend_device(s, l, known) {
@@ -205,9 +217,51 @@ fn lend_update(s: *Server, l: *Lent) {
             return
         }
     }
-    lend_memory(l)
+    if card_serves(buf) && lend_through(s, l) { return }
+    if !card_serves(buf) { lend_memory(l) }
     // Also when it failed. There is nothing to wait for then.
     lend_none(l)
+}
+
+// By the processor, where only the driver can write. False when it failed.
+fn lend_through(s: *Server, l: *Lent) -> bool {
+    let r = &s.images.renderer
+    let from = l.back.image
+    let buf = l.image.buffer
+    let card = buf.state.card
+    let now = clock_ns()
+    if l.since == 0 { l.since = now }
+    // The newest picture may have to come from the renderer first.
+    if r.on && !r.lost && from.memory != from.serial && now - l.since < RENDER_YIELD_NS && renderer_save(r, from, false) { return true }
+    if l.key == 0 {
+        let e = l.missing.extents
+        l.key = card_key(card)
+        l.box = CardBox { x: e.x1 as u32, y: e.y1 as u32, width: (e.x2 - e.x1) as u32, height: (e.y2 - e.y1) as u32 }
+    }
+    if card_waits(buf, CARD_WRITE, l.box, l.key) { return true }
+    let b = l.box
+    // Without the renderer's answer the older picture is all there is.
+    let _ = image_open(from, false)
+    let before = card.key
+    card.key = l.key
+    let m = card_begin(buf, CARD_WRITE, b)
+    card.key = before
+    l.since = 0
+    l.key = 0
+    if m == null || from.pixels == null { return false }
+    // All of the box, because what lies between the parts that changed is not known here.
+    for y in 0..b.height as i64 {
+        mem_copy_bytes(m.ptr as *u8 + y * m.stride as i64,
+            (from.pixels + (y + b.y as i64) * from.width + b.x as i64) as *u8, b.width as i64 * 4)
+    }
+    for i in 0..l.count { l.clients[i].next = lend_position(&s.clients[l.clients[i].slot]) }
+    l.wrote = card_finish(buf)
+    l.busy = true
+    var done: PxRegion
+    pixman_region32_init_rect(&done, b.x as i32, b.y as i32, b.width, b.height)
+    if pixman_region32_subtract(&l.missing, &l.missing, &done) == 0 { lend_whole(l) }
+    pixman_region32_fini(&done)
+    return true
 }
 
 fn lend_device(s: *Server, l: *Lent, known: u8) -> bool {

@@ -6,17 +6,23 @@
 // into an image before that, so it gets the image back when the last step that reads it
 // is done. Nobody waits for that: until then the frame is on a list here.
 import std.math
+import std.os
 import backends.native.direct
+import backends.native.direct_apart
 import core.model
 import core.windows
 import display.composite
 import display.present
 import display.present_job
+import display.present_wait
+import gpu.card_work
+import gpu.cpu_wait
 import gpu.dri3
 import graphics.draw
 import graphics.image
 import graphics.pixman
 import graphics.renderer
+import graphics.shm
 
 // Whether one of them is in a window of this storage.
 fn front_inside(s: *Server, store: *CompositeBacking) -> bool {
@@ -45,7 +51,8 @@ fn front_of(s: *Server, w: *Window) -> *PresentJob {
 }
 
 // Its rows for the processor, until dri3_finish.
-fn front_rows(pm: *Pixmap, pixels: **u32, pitch: *i64) -> bool {
+fn front_rows(job: *PresentJob, pixels: **u32, pitch: *i64) -> bool {
+    let pm = job.pixmap
     let buf = pm.dma as *DriBuffer
     if buf.mapping != null {
         // Open for reading for as long as the monitor has it, see direct_acquire.
@@ -53,7 +60,7 @@ fn front_rows(pm: *Pixmap, pixels: **u32, pitch: *i64) -> bool {
         pitch[0] = buf.layout.strides[0] as i64 / 4
         return true
     }
-    if !dri3_map(pm, true) { return false }
+    if !present_map(job) { return false }
     pixels[0] = pm.surface.pixels
     pitch[0] = surface_pitch(&pm.surface)
     return true
@@ -76,12 +83,36 @@ fn fronts_closed(s: *Server) -> u32 {
         let job = d.front.job
         if job == null || d.leaving || job.steps.cancelled || front_far(s, job) { continue }
         let buf = job.pixmap.dma as *DriBuffer
-        if buf.mapping != null { continue }
-        let good = dri3_map(job.pixmap, true)
+        // direct_prove has read one like this.
+        if buf.mapping != null || (!buf.failed && direct_known(d, buf)) { continue }
+        let good = present_map(job)
         dri3_finish(s)
         if !good { closed |= 1u32 << i }
     }
     return closed
+}
+
+// Whether this request has to wait for the image of a game that a monitor shows: it
+// reads it, or the game has to leave the monitor for it and its window needs the pixels.
+fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
+    let state = s.present as *PresentState
+    if state == null || direct_ignores(q[0]) { return false }
+    var held: bool
+    var touched: u32
+    var asked: bool
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        var job = d.front.job
+        if job == null { job = d.next.job }
+        if job == null || d.leaving || !card_serves(job.pixmap.dma as *DriBuffer) { continue }
+        if !asked { touched = request_touches(s, c, q); asked = true }
+        if (touched & (1u32 << i)) != 0 { if direct_fetches(s, d) { held = true } continue }
+        let reads = q[0] == 62 || q[0] == 63 || q[0] == 73 || (q[0] == SHM_OPCODE && q[1] == 4)
+        if !reads || d.front.job == null || job.steps.cancelled || front_far(s, job) { continue }
+        if present_opens(job) { direct_stays(s, d); held = true } else { direct_goes_on(s, d) }
+    }
+    if held { wait.wake_ns = os_clock_ns() + CARD_LOOK_NS }
+    return held
 }
 
 // The step that the renderer got last reads the image of this frame.

@@ -1,0 +1,487 @@
+// A graphics card that is slow, hangs or refuses, and what everybody else feels of it:
+// nothing. The driver is replaced by one that sleeps, so there is no card here.
+//
+// No case measures how long a turn of the event loop took, because a busy machine would
+// spoil that. The loop names every wait of its own to core/stall.fsc. Those have to be 0.
+import core.clock
+import core.model
+import core.slots
+import core.stall
+import core.syncproto
+import core.windows
+import display.composite
+import display.lend
+import display.present
+import display.present_job
+import gpu.card_work
+import gpu.dri3
+import gpu.gbm
+import gpu.ready
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.render
+import graphics.renderer
+import protocol.transport
+import protocol.wire
+import std.mem
+import std.os
+import std.sync
+import std.testing
+
+const MS: i64 = 1000000
+const WIDE = 24
+const HIGH = 12
+
+// ---- the driver ----
+
+struct FakeBo { words: [WIDE * HIGH]u32 }
+struct Staging { box: CardBox, flags: u32, stride: u32, words: [2 * WIDE * HIGH]u32 }
+
+// The thread reads the first three and counts in the rest.
+var slow_ms: i64
+var refuses: i64
+var stuck: bool
+var opened: i64
+var freed: i64
+
+fn slow_map(bo: *void, box: CardBox, flags: u32, stride: *u32, data: **void) -> *void {
+    os_sleep_ms(slow_ms)
+    while @atomic_load(&stuck, seq_cst) { os_sleep_ms(1) }
+    if refuses > 0 { refuses -= 1; return null }
+    let st = heap_alloc_zeroed(sizeof(Staging)) as *Staging
+    if st == null { return null }
+    st.box = box
+    st.flags = flags
+    st.stride = box.width * 4 + 16
+    let from = bo as *FakeBo
+    for y in 0..box.height as i64 { for x in 0..box.width as i64 {
+        // Without reading there is anything in it.
+        var word: u32 = 0xaaaaaa
+        if (flags & 1) != 0 { word = from.words[(y + box.y as i64) * WIDE + x + box.x as i64] }
+        st.words[y * (st.stride as i64 / 4) + x] = word
+    } }
+    stride[0] = st.stride
+    data[0] = st as *void
+    @atomic_fetch_add(&opened, 1, seq_cst)
+    return &st.words[0] as *void
+}
+
+fn slow_unmap(bo: *void, data: *void) {
+    os_sleep_ms(slow_ms)
+    let st = data as *Staging
+    let to = bo as *FakeBo
+    if (st.flags & 2) != 0 {
+        for y in 0..st.box.height as i64 { for x in 0..st.box.width as i64 {
+            to.words[(y + st.box.y as i64) * WIDE + x + st.box.x as i64] = st.words[y * (st.stride as i64 / 4) + x]
+        } }
+    }
+    heap_free(st as *u8)
+    @atomic_fetch_sub(&opened, 1, seq_cst)
+}
+
+fn slow_free(bo: *void) {
+    heap_free(bo as *u8)
+    @atomic_fetch_add(&freed, 1, seq_cst)
+}
+
+// ---- the server ----
+
+struct Bench { s: *Server, a: *Client, b: *Client, dri: *DriState, made: i64 }
+var bench: Bench
+
+fn begin(ms: i64) -> bool {
+    slow_ms = ms
+    refuses = 0
+    opened = 0
+    freed = 0
+    card_ops = CardOps { map: slow_map, unmap: slow_unmap, free: slow_free }
+    let s = server_new(64, 32)
+    if s == null { test_expect(false, "a server"); return false }
+    let dri = table_alloc(sizeof(DriState)) as *DriState
+    if dri == null { server_free(s); test_expect(false, "a device"); return false }
+    test_expect(ready_open(&dri.ready), "a wake descriptor")
+    dri.metrics = &s.metrics
+    s.dri3 = dri as *void
+    card_start(dri, s)
+    test_expect(dri.card != null, "the thread runs")
+    let a = client_open(s, 0)
+    let b = client_open(s, 1)
+    a.active = true
+    b.active = true
+    a.large = true
+    bench = Bench { s: s, a: a, b: b, dri: dri }
+    loop_stall = Stall { quiet: true }
+    return dri.card != null
+}
+
+fn end() {
+    let s = bench.s
+    quiet(bench.a)
+    quiet(bench.b)
+    server_disconnect(s, 0)
+    server_disconnect(s, 1)
+    present_forget(s, -1, ROOT)
+    test_expect(card_close(bench.dri), "the thread ends")
+    test_expect(opened == 0 && freed == bench.made, "no picture stays open and every buffer is freed once")
+    s.dri3 = null
+    server_free(s)
+    ready_close(&bench.dri.ready)
+    table_free(bench.dri as *u8, sizeof(DriState))
+}
+
+fn card_bo(first: u32) -> *DriBuffer {
+    let fd = @syscall(319, "buffer", 1)
+    if fd < 0 { return null }
+    let bo = heap_alloc_zeroed(sizeof(FakeBo)) as *FakeBo
+    if bo == null { os_close(fd); return null }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { heap_free(bo as *u8); os_close(fd); return null }
+    for i in 0..WIDE * HIGH { bo.words[i] = first + i as u32 }
+    buf[0] = DriBuffer { state: bench.dri, fd: fd, bo: bo as *void, bytes: WIDE * HIGH * 4,
+        layout: DriLayout { width: WIDE as u32, height: HIGH as u32, depth: 24, modifier: DRM_MOD_INVALID, count: 1 } }
+    buf.layout.strides[0] = WIDE as u32 * 4
+    bench.made += 1
+    return buf
+}
+
+fn words(pm: *Pixmap) -> *FakeBo { return (pm.dma as *DriBuffer).bo as *FakeBo }
+
+// A pixmap that only the driver can map, as games have them.
+fn far(id: u32, first: u32) -> *Pixmap {
+    let s = bench.s
+    let pm = draw_allocate_pixmap(s, bench.a, bench.a.base + id, WIDE, HIGH, 24, null)
+    if pm == null || !image_open(pm.image, true) { test_expect(false, "a pixmap"); return null }
+    let buf = card_bo(first)
+    if buf == null { test_expect(false, "a buffer"); return null }
+    if !image_promote(pm.image, buf) { dri3_drop(buf); test_expect(false, "a pixmap on the card"); return null }
+    pm.surface.pixels = null
+    buf.pm = pm
+    pm.dma = buf as *void
+    return pm
+}
+
+fn window() -> *Window {
+    let s = bench.s
+    let w = &s.windows[1]
+    w[0] = Window { id: bench.a.base + 1, parent: ROOT, mapped: true, width: WIDE as u16, height: HIGH as u16, depth: 24, visual: VISUAL }
+    w.meta.parent = &s.windows[0]
+    s.window_top = 2
+    win_insert(&s.windows[0], w, null)
+    return w
+}
+
+var none: [1]i64
+var script: [2][4096]u8
+
+fn say(c: *Client, op: u8, minor: u8, parts: []const i64) {
+    if c.start == c.in_len { c.start = 0; c.in_len = 0; c.input = &script[c.slot][0]; c.in_cap = 0 }
+    let q = script[c.slot][c.in_len..c.in_len + 4 + parts.len * 4]
+    q[0] = op
+    q[1] = minor
+    write16(q, 2, (1 + parts.len) as u16, false)
+    for i in 0..parts.len { write32(q, 4 + i * 4, parts[i] as u32, false) }
+    c.in_len += q.len
+}
+
+fn quiet(c: *Client) { c.input = null; c.start = 0; c.in_len = 0 }
+
+fn two(x: i64, y: i64) -> i64 { return (x & 0xffff) | (y << 16) }
+
+fn turn() {
+    let s = bench.s
+    stall_begin(clock_ns())
+    ready_drain(&bench.dri.ready)
+    card_tick(s)
+    let _ = present_poll_ns(s, clock_ns())
+    // Each has a slice of its own, so that a busy machine takes nobody's turn away.
+    var slices: [2]BatchBudget
+    let _ = run_batch(s, bench.a, &slices[0])
+    let _ = run_batch(s, bench.b, &slices[1])
+    lend_tick(s)
+    card_flush(s)
+    stall_end(clock_ns())
+}
+
+// Turns until this client has nothing left to run. Meanwhile the other one is served in
+// each of them. How many turns it took, or -1.
+fn until_done(c: *Client) -> i64 {
+    let other = bench.b
+    let until = clock_ns() + 5000 * MS
+    var turns: i64
+    while c.start != c.in_len {
+        if clock_ns() > until { return -1 }
+        let seq = other.seq
+        say(other, 43, 0, none[..0])
+        turn()
+        if other.seq != seq + 1 { return -1 }
+        turns += 1
+        os_sleep_ms(1)
+    }
+    return turns
+}
+
+fn free_to_go(c: *Client) -> bool { return output_end(c) == c.out_len }
+
+fn until_free(c: *Client) -> bool {
+    let until = clock_ns() + 5000 * MS
+    while !free_to_go(c) { if clock_ns() > until { return false } turn(); os_sleep_ms(1) }
+    return true
+}
+
+// What the thread was given is with the card.
+fn until_written() -> bool {
+    let card = bench.dri.card
+    let until = clock_ns() + 5000 * MS
+    while card.done != card.sent { if clock_ns() > until { return false } turn(); os_sleep_ms(1) }
+    return true
+}
+
+fn waited() -> i64 { return loop_stall.blocked[STALL_MAP as i64] }
+
+// ---- the cases ----
+
+fn get_image(id: u32, x: i64, y: i64) {
+    say(bench.a, 73, 2, [bench.a.base as i64 + id as i64, two(x, y), two(1, 1), 0xffffffff][..])
+}
+
+fn answer() -> u32 {
+    let a = bench.a
+    if a.out_len < 36 || a.output[a.out_len - 36] != 1 { return 0xffffffff }
+    return read32(a.output[..a.out_len], a.out_len - 4, false) & 0xffffff
+}
+
+fn requests() {
+    if !begin(20) { return }
+    let a = bench.a
+    let one = far(10, 0x1000)
+    let two_ = far(11, 0x2000)
+    if one == null || two_ == null { return }
+
+    get_image(10, 3, 2)
+    test_expect(until_done(a) > 1 && waited() == 0, "a picture comes back and nobody waits for it")
+    test_expect(answer() as i64 == 0x1000 + 2 * WIDE + 3, "it is the right one")
+
+    // Two reads in a row. The card may have drawn between them, so each fetches anew.
+    words(one).words[0] = 0x111111
+    get_image(10, 0, 0)
+    test_expect(until_done(a) > 0 && answer() == 0x111111, "the first read")
+    words(one).words[0] = 0x222222
+    get_image(10, 0, 0)
+    test_expect(until_done(a) > 0 && answer() == 0x222222, "the second sees what was drawn since")
+
+    // What others may hear of a drawing waits until the card has it.
+    test_expect(until_free(a) && until_free(bench.b), "nothing is held back before")
+    a.out_len = 0
+    bench.b.out_len = 0
+    say(a, 55, 0, [a.base as i64 + 20, a.base as i64 + 10, 1 << 2, 0x345678][..])
+    say(a, 70, 0, [a.base as i64 + 10, a.base as i64 + 20, two(1, 1), two(2, 2)][..])
+    say(a, 43, 0, none[..0])
+    test_expect(until_done(a) > 1 && a.out_len == 32, "a rectangle, and an answer after it")
+    test_expect(output_end(a) == 0 && words(one).words[WIDE + 1] != 0x345678, "the answer waits, the card has no rectangle yet")
+    say(bench.b, 43, 0, none[..0])
+    turn()
+    test_expect(output_end(bench.b) < bench.b.out_len, "and so does what others hear after it")
+    test_expect(until_free(a) && words(one).words[WIDE + 1] == 0x345678 && words(one).words[0] == 0x222222, "both go out when it is there")
+    test_expect(until_free(bench.b) && waited() == 0, "for everybody")
+
+    say(a, 62, 0, [a.base as i64 + 11, a.base as i64 + 10, a.base as i64 + 20, two(0, 0), two(8, 8), two(4, 4)][..])
+    test_expect(until_done(a) > 1 && until_free(a) && words(one).words[8 * WIDE + 8] == 0x2000, "from one to the other")
+
+    say(a, RENDER_OPCODE, 4, [a.base as i64 + 30, a.base as i64 + 10, RF_RGB as i64, 0][..])
+    say(a, RENDER_OPCODE, 4, [a.base as i64 + 31, a.base as i64 + 11, RF_RGB as i64, 0][..])
+    say(a, RENDER_OPCODE, 8, [1, a.base as i64 + 31, 0, a.base as i64 + 30, two(1, 0), 0, two(0, 5), two(3, 1)][..])
+    test_expect(until_done(a) > 1 && until_written() && words(one).words[5 * WIDE] == 0x2001, "the same with RENDER")
+    test_expect(waited() == 0 && loop_stall.blocked[STALL_FENCE as i64] == 0, "and nobody waited in all of this")
+
+    // A refusal is an error for the one who asked.
+    a.out_len = 0
+    refuses = 1
+    get_image(10, 0, 0)
+    test_expect(until_done(a) > 0 && a.out_len == 32 && a.output[0] == 0 && a.output[1] == 11 && waited() == 0, "a card that refuses")
+    get_image(10, 0, 0)
+    test_expect(until_done(a) > 0 && answer() == 0x222222, "the next one works")
+
+    // The client leaves while its picture is on the way.
+    get_image(11, 0, 0)
+    turn()
+    end()
+}
+
+// Something that was not foreseen still works, and is told.
+fn unforeseen() {
+    if !begin(5) { return }
+    let one = far(10, 0x1000)
+    if one == null { return }
+    stall_begin(clock_ns())
+    test_expect(dri3_map(one, true) && one.surface.pixels[1] == 0x1001, "a map that nobody has asked for")
+    dri3_finish(bench.s)
+    stall_end(clock_ns())
+    test_expect(waited() >= 5 * MS && loop_stall.total == 1 && loop_stall.why == STALL_MAP && loop_stall.said != 0, "is counted and told at once")
+    var line: [256]u8
+    loop_stall.count = 3
+    loop_stall.longest = 9800000
+    loop_stall.since = 1000000000
+    let length = stall_line(line[..], 11000000000)
+    let want = "The event loop was held up 3 times in 10 s, for 9.8 ms at most: waiting for the graphics card to hand over a picture\n"
+    test_expect(length == str_len(want) && mem_cmp_bytes(&line[0], want, length) == 0, "in words")
+
+    // It keeps quiet for a while, and longer each time.
+    loop_stall = Stall { quiet: true }
+    var said: i64
+    for i in 0..1200 {
+        let before = loop_stall.said
+        stall_begin((i + 1) * 1000 * MS)
+        stall_end((i + 1) * 1000 * MS + 3 * MS)
+        if loop_stall.said != before { said += 1 }
+    }
+    test_expect(loop_stall.total == 1200 && said == 7, "twenty bad minutes are seven lines")
+    end()
+}
+
+fn frame(w: *Window, pm: *Pixmap, serial: u32) {
+    let state = bench.s.present as *PresentState
+    let job = heap_alloc_zeroed(sizeof(PresentJob)) as *PresentJob
+    job.crtc = 0x100
+    job.target = PresentNotice { window: w.id, serial: serial }
+    job.pixmap = pm
+    job.pixmap_id = pm.id
+    pm.refs += 1
+    pixman_region32_init_rect(&job.update, 0, 0, WIDE as u32, HIGH as u32)
+    state.queue[state.count] = job
+    state.count += 1
+}
+
+fn frames() {
+    if !begin(10) { return }
+    let s = bench.s
+    let state = s.present as *PresentState
+    let one = far(10, 0x1000)
+    let next = far(11, 0x2000)
+    let w = window()
+    if one == null || next == null { return }
+    frame(w, one, 1)
+    turn()
+    test_expect(state.count == 1 && s.frames == 0, "the frame waits for its image")
+    let until = clock_ns() + 5000 * MS
+    while state.count != 0 && clock_ns() < until { turn(); os_sleep_ms(1) }
+    test_expect(state.count == 0 && s.frames == 1 && w.pixels[WIDE + 1] == 0x1001 + WIDE as u32 && waited() == 0, "and is copied without waiting")
+
+    // Frames stay in their order, with more than one image on the way.
+    frame(w, one, 2)
+    turn()
+    frame(w, next, 3)
+    while state.count != 0 && clock_ns() < until { turn(); os_sleep_ms(1) }
+    test_expect(state.count == 0 && w.pixels[0] == 0x2000 && waited() == 0, "the newest one is the last")
+
+    // Refused for a moment, as after a suspend.
+    refuses = 2
+    frame(w, one, 4)
+    while state.count != 0 && clock_ns() < until { turn(); os_sleep_ms(1) }
+    test_expect(state.count == 0 && w.pixels[0] == 0x1000 && waited() == 0, "it is tried again")
+
+    // The window goes while the image is on the way.
+    frame(w, next, 5)
+    turn()
+    present_forget(s, -1, w.id)
+    turn()
+    test_expect(state.count == 0, "nothing is left in the queue")
+    end()
+}
+
+fn hangs() {
+    if !begin(0) { return }
+    let a = bench.a
+    let one = far(10, 0x1000)
+    let next = far(11, 0x2000)
+    if one == null || next == null { return }
+    card_hangs_ns = 60 * MS
+    @atomic_store(&stuck, true, seq_cst)
+    let before = clock_ns()
+    get_image(10, 0, 0)
+    test_expect(until_done(a) > 1 && a.output[0] == 0 && a.output[1] == 11, "a card that hangs is an error for one request")
+    get_image(11, 0, 0)
+    test_expect(until_done(a) == 1 && a.output[a.out_len - 32] == 0, "and for the next one at once")
+    test_expect(clock_ns() - before < 3000 * MS && waited() < 60 * MS, "nobody hangs with it")
+    @atomic_store(&stuck, false, seq_cst)
+    card_hangs_ns = 2000 * MS
+    get_image(11, 0, 0)
+    test_expect(until_done(a) > 0 && answer() == 0x2000, "when it comes back all is well")
+    end()
+}
+
+fn card_make(state: *DriState, width: u32, height: u32, depth: u8) -> *DriBuffer {
+    let buf = card_bo(0x777777)
+    if buf == null || !dri3_blank(buf) { return null }
+    return buf
+}
+
+fn settle(l: *Lent) -> bool {
+    let until = clock_ns() + 5000 * MS
+    turn()
+    while !lend_clean(l) { if clock_ns() > until { return false } os_sleep_ms(1); turn() }
+    return true
+}
+
+fn same(l: *Lent) -> bool {
+    let have = l.image.buffer.bo as *FakeBo
+    for i in 0..WIDE * HIGH { if have.words[i] != l.back.image.pixels[i] { return false } }
+    return true
+}
+
+// A window that a recorder has on a texture.
+fn lends() {
+    if !begin(10) { return }
+    lend_make = card_make
+    let s = bench.s
+    let b = bench.b
+    var back = CompositeBacking {}
+    let pm = draw_allocate_pixmap(s, b, b.base + 5, WIDE, HIGH, 24, null)
+    if pm == null { test_expect(false, "a picture"); return }
+    back.surface = pm.surface
+    back.image = pm.image
+    back.refs = 100
+    pm.backing = &back
+    for i in 0..WIDE * HIGH { pm.image.pixels[i] = 0x5000 + i as u32 }
+    let buf = lend_buffer(s, b, pm)
+    if buf == null { test_expect(false, "a buffer for it"); return }
+    dri3_end(buf)
+    let l = back.lent
+    // Making it waits, and only that.
+    loop_stall = Stall { quiet: true }
+    var event: [32]u8
+    send_bytes(b, event[..])
+    turn()
+    test_expect(output_end(b) == 0 && !lend_clean(l), "the client hears nothing before it has the picture")
+    test_expect(settle(l) && same(l) && output_end(b) == b.out_len && waited() == 0, "and nobody waits for that")
+
+    // A window that changes faster than the card. Each time another part of it.
+    var good = true
+    for i in 0..40 {
+        let x = i * 7 % (WIDE - 3)
+        let y = i * 5 % (HIGH - 2)
+        let was = pm.image.serial
+        if !image_open(pm.image, true) { good = false }
+        for k in 0..2 { for j in 0..3 { pm.image.pixels[(y + k) * WIDE + x + j] = 0x900000 + (i * 16 + k * 4 + j) as u32 } }
+        lend_note(&back, was, PxBox { x1: x as i32, y1: y as i32, x2: x as i32 + 3, y2: y as i32 + 2 })
+        send_bytes(b, event[..])
+        turn()
+        if output_end(b) == b.out_len { good = false }
+        if i % 5 == 0 { good = good && settle(l) && same(l) }
+        os_sleep_ms(1)
+    }
+    test_expect(good && settle(l) && same(l) && waited() == 0, "all of it arrives, and what tells of it comes after")
+    lend_free(s, &back)
+    pm.backing = null
+    lend_make = null
+    end()
+}
+
+fn main() -> i64 {
+    requests()
+    unforeseen()
+    frames()
+    hangs()
+    lends()
+    return test_finish()
+}

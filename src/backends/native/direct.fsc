@@ -21,12 +21,14 @@ import core.syncproto
 import display.present
 import display.fronts
 import display.present_job
+import display.present_wait
 import display.frameclock
 import display.scanout
 import display.monitors
 import core.record
 import display.composite
 import graphics.draw
+import gpu.card_work
 import gpu.dri3
 import gpu.gbm
 import input.xi
@@ -81,11 +83,16 @@ struct DirectState {
     since: i64, short: i64,
     ops: DirectOps,
     kind: DirectKind,
+    // Somebody waits for the pixels of the image that is there, see direct_fetches. No
+    // other one takes its place before this time.
+    still: i64,
     // For people who ask why, see refresh_state.fsc.
     copied: CopyNote,
 }
 
 const DIRECT_ALL: u32 = 0xffffffff
+// Renewed as long as somebody asks.
+const DIRECT_STILL_NS: i64 = 50000000
 // `front` and `next` of all outputs.
 const DIRECT_JOBS = MAX_OUTPUTS * 2
 
@@ -154,6 +161,13 @@ fn direct_refuse(d: *DirectState, job: *PresentJob, now: i64) {
     d.kind = DirectKind { layout: (job.pixmap.dma as *DriBuffer).layout, until: now + DIRECT_BAR_NS }
 }
 
+// An image like this one went through direct_prove.
+fn direct_known(d: *DirectState, buf: *DriBuffer) -> bool { return d.kind.good && direct_same_layout(&d.kind.layout, &buf.layout) }
+
+fn direct_doubts(s: *Server, k: *Kms, buf: *DriBuffer) -> bool {
+    return buf.mapping == null && kms_atomic(k) && !direct_known(direct_on(s, k), buf)
+}
+
 // Before the first image of a kind that the processor cannot map goes to the
 // monitor: it is on the card that has the monitor, the kernel says in a test
 // that the plane takes it, and the driver can read it back, which the way out
@@ -161,8 +175,8 @@ fn direct_refuse(d: *DirectState, job: *PresentJob, now: i64) {
 fn direct_prove(s: *Server, k: *Kms, job: *PresentJob, id: u32) -> bool {
     let buf = job.pixmap.dma as *DriBuffer
     let kind = &direct_on(s, k).kind
-    if buf.mapping != null || !kms_atomic(k) || (kind.good && direct_same_layout(&kind.layout, &buf.layout)) { return true }
-    if !plate_same_card(buf.state, k) || atomic_try(k, id) != 0 || !dri3_map(job.pixmap, true) { return false }
+    if !direct_doubts(s, k, buf) { return true }
+    if !plate_same_card(buf.state, k) || atomic_try(k, id) != 0 || !present_map(job) { return false }
     dri3_end(buf)
     kind[0] = DirectKind { layout: buf.layout, good: !buf.failed }
     return kind.good
@@ -274,7 +288,7 @@ fn direct_save(s: *Server, job: *PresentJob) {
     var from = buf.mapping
     var pitch = buf.layout.strides[0] as i64
     if from == null {
-        if !dri3_map(job.pixmap, true) {
+        if !present_map(job) {
             // As after a reset of the card. Its program has to draw it again.
             io_eprintln("Could not read a direct image")
             if window_viewable(w) { win_expose(s, w) }
@@ -424,6 +438,7 @@ fn direct_leave_on(s: *Server, which: u32) {
         if (which & (1u32 << i)) == 0 || d.leaving || !direct_held(d) { continue }
         d.leaving = true
         if d.front.job != null { direct_save(s, d.front.job) }
+        direct_goes_on(s, d)
         // The others have nothing new to show.
         let owner = s.native_ctx as *Kms
         if owner != null && i < kms_count(owner) { kms_at(owner, i).scene_dirty = true; lacks_all(kms_at(owner, i)) } else { s.repaint = true }
@@ -462,6 +477,34 @@ fn direct_ignores(op: u8) -> bool {
     }
 }
 
+// The window gets the pixels of the image on the way out, and of the one that is about to
+// be shown. True while they are fetched. Meanwhile no newer image goes to the monitor:
+// a fast game would always be one ahead, and this would never end.
+fn direct_fetches(s: *Server, d: *DirectState) -> bool {
+    var waits: bool
+    if d.front.job != null && !d.front.job.steps.cancelled { waits = present_opens(d.front.job) }
+    if d.next.job != null && !d.next.job.steps.cancelled && present_opens(d.next.job) { waits = true }
+    if waits { direct_stays(s, d) }
+    return waits
+}
+
+fn direct_stays(s: *Server, d: *DirectState) { d.still = (s.present as *PresentState).now + DIRECT_STILL_NS }
+
+// The one who asked has it. The next image does not wait for the end of that time.
+fn direct_goes_on(s: *Server, d: *DirectState) {
+    if d.still == 0 { return }
+    d.still = 0
+    let dri = s.dri3 as *DriState
+    if dri != null && dri.card != null { card_wake(dri.card.event) }
+}
+
+// When a frame that has to wait may ask again, -1 when an event of the display says so.
+fn direct_until(state: *PresentState, now: i64) -> i64 {
+    var until: i64 = -1
+    for i in 0..MAX_OUTPUTS { if state.direct[i].still > now { until = max_i64(until, state.direct[i].still) } }
+    return until
+}
+
 // In milliseconds, -1 when nothing is due.
 fn direct_tick(s: *Server, now: i64) -> i64 {
     let owner = s.native_ctx as *Kms
@@ -482,8 +525,13 @@ fn direct_tick_on(s: *Server, k: *Kms, now: i64) -> i64 {
     if frame.job == null { frame = &d.front }
     let idle = d.next.job == null && now >= d.expires
     // Nobody disturbed it when its program only stopped or closed the window.
-    if idle || frame.job.steps.cancelled { direct_leave_on(s, bit); return -1 }
+    if idle || frame.job.steps.cancelled {
+        if direct_fetches(s, d) { return 1 }
+        direct_leave_on(s, bit)
+        return -1
+    }
     if k.cursor_dirty || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
+        if direct_fetches(s, d) { return 1 }
         direct_disturbed(s, bit)
         return -1
     }
@@ -568,9 +616,11 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
     if k == null { return DIRECT_NO }
     let d = direct_on(s, k)
     if k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) || direct_refused(d, job, now) { return DIRECT_NO }
-    if k.pending || d.next.job != null { return DIRECT_WAIT }
+    if k.pending || d.next.job != null || now < d.still { return DIRECT_WAIT }
     if d.ops.flip == null { d.ops = DirectOps { acquire: direct_acquire, flip: direct_flip, release: direct_release } }
     let buf = job.pixmap.dma as *DriBuffer
+    // The proof reads it. Its answer wakes the loop.
+    if direct_doubts(s, k, buf) && plate_same_card(buf.state, k) && present_opens(job) { return DIRECT_WAIT }
     let id = d.ops.acquire(k, buf)
     if id == 0 { direct_refuse(d, job, now); return DIRECT_NO }
     if !direct_prove(s, k, job, id) { direct_refuse(d, job, now); d.ops.release(k, buf, id); return DIRECT_NO }

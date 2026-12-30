@@ -1,0 +1,493 @@
+// Pictures in graphics memory for the processor, fetched on a thread of their own.
+//
+// The driver answers gbm_bo_map when the card has copied the picture, and the card
+// does that behind everything it was given before. With a game on it this takes
+// several milliseconds. The event loop serves all clients, the pointer and the
+// monitors, so it must never wait for that. It asks here, goes on with others, and
+// is woken when the picture is there. The frame or request that needs it stays where
+// it is meanwhile: a frame in the queue of Present, a request in its client's input.
+//
+// All mappings go through this one thread, because GBM keeps one context of the
+// driver per device for them. Without the thread (no eventfd, or it did not start)
+// everything is mapped in place as before.
+//
+// What was not foreseen still waits, in card_begin. core/stall.fsc counts and reports
+// that.
+import std.math
+import std.mem
+import std.os
+import std.sync
+import core.clock
+import core.model
+import core.slots
+import core.stall
+import gpu.dri3
+import gpu.gbm
+
+const CARD_READ: u8 = 1
+// Only to write. What is in the picture before the first write is not defined, so all
+// of the box has to be filled.
+const CARD_WRITE: u8 = 2
+const CARD_BOTH: u8 = 3
+
+// Where the mapping of a buffer is.
+const CARD_SHUT: u8 = 0
+const CARD_OPENING: u8 = 1
+const CARD_OPEN: u8 = 2
+const CARD_USED: u8 = 3
+const CARD_CLOSING: u8 = 4
+
+const CARD_DO_OPEN: u8 = 1
+const CARD_DO_CLOSE: u8 = 2
+const CARD_DO_FREE: u8 = 3
+
+// A card that needs longer than this for one picture hangs. Nobody waits for it then.
+var card_hangs_ns: i64 = 2000000000
+// A picture that was fetched for somebody who did not take it in this time is old.
+const CARD_KEEP_NS: i64 = 100000000
+// Look again even when a wake was promised.
+const CARD_LOOK_NS: i64 = 20000000
+
+struct CardBox { x: u32, y: u32, width: u32, height: u32 }
+
+// The driver. Tests put a slow one here.
+struct CardOps {
+    map: fn(*void, CardBox, u32, *u32, **void) -> *void,
+    unmap: fn(*void, *void),
+    free: fn(*void),
+}
+var card_ops: CardOps
+
+fn card_gbm_map(bo: *void, box: CardBox, flags: u32, stride: *u32, data: **void) -> *void {
+    return gbm_bo_map(bo, box.x, box.y, box.width, box.height, flags, stride, data)
+}
+fn card_gbm_unmap(bo: *void, data: *void) { gbm_bo_unmap(bo, data) }
+fn card_gbm_free(bo: *void) { gbm_bo_destroy(bo) }
+
+// One buffer. It outlives its DriBuffer until the thread is through with it.
+struct CardMap {
+    // For the event loop. `key` is who asked, 0 when nobody wants it any more, and
+    // `failed` who has not heard yet that it could not be mapped.
+    stage: u8, key: u64, failed: u64, since: i64, wrote: u64,
+    // Somebody had it for writing and has given it back.
+    filled: bool,
+    // Set before the command goes to the thread, and answered when it comes back.
+    command: u8, flags: u8, box: CardBox, ptr: *void, stride: u32, data: *void,
+    bo: *void, fd: i64,
+    // Below the lock.
+    next: *CardMap, queued: bool, gone: bool,
+}
+
+// What a client has been sent stays here until the pictures it speaks of are in
+// graphics memory. The second pair is for writes that came while the first waits, so
+// that it does not wait for ever behind new ones.
+struct CardHold { at: u64, until: u64, next_at: u64, next_until: u64 }
+
+struct CardWork {
+    // Below the lock.
+    lock: Mutex, more: CondVar, first: *CardMap, last: *CardMap, finished: *CardMap,
+    // When the command under way began, or 0.
+    begun: i64, stop: bool, ended: bool, waiting: bool,
+    // Wakes the loop, and one who waits in card_begin.
+    event: i64, answer: i64, thread: Thread, ops: CardOps,
+    // Only for the event loop: who runs now, the last number that was given out, and
+    // the writes that were handed over and that are done, and since when one is missing.
+    key: u64, keys: u64, sent: u64, done: u64, late_ns: i64,
+    server: *Server, held: bool, holds: [CLIENT_SLOTS]CardHold,
+    // Something is being written, and what each client had been sent before.
+    marks: bool, before: [CLIENT_SLOTS]u64,
+}
+
+fn card_wake(fd: i64) {
+    var one: u64 = 1
+    let _ = os_write(fd, &one as *u8, 8)
+}
+
+// ---- The thread ----
+
+fn card_thread(w: *CardWork) {
+    loop {
+        mutex_lock(&w.lock)
+        while w.first == null && !w.stop { cond_wait(&w.more, &w.lock) }
+        let m = w.first
+        if m == null {
+            w.ended = true
+            let answer = w.answer
+            mutex_unlock(&w.lock)
+            card_wake(answer)
+            return
+        }
+        w.first = m.next
+        if w.first == null { w.last = null }
+        m.next = null
+        w.begun = clock_ns()
+        mutex_unlock(&w.lock)
+        card_run(w, m)
+        mutex_lock(&w.lock)
+        w.begun = 0
+        let gone = m.gone
+        if !gone {
+            m.queued = false
+            m.next = w.finished
+            w.finished = m
+        }
+        let waiting = w.waiting
+        mutex_unlock(&w.lock)
+        if gone { card_free(w, m) }
+        card_wake(w.event)
+        if waiting { card_wake(w.answer) }
+    }
+}
+
+fn card_run(w: *CardWork, m: *CardMap) {
+    if m.command == CARD_DO_OPEN {
+        m.data = null
+        m.stride = 0
+        m.ptr = w.ops.map(m.bo, m.box, m.flags as u32, &m.stride, &m.data)
+    } else if m.command == CARD_DO_CLOSE { card_unmap(w, m) }
+}
+
+fn card_unmap(w: *CardWork, m: *CardMap) {
+    if m.ptr == null { return }
+    // Nobody came to fill it. What the memory was before is nobody's business.
+    if m.flags == CARD_WRITE && !m.filled { mem_set_bytes(m.ptr as *u8, 0, m.stride as i64 * m.box.height as i64) }
+    w.ops.unmap(m.bo, m.data)
+    m.ptr = null
+    m.data = null
+}
+
+fn card_free(w: *CardWork, @consume m: *CardMap) {
+    card_unmap(w, m)
+    if m.bo != null { w.ops.free(m.bo) }
+    if m.fd >= 0 { os_close(m.fd) }
+    heap_free(m as *u8)
+}
+
+// ---- The event loop ----
+
+// Without a way to wake the loop there is no thread either.
+fn card_start(state: *DriState, server: *Server) {
+    if state.card != null || !state.ready.on { return }
+    let w = heap_alloc_zeroed(sizeof(CardWork)) as *CardWork
+    if w == null { return }
+    w.ops = card_ops
+    if w.ops.map == null { w.ops = CardOps { map: card_gbm_map, unmap: card_gbm_unmap, free: card_gbm_free } }
+    w.server = server
+    w.event = state.ready.event
+    w.answer = @syscall(290, 0, 0x80800)
+    if w.answer < 0 { heap_free(w as *u8); return }
+    w.thread = thread_spawn(card_thread, w)
+    if !thread_valid(w.thread) { os_close(w.answer); heap_free(w as *u8); return }
+    state.card = w
+}
+
+// All buffers are gone. False when the driver does not come back: then the device has
+// to stay, because the thread is still in it.
+fn card_close(state: *DriState) -> bool {
+    let w = state.card
+    if w == null { return true }
+    state.card = null
+    let until = clock_ns() + card_hangs_ns
+    mutex_lock(&w.lock)
+    w.stop = true
+    w.waiting = true
+    mutex_unlock(&w.lock)
+    cond_notify_one(&w.more)
+    loop {
+        mutex_lock(&w.lock)
+        let ended = w.ended
+        mutex_unlock(&w.lock)
+        if ended { break }
+        let left = until - clock_ns()
+        if left <= 0 { let _ = thread_detach(&w.thread); return false }
+        card_pause(w, left)
+    }
+    let _ = thread_join(&w.thread)
+    os_close(w.answer)
+    heap_free(w as *u8)
+    return true
+}
+
+fn card_pause(w: *CardWork, ns: i64) {
+    var p = DmaPoll { fd: w.answer as i32, events: 1 }
+    let _ = @syscall(7, &p, 1, ns / 1000000 + 1)
+    var count: u64
+    let _ = os_read(w.answer, &count as *u8, 8)
+}
+
+fn card_silent(w: *CardWork) -> bool {
+    mutex_lock(&w.lock)
+    let begun = w.begun
+    mutex_unlock(&w.lock)
+    return begun != 0 && clock_ns() - begun > card_hangs_ns
+}
+
+fn card_key(w: *CardWork) -> u64 {
+    w.keys += 1
+    return w.keys
+}
+
+fn card_of(buf: *DriBuffer) -> *CardMap {
+    if buf.card == null {
+        let m = heap_alloc_zeroed(sizeof(CardMap)) as *CardMap
+        if m == null { return null }
+        m.bo = buf.bo
+        m.fd = buf.fd
+        buf.card = m
+    }
+    return buf.card
+}
+
+fn card_send(w: *CardWork, m: *CardMap, command: u8, soon: bool) {
+    mutex_lock(&w.lock)
+    m.command = command
+    m.queued = true
+    m.next = null
+    if w.first == null { w.first = m; w.last = m }
+    else if soon { m.next = w.first; w.first = m }
+    else { w.last.next = m; w.last = m }
+    mutex_unlock(&w.lock)
+    cond_notify_one(&w.more)
+}
+
+fn card_open(w: *CardWork, m: *CardMap, flags: u8, box: CardBox, key: u64, soon: bool) {
+    m.flags = flags
+    m.box = box
+    m.key = key
+    m.failed = 0
+    m.filled = false
+    m.stage = CARD_OPENING
+    card_send(w, m, CARD_DO_OPEN, soon)
+}
+
+fn card_shut(w: *CardWork, m: *CardMap) {
+    m.stage = CARD_CLOSING
+    m.key = 0
+    card_send(w, m, CARD_DO_CLOSE, false)
+}
+
+// Take note of what the thread has done.
+fn card_collect(w: *CardWork) {
+    mutex_lock(&w.lock)
+    var m = w.finished
+    w.finished = null
+    mutex_unlock(&w.lock)
+    var wrote: bool
+    while m != null {
+        let next = m.next
+        m.next = null
+        if m.command == CARD_DO_CLOSE {
+            m.stage = CARD_SHUT
+            if m.wrote != 0 { card_wrote(w, m.wrote); m.wrote = 0; wrote = true }
+        } else if m.ptr == null {
+            m.stage = CARD_SHUT
+            m.failed = m.key
+        } else if m.stride < m.box.width * 4 || (m.stride & 3) != 0 || m.stride as i64 * m.box.height as i64 > DRI3_LIMIT {
+            m.failed = m.key
+            card_shut(w, m)
+        } else {
+            m.stage = CARD_OPEN
+            m.since = clock_ns()
+            if m.key == 0 { card_shut(w, m) }
+        }
+        m = next
+    }
+    if wrote { card_release(w) }
+}
+
+fn card_wrote(w: *CardWork, number: u64) {
+    if number > w.done { w.done = number }
+    w.late_ns = 0
+    if w.done != w.sent { w.late_ns = clock_ns() }
+}
+
+fn card_whole(buf: *DriBuffer) -> CardBox { return CardBox { width: buf.layout.width, height: buf.layout.height } }
+
+// Whether the thread fetches this one. Buffers in main memory are used in place.
+fn card_serves(buf: *DriBuffer) -> bool {
+    return buf != null && buf.mapping == null && buf.bo != null && !buf.failed && buf.state != null && buf.state.card != null
+}
+
+fn card_same(a: CardBox, b: CardBox) -> bool { return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height }
+
+// Ask for the picture, or ask again. True while it is on its way. After false the one
+// with this key goes on and takes it with card_begin, or hears there that it failed.
+fn card_waits(buf: *DriBuffer, flags: u8, box: CardBox, key: u64) -> bool {
+    let w = buf.state.card
+    let m = card_of(buf)
+    if m == null || buf.pixels != null { return false }
+    card_collect(w)
+    match m.stage {
+        CARD_SHUT => {
+            if m.failed == key { return false }
+            card_open(w, m, flags, box, key, false)
+        }
+        CARD_OPEN => {
+            if m.key == key && (m.flags & flags) == flags && card_same(m.box, box) { return false }
+            if m.key == key || clock_ns() - m.since > CARD_KEEP_NS { card_shut(w, m) }
+        }
+        CARD_USED => { return false }
+        _ => {}
+    }
+    return !card_silent(w)
+}
+
+// The one with this key is gone or goes another way.
+fn card_let(buf: *DriBuffer, key: u64) {
+    if buf == null || buf.card == null || buf.state == null || buf.state.card == null || key == 0 { return }
+    let m = buf.card
+    if m.failed == key { m.failed = 0 }
+    if m.key != key { return }
+    if m.stage == CARD_OPEN { card_shut(buf.state.card, m) }
+    else if m.stage == CARD_OPENING { m.key = 0 }
+}
+
+// The picture, for the one who runs now. Waits only when nobody has asked before.
+fn card_begin(buf: *DriBuffer, flags: u8, box: CardBox) -> *CardMap {
+    let w = buf.state.card
+    let m = card_of(buf)
+    if m == null { return null }
+    card_collect(w)
+    if w.key != 0 && m.stage == CARD_OPEN && m.key == w.key && (m.flags & flags) == flags && card_same(m.box, box) {
+        m.stage = CARD_USED
+        return m
+    }
+    if w.key != 0 && m.stage == CARD_SHUT && m.failed == w.key { m.failed = 0; return null }
+    let mine = stall_wait_begin(STALL_MAP)
+    defer stall_wait_end(mine)
+    let until = clock_ns() + card_hangs_ns
+    let key = card_key(w)
+    mutex_lock(&w.lock)
+    w.waiting = true
+    mutex_unlock(&w.lock)
+    var good: bool
+    loop {
+        card_collect(w)
+        if m.stage == CARD_OPEN {
+            if m.key == key { m.stage = CARD_USED; good = true; break }
+            card_shut(w, m)
+        } else if m.stage == CARD_SHUT {
+            if m.failed == key { m.failed = 0; break }
+            card_open(w, m, flags, box, key, true)
+        }
+        let left = until - clock_ns()
+        if left <= 0 || card_silent(w) { if m.key == key { m.key = 0 } break }
+        card_pause(w, left)
+    }
+    mutex_lock(&w.lock)
+    w.waiting = false
+    mutex_unlock(&w.lock)
+    if !good { return null }
+    return m
+}
+
+// Give the picture back. The answer is the number of the write, 0 for none.
+fn card_finish(buf: *DriBuffer) -> u64 {
+    let w = buf.state.card
+    let m = buf.card
+    if m.stage != CARD_USED { return 0 }
+    m.filled = true
+    if (m.flags & CARD_WRITE) != 0 {
+        w.sent += 1
+        m.wrote = w.sent
+        if w.late_ns == 0 { w.late_ns = clock_ns() }
+    }
+    let wrote = m.wrote
+    card_shut(w, m)
+    return wrote
+}
+
+// The buffer has no user any more. The thread frees it when it is through.
+fn card_drop(w: *CardWork, m: *CardMap) {
+    mutex_lock(&w.lock)
+    var link = &w.finished
+    while link[0] != null && link[0] != m { link = &link[0].next }
+    if link[0] == m { link[0] = m.next; m.next = null }
+    m.gone = true
+    let queued = m.queued
+    let wrote = m.wrote
+    mutex_unlock(&w.lock)
+    // Nobody can look at it any more.
+    if wrote != 0 { card_wrote(w, wrote); card_release(w) }
+    if !queued { card_send(w, m, CARD_DO_FREE, false) }
+}
+
+// ---- Who has to hear of a write only when it is done ----
+
+fn card_position(c: *Client) -> u64 { return c.passed + c.out_len as u64 }
+
+// A request is about to draw into a buffer that clients can read. What goes out from
+// here on may speak of it: answers, events and fences.
+fn card_mark(w: *CardWork) {
+    let s = w.server
+    if s == null || w.marks { return }
+    w.marks = true
+    for i in 0..s.live_count {
+        let c = &s.clients[s.live[i] as i64]
+        w.before[c.slot] = card_position(c)
+    }
+}
+
+// It has, and all of its writes have their numbers. Runs after each request and before
+// anything goes out.
+fn card_settle(w: *CardWork) {
+    if !w.marks { return }
+    w.marks = false
+    if w.done == w.sent { return }
+    let s = w.server
+    w.held = true
+    for i in 0..s.live_count {
+        let c = &s.clients[s.live[i] as i64]
+        let h = &w.holds[c.slot]
+        // One that came in between has been sent nothing before.
+        let at = min_u64(w.before[c.slot], card_position(c))
+        if h.until == 0 { h.at = at; h.until = w.sent; c.card_at = at + 1 }
+        else {
+            if h.next_until == 0 { h.next_at = at }
+            h.next_until = w.sent
+        }
+    }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn card_flush(s: *Server) {
+    let state = s.dri3 as *DriState
+    if state != null && state.card != null { card_settle(state.card) }
+}
+
+fn card_release(w: *CardWork) {
+    let s = w.server
+    if s == null || !w.held { return }
+    w.held = false
+    for i in 0..s.live_count {
+        let c = &s.clients[s.live[i] as i64]
+        let h = &w.holds[c.slot]
+        if h.until != 0 && w.done >= h.until { h[0] = CardHold { at: h.next_at, until: h.next_until } }
+        if h.until != 0 && w.done >= h.until { h[0] = CardHold {} }
+        c.card_at = 0
+        if h.until != 0 { c.card_at = h.at + 1; w.held = true }
+    }
+}
+
+fn card_disconnect(state: *DriState, slot: i64) {
+    if state.card != null { state.card.holds[slot] = CardHold {}; state.card.before[slot] = 0 }
+}
+
+// Runs in each pass. A card that hangs keeps nobody's answers.
+fn card_tick(s: *Server) {
+    let state = s.dri3 as *DriState
+    if state == null || state.card == null { return }
+    let w = state.card
+    card_collect(w)
+    if w.late_ns != 0 && clock_ns() - w.late_ns > card_hangs_ns { card_wrote(w, w.sent); card_release(w) }
+}
+
+fn card_deadline(s: *Server) -> i64 {
+    let state = s.dri3 as *DriState
+    if state == null || state.card == null || state.card.late_ns == 0 { return -1 }
+    return state.card.late_ns + card_hangs_ns + 1
+}
