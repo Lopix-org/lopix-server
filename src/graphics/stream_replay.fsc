@@ -1,0 +1,219 @@
+// One failed epoch stays in the stream until its replacement pixels are
+// ready. The stream owns the commands, their images and their device copies,
+// even if the client goes away. No new draws enter during replay. A late
+// watermark records progress but cannot release a command still needed here.
+//
+// The loop advances a few commands at a time. A readback belongs to its job
+// until the result transfers the allocation to the copy. A hung worker keeps
+// its own allocation and cannot overwrite the CPU's replacement.
+import std.mem
+import std.os
+import core.model
+import gpu.card_work
+import gpu.dri3
+import gpu.gbm
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+import graphics.stream_memory
+
+const REPLAY_BATCH = 8
+// Charge a whole target conservatively. A large draw always gets a turn,
+// then yields before starting another. The draw itself stays atomic.
+const REPLAY_BYTES = 4 * 1024 * 1024
+struct Replay {
+    cursor: *RenderDraw, restoring: bool, ok: bool, wake: i64,
+    maps: ReplayMaps,
+}
+
+// One pair of inputs (or the source and target of a failed job). The mapping
+// thread keeps its own reference and announces completion on the usual fd.
+struct ReplayMaps { key: u64, since: i64, failed: bool }
+
+fn replay_wait_map(maps: *ReplayMaps, buf: *DriBuffer, flags: u8) -> bool {
+    if buf == null || buf.pixels != null || buf.failed { return false }
+    if maps.since == 0 { maps.since = os_clock_ns() }
+    if os_clock_ns() - maps.since >= card_hangs_ns { maps.failed = true; return false }
+    if buf.mapping != null {
+        if dma_files { return false }
+        var p = DmaPoll { fd: buf.fd as i32, events: 1 }
+        if flags == CARD_BOTH { p.events = 4 }
+        let n = @syscall(7, &p, 1, 0)
+        return n == 0 || n == -4
+    }
+    if !card_serves(buf) { return false }
+    if maps.key == 0 { maps.key = card_key(buf.state.card) }
+    if card_waits(buf, flags, card_whole(buf), maps.key) { return true }
+    // A silent driver or a failed open is a refusal. Don't enter the
+    // synchronous fallback of card_begin on either.
+    let m = buf.card
+    if m == null || m.stage != CARD_OPEN || m.key != maps.key { maps.failed = true }
+    return false
+}
+
+fn replay_release(maps: *ReplayMaps, a: *DriBuffer, b: *DriBuffer) {
+    card_let(a, maps.key)
+    if b != a { card_let(b, maps.key) }
+    maps[0] = ReplayMaps {}
+}
+
+fn replay_mark(image: *Image, copy: *DeviceCopy) {
+    if copy == null || copy.recovering { return }
+    copy.recovering = true
+    copy.owed = image.memory != image.serial
+    copy.exact = true
+}
+
+fn stream_recovering(image: *const Image) -> bool {
+    return image != null && image.copy != null && image.copy.recovering
+}
+
+fn stream_redo(r: *Renderer) {
+    let st = &r.stream
+    if st.first == null || st.replay.cursor != null { return }
+    st.replay = Replay { cursor: st.first, ok: true }
+    var d = st.first
+    while d != null {
+        if !d.target.screen {
+            replay_mark(d.target, d.copy)
+            replay_mark(d.source.image, d.source.copy)
+            replay_mark(d.mask.image, d.mask.copy)
+        }
+        d = d.next
+    }
+}
+
+// True while the device still owes the old pixels. Only the first use of a
+// copy needs them. No new write can pass it in this epoch.
+fn replay_shadow(r: *Renderer, image: *Image, copy: *DeviceCopy, before: u64) -> bool {
+    if !r.stream.replay.ok || copy == null || copy.shadow != null || image.buffer != null { return false }
+    let bytes = copy.width * copy.height * 4
+    let all = image.all
+    let replay = &r.stream.replay
+    if !r.lost {
+        let job = &r.jobs[RENDER_LAST]
+        if job.state != JOB_FREE { return true }
+        if !job.held && bytes > 0 && bytes <= DRAW_PIXEL_LIMIT * 4 && image_charge(all, &all.server, bytes, false) {
+            let save = heap_alloc(bytes) as *u32
+            if save != null {
+                job[0] = RenderJob { source: image_hold(image), shadow: copy, save_bytes: bytes,
+                    command: RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: copy, pitch: copy.width }, save: save } }
+                pixman_region32_init(&job.region)
+                renderer_send(r, job)
+                return true
+            }
+            all.owned -= bytes
+            all.server.owned -= bytes
+        }
+    }
+    // A loss may have left a save in the driver. Its buffer stays with it.
+    if image.pixels == null || bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 || !image_charge(all, &all.server, bytes, false) {
+        replay.ok = false
+        return false
+    }
+    copy.shadow = heap_alloc(bytes) as *u32
+    if copy.shadow == null {
+        all.owned -= bytes
+        all.server.owned -= bytes
+        replay.ok = false
+        return false
+    }
+    copy.exact = image.memory == before
+    mem_copy_bytes(copy.shadow as *u8, image.pixels as *u8, bytes)
+    return false
+}
+
+fn replay_restore(image: *Image, copy: *DeviceCopy, ok: bool) {
+    if copy == null || !copy.recovering { return }
+    copy.recovering = false
+    var shadow = copy.shadow
+    copy.shadow = null
+    if image.copy == copy && image.buffer == null {
+        if copy.owed && image.memory != image.serial {
+            if shadow != null && image.window != null {
+                // Only the window caches this address, as in renderer_saved.
+                image.window.pixels = shadow
+                let old = image.pixels
+                image.pixels = shadow
+                shadow = old
+            } else if shadow != null && image.pixels != null {
+                mem_copy_bytes(image.pixels as *u8, shadow as *u8, image.width * image.height * 4)
+            }
+            image.memory = image.serial
+            image.lost = !ok || !copy.exact || shadow == null
+            image.old = image.lost
+        }
+        image.device = 0
+        if image.parts != null {
+            image.parts.partial = false
+            parts_none(&image.parts.behind)
+        }
+    }
+    if shadow != null {
+        let bytes = copy.width * copy.height * 4
+        image.all.owned -= bytes
+        image.all.server.owned -= bytes
+        heap_free(shadow as *u8)
+    }
+}
+
+// Draw in order, then restore each copy once. Results of the old epoch may
+// still be coming in. Only their watermark can free the retained commands.
+// A synchronous caller is already draining outside the normal service path.
+fn stream_replay_tick(all: *Images, drain: bool) {
+    let r = &all.renderer
+    let st = &r.stream
+    let replay = &st.replay
+    replay.wake = 0
+    var room: i64 = REPLAY_BYTES
+    for step in 0..REPLAY_BATCH {
+        let d = replay.cursor
+        if d == null { return }
+        let bytes = d.copy.bytes
+        if step != 0 && bytes > room { return }
+        room -= bytes
+        if replay.restoring {
+            replay_restore(d.target, d.copy, replay.ok)
+            replay_restore(d.source.image, d.source.copy, replay.ok)
+            replay_restore(d.mask.image, d.mask.copy, replay.ok)
+        } else if !d.target.screen {
+            if replay.ok && (replay_shadow(r, d.target, d.copy, d.before) ||
+                (d.source.copy != null && replay_shadow(r, d.source.image, d.source.copy, d.source.image.serial)) ||
+                (d.mask.copy != null && replay_shadow(r, d.mask.image, d.mask.copy, d.mask.image.serial))) {
+                replay.wake = -1
+                return
+            }
+            let maps = &replay.maps
+            if replay.ok && !drain {
+                let a = replay_wait_map(maps, d.source.buffer, CARD_READ)
+                let b = replay_wait_map(maps, d.mask.buffer, CARD_READ)
+                if !maps.failed && (a || b) { replay.wake = os_clock_ns() + CARD_LOOK_NS; return }
+                r.map_key = maps.key
+                r.prepared = true
+            }
+            if replay.ok { replay.ok = !maps.failed && draw_in_memory(d) }
+            r.map_key = 0
+            r.prepared = false
+            replay_release(maps, d.source.buffer, d.mask.buffer)
+            if d.source.copy != null && !d.source.copy.exact { d.copy.exact = false }
+            if d.mask.copy != null && !d.mask.copy.exact { d.copy.exact = false }
+            st.redone += 1
+        }
+        replay.cursor = d.next
+        if replay.cursor != null { continue }
+        if !replay.restoring { replay.restoring = true; replay.cursor = st.first; continue }
+        st.last.next = st.kept
+        st.kept = st.first
+        st.first = null
+        st.last = null
+        st.count = 0
+        st.bytes = 0
+        for slot in 0..CLIENT_SLOTS { st.outstanding[slot] = 0 }
+        stream_done(r, st.passed)
+        r.moved = true
+        if !replay.ok && !r.lost { renderer_lose(all, "it cannot restore its pictures") }
+        return
+    }
+}
