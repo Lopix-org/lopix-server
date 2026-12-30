@@ -1,5 +1,5 @@
-// Compile up to four named system XKB layouts at startup. The event
-// loop only reads the resulting bounded tables. No user config, paths from
+// Compile up to four named system XKB layouts at startup or on the keymap
+// worker. The loop installs bounded tables. No user config, paths from
 // the environment, shell commands or keyboard compiler processes are used.
 import std.mem
 import std.dynlib
@@ -371,6 +371,29 @@ fn layout_core_row(p: *LayoutProfile, key: i64, symbols: *u32, dst: *u32) -> i64
 }
 
 // The two cases of a letter. Both are the symbol itself if it has no case.
+// Bound by the loop before accepting clients. The library stays loaded for
+// the life of the process, including while the worker finishes at shutdown.
+struct LayoutLibrary {
+    tried: bool, bound: bool, api: LayoutAPI,
+    down: extern fn(u32) -> u32, up: extern fn(u32) -> u32,
+}
+var layout_library: LayoutLibrary
+
+fn layout_open() -> bool {
+    if layout_library.tried { return layout_library.bound }
+    layout_library.tried = true
+    let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
+    if lib == null { return false }
+    let down = dynlib_sym(lib, "xkb_keysym_to_lower")
+    let up = dynlib_sym(lib, "xkb_keysym_to_upper")
+    if down != null && up != null {
+        layout_library.down = down as extern fn(u32) -> u32
+        layout_library.up = up as extern fn(u32) -> u32
+    }
+    layout_library.bound = layout_bind(lib, &layout_library.api)
+    return layout_library.bound
+}
+
 fn layout_cases(sym: u32, lower: *u32, upper: *u32) {
     lower[0] = sym
     upper[0] = sym
@@ -381,14 +404,10 @@ fn layout_cases(sym: u32, lower: *u32, upper: *u32) {
         return
     }
     if sym >= 0xfe00 && sym < 0x01000100 { return }
-    let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
-    if lib == null { return }
-    defer dynlib_close_pinned(lib)
-    let down = dynlib_sym(lib, "xkb_keysym_to_lower")
-    let up = dynlib_sym(lib, "xkb_keysym_to_upper")
-    if down == null || up == null { return }
-    lower[0] = (down as extern fn(u32) -> u32)(sym)
-    upper[0] = (up as extern fn(u32) -> u32)(sym)
+    let _ = layout_open()
+    if layout_library.down == null { return }
+    lower[0] = layout_library.down(sym)
+    upper[0] = layout_library.up(sym)
 }
 
 fn layout_keypad(sym: u32) -> bool { return sym >= 0xff80 && sym <= 0xffbd }
@@ -1522,7 +1541,16 @@ fn layout_from_nomod(api: *LayoutAPI, ctx: *void, stripped: *u8) -> *void {
     return api.from_string(ctx, stripped, 1, 0)
 }
 
-fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_text: *const u8) -> bool {
+// No atoms, client pointers, or references into xkbcommon. Group names have
+// the same length limit as atom_intern and are interned afresh on each load.
+struct LayoutBuild {
+    name: LayoutList, profile: LayoutProfile, rows: [256 * LAYOUT_ROW]u32,
+    repeats: [32]u8, stride: u8, per: u8,
+    groups: [LAYOUT_GROUPS * 65536]u8, lengths: [LAYOUT_GROUPS]u16,
+}
+
+fn layout_build(name: *const LayoutList, api: *LayoutAPI, build: *LayoutBuild) -> bool {
+    if name.count == 0 || name.count > LAYOUT_GROUPS as u8 { return false }
     // NO_DEFAULT_INCLUDES and NO_ENVIRONMENT_NAMES. Only the system data
     // directory is available, irrespective of the invoking user's environment.
     let ctx = api.context(3)
@@ -1825,7 +1853,26 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     for g in 0..(name.count as i64) {
         let group = api.name(map, g as u32)
         if group == null || group[0] == 0 { return false }
-        profile.group_names[g] = atom_intern(s, group[0..str_len(group)], false)
+        let len = str_len(group)
+        if len > 65535 { return false }
+        mem_copy_bytes(&build.groups[g * 65536], group, len)
+        build.lengths[g] = len as u16
+    }
+    build.name = name[0]
+    build.profile = profile
+    build.stride = stride
+    build.per = per
+    mem_copy_bytes(&build.repeats[0], &repeats[0], 32)
+    mem_copy_bytes(&build.rows[0] as *u8, &rows[0] as *u8, sizeof(u32) * 256 * LAYOUT_ROW)
+    return true
+}
+
+fn layout_commit(s: *Server, build: *const LayoutBuild, symbols_text: *const u8) -> bool {
+    let name = &build.name
+    var profile = build.profile
+    for g in 0..(name.count as i64) {
+        let off = g * 65536
+        profile.group_names[g] = atom_intern(s, build.groups[off..off + build.lengths[g] as i64], false)
         if profile.group_names[g] == 0 { return false }
     }
     profile.keycodes_name = atom_intern(s, "evdev"[..], false)
@@ -1843,11 +1890,12 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     // Commit only after every type, symbol and modifier was represented.
     let state = s.input as *InputState
     state.profile = profile
-    state.per_code = stride
+    let per = build.per
+    state.per_code = build.stride
     state.per_modifier = per
-    mem_copy_bytes(&state.control.repeats[0], &repeats[0], 32)
+    mem_copy_bytes(&state.control.repeats[0], &build.repeats[0], 32)
     for key in 8..256 {
-        for j in 0..LAYOUT_ROW { state.symbols[key * INPUT_KEYSYMS + j] = rows[key * LAYOUT_ROW + j] }
+        for j in 0..LAYOUT_ROW { state.symbols[key * INPUT_KEYSYMS + j] = build.rows[key * LAYOUT_ROW + j] }
     }
     for mod in 0..8 {
         var pos = mod * per as i64
@@ -1861,6 +1909,17 @@ fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_
     return true
 }
 
+fn layout_compile(s: *Server, name: *const LayoutList, api: *LayoutAPI, symbols_text: *const u8) -> bool {
+    let build = heap_alloc(sizeof(LayoutBuild)) as *LayoutBuild
+    if build == null { return false }
+    defer heap_free(build as *u8)
+    return layout_build(name, api, build) && layout_commit(s, build, symbols_text)
+}
+
+// The startup name does not change at a protocol reset. Only the loop
+// uses this copy. A live layout change never overwrites it.
+var layout_initial: LayoutBuild
+
 fn layout_apply(s: *Server, layout: *const u8) -> bool {
     if layout == null || s.input == null { return false }
     let state = s.input as *InputState
@@ -1869,21 +1928,16 @@ fn layout_apply(s: *Server, layout: *const u8) -> bool {
     if str_equal(layout, "us") { return true }
     var name: LayoutList
     if !layout_list(layout, &name) { return false }
-    let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
-    if lib == null { return false }
-    defer dynlib_close_pinned(lib)
-    var api: LayoutAPI
-    if !layout_bind(lib, &api) { return false }
-    return layout_compile(s, &name, &api, layout)
+    if !layout_open() { return false }
+    if mem_cmp_bytes(&layout_initial.name as *const u8, &name as *const u8, sizeof(LayoutList)) != 0 {
+        layout_initial.name.count = 0
+        if !layout_build(&name, &layout_library.api, &layout_initial) { return false }
+    }
+    return layout_commit(s, &layout_initial, layout)
 }
 
 fn layout_reload(s: *Server, name: *const LayoutList, symbols_text: *const u8) -> bool {
     if s.input == null || name == null || symbols_text == null { return false }
     if name.count == 0 || name.count > LAYOUT_GROUPS as u8 { return false }
-    let lib = dynlib_open_pinned("libxkbcommon.so.0", DYNLIB_NOW | DYNLIB_LOCAL)
-    if lib == null { return false }
-    defer dynlib_close_pinned(lib)
-    var api: LayoutAPI
-    if !layout_bind(lib, &api) { return false }
-    return layout_compile(s, name, &api, symbols_text)
+    return layout_open() && layout_compile(s, name, &layout_library.api, symbols_text)
 }

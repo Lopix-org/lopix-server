@@ -9,6 +9,8 @@ import input.xkb
 import input.layout
 import input.xi
 import protocol.wire
+import protocol.transport
+import std.os
 import core.properties
 
 fn send_xkb(s: *Server, c: *Client, q: []u8, minor: u8) {
@@ -2709,7 +2711,174 @@ fn kb_expanded_option_cases(big: bool) -> i64 {
     return 0
 }
 
+fn kb_wire(c: *Client, symbols: *const u8) {
+    c.start = 0
+    c.out_len = 0
+    let q = c.input[..c.in_cap]
+    q[0] = XKB_OP
+    q[1] = 23
+    write16(q, 4, 256, c.big)
+    q[10] = 1
+    var pos: i64 = 12
+    kbd_put(q, &pos, "")
+    kbd_put(q, &pos, "evdev")
+    kbd_put(q, &pos, "complete")
+    kbd_put(q, &pos, "complete")
+    kbd_put(q, &pos, symbols)
+    kbd_put(q, &pos, "pc(pc105)")
+    c.in_len = pad4(pos)
+    write16(q, 2, (c.in_len / 4) as u16, c.big)
+}
+
+fn kb_batch(s: *Server, c: *Client) {
+    var budget: BatchBudget
+    let _ = run_batch(s, c, &budget)
+}
+
+fn kb_ready(s: *Server, ep: i64) -> bool {
+    var event: PollEvent
+    if @syscall(232, ep, &event, 1, 5000) != 1 || event.token != TOKEN_KEYMAP {
+        test_expect(false, "keymap worker signals the serving epoll")
+        return false
+    }
+    xkb_drain(s)
+    return true
+}
+
+fn kb_async_cases() -> i64 {
+    let s = server_new(320, 240)
+    if s == null { return 1 }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let other = client_open(s, 1)
+    c.active = true
+    other.active = true
+    c.big = true
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { return 1 }
+    defer os_close(ep)
+    xkb_start(s, ep)
+    if s.keymaps == null { return 1 }
+    defer xkb_close(s)
+    c.input = heap_alloc_zeroed(512)
+    other.input = heap_alloc_zeroed(512)
+    if c.input == null || other.input == null { return 1 }
+    c.in_cap = 512
+    other.in_cap = 512
+    other.in_len = 4
+    other.input[0] = 43
+    other.input[2] = 1
+    let state = s.input as *InputState
+    kb_wire(c, "pc+us+ru:2+inet(evdev)")
+    c.input[c.in_len] = 43
+    c.input[c.in_len + 3] = 1
+    c.in_len += 4
+    kb_batch(s, c)
+    test_expect(c.start == 0 && c.seq == 0 && c.out_len == 0 && state.profile.count == 0,
+        "cold GetKbdByName stays at the front of its input until compilation completes")
+    kb_batch(s, other)
+    test_expect(other.seq == 1 && other.out_len == 32 && other.output[0] == 1 && c.seq == 0,
+        "another client's GetInputFocus runs while the new layout waits")
+    kb_key(s, 50, true)
+    if !kb_ready(s, ep) { return 1 }
+    test_expect(state.profile.count == 0 && s.base_mods == 1,
+        "worker completion by itself does not change a map or release held Shift")
+    kb_batch(s, c)
+    kb_batch(s, c)
+    test_expect(c.start == c.in_len && c.seq == 2 && c.out_len == 96 &&
+        c.output[0] == 34 && c.output[32] == 1 && kb16(c, 34) == 1 && kb16(c, 66) == 2 &&
+        layout_groups(&state.profile) == 2 && s.base_mods == 1,
+        "mapping change, big-endian reply and following request run in order with Shift held")
+    kb_key(s, 50, false)
+    test_expect(s.base_mods == 0 && s.input_state == 0, "release after installation clears held modifier")
+
+    let first: *const u8 = "pc+us+ru:2+inet(evdev)+capslock(escape)+compose(menu)"
+    kb_wire(c, first)
+    kb_batch(s, c)
+    kb_wire(other, first)
+    kb_batch(s, other)
+    test_expect(c.xkb_parked && other.xkb_parked && s.keymaps.slot == c.slot &&
+        !may_run(s, c) && !may_run(s, other), "two requests share the single compiler job")
+    if !kb_ready(s, ep) { return 1 }
+    kb_batch(s, c)
+    kb_batch(s, other)
+    let rules = s.keymaps.rules.data
+    test_expect(!s.keymaps.busy && !other.xkb_parked && other.seq == 2 && rules != null &&
+        kbd_property_matches_options(s, c, "us,ru", "", "caps:escape,compose:menu"),
+        "both clients load the same validated table with canonical option names")
+    kb_wire(c, "pc+de+inet(evdev)+ctrl(nocaps)+compose(menu)")
+    kb_batch(s, c)
+    if !kb_ready(s, ep) { return 1 }
+    kb_batch(s, c)
+    test_expect(s.keymaps.rules.data == rules && layout_groups(&state.profile) == 1 &&
+        kbd_property_matches_options(s, c, "de", "", "ctrl:nocaps,compose:menu"),
+        "a different map reuses the parsed evdev rules")
+    kb_wire(c, first)
+    kb_batch(s, c)
+    test_expect(!s.keymaps.busy && c.start == c.in_len && layout_groups(&state.profile) == 2 &&
+        state.symbols[66 * INPUT_KEYSYMS] == 0xff1b, "returning to a cached layout needs no job")
+
+    let saved = state.profile.symbols_name
+    kb_wire(c, "pc+us+inet(evdev)+capslock()")
+    kb_batch(s, c)
+    if !kb_ready(s, ep) { return 1 }
+    kb_batch(s, c)
+    test_expect(kb_error(c, 23, 8) && state.profile.symbols_name == saved && !s.keymaps.busy,
+        "an invalid option gets one BadMatch and leaves the previous map alone")
+    kb_wire(c, first)
+    c.input[10] = 0
+    kb_batch(s, c)
+    test_expect(kb_error(c, 23, 8) && !s.keymaps.busy, "a non-load never reaches the compiler")
+
+    let cold: *const u8 = "pc+fr+inet(evdev)"
+    kb_wire(c, cold)
+    kb_batch(s, c)
+    let serial = c.serial
+    server_disconnect(s, 0)
+    let next = client_open(s, 0)
+    next.active = true
+    next.input = heap_alloc_zeroed(512)
+    if next.input == null { return 1 }
+    next.in_cap = 512
+    kb_wire(next, cold)
+    kb_batch(s, next)
+    if !kb_ready(s, ep) { return 1 }
+    kb_batch(s, next)
+    test_expect(next.serial != serial && next.xkb_parked && next.seq == 0 &&
+        s.keymaps.serial == next.serial && state.profile.symbols_name == saved,
+        "a recycled slot cannot use a result from its previous connection")
+    // Force expiry before draining, independent of how fast the worker is.
+    s.keymaps.until = 1
+    xkb_expire(s)
+    kb_batch(s, next)
+    test_expect(kb_error(next, 23, 11) && xkb_deadline(s) == -1 && s.keymaps.busy,
+        "timeout answers the caller once and leaves a single late job")
+    kb_wire(next, first)
+    kb_batch(s, next)
+    test_expect(next.start == next.in_len && next.out_len == 64 && next.output[32] == 1,
+        "cached layouts still work with a late compiler")
+    kb_wire(next, cold)
+    kb_batch(s, next)
+    test_expect(kb_error(next, 23, 11), "a cold miss cannot grow a queue behind a late compiler")
+    if !kb_ready(s, ep) { return 1 }
+    kb_wire(next, cold)
+    next.large = true
+    for i in 4..next.in_len rev { next.input[i + 4] = next.input[i] }
+    next.in_len += 4
+    write16(next.input[..next.in_len], 2, 0, next.big)
+    write32(next.input[..next.in_len], 4, (next.in_len / 4) as u32, next.big)
+    kb_batch(s, next)
+    test_expect(next.xkb_parked && state.profile.symbols_name == saved && next.input[2] == 0,
+        "late result is discarded and a BIG-REQUEST stays intact while parked")
+    if !kb_ready(s, ep) { return 1 }
+    kb_batch(s, next)
+    test_expect(!next.xkb_parked && next.start == next.in_len && kbd_property_matches(s, next, "fr", ""),
+        "extended request installs only the newly compiled map")
+    return 0
+}
+
 fn main() -> i64 {
+    if kb_async_cases() != 0 { return 1 }
     if kb_cases(false) != 0 || kb_cases(true) != 0 { return 1 }
     if kb_by_name_cases(false) != 0 || kb_by_name_cases(true) != 0 { return 1 }
     if kb_component_cases(false) != 0 || kb_component_cases(true) != 0 { return 1 }

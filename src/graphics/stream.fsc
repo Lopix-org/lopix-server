@@ -26,7 +26,7 @@ import graphics.draw
 import graphics.image
 import graphics.pixman
 import graphics.renderer
-import graphics.stream_memory
+import graphics.stream_replay
 
 // From here on clients that draw have to wait, so that a slow device cannot
 // fall behind for long. The screen would show what was drawn long ago.
@@ -92,7 +92,7 @@ struct Stream {
     // Sent and not known to be done.
     first: *RenderDraw, last: *RenderDraw, count: i64, bytes: i64,
     // Done in main memory after a failure. The device may still look at them.
-    kept: *RenderDraw, passed: u64,
+    kept: *RenderDraw, passed: u64, replay: Replay,
     epoch: u64, heard_ns: i64, failures: i64,
     // The next look for images that nobody draws to, while there may be some.
     quiet_ns: i64, restless: bool,
@@ -121,6 +121,7 @@ fn stream_begin(r: *Renderer) { r.stream.begun = r.stream.uses }
 // No more for now, the device has enough to do.
 fn stream_full(r: *Renderer) -> bool {
     let st = &r.stream
+    if st.replay.cursor != null { return true }
     if st.first == null { return false }
     return stream_waits(st, -1, os_clock_ns())
 }
@@ -128,6 +129,7 @@ fn stream_full(r: *Renderer) -> bool {
 // Admission only. Never reorder draws, bypass a buffer dependency or let
 // even a new client extend a stalled stream beyond the normal limits.
 fn stream_waits(st: *const Stream, slot: i64, now: i64) -> bool {
+    if st.replay.cursor != null { return true }
     if st.first == null { return false }
     let age = now - st.first.sent_ns
     if st.count >= STREAM_BUSY || st.bytes >= STREAM_BUSY_BYTES || age > STREAM_BUSY_NS { return true }
@@ -140,7 +142,7 @@ fn stream_waits(st: *const Stream, slot: i64, now: i64) -> bool {
 // named or device-only source can justify uploading a memory-resident target.
 fn stream_target_plan(image: *const Image, asked: bool) -> u8 {
     let r = &image.all.renderer
-    if !r.on || !r.draws || r.lost || r.tired || r.resting { return GPU_FB_UNAVAILABLE }
+    if !r.on || !r.draws || r.lost || r.tired || r.resting || r.stream.replay.cursor != null { return GPU_FB_UNAVAILABLE }
     if image.buffer != null { return GPU_FB_UNSUPPORTED }
     if image.depth != 32 && image.depth != 24 && image.depth != 8 { return GPU_FB_UNSUPPORTED }
     if r.side != 0 && (image.width > r.side || image.height > r.side) { return GPU_FB_UNSUPPORTED }
@@ -180,7 +182,10 @@ fn stream_pin(pin: *Pin, now: i64, free: i64) {
 
 // A new command for the target, which has a copy on the device.
 fn stream_draw(r: *Renderer, kind: u8, target: *Image) -> *RenderDraw {
-    while r.stream.count >= STREAM_FULL && !r.lost { r.waits += 1; renderer_step(target.all) }
+    if r.stream.replay.cursor != null { return null }
+    // A scene may reach the hard limit in one traversal. Let its caller
+    // abandon the unpublished picture instead of draining the worker here.
+    if r.stream.count >= STREAM_FULL { return null }
     if r.lost || target.copy == null { return null }
     let d = heap_alloc_zeroed(sizeof(RenderDraw)) as *RenderDraw
     if d == null { return null }
@@ -263,9 +268,12 @@ fn stream_send(r: *Renderer, @consume d: *RenderDraw) {
 
 // The device gets the newest contents, of which it may have the most already.
 fn stream_sync(r: *Renderer, image: *Image) -> bool {
+    if r.stream.replay.cursor != null { return false }
     // A picture for a monitor takes the last complete contents. The job that
     // makes new ones is ahead of it or writes to another place.
-    if r.open != 0 && !(image.all.peek && image.copy != null && image.device == image.serial) { renderer_settle(r, image, false) }
+    if r.open != 0 && !(image.all.peek && image.copy != null && image.device == image.serial) {
+        if renderer_conflict(r, image, false) { return false }
+    }
     if !renderer_ensure(r, image) { return false }
     if image.buffer != null || image.device == image.serial { return true }
     var region: PxRegion
@@ -311,7 +319,8 @@ fn stream_stage(d: *RenderDraw, region: *const PxRegion, from: *const u32, pitch
 // The target is ready for a command that writes this region. What it writes
 // over need not be loaded, when that is all.
 fn stream_target(r: *Renderer, target: *Image, region: *const PxRegion, over: bool) -> bool {
-    if r.open != 0 { renderer_settle(r, target, true) }
+    if r.stream.replay.cursor != null { return false }
+    if r.open != 0 && renderer_conflict(r, target, true) { return false }
     let whole = PxBox { x2: target.width as i32, y2: target.height as i32 }
     if over && target.device != target.serial && target.buffer == null && pixman_region32_contains_rectangle(region, &whole) == 1 {
         return renderer_ensure(r, target)
@@ -356,8 +365,9 @@ fn stream_spare(r: *Renderer, target: *Image, region: *const PxRegion) -> bool {
 // unless the device knows the source already or somebody reads it again.
 fn stream_copy(r: *Renderer, target: *Image, source: *Image, region: *const PxRegion, dx: i64, dy: i64) -> bool {
     if region.extents.x1 == region.extents.x2 { return true }
-    if source != target && source.buffer == null && source.memory == source.serial && source.device != source.serial &&
-        (source.parts == null || !source.parts.partial) && source.lent != source.serial {
+    if source != target && source.buffer == null && source.memory == source.serial &&
+        ((source.device != source.serial && (source.parts == null || !source.parts.partial) && source.lent != source.serial) ||
+         (source.all.peek && renderer_conflict(r, source, false))) {
         source.lent = source.serial
         return stream_load(r, target, region, source.pixels, source.width, dx, dy, 0xffffffff)
     }
@@ -463,6 +473,7 @@ fn stream_done(r: *Renderer, id: u64) {
     let st = &r.stream
     st.heard_ns = os_clock_ns()
     st.passed = max_u64(st.passed, id)
+    if st.replay.cursor != null { return }
     while st.first != null && st.first.command.id <= id {
         let d = st.first
         st.first = d.next
@@ -502,133 +513,22 @@ fn stream_failed(all: *Images, id: u64) {
     if r.lost { return }
     r.stream.failures += 1
     r.stream.epoch += 1
-    stream_redo(all)
+    stream_redo(r)
     if r.stream.failures == STREAM_FAILURES { renderer_tire(r) }
 }
 
-fn stream_lost(all: *Images) { stream_redo(all) }
-
-// Do what is left in main memory, on the contents that the device had when it
-// stopped.
-fn stream_redo(all: *Images) {
-    let r = &all.renderer
-    let st = &r.stream
-    let first = st.first
-    if first == null { return }
-    let last = st.last
-    // From here on nobody else ends these, whatever is heard of the device while
-    // it gives its images back.
-    st.first = null
-    st.last = null
-    st.count = 0
-    st.bytes = 0
-    for slot in 0..CLIENT_SLOTS { st.outstanding[slot] = 0 }
-    var ok = true
-    var d = first
-    while d != null {
-        if d.target.screen { d = d.next; continue }
-        if ok { ok = stream_shadow(r, d.target, d.copy, d.before) }
-        if ok && d.source.copy != null { ok = stream_shadow(r, d.source.image, d.source.copy, d.source.image.serial) }
-        if ok && d.mask.copy != null { ok = stream_shadow(r, d.mask.image, d.mask.copy, d.mask.image.serial) }
-        d = d.next
-    }
-    d = first
-    while d != null {
-        if d.target.screen { d = d.next; continue }
-        if ok { ok = draw_in_memory(d) }
-        if d.source.copy != null && !d.source.copy.exact { d.copy.exact = false }
-        if d.mask.copy != null && !d.mask.copy.exact { d.copy.exact = false }
-        st.redone += 1
-        d = d.next
-    }
-    d = first
-    while d != null {
-        stream_restore(d.target, d.copy, ok)
-        if d.source.copy != null { stream_restore(d.source.image, d.source.copy, ok) }
-        if d.mask.copy != null { stream_restore(d.mask.image, d.mask.copy, ok) }
-        d = d.next
-    }
-    last.next = st.kept
-    st.kept = first
-    // It may have been through with them all the while.
-    stream_done(r, st.passed)
-    r.moved = true
-}
-
-// What the device had of an image. Older contents of main memory stand in when
-// it is gone. `before` are the contents that the command expects.
-fn stream_shadow(r: *Renderer, image: *Image, copy: *DeviceCopy, before: u64) -> bool {
-    if copy.shadow != null { return true }
-    let bytes = copy.width * copy.height * 4
-    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
-    copy.owed = image.memory != image.serial
-    if image.buffer != null { copy.exact = true; return true }
-    let made = heap_alloc(bytes) as *u32
-    if made == null { return false }
-    copy.shadow = made
-    copy.exact = true
-    if !r.lost && stream_fetch(r, image, copy, made) { return true }
-    copy.exact = image.memory == before
-    if image.pixels != null { mem_copy_bytes(made as *u8, image.pixels as *u8, bytes) }
-    return true
-}
-
-// Waits for the contents of a copy as they are on the device now.
-fn stream_fetch(r: *Renderer, image: *Image, copy: *DeviceCopy, to: *u32) -> bool {
-    let job = &r.jobs[RENDER_LAST]
-    while job.state != JOB_FREE && !r.lost { renderer_step(image.all) }
-    if r.lost || job.held { return false }
-    let before = r.stream.epoch
-    let bytes = copy.width * copy.height * 4
-    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
-    let save = heap_alloc(bytes) as *u32
-    if save == null { return false }
-    job[0] = RenderJob { source: image_hold(image), command: RenderCommand { kind: RENDER_SAVE,
-        source: RenderInput { copy: copy, pitch: copy.width }, save: save } }
-    pixman_region32_init(&job.region)
-    // The job lands here and not in the image, whose serial it does not have.
-    job.shadow = to
-    renderer_send(r, job)
-    while job.state == JOB_SENT && !r.lost { r.waits += 1; renderer_step(image.all) }
-    return !r.lost && r.stream.epoch == before
-}
-
-fn stream_restore(image: *Image, copy: *DeviceCopy, ok: bool) {
-    if copy.shadow == null { return }
-    let shadow = copy.shadow
-    copy.shadow = null
-    if image.copy == copy {
-        if copy.owed {
-            // It may have been given up for lost meanwhile.
-            image.lost = false
-            image.old = false
-            if image.pixels != null { mem_copy_bytes(image.pixels as *u8, shadow as *u8, image.width * image.height * 4) }
-            image.memory = image.serial
-            if !ok || !copy.exact { image.lost = true; image.old = true }
-        }
-        image.device = 0
-        if image.parts != null {
-            image.parts.partial = false
-            parts_none(&image.parts.behind)
-        }
-    }
-    heap_free(shadow as *u8)
-}
+fn stream_lost(all: *Images) { stream_redo(&all.renderer) }
 
 // Room for one more image: those that main memory has as well, the longest
 // unused first.
 fn stream_evict(all: *Images, bytes: i64) {
     let r = &all.renderer
-    while bytes > r.limit - all.device {
-        var oldest: *Image
-        var image = all.copies
-        while image != null {
-            if image.memory == image.serial && image.copy.users == 0 && image.used <= r.stream.begun && image.saving == 0 &&
-                (oldest == null || image.used < oldest.used) && !renderer_conflict(r, image, true) { oldest = image }
-            image = image.next
-        }
-        if oldest == null { return }
-        image_drop_copies(oldest)
+    var image = all.oldest
+    while image != null && bytes > r.limit - all.device {
+        let newer = image.prev
+        if image.memory == image.serial && image.copy.users == 0 && image.used <= r.stream.begun && image.saving == 0 &&
+            !renderer_conflict(r, image, true) { image_drop_copies(image) }
+        image = newer
     }
 }
 

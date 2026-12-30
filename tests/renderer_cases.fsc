@@ -4,6 +4,7 @@ import std.mem
 import std.os
 import std.testing
 import core.model
+import core.stall
 import core.slots
 import core.windows
 import backends.native.native_display
@@ -17,6 +18,8 @@ import graphics.draw
 import graphics.image
 import graphics.render
 import graphics.render_gate
+import graphics.pixman
+import graphics.read
 import graphics.renderer
 import graphics.show
 import graphics.stream
@@ -457,7 +460,8 @@ fn independent() {
     test_expect(passes(s, c, 53, 24, [base + 9, ROOT as i64, wide(8, 8)][..]) && passes(s, c, 56, 0, [gc, 4, 1][..]), "pixmaps and contexts are free")
     test_expect(!passes(s, c, 70, 0, [base + 1, gc, 0, wide(8, 8)][..]), "drawing to the source waits")
     test_expect(!passes(s, c, 73, 2, [base + 2, 0, wide(8, 8), -1][..]) && !passes(s, c, 62, 0, [base + 2, base + 3, gc, 0, 0, wide(8, 8)][..]), "so does reading the target")
-    test_expect(!passes(s, c, 8, 0, [w as i64][..]) && !passes(s, c, 73, 2, [ROOT as i64, 0, wide(8, 8), -1][..]), "and what can touch anything")
+    test_expect(passes(s, c, 73, 2, [ROOT as i64, 0, wide(8, 8), -1][..]), "an unrelated pixmap is not part of the root")
+    test_expect(!passes(s, c, 8, 0, [w as i64][..]), "mapping still waits for the tree")
     // The request that waits comes before new jobs, for a while.
     test_expect(device_fill(s, 0, c.base + 2, Spot { w: 8, h: 8 }, 1, null) == RENDER_WAIT &&
         device_fill(s, 0, c.base + 3, Spot { w: 8, h: 8 }, 1, null) == RENDER_WAIT, "new jobs step back")
@@ -777,6 +781,232 @@ fn queue_reserve() {
     test_expect(stream_waits(&st, 2, late + 1), "a stalled stream admits nobody")
 }
 
+// The device may decline even a perfectly valid request. No part of it may
+// reach the target, or get a second sequence number, while its pixels travel.
+fn late_fallback() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let c = &s.clients[0]
+    let other = person(s, 1)
+    let base = c.base as i64
+    let a = c.base + 1
+    let b = c.base + 2
+    pixmap(s, c, a, 8, 8)
+    pixmap(s, c, b, 8, 8)
+    ask(s, c, RENDER_OPCODE, 4, [base + 3, base + 1, RF_RGB as i64, 0][..])
+    let r = &s.images.renderer
+    r.draws = true
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x112233, null) == RENDER_SENT && renderer_poll(s), "only the device has the target")
+    let from = image_named(s, a)
+    let serial = from.serial
+    f.manual = true
+    let waits = loop_stall.blocked[STALL_RENDERER]
+    var input: [1024]u8
+    c.input = &input[0]
+    c.in_cap = 1024
+    // 65 overlapping translucent layers. A BIG-REQUESTS length word is
+    // replaced in place during dispatch, so it must survive the retry too.
+    let size = 24 + 65 * 8
+    c.large = true
+    input[0] = RENDER_OPCODE
+    input[1] = 26
+    write32(input[..], 4, (size / 4) as u32, false)
+    write32(input[..], 8, 3, false)
+    write32(input[..], 12, c.base + 3, false)
+    write32(input[..], 16, 0x8000, false)
+    write32(input[..], 20, 0x80000000, false)
+    for i in 0..65 { write32(input[..], 28 + 8 * i, 0x10001, false) }
+    c.in_len = size
+    let seq = c.seq
+    let _ = run(s, c)
+    if c.start == 0 && f.count == 0 { let _ = run(s, c) }
+    test_expect(c.start == 0 && from.serial == serial && f.count == 1 && f.blocked == 0, "a failed brush waits before opening the target")
+    test_expect(passes(s, other, 14, 0, [base + 1][..]), "an unrelated client runs beside the readback")
+    if from.asked_ns != 0 { from.asked_ns -= RENDER_YIELD_NS }
+    let _ = run(s, c)
+    test_expect(c.start == 0 && f.blocked == 0 && from.serial == serial, "the yield deadline never turns a dependency into a wait")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    let _ = run(s, c)
+    test_expect(c.start == size && !c.request_error && c.seq == seq + 1 && from.serial == serial + 1 &&
+        from.pixels[0] != 0x112233 && from.pixels[1] == 0x112233 && f.blocked == 0 && loop_stall.blocked[STALL_RENDERER] == waits,
+        "the extended request runs once on the right generation without a wait")
+    c.input = null
+    c.in_cap = 0
+    c.in_len = 0
+    c.start = 0
+    from.pin.until_ns = 0
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 7, null) == RENDER_SENT, "prepare an indirect source")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    ask(s, c, 56, 0, [base + GC as i64, 1280, 1, base + 1][..])
+    test_expect(!passes(s, c, 70, 0, [base + 2, base + GC as i64, 0, wide(1, 1)][..]) && f.count == 1,
+        "a GC tile is an input too")
+    test_expect(!passes(s, c, DRI3_OPCODE, 3, [base + 1][..]) && !passes(s, c, DRI3_OPCODE, 8, [base + 1][..]),
+        "first export of an ordinary pixmap asks for its contents")
+    from.asked_ns = os_clock_ns() - RENDER_YIELD_NS
+    test_expect(!passes(s, c, DRI3_OPCODE, 8, [base + 1][..]) && f.blocked == 0, "an old readback stays asynchronous")
+    f.manual = false
+    let _ = renderer_poll(s)
+    test_expect(passes(s, c, DRI3_OPCODE, 3, [base + 1][..]) && from.pixels[0] == 7, "the export can now read it")
+}
+
+// Stop the renderer just after a refusal, then just after its readback.
+fn delayed_redo() {
+    for kind in 0..3 {
+        var f: Fake
+        let s = start(&f, ROOMY)
+        if s == null { return }
+        let c = &s.clients[0]
+        let other = person(s, 1)
+        let a = c.base + 1
+        pixmap(s, c, a, 8, 8)
+        let r = &s.images.renderer
+        r.draws = true
+        r.stream.epoch = 1
+        let image = image_named(s, a)
+        var h: Heard
+        test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 7, null) == RENDER_SENT && renderer_poll(s), "the device has the base")
+        fake_spoil(s)
+        f.fails = 1
+        f.manual = true
+        f.allowed = 1
+        if kind == 0 {
+            test_expect(device_fill(s, 0, a, Spot { w: 2, h: 1 }, 9, &h) == RENDER_SENT, "a delayed job")
+        } else {
+            var rect: PxRegion
+            pixman_region32_init_rect(&rect, 0, 0, 2, 1)
+            for i in 0..24 { test_expect(stream_fill(r, image, &rect, 9 + i as u32), "commands in one epoch") }
+            pixman_region32_fini(&rect)
+        }
+        let waits = loop_stall.blocked[STALL_RENDERER]
+        let _ = renderer_poll(s)
+        test_expect(f.blocked == 0 && f.count != 0 && image.memory != image.serial && h.count == 0 && r.stream.redone == 0,
+            "a refusal asks for the old pixels and returns to the loop")
+        test_expect(!passes(s, c, DRI3_OPCODE, 3, [a as i64][..]) && passes(s, other, 14, 0, [a as i64][..]),
+            "readers wait for replay and queries do not")
+        if kind == 2 { renderer_lose(&s.images, "lost during the save") }
+        f.manual = false
+        let _ = renderer_poll(s)
+        if kind != 0 { test_expect(r.stream.redone < 24, "one turn does not replay the entire queue") }
+        for i in 0..32 {
+            if f.count == 0 && r.stream.first == null && r.pending == 0 { break }
+            let _ = renderer_poll(s)
+        }
+        test_expect(image.memory == image.serial && f.blocked == 0 && loop_stall.blocked[STALL_RENDERER] == waits &&
+            r.open == 0 && r.pending == 0 && r.stream.first == null, "no waits or orphaned saves during replay")
+        if kind == 0 { test_expect(h.good == 1 && image.pixels[0] == 9 && image.pixels[2] == 7, "the failed job publishes once") }
+        else {
+            test_expect(r.stream.redone == 24 && image.pixels[0] == 32 && (kind == 2 || image.pixels[2] == 7),
+                "the skipped draws replay once, in order, even across loss")
+        }
+        stop(s, &f)
+    }
+}
+
+fn oldest_copies() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let r = &s.images.renderer
+    r.draws = true
+    let c = &s.clients[0]
+    for i in 1..4 { pixmap(s, c, c.base + i as u32, 8, 8) }
+    let a = image_named(s, c.base + 1)
+    let b = image_named(s, c.base + 2)
+    let d = image_named(s, c.base + 3)
+    test_expect(renderer_ensure(r, a) && renderer_ensure(r, b) && renderer_ensure(r, d), "three resident copies")
+    stream_begin(r)
+    test_expect(renderer_ensure(r, a), "the oldest one is used again")
+    r.limit = s.images.device
+    stream_evict(&s.images, 1)
+    test_expect(b.copy == null && d.copy != null && a.copy != null, "the least recently used copy goes first")
+    stream_evict(&s.images, r.limit)
+    test_expect(d.copy == null && a.copy != null, "the current request keeps its copies")
+}
+
+fn queue_hazards() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let c = &s.clients[0]
+    let other = person(s, 1)
+    let a = c.base + 1
+    let b = c.base + 2
+    let d = other.base + 1
+    for id in [a, b] { pixmap(s, c, id, 8, 8) }
+    pixmap(s, other, d, 8, 8)
+    let r = &s.images.renderer
+    r.draws = true
+    f.manual = true
+    let box = Spot { w: 8, h: 8 }
+    test_expect(device_fill(s, 0, a, box, 7, null) == RENDER_SENT, "one image pending")
+    test_expect(passes(s, c, 73, 2, [b as i64, 0, wide(8, 8), -1][..]), "read an independent picture")
+    read_end(s, c)
+    test_expect(!passes(s, c, 73, 2, [a as i64, 0, wide(8, 8), -1][..]), "the target still waits")
+    read_end(s, c)
+    test_expect(passes(s, other, 128, 0, [0][..]) && passes(s, other, 137, 0, [0][..]), "extension queries need no pictures")
+    test_expect(!passes(s, c, 70, 0, [a as i64, (c.base + GC) as i64, 0, wide(1, 1)][..]) &&
+        device_fill(s, 1, d, box, 1, null) == RENDER_SENT, "an image wait lets other producers submit")
+    fake_finish(s, &f)
+    r.asked_ns = 0
+    w_unasked(s, a)
+    var pair = Heard { ordered: true }
+    var single: Heard
+    f.manual = true
+    f.fails = 1
+    f.allowed = 3
+    test_expect(device_fill(s, 0, a, Spot { w: 1, h: 1 }, 9, &pair) == RENDER_SENT &&
+        device_fill(s, 0, b, box, 8, &pair) == RENDER_SENT && device_fill(s, 1, d, box, 6, &single) == RENDER_SENT, "three frames")
+    let _ = renderer_poll(s)
+    test_expect(pair.count == 0 && single.good == 1, "only the independent account passes a delayed retry")
+    fake_finish(s, &f)
+    test_expect(pair.ordered && pair.good == 2 && single.good == 1, "the waiting account publishes in order")
+    // Charge all remaining stream slots to a scene under construction.
+    let waits = r.waits
+    r.stream.count = STREAM_FULL
+    let draw = stream_draw(r, DRAW_FILL, image_named(s, a))
+    r.stream.count = 0
+    test_expect(draw == null && r.waits == waits && !r.lost, "a full scene never waits inline or loses the renderer")
+    if draw != null { stream_free(draw) }
+}
+
+// Saves and stream commands have no pending frame to keep the generation alive.
+fn reset_in_flight() {
+    for kind in 0..2 {
+        var f: Fake
+        let s = start(&f, ROOMY)
+        if s == null { return }
+        let c = &s.clients[0]
+        let id = c.base + 1
+        pixmap(s, c, id, 8, 8)
+        let r = &s.images.renderer
+        r.draws = true
+        let image = image_named(s, id)
+        test_expect(device_fill(s, 0, id, Spot { w: 8, h: 8 }, 7, null) == RENDER_SENT && renderer_poll(s), "the last frame")
+        f.manual = true
+        if kind == 0 { test_expect(renderer_save(r, image, false), "a save pending") }
+        else {
+            var region: PxRegion
+            pixman_region32_init_rect(&region, 0, 0, 8, 8)
+            test_expect(stream_fill(r, image, &region, 8), "a draw pending")
+            pixman_region32_fini(&region)
+        }
+        s.keep_session = false
+        server_disconnect(s, 0)
+        test_expect(r.pending == 0 && f.count == 1, "no Present job holds the old session")
+        test_expect(reset_session(s) && s.reset_pending && f.blocked == 0, "reset yields with an old image still in flight")
+        f.allowed = 1
+        let _ = renderer_poll(s)
+        test_expect(reset_session(s) && !s.reset_pending && f.count == 0 && f.blocked == 0, "a wake completes reset without a drain")
+        stop(s, &f)
+    }
+}
+
 fn reset_behind_save() {
     var f: Fake
     let s = start(&f, ROOMY)
@@ -804,6 +1034,11 @@ fn reset_behind_save() {
 
 fn main() -> i64 {
     reset_behind_save()
+    reset_in_flight()
+    oldest_copies()
+    queue_hazards()
+    delayed_redo()
+    late_fallback()
     queue_reserve()
     in_turn()
     gone_early()
