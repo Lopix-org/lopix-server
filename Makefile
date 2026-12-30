@@ -1058,17 +1058,20 @@ BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 DOCDIR ?= $(PREFIX)/share/doc/lopix-server
 
-.PHONY: install install-display-check
+.PHONY: install install-display-check install-license
 .PHONY: display-check-cases
 display-check-cases: private SOFTWARE_FIXTURES = $(if $(INSTALLED_CHECK),--ro-bind "$(INSTALLED_CHECK)" /work/build/lopix-display-check)
 display-check-cases: build/test-display_cases $(if $(INSTALLED_CHECK),,build/lopix-display-check)
 	$(SOFTWARE_SESSION) timeout 15 xvfb-run -a -s '-screen 0 640x480x24 -nolisten tcp' build/test-display_cases
 
-install-display-check: build/lopix-display-check
+install-license:
+	install -Dm644 -t "$(DESTDIR)$(PREFIX)/share/licenses/lopix-server" LICENSE NOTICE
+
+install-display-check: build/lopix-display-check install-license
 	install -Dm755 build/lopix-display-check "$(DESTDIR)$(BINDIR)/lopix-display-check"
 	install -Dm644 docs/lopix-display-check.1 "$(DESTDIR)$(MANDIR)/man1/lopix-display-check.1"
 
-install: $(BINARY)
+install: $(BINARY) install-license
 	install -Dm755 $(BINARY) "$(DESTDIR)$(BINDIR)/lopix-server"
 	install -Dm644 docs/lopix-server.1 "$(DESTDIR)$(MANDIR)/man1/lopix-server.1"
 	install -dm755 "$(DESTDIR)$(DOCDIR)"
