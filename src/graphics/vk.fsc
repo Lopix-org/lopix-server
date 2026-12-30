@@ -1,0 +1,1339 @@
+// The renderer that draws with native Vulkan, on the graphics card that clients
+// get from DRI3 or on Lavapipe in software. A thread of its own owns the Vulkan
+// device and command recording, so the protocol thread never waits for a driver.
+//
+// Internal images and DMA-BUFs use GFX_BGRA8, matching little-endian X11 pixels
+// (0xAARRGGBB, bytes [B, G, R, A]) with no channel swizzle. graphics/vk_stream.fsc
+// draws stream requests; graphics/vk_screen.fsc paints and proves monitor buffers;
+// graphics/vk_probe.fsc proves exact color and blending parity against pixman.
+import std.gpu
+import std.gfx
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+import core.model
+import gpu.dri3
+import gpu.gbm
+import graphics.gles_memory
+import graphics.image
+import graphics.pixman
+import graphics.recover
+import graphics.renderer
+import graphics.stream
+import graphics.vk_probe
+import graphics.vk_screen
+import graphics.vk_shaders
+import graphics.vk_stream
+
+const VK_HANG_FENCE: u8 = 1
+const VK_HANG_CALL: u8 = 2
+
+const VK_START_MS = 5000
+const VK_STOP_MS = 3000
+const VK_RING = 4096
+const VK_RESULTS = 128
+// So many commands of the stream share a submission at most.
+const VK_SHARE = 64
+
+// Cached graphics pipelines.
+const VK_PIPE_SOLID = 0
+const VK_PIPE_SPARE = 1
+const VK_PIPE_FETCH = 2
+const VK_PIPE_TABLE = 3
+const VK_PIPE_TABLE_RGBA = 4
+const VK_PIPE_BLEND_SRC = 5
+const VK_PIPE_BLEND_OVER = 6
+const VK_PIPE_BLEND_IN_REV = 7
+const VK_PIPE_BLEND_OUT_REV = 8
+const VK_PIPE_BLEND_ADD = 9
+const VK_PIPE_BLEND_EXACT = 10
+const VK_PIPE_SRC_BILINEAR = 11
+const VK_PIPE_FUSE_SRC = 12
+const VK_PIPE_FUSE_OVER = 13
+const VK_PIPE_BATCH_OVER = 14
+const VK_PIPE_CLUSTER = 15
+const VK_PIPE_COUNT = 16
+
+const VK_FUSE_MAX = 8
+const VK_BATCH_MAX = 32
+const VK_CLUSTER_MAX = 16
+
+const VK_DIRTY_MAX = 64
+const VK_EXT_READ_MAX = 128
+
+// Linux DMA-BUF implicit sync file interop ioctl.
+struct DmaBufSyncFile { flags: u32, fd: i32 }
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: i64 = 0xc0086202
+
+// What the renderer has made for one image.
+struct VkImage {
+    handle: GfxHandle,
+    width: u32, height: u32, format: u32,
+    external: bool, screen: bool, turned: bool, can_copy_src: bool,
+    // Software memfd backing for tests without a hardware DRM render node.
+    memfd_map: *u8, memfd_bytes: i64, memfd_stride: i64, memfd_offset: i64,
+    initialized: bool,
+}
+
+struct VkLayouts { ids: [34]u64, count: i64 }
+
+struct VkScratch { handle: GfxHandle, width: i64, height: i64, format: u32 }
+
+struct VkRenderer {
+    // Below the lock: both lists, `gone`, `stop`, `state` and `accepted`.
+    lock: Mutex,
+    commands: [VK_RING]*const RenderCommand, command_head: i64, command_count: i64,
+    results: [VK_RESULTS]RenderResult, result_head: i64, result_count: i64,
+    gone: *DeviceCopy, sent: u64, stop: bool,
+    // 1 when the renderer works, 2 when `why` tells what is wrong.
+    state: i64, why: *const u8, ended: bool,
+    // How far the stream is, what the server has heard of it, and the command
+    // that failed, if any.
+    passed: u64, told: u64, failed: u64, gave_up: *const u8,
+    // Layouts of buffers with 24 and 32 bits that were seen to work.
+    accepted: [2]VkLayouts,
+    // Wakes the thread, and the server.
+    wake: i64, fd: i64,
+    // Below the lock: the thread sleeps, or is about to, and new commands wake it.
+    idle: bool,
+    thread: Thread, software: bool, auto: bool, path: [32]u8, side: i64, name: [96]u8,
+    // Memory for images, in bytes.
+    memory: i64,
+    // Only for the worker thread.
+    done: u64, settled_done: u64,
+    card: i64, gbm_dev: *void,
+    dev: GpuDevice, cmd: GfxCmd, recording: bool, pending_ticket: u64,
+    inflight_ticket: u64, inflight_ran: u64, inflight_done: u64,
+    caps: u64, has_dmabuf: bool, has_drm_mod: bool, has_sync_fd: bool,
+    wanted: [2]VkLayouts,
+    pipes: [VK_PIPE_COUNT]GfxHandle,
+    dummy: GfxHandle,
+    dirty_screens: [VK_DIRTY_MAX]*VkImage, dirty_screen_count: i64,
+    ext_reads: [VK_EXT_READ_MAX]GfxHandle, ext_read_count: i64,
+    lost: *const u8,
+    // Commands up to this epoch are left out. How many run in the open batch,
+    // and the last of them.
+    bad: u64, loose: i64, ran: u64,
+    // The device does not blend as pixman does, so the exact shader does all of it,
+    // or per-op bitmask for operators that fail exact byte-pair proof.
+    careful: bool, careful_mask: u32,
+    // A picture from the start of the renderer for sleep-loss verification.
+    kept: DeviceCopy,
+    scratch: [8]VkScratch,
+    // For tests: passes that took several commands, by taps, boxes apart, and
+    // boxes that overlap, and how many of the taps had a tint.
+    joined: [4]i64,
+    // For tests: the command of the stream that fails or loses the device.
+    fail_in: i64, lose_in: i64,
+    // Fences that never come, or a call into the driver that does not return.
+    hang: u8,
+    left: bool,
+}
+
+fn vk_say(why: *const u8) {
+    io_eprint("No drawing with Vulkan: ")
+    io_eprint(why)
+    io_eprintln(". The processor draws")
+}
+
+fn vk_say_next(why: *const u8) {
+    io_eprint("No drawing with Vulkan: ")
+    io_eprint(why)
+    io_eprintln(". Trying OpenGL ES")
+}
+
+fn vk_op_begin(s: *Server) -> *void { return vk_begin(s) as *void }
+fn vk_op_attach(s: *Server, ctx: *void) -> bool { return vk_attach(s, ctx as *VkRenderer) }
+fn vk_op_answer(ctx: *void) -> i64 { return vk_answer(ctx as *VkRenderer) }
+fn vk_op_why(ctx: *void) -> *const u8 { return vk_why(ctx as *VkRenderer) }
+fn vk_op_quit(ctx: *void) -> bool { return vk_quit(ctx as *VkRenderer) }
+fn vk_op_leave(ctx: *void) { vk_leave(ctx as *VkRenderer) }
+
+fn vk_backend_ops() -> BackendOps {
+    return BackendOps {
+        begin: vk_op_begin, attach: vk_op_attach, answer: vk_op_answer,
+        why: vk_op_why, say: vk_say, quit: vk_op_quit, leave: vk_op_leave,
+        close: vk_close,
+    }
+}
+
+// Attach the Vulkan renderer, or say why not and go on without.
+@allow(mem_leak)
+fn vk_start(s: *Server, mode: u8, software: bool) -> bool {
+    if mode == RENDERER_CPU { return false }
+    if software && mode == RENDERER_AUTO { vk_say("--software leaves the graphics card alone"); return false }
+    if !software && s.dri3 == null { vk_say("there is no graphics card that clients can use"); return false }
+    let rec = &s.images.recovery
+    rec[0] = Recovery { mode: mode, software: software, ops: vk_backend_ops(), rest_ns: RECOVER_REST_NS }
+    rec.wake = @syscall(290, 0, 0x80800)
+    let v = vk_begin(s)
+    if v == null { recover_close(&s.images); return false }
+    if vk_await(v, VK_START_MS) && vk_attach(s, v) {
+        io_eprint("Drawing with Vulkan: ")
+        io_eprintln(&v.name[0])
+        return true
+    }
+    if mode == RENDERER_AUTO { vk_say_next(vk_why(v)) }
+    else { vk_say(vk_why(v)) }
+    let _ = vk_close(v as *void)
+    recover_close(&s.images)
+    return false
+}
+
+// Start the worker thread. Null when it cannot, and that was said.
+@allow(mem_leak)
+fn vk_begin(s: *Server) -> *VkRenderer {
+    let rec = &s.images.recovery
+    let state = s.dri3 as *DriState
+    let v = heap_alloc_zeroed(sizeof(VkRenderer)) as *VkRenderer
+    if v == null {
+        if rec.mode == RENDERER_AUTO { vk_say_next("main memory is full") }
+        else { vk_say("main memory is full") }
+        return null
+    }
+    v.software = rec.software
+    v.auto = rec.mode == RENDERER_AUTO
+    v.card = -1
+    for i in 0..2 {
+        let list = &v.wanted[i]
+        list.ids[0] = DRM_MOD_INVALID
+        list.ids[1] = DRM_MOD_LINEAR
+        list.count = 2
+        if state == null { continue }
+        var from = &state.rgb
+        if i == 1 { from = &state.argb }
+        for k in 0..from.count {
+            if from.ids[k] == DRM_MOD_LINEAR || list.count == 34 { continue }
+            list.ids[list.count] = from.ids[k]
+            list.count += 1
+        }
+    }
+    if state != null { mem_copy_bytes(&v.path[0], &state.path[0], 32) }
+    v.wake = @syscall(290, 0, 0x80000)
+    v.fd = @syscall(72, rec.wake, 1030, 0)
+    if v.wake < 0 || v.fd < 0 { vk_free(v); vk_say("no descriptors are left"); return null }
+    v.thread = thread_spawn(vk_thread, v)
+    if !thread_valid(v.thread) { vk_free(v); vk_say("its thread cannot start"); return null }
+    return v
+}
+
+fn vk_attach(s: *Server, v: *VkRenderer) -> bool {
+    let r = &s.images.renderer
+    if !renderer_attach(s, RendererOps { submit: vk_submit, next: vk_next, release: vk_release, accepts: vk_accepts,
+        close: vk_close }, v as *void, s.images.recovery.wake, v.memory) { return false }
+    r.side = v.side
+    r.draws = true
+    r.stream.epoch = 1
+    r.eager = v.software
+    return true
+}
+
+fn vk_why(v: *VkRenderer) -> *const u8 {
+    mutex_lock(&v.lock)
+    defer mutex_unlock(&v.lock)
+    if v.why != null { return v.why }
+    return "it did not start in time"
+}
+
+fn vk_answer(v: *VkRenderer) -> i64 {
+    mutex_lock(&v.lock)
+    defer mutex_unlock(&v.lock)
+    return v.state
+}
+
+fn vk_sleep(fd: i64, ms: i64) {
+    var p = DmaPoll { fd: fd as i32, events: 1 }
+    let _ = @syscall(7, &p, 1, ms)
+}
+
+fn vk_wake(fd: i64) {
+    var one: u64 = 1
+    let _ = os_write(fd, &one as *u8, 8)
+}
+
+fn vk_drain(fd: i64) {
+    var count: u64
+    let _ = os_read(fd, &count as *u8, 8)
+}
+
+fn vk_await(v: *VkRenderer, ms: i64) -> bool {
+    let until = os_clock_ns() + ms * 1000000
+    loop {
+        let state = vk_answer(v)
+        if state != 0 { vk_drain(v.fd); return state == 1 }
+        let left = until - os_clock_ns()
+        if left <= 0 { return false }
+        vk_sleep(v.fd, left / 1000000 + 1)
+    }
+}
+
+fn vk_free(@consume v: *VkRenderer) {
+    for i in 0..v.result_count {
+        let fence = v.results[(v.result_head + i) % VK_RESULTS].fence
+        if fence > 0 { os_close(fence) }
+    }
+    while v.gone != null {
+        let copy = v.gone
+        v.gone = copy.next
+        let img = copy.data as *VkImage
+        if img != null && img.memfd_map != null { let _ = @syscall(11, img.memfd_map, img.memfd_bytes) }
+        heap_free(copy.data as *u8)
+        heap_free(copy as *u8)
+    }
+    if v.wake >= 0 { os_close(v.wake) }
+    if v.fd >= 0 { os_close(v.fd) }
+    heap_free(v as *u8)
+}
+
+fn vk_submit(ctx: *void, command: *const RenderCommand) {
+    let v = ctx as *VkRenderer
+    mutex_lock(&v.lock)
+    v.commands[(v.command_head + v.command_count) % VK_RING] = command
+    v.command_count += 1
+    v.sent += 1
+    let idle = v.idle
+    v.idle = false
+    mutex_unlock(&v.lock)
+    if idle { vk_wake(v.wake) }
+}
+
+fn vk_next(ctx: *void, wait_ns: i64, out: *RenderResult) -> bool {
+    let v = ctx as *VkRenderer
+    let until = os_clock_ns() + wait_ns
+    out[0] = RenderResult {}
+    loop {
+        mutex_lock(&v.lock)
+        var found = true
+        if v.failed != 0 { out[0] = RenderResult { id: v.failed, draws: true, lost: v.gave_up }; v.failed = 0 }
+        else if v.told != v.passed { v.told = v.passed; out[0] = RenderResult { id: v.passed, ok: true, draws: true } }
+        else { found = v.result_count != 0 }
+        if found && !out.draws {
+            out[0] = v.results[v.result_head]
+            v.result_head = (v.result_head + 1) % VK_RESULTS
+            v.result_count -= 1
+        }
+        let more = v.result_count != 0 || v.told != v.passed
+        mutex_unlock(&v.lock)
+        if found { if more && wait_ns != 0 { vk_wake(v.fd) } return true }
+        let left = until - os_clock_ns()
+        if wait_ns == 0 || left <= 0 { return false }
+        vk_sleep(v.fd, left / 1000000 + 1)
+        vk_drain(v.fd)
+    }
+}
+
+fn vk_release(ctx: *void, copy: *DeviceCopy) {
+    let v = ctx as *VkRenderer
+    mutex_lock(&v.lock)
+    copy.after = v.sent
+    copy.next = v.gone
+    v.gone = copy
+    mutex_unlock(&v.lock)
+    vk_wake(v.wake)
+}
+
+fn vk_accepts(ctx: *void, buf: *DriBuffer) -> bool {
+    let v = ctx as *VkRenderer
+    let layout = &buf.layout
+    if (layout.depth != 24 && layout.depth != 32) || layout.width as i64 > v.side || layout.height as i64 > v.side { return false }
+    mutex_lock(&v.lock)
+    let known = vk_layout(&v.accepted[(layout.depth == 32) as i64], layout.modifier) >= 0
+    mutex_unlock(&v.lock)
+    return known
+}
+
+fn vk_layout(list: *VkLayouts, modifier: u64) -> i64 {
+    for i in 0..list.count { if list.ids[i] == modifier { return i } }
+    return -1
+}
+
+fn vk_quit(v: *VkRenderer) -> bool {
+    mutex_lock(&v.lock)
+    let told = v.stop
+    v.stop = true
+    let ended = v.ended
+    mutex_unlock(&v.lock)
+    if !told { vk_wake(v.wake) }
+    if !ended { return false }
+    let _ = thread_join(&v.thread)
+    vk_free(v)
+    return true
+}
+
+fn vk_stopped(v: *VkRenderer) -> bool {
+    mutex_lock(&v.lock)
+    defer mutex_unlock(&v.lock)
+    return v.stop
+}
+
+fn vk_hangs(v: *VkRenderer) -> u8 {
+    mutex_lock(&v.lock)
+    defer mutex_unlock(&v.lock)
+    return v.hang
+}
+
+fn vk_leave(v: *VkRenderer) {
+    mutex_lock(&v.lock)
+    v.left = true
+    mutex_unlock(&v.lock)
+}
+
+fn vk_close(ctx: *void) -> bool {
+    let v = ctx as *VkRenderer
+    let until = os_clock_ns() + VK_STOP_MS * 1000000
+    while !vk_quit(v) {
+        let left = until - os_clock_ns()
+        if left <= 0 { let _ = thread_detach(&v.thread); return false }
+        vk_sleep(v.fd, min_i64(left / 1000000 + 1, 20))
+        vk_drain(v.fd)
+    }
+    return true
+}
+
+// ---- The worker thread ----
+
+fn vk_thread(v: *VkRenderer) {
+    var why = vk_open(v)
+    if why == null { why = vk_prove(v) }
+    mutex_lock(&v.lock)
+    v.why = why
+    v.state = 1
+    if why != null { v.state = 2 }
+    mutex_unlock(&v.lock)
+    vk_wake(v.fd)
+    if why == null { vk_work(v) }
+    vk_shut(v)
+    mutex_lock(&v.lock)
+    v.ended = true
+    let fd = v.fd
+    mutex_unlock(&v.lock)
+    vk_wake(fd)
+}
+
+fn vk_work(v: *VkRenderer) {
+    loop {
+        var command: *const RenderCommand
+        mutex_lock(&v.lock)
+        let stop = v.stop
+        if v.command_count != 0 {
+            command = v.commands[v.command_head]
+            v.command_head = (v.command_head + 1) % VK_RING
+            v.command_count -= 1
+        }
+        mutex_unlock(&v.lock)
+        vk_sweep(v, stop)
+        if stop { return }
+        if command == null {
+            if v.loose != 0 { let _ = vk_settle(v); continue }
+            if v.inflight_ticket != 0u64 { let _ = vk_retire_inflight(v); continue }
+            // Releases and the end always wake the thread. Commands do when it is idle.
+            mutex_lock(&v.lock)
+            let more = v.command_count != 0 || v.stop
+            v.idle = !more
+            mutex_unlock(&v.lock)
+            if more { continue }
+            if vk_scratch_large(v) {
+                var wake = DmaPoll { fd: v.wake as i32, events: 1 }
+                if @syscall(7, &wake, 1, 2000) == 0 { vk_scratch_trim(v) }
+            }
+            vk_drain(v.wake)
+            continue
+        }
+        let id = command.id
+        let skipped = command.epoch <= v.bad && command.epoch != 0
+        if command.kind == RENDER_SHOW || command.kind == RENDER_PROVE {
+            if v.inflight_ticket != 0u64 { let _ = vk_retire_inflight(v) }
+            vk_show(v, command, skipped)
+            v.done += 1
+            continue
+        }
+        // Try coalescing consecutive compatible exact-blend draws (taps of a blur with its tint, or boxes).
+        if !skipped && command.kind == RENDER_DRAW && v.lost == null && v.lose_in == 0 && v.fail_in == 0 {
+            let fused = vk_try_coalesce(v, command)
+            if fused > 0 { continue }
+        }
+        var ok = !skipped
+        // Settle loose/in-flight stream draws before readback so RENDER_SAVE sees completed pixels.
+        if ok && command.kind == RENDER_SAVE && (v.loose != 0 || v.inflight_ticket != 0u64) { ok = vk_settle(v) }
+        if ok { ok = vk_run(v, command) }
+        v.done += 1
+        if command.kind == RENDER_DRAW {
+            v.ran = id
+            if !ok && !skipped {
+                // Commit prior draws in the open batch so stream_redo reads back
+                // the exact state immediately before this failed command.
+                if (v.recording || v.inflight_ticket != 0u64) && !vk_flush_wait(v) && v.lost == null { v.lost = "it does not finish its work" }
+                v.bad = command.epoch
+                v.loose = 0
+                vk_tell(v, id)
+                continue
+            }
+            v.loose += 1
+            if v.loose >= VK_SHARE {
+                mutex_lock(&v.lock)
+                let more = v.command_count != 0
+                mutex_unlock(&v.lock)
+                if more && !v.software && v.dirty_screen_count == 0 { let _ = vk_submit_async(v) }
+                else { let _ = vk_settle(v) }
+            }
+            continue
+        }
+        // A non-draw result comes behind all stream draws before it.
+        if v.loose != 0 || v.inflight_ticket != 0u64 { ok = vk_settle(v) && ok }
+        mutex_lock(&v.lock)
+        v.results[(v.result_head + v.result_count) % VK_RESULTS] = RenderResult { id: id, ok: ok, lost: v.lost, skipped: skipped }
+        v.result_count += 1
+        mutex_unlock(&v.lock)
+        vk_wake(v.fd)
+    }
+}
+
+fn vk_retire_inflight(v: *VkRenderer) -> bool {
+    if v.inflight_ticket == 0u64 { return true }
+    let ticket = v.inflight_ticket
+    let ran = v.inflight_ran
+    let done = v.inflight_done
+    v.inflight_ticket = 0u64
+    let ok = v.lost != null || vk_wait_ticket(v, ticket)
+    if !ok && v.lost == null { v.lost = "it does not finish its work" }
+    if ok { v.settled_done = done }
+    if v.lost != null { vk_tell(v, ran) }
+    mutex_lock(&v.lock)
+    if ran > v.passed { v.passed = ran }
+    mutex_unlock(&v.lock)
+    vk_wake(v.fd)
+    return ok
+}
+
+fn vk_submit_async(v: *VkRenderer) -> bool {
+    if !vk_retire_inflight(v) { return false }
+    if !v.recording {
+        v.loose = 0
+        mutex_lock(&v.lock)
+        if v.ran > v.passed { v.passed = v.ran }
+        mutex_unlock(&v.lock)
+        vk_wake(v.fd)
+        return true
+    }
+    var rbs: [VK_DIRTY_MAX]GfxReadback
+    var rb_imgs: [VK_DIRTY_MAX]*VkImage
+    var rb_count: i64
+    if !vk_prepare_release(v, &rbs[0], &rb_imgs[0], &rb_count) {
+        vk_cmd_abort(v)
+        return false
+    }
+    if rb_count > 0 { return vk_settle(v) }
+    var ticket: u64
+    let rc = gfx_submit(&v.cmd, &ticket)
+    v.recording = false
+    v.loose = 0
+    if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; vk_tell(v, v.ran); return false }
+    if rc != GPU_OK {
+        if v.lost == null { v.lost = "it does not finish its work" }
+        vk_tell(v, v.ran)
+        return false
+    }
+    v.pending_ticket = 0u64
+    v.inflight_ticket = ticket
+    v.inflight_ran = v.ran
+    v.inflight_done = v.done
+    return true
+}
+
+fn vk_settle(v: *VkRenderer) -> bool {
+    let ok = v.lost != null || vk_flush_wait(v)
+    v.loose = 0
+    if !ok && v.lost == null { v.lost = "it does not finish its work" }
+    if v.lost != null { vk_tell(v, v.ran) }
+    mutex_lock(&v.lock)
+    if v.ran > v.passed { v.passed = v.ran }
+    mutex_unlock(&v.lock)
+    vk_wake(v.fd)
+    return ok
+}
+
+// The command `at` places behind the first one, if it draws and belongs to the
+// same epoch. Below the lock.
+fn vk_peek(v: *VkRenderer, first: *const RenderCommand, at: i64) -> *const RenderCommand {
+    if at > v.command_count { return null }
+    let c = v.commands[(v.command_head + at - 1) % VK_RING]
+    if c.kind != RENDER_DRAW || c.epoch != first.epoch || c.draw == null { return null }
+    return c
+}
+
+// How many commands from the first one do not overlap and fit one pass of quads.
+fn vk_peek_batch(v: *VkRenderer, batch: **const RenderCommand, around: *PxBox) -> i64 {
+    let d0 = batch[0].draw
+    if d0.op != 3 || !vk_draw_coalesce_head(v, d0) || !vk_draw_batchable(d0) { return 1 }
+    var cost = VkCover {}
+    vk_cover_add(&cost, d0.boxes[0])
+    var count: i64 = 1
+    while count < VK_BATCH_MAX {
+        let c = vk_peek(v, batch[0], count)
+        if c == null || !vk_draws_batch_compat(d0, c.draw) { break }
+        let b = c.draw.boxes[0]
+        var overlaps = false
+        for j in 0..count {
+            if vk_boxes_meet(&b, &batch[j].draw.boxes[0]) { overlaps = true; break }
+        }
+        var next = cost
+        vk_cover_add(&next, b)
+        if overlaps || !vk_cover_fits(&next, v.software) { break }
+        cost = next
+        batch[count] = c
+        count += 1
+    }
+    around[0] = cost.around
+    return count
+}
+
+// Try to draw consecutive commands in one pass: taps on the same boxes, with a solid
+// color behind them, boxes apart from each other, or a few that overlap. Returns
+// how many commands that were, or 0.
+fn vk_try_coalesce(v: *VkRenderer, first: *const RenderCommand) -> i64 {
+    let d0 = first.draw
+    if d0 == null || d0.kind != DRAW_BLEND || d0.count <= 0 { return 0 }
+    var cluster: VkCluster
+    let clusters = vk_cluster_add(&cluster, d0, v.software)
+    let fuses = vk_draw_coalesce_head(v, d0)
+    if !clusters && !fuses { return 0 }
+    var taps: [VK_FUSE_MAX]*const RenderCommand
+    var apart: [VK_BATCH_MAX]*const RenderCommand
+    taps[0] = first
+    apart[0] = first
+    var tap_count: i64 = 1
+    var tint: *const RenderDraw
+    var apart_count: i64 = 1
+    var around: PxBox
+    var count: i64 = 1
+    var last = first
+    mutex_lock(&v.lock)
+    if v.command_count > 0 && !v.stop {
+        if fuses {
+            while tap_count < VK_FUSE_MAX {
+                let c = vk_peek(v, first, tap_count)
+                if c == null || !vk_draws_fusible(d0, c.draw) { break }
+                taps[tap_count] = c
+                tap_count += 1
+            }
+            count = tap_count
+            if tap_count > 1 || d0.op == 1 {
+                let c = vk_peek(v, first, tap_count)
+                if c != null && vk_draw_tints(d0, c.draw) { tint = c.draw; count += 1 }
+            }
+        }
+        if clusters {
+            while cluster.draws < VK_CLUSTER_MAX {
+                let c = vk_peek(v, first, cluster.draws)
+                if c == null || !vk_cluster_add(&cluster, c.draw, v.software) { break }
+            }
+            // A pass for taps alone is cheaper when it takes as many commands.
+            if count == 1 { apart_count = vk_peek_batch(v, &apart[0], &around) }
+            if apart_count > 1 && apart_count >= cluster.draws { count = apart_count; cluster.draws = 0 }
+            else if cluster.draws > count { count = cluster.draws; apart_count = 1 }
+            else { cluster.draws = 0 }
+        }
+        if count >= 2 {
+            last = vk_peek(v, first, count - 1)
+            v.command_head = (v.command_head + count - 1) % VK_RING
+            v.command_count -= count - 1
+        }
+    }
+    mutex_unlock(&v.lock)
+    if count < 2 { return 0 }
+    var how: i64
+    if apart_count > 1 { how = 1 } else if cluster.draws > 1 { how = 2 }
+    v.joined[how] += 1
+    if how == 0 && tint != null { v.joined[3] += 1 }
+    var ok = false
+    if apart_count > 1 { ok = vk_batch_over(v, &apart[0], count, around) }
+    else if cluster.draws > 1 { ok = vk_cluster_over(v, d0, &cluster) }
+    else { ok = vk_fuse_blend(v, &taps[0], tap_count, tint) }
+    v.done += count as u64
+    v.ran = last.id
+    if !ok {
+        if (v.recording || v.inflight_ticket != 0u64) && !vk_flush_wait(v) && v.lost == null { v.lost = "it does not finish its work" }
+        v.bad = first.epoch
+        v.loose = 0
+        vk_tell(v, first.id)
+        return count
+    }
+    v.loose += count
+    if v.loose >= VK_SHARE {
+        mutex_lock(&v.lock)
+        let more = v.command_count != 0
+        mutex_unlock(&v.lock)
+        if more && !v.software && v.dirty_screen_count == 0 { let _ = vk_submit_async(v) }
+        else { let _ = vk_settle(v) }
+    }
+    return count
+}
+
+fn vk_tell(v: *VkRenderer, id: u64) {
+    mutex_lock(&v.lock)
+    if v.failed == 0 { v.failed = id }
+    v.gave_up = v.lost
+    mutex_unlock(&v.lock)
+    vk_wake(v.fd)
+}
+
+// Free copies whose last command has already been submitted and retired from open recording.
+fn vk_sweep(v: *VkRenderer, all: bool) {
+    var old: *DeviceCopy
+    let limit = v.settled_done
+    mutex_lock(&v.lock)
+    var link = &v.gone
+    while link[0] != null {
+        let copy = link[0]
+        if all || copy.after <= limit {
+            link[0] = copy.next
+            copy.next = old
+            old = copy
+        } else { link = &copy.next }
+    }
+    mutex_unlock(&v.lock)
+    while old != null {
+        let next = old.next
+        vk_drop(v, old)
+        heap_free(old as *u8)
+        old = next
+    }
+}
+
+fn vk_drop(v: *VkRenderer, copy: *DeviceCopy) {
+    let image = copy.data as *VkImage
+    if image == null { return }
+    copy.data = null
+    if image.handle.id != 0u64 && gpu_is_valid(&v.dev) {
+        let _ = gfx_destroy_deferred(&v.dev, &image.handle)
+    }
+    if image.memfd_map != null { let _ = @syscall(11, image.memfd_map, image.memfd_bytes) }
+    heap_free(image as *u8)
+}
+
+// ---- Command recording, submission, and synchronization ----
+
+fn vk_cmd_open(v: *VkRenderer) -> bool {
+    if v.recording { return true }
+    let rc = gfx_begin(&v.dev, &v.cmd, 0)
+    if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; return false }
+    if rc != GPU_OK { return false }
+    v.recording = true
+    v.dirty_screen_count = 0
+    v.ext_read_count = 0
+    return true
+}
+
+fn vk_cmd_abort(v: *VkRenderer) {
+    if !v.recording { return }
+    gfx_cancel(&v.cmd)
+    v.recording = false
+    v.dirty_screen_count = 0
+    v.ext_read_count = 0
+}
+
+fn vk_is_screen_dirty(v: *VkRenderer, img: *VkImage) -> bool {
+    for i in 0..v.dirty_screen_count {
+        if v.dirty_screens[i] == img { return true }
+    }
+    return false
+}
+
+fn vk_mark_screen_dirty(v: *VkRenderer, img: *VkImage) -> bool {
+    if !img.screen { return true }
+    if vk_is_screen_dirty(v, img) { return true }
+    if v.dirty_screen_count >= VK_DIRTY_MAX {
+        if !vk_flush_wait(v) || !vk_cmd_open(v) { return false }
+    }
+    v.dirty_screens[v.dirty_screen_count] = img
+    v.dirty_screen_count += 1
+    return true
+}
+
+fn vk_is_ext_read(v: *VkRenderer, handle: GfxHandle) -> bool {
+    for i in 0..v.ext_read_count {
+        if v.ext_reads[i].id == handle.id { return true }
+    }
+    return false
+}
+
+fn vk_track_ext_read(v: *VkRenderer, handle: GfxHandle) -> bool {
+    if vk_is_ext_read(v, handle) { return true }
+    if v.ext_read_count >= VK_EXT_READ_MAX {
+        if !vk_flush_wait(v) || !vk_cmd_open(v) { return false }
+    }
+    v.ext_reads[v.ext_read_count] = handle
+    v.ext_read_count += 1
+    return true
+}
+
+fn vk_prepare_release(v: *VkRenderer, rbs: *GfxReadback, rb_imgs: **VkImage, rb_count: *i64) -> bool {
+    rb_count[0] = 0
+    for i in 0..v.dirty_screen_count {
+        let img = v.dirty_screens[i]
+        if img.external {
+            if gfx_release_external(&v.cmd, img.handle) != GPU_OK { return false }
+        } else if img.memfd_map != null {
+            let k = rb_count[0]
+            if gfx_record_read_rect(&v.cmd, img.handle, 0u32, 0u32, img.width, img.height, &rbs[k]) != GPU_OK { return false }
+            rb_imgs[k] = img
+            rb_count[0] = k + 1
+        }
+    }
+    for i in 0..v.ext_read_count {
+        let _ = gfx_release_external(&v.cmd, v.ext_reads[i])
+    }
+    v.dirty_screen_count = 0
+    v.ext_read_count = 0
+    return true
+}
+
+fn vk_wait_ticket(v: *VkRenderer, ticket: u64) -> bool {
+    loop {
+        var rc = gpu_wait_timeout(&v.dev, ticket, 100000000u64)
+        while vk_hangs(v) == VK_HANG_CALL { os_sleep_ms(2) }
+        if vk_hangs(v) == VK_HANG_FENCE { rc = GPU_PENDING; os_sleep_ms(2) }
+        if rc == GPU_OK { return true }
+        if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; return false }
+        if rc != GPU_PENDING { return false }
+        if vk_stopped(v) { v.lost = "it does not finish its work"; return false }
+    }
+}
+
+fn vk_flush_wait(v: *VkRenderer) -> bool {
+    if !v.recording {
+        var ticket = v.pending_ticket
+        if v.inflight_ticket > ticket { ticket = v.inflight_ticket }
+        v.pending_ticket = 0u64
+        v.inflight_ticket = 0u64
+        if ticket != 0u64 {
+            let ok = vk_wait_ticket(v, ticket)
+            if ok { v.settled_done = v.done }
+            return ok
+        }
+        // Respect injected hang hooks even when a test finishes an idle queue.
+        while vk_hangs(v) == VK_HANG_CALL { os_sleep_ms(2) }
+        while vk_hangs(v) == VK_HANG_FENCE {
+            os_sleep_ms(2)
+            if vk_stopped(v) { v.lost = "it does not finish its work"; return false }
+        }
+        v.settled_done = v.done
+        return true
+    }
+    var rbs: [VK_DIRTY_MAX]GfxReadback
+    var rb_imgs: [VK_DIRTY_MAX]*VkImage
+    var rb_count: i64
+    if !vk_prepare_release(v, &rbs[0], &rb_imgs[0], &rb_count) {
+        vk_cmd_abort(v)
+        return false
+    }
+    var ticket: u64
+    let rc = gfx_submit(&v.cmd, &ticket)
+    v.recording = false
+    if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; return false }
+    if rc != GPU_OK { return false }
+    v.pending_ticket = 0u64
+    v.inflight_ticket = 0u64
+    if !vk_wait_ticket(v, ticket) { return false }
+    for i in 0..rb_count {
+        let img = rb_imgs[i]
+        let avail = img.memfd_bytes - img.memfd_offset
+        if avail <= 0 { return false }
+        let dst = (img.memfd_map + img.memfd_offset)[0..avail]
+        if gfx_readback_copy(&v.dev, &rbs[i], dst, img.memfd_stride) != GPU_OK { return false }
+    }
+    v.settled_done = v.done
+    return true
+}
+
+fn vk_flush_fence(v: *VkRenderer, out_fd: *i64) -> bool {
+    out_fd[0] = 0
+    if v.software || !v.has_sync_fd { return false }
+    if !v.recording && !vk_cmd_open(v) { return false }
+    var rbs: [VK_DIRTY_MAX]GfxReadback
+    var rb_imgs: [VK_DIRTY_MAX]*VkImage
+    var rb_count: i64
+    if !vk_prepare_release(v, &rbs[0], &rb_imgs[0], &rb_count) {
+        vk_cmd_abort(v)
+        return false
+    }
+    var ticket: u64
+    var sync_fd: i32 = -1i32
+    let rc = gfx_submit_fence_fd(&v.cmd, &ticket, &sync_fd)
+    v.recording = false
+    if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; return false }
+    if rc != GPU_OK { return false }
+    v.pending_ticket = ticket
+    v.settled_done = v.done
+    if sync_fd > 0i32 { out_fd[0] = sync_fd as i64; return true }
+    if sync_fd == 0i32 { os_close(0) }
+    return false
+}
+
+// ---- Device opening, pipelines, and teardown ----
+
+fn vk_card_memory(v: *VkRenderer, device_bytes: u64) -> i64 {
+    var info: [16]u64
+    var main: i64
+    if @syscall(99, &info[0]) == 0 { main = info[4] as i64 * max_i64(1, (info[13] & 0xffffffff) as i64) }
+    let shared = max_i64(MEMORY_LEAST, main / 4)
+    if v.software { return shared }
+    var card = device_bytes as i64
+    if card <= 0 { card = memory_of_node(&v.path[0]) }
+    if card < MEMORY_CARD { return shared }
+    return card / 2
+}
+
+fn vk_create_pipelines(v: *VkRenderer) -> bool {
+    let vs = @gfx_shader(vk_vs_quad)
+    var d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_solid), GFX_BGRA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_SOLID]) != GPU_OK { return false }
+
+    d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_solid), GFX_BGRA8)
+    d.blend[0].colorWriteMask = 8u32
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_SPARE]) != GPU_OK { return false }
+
+    d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_fetch), GFX_BGRA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_FETCH]) != GPU_OK { return false }
+
+    d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_table), GFX_BGRA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_TABLE]) != GPU_OK { return false }
+
+    d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_table), GFX_RGBA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_TABLE_RGBA]) != GPU_OK { return false }
+
+    let fs_b = @gfx_shader(vk_fs_blend)
+    d = gfx_pipeline_desc(vs, fs_b, GFX_BGRA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_SRC]) != GPU_OK { return false }
+
+    // Over: ONE, ONE_MINUS_SRC_ALPHA
+    d = gfx_pipeline_desc(vs, fs_b, GFX_BGRA8)
+    d.blend[0].blendEnable = 1u32
+    d.blend[0].srcColorBlendFactor = 1u32
+    d.blend[0].dstColorBlendFactor = 7u32
+    d.blend[0].srcAlphaBlendFactor = 1u32
+    d.blend[0].dstAlphaBlendFactor = 7u32
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_OVER]) != GPU_OK { return false }
+
+    // DstIn (op 6): ZERO, SRC_ALPHA
+    d = gfx_pipeline_desc(vs, fs_b, GFX_BGRA8)
+    d.blend[0].blendEnable = 1u32
+    d.blend[0].srcColorBlendFactor = 0u32
+    d.blend[0].dstColorBlendFactor = 6u32
+    d.blend[0].srcAlphaBlendFactor = 0u32
+    d.blend[0].dstAlphaBlendFactor = 6u32
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_IN_REV]) != GPU_OK { return false }
+
+    // DstOut (op 8): ZERO, ONE_MINUS_SRC_ALPHA
+    d = gfx_pipeline_desc(vs, fs_b, GFX_BGRA8)
+    d.blend[0].blendEnable = 1u32
+    d.blend[0].srcColorBlendFactor = 0u32
+    d.blend[0].dstColorBlendFactor = 7u32
+    d.blend[0].srcAlphaBlendFactor = 0u32
+    d.blend[0].dstAlphaBlendFactor = 7u32
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_OUT_REV]) != GPU_OK { return false }
+
+    // Add (op 12): ONE, ONE
+    d = gfx_pipeline_desc(vs, fs_b, GFX_BGRA8)
+    d.blend[0].blendEnable = 1u32
+    d.blend[0].srcColorBlendFactor = 1u32
+    d.blend[0].dstColorBlendFactor = 1u32
+    d.blend[0].srcAlphaBlendFactor = 1u32
+    d.blend[0].dstAlphaBlendFactor = 1u32
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_ADD]) != GPU_OK { return false }
+
+    d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_blend_exact), GFX_BGRA8)
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[VK_PIPE_BLEND_EXACT]) != GPU_OK { return false }
+
+    let usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+    if gfx_image_create(&v.dev, 1u32, 1u32, GFX_BGRA8, 1u32, usage, &v.dummy) != GPU_OK { return false }
+    if !vk_cmd_open(v) { return false }
+    if gfx_clear_color(&v.cmd, v.dummy, f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)) != GPU_OK {
+        vk_cmd_abort(v)
+        return false
+    }
+    if !vk_flush_wait(v) { return false }
+    // A card makes these now and not in the first frame that needs them. In software
+    // that takes too long when many servers start together.
+    if !v.software {
+        for i in VK_PIPE_SRC_BILINEAR..VK_PIPE_COUNT { if vk_pipe(v, i).id == 0u64 { return false } }
+    }
+    return true
+}
+
+fn vk_pipe(v: *VkRenderer, idx: i64) -> GfxHandle {
+    if v.pipes[idx].id != 0u64 { return v.pipes[idx] }
+    var d: GfxPipelineDesc
+    let vs = @gfx_shader(vk_vs_quad)
+    if idx == VK_PIPE_SRC_BILINEAR {
+        d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_src_bilinear), GFX_BGRA8)
+    } else if idx == VK_PIPE_FUSE_SRC {
+        d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_fuse_src), GFX_BGRA8)
+    } else if idx == VK_PIPE_FUSE_OVER {
+        d = gfx_pipeline_desc(vs, @gfx_shader(vk_fs_fuse_over), GFX_BGRA8)
+    } else if idx == VK_PIPE_BATCH_OVER {
+        d = gfx_pipeline_desc(@gfx_shader(vk_vs_batch), @gfx_shader(vk_fs_batch_over), GFX_BGRA8)
+    } else if idx == VK_PIPE_CLUSTER {
+        d = gfx_pipeline_desc(@gfx_shader(vk_vs_batch), @gfx_shader(vk_fs_cluster), GFX_BGRA8)
+    } else {
+        return GfxHandle {}
+    }
+    if gfx_pipeline_create(&v.dev, &d, &v.pipes[idx]) != GPU_OK { return GfxHandle {} }
+    return v.pipes[idx]
+}
+
+fn vk_open(v: *VkRenderer) -> *const u8 {
+    if v.software {
+        v.dev = gfx_init_kind(0, GFX_DEVICE_SOFTWARE)
+        if !gpu_is_valid(&v.dev) { return "no software Vulkan driver is installed" }
+    } else {
+        v.card = gbm_open_device(&v.path[0], -1)
+        if v.card < 0 { return "the render node cannot be opened" }
+        v.gbm_dev = gbm_create_device(v.card as i32)
+        if v.gbm_dev == null { return "GBM does not know this graphics card" }
+        v.dev = gfx_init_drm(&v.path[0])
+        if !gpu_is_valid(&v.dev) { return "there is no Vulkan device for this graphics card" }
+    }
+    var lim: GfxLimits
+    if gfx_limits(&v.dev, &lim) != GPU_OK { return "Vulkan does not report its limits" }
+    for i in 0..95 { if lim.name[i] == 0 { break } v.name[i] = lim.name[i] }
+    if v.software && !lim.is_software { return "the software Vulkan driver is not installed" }
+    if v.auto && lim.is_software { return "the graphics card has only a driver in software" }
+    v.side = lim.max_image_2d as i64
+    if v.side < 2048 { return "its images are too small" }
+    v.caps = gfx_caps(&v.dev)
+    v.has_dmabuf = (v.caps & GPU_CAP_HI_GFX_DMABUF) != 0u64
+    v.has_drm_mod = (v.caps & GPU_CAP_HI_GFX_DRM_MODIFIER) != 0u64
+    v.has_sync_fd = (v.caps & GPU_CAP_HI_GFX_SYNC_FD) != 0u64
+    if !v.software && (!v.has_dmabuf || !v.has_drm_mod) { return "Vulkan cannot import DMA-BUF graphics buffers" }
+    let bgra_usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+    let r8_usage = GFX_SAMPLED | GFX_TRANSFER_DST
+    if !gfx_image_supported(&v.dev, 64u32, 64u32, GFX_BGRA8, 1u32, bgra_usage) ||
+       !gfx_image_supported(&v.dev, 64u32, 64u32, GFX_RGBA8, 1u32, bgra_usage) ||
+       !gfx_image_supported(&v.dev, 64u32, 64u32, GFX_R8, 1u32, r8_usage) {
+        return "Vulkan lacks a required image format"
+    }
+    v.memory = vk_card_memory(v, lim.device_mem_bytes)
+    let _ = gfx_set_staging_cap(&v.dev, min_i64(v.memory, 256 * 1024 * 1024))
+    if !vk_create_pipelines(v) { return "its shaders do not work" }
+    return null
+}
+
+fn vk_shut(v: *VkRenderer) {
+    vk_cmd_abort(v)
+    vk_sweep(v, true)
+    vk_drop(v, &v.kept)
+    if gpu_is_valid(&v.dev) {
+        vk_stream_shut(v)
+        if v.dummy.id != 0u64 { let _ = gfx_destroy_deferred(&v.dev, &v.dummy) }
+        for i in 0..VK_PIPE_COUNT {
+            if v.pipes[i].id != 0u64 { let _ = gfx_destroy_deferred(&v.dev, &v.pipes[i]) }
+        }
+        gpu_shutdown(&v.dev)
+    }
+    if v.gbm_dev != null { gbm_device_destroy(v.gbm_dev) }
+    if v.card >= 0 { os_close(v.card) }
+}
+
+// ---- Images and DMA-BUF import ----
+
+fn vk_import_dmabuf(v: *VkRenderer, buf: *DriBuffer, out: *VkImage) -> bool {
+    let layout = &buf.layout
+    if layout.count < 1 || layout.count > 4 { return false }
+    var fmt = GFX_BGRA8
+    if buf.screen && buf.turned { fmt = GFX_RGBA8 }
+    if v.software {
+        // Software CI uses memfd files rather than kernel DMA-BUFs.
+        if layout.modifier != DRM_MOD_LINEAR && layout.modifier != DRM_MOD_INVALID { return false }
+        let stride = layout.strides[0] as i64
+        let offset = layout.offsets[0] as i64
+        let size = dma_size(buf.fd)
+        if stride < layout.width as i64 * 4 || offset < 0 || size <= 0 ||
+           offset + (layout.height as i64 - 1) * stride + layout.width as i64 * 4 > size { return false }
+        let ptr = @syscall(9, 0, size, 3, 1, buf.fd, 0)
+        if ptr <= 0 && ptr > -4096 { return false }
+        let usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+        if gfx_image_create(&v.dev, layout.width, layout.height, fmt, 1u32, usage, &out.handle) != GPU_OK {
+            let _ = @syscall(11, ptr as *u8, size)
+            return false
+        }
+        out.width = layout.width
+        out.height = layout.height
+        out.format = fmt
+        out.external = false
+        out.screen = buf.screen
+        out.turned = buf.turned
+        out.can_copy_src = true
+        out.memfd_map = ptr as *u8
+        out.memfd_bytes = size
+        out.memfd_stride = stride
+        out.memfd_offset = offset
+        out.initialized = false
+        return true
+    }
+    // Hardware DMA-BUF import requires an explicit DRM modifier.
+    if layout.modifier == DRM_MOD_INVALID { return false }
+    var desc: GfxDmabufImportDesc
+    desc.width = layout.width
+    desc.height = layout.height
+    desc.format = fmt
+    desc.modifier = layout.modifier
+    desc.plane_count = layout.count as u32
+    for i in 0..layout.count {
+        desc.fds[i] = buf.fd as i32
+        desc.strides[i] = layout.strides[i]
+        desc.offsets[i] = layout.offsets[i]
+    }
+    var can_copy = true
+    if buf.screen {
+        desc.usage = GFX_COLOR | GFX_TRANSFER_DST | GFX_TRANSFER_SRC
+        if gfx_image_import_dmabuf(&v.dev, &desc, &out.handle) != GPU_OK {
+            desc.usage = GFX_COLOR | GFX_TRANSFER_DST
+            can_copy = false
+            if gfx_image_import_dmabuf(&v.dev, &desc, &out.handle) != GPU_OK {
+                desc.usage = GFX_COLOR
+                if gfx_image_import_dmabuf(&v.dev, &desc, &out.handle) != GPU_OK { return false }
+            }
+        }
+    } else {
+        desc.usage = GFX_SAMPLED | GFX_TRANSFER_SRC
+        if gfx_image_import_dmabuf(&v.dev, &desc, &out.handle) != GPU_OK {
+            desc.usage = GFX_SAMPLED
+            can_copy = false
+            if gfx_image_import_dmabuf(&v.dev, &desc, &out.handle) != GPU_OK { return false }
+        }
+    }
+    out.width = layout.width
+    out.height = layout.height
+    out.format = fmt
+    out.external = true
+    out.screen = buf.screen
+    out.turned = buf.turned
+    out.can_copy_src = can_copy
+    out.initialized = true
+    return true
+}
+
+fn vk_wait_dmabuf_read(v: *VkRenderer, fd: i64) {
+    if v.software || fd < 0 { return }
+    // The buffer itself tells whether somebody still writes to it.
+    var ready = DmaPoll { fd: fd as i32, events: 1 }
+    if @syscall(7, &ready, 1, 0) > 0 && (ready.ready & 1) != 0 { return }
+    var exp = DmaBufSyncFile { flags: 1u32, fd: -1i32 }
+    if @syscall(16, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exp) != 0 || exp.fd < 0i32 { return }
+    var p = DmaPoll { fd: exp.fd, events: 1 }
+    if @syscall(7, &p, 1, 0) > 0 {
+        os_close(exp.fd as i64)
+        return
+    }
+    if v.has_sync_fd {
+        let _ = gfx_wait_sync_fd(&v.cmd, exp.fd)
+    } else {
+        let _ = @syscall(7, &p, 1, 50)
+    }
+    os_close(exp.fd as i64)
+}
+
+fn vk_refuse(v: *VkRenderer, buf: *DriBuffer) {
+    mutex_lock(&v.lock)
+    let list = &v.accepted[(buf.layout.depth == 32) as i64]
+    let at = vk_layout(list, buf.layout.modifier)
+    if at >= 0 { list.count -= 1; list.ids[at] = list.ids[list.count] }
+    mutex_unlock(&v.lock)
+}
+
+// Ensure the Vulkan image exists and has fresh contents ready in the open command buffer.
+fn vk_image(v: *VkRenderer, input: *const RenderInput, for_write: bool) -> *VkImage {
+    let copy = input.copy
+    if copy == null { return null }
+    if !vk_cmd_open(v) { return null }
+    var image = copy.data as *VkImage
+    if image == null {
+        image = heap_alloc_zeroed(sizeof(VkImage)) as *VkImage
+        if image == null { return null }
+        copy.data = image as *void
+        if input.buffer != null {
+            if !vk_import_dmabuf(v, input.buffer, image) {
+                if !input.buffer.screen { vk_refuse(v, input.buffer) }
+                vk_drop(v, copy)
+                return null
+            }
+        } else {
+            let usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+            let w = copy.width as u32
+            let h = copy.height as u32
+            if gfx_image_create(&v.dev, w, h, GFX_BGRA8, 1u32, usage, &image.handle) != GPU_OK {
+                vk_drop(v, copy)
+                return null
+            }
+            image.width = w
+            image.height = h
+            image.format = GFX_BGRA8
+            image.can_copy_src = true
+        }
+    }
+    // Refresh external client buffer contents on first use in this command buffer.
+    // External images stay externally_owned between submits so gfx_transition fuses
+    // queue-family acquire and layout transition into one barrier.
+    if input.buffer != null && !input.buffer.screen {
+        if image.external {
+            if !vk_is_ext_read(v, image.handle) {
+                vk_wait_dmabuf_read(v, input.buffer.fd)
+                if !vk_track_ext_read(v, image.handle) { return null }
+            }
+        } else if image.memfd_map != null {
+            let avail = image.memfd_bytes - image.memfd_offset
+            let src = (image.memfd_map + image.memfd_offset)[0..avail]
+            if gfx_upload_rect(&v.cmd, image.handle, 0u32, 0u32, image.width, image.height, src, image.memfd_stride) != GPU_OK {
+                return null
+            }
+            image.initialized = true
+        }
+    } else if input.buffer != null && input.buffer.screen {
+        if image.external {
+            if !vk_is_screen_dirty(v, image) && !vk_is_ext_read(v, image.handle) {
+                if !for_write && !vk_track_ext_read(v, image.handle) { return null }
+            }
+        } else if image.memfd_map != null && !vk_is_screen_dirty(v, image) {
+            // Preserve untouched pixels already in the software memfd buffer on partial writes.
+            let avail = image.memfd_bytes - image.memfd_offset
+            let src = (image.memfd_map + image.memfd_offset)[0..avail]
+            if gfx_upload_rect(&v.cmd, image.handle, 0u32, 0u32, image.width, image.height, src, image.memfd_stride) != GPU_OK {
+                return null
+            }
+            image.initialized = true
+        }
+    }
+    if input.load != null {
+        let pitch = input.pitch * 4
+        let total = (image.height as i64 - 1) * pitch + image.width as i64 * 4
+        let src = (input.load as *const u8)[0..total]
+        if gfx_upload_rect(&v.cmd, image.handle, 0u32, 0u32, image.width, image.height, src, pitch) != GPU_OK {
+            return null
+        }
+        image.initialized = true
+    } else if !image.initialized {
+        // Leave VK_IMAGE_LAYOUT_UNDEFINED once so partial load=true passes and reads always succeed.
+        if gfx_clear_color(&v.cmd, image.handle, f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)) != GPU_OK {
+            return null
+        }
+        image.initialized = true
+    }
+    if for_write && image.screen && !vk_mark_screen_dirty(v, image) { return null }
+    return image
+}
+
+// ---- Running commands ----
+
+fn vk_run(v: *VkRenderer, c: *const RenderCommand) -> bool {
+    if v.lost != null { return false }
+    let ok = vk_draw(v, c)
+    if !ok {
+        if c.kind != RENDER_DRAW { vk_cmd_abort(v) }
+        return false
+    }
+    if c.kind != RENDER_SAVE && c.kind != RENDER_DRAW && !vk_flush_wait(v) { return false }
+    return true
+}
+
+fn vk_save_boxes(v: *VkRenderer, from: *VkImage, c: *const RenderCommand) -> bool {
+    if !vk_cmd_open(v) { return false }
+    var count = c.count
+    if count <= 0 { count = 1 }
+    var stack_rbs: [64]GfxReadback
+    var heap_rbs: *GfxReadback
+    var rbs = &stack_rbs[0]
+    if count > 64 {
+        if count > 16384 { return false }
+        heap_rbs = heap_alloc(count * sizeof(GfxReadback)) as *GfxReadback
+        if heap_rbs == null { return false }
+        rbs = heap_rbs
+    }
+    defer { if heap_rbs != null { heap_free(heap_rbs as *u8) } }
+    for i in 0..count {
+        var bx: u32 = 0u32
+        var by: u32 = 0u32
+        var bw = from.width
+        var bh = from.height
+        if c.count > 0 {
+            let box = c.boxes[i]
+            bx = box.x1 as u32
+            by = box.y1 as u32
+            bw = (box.x2 - box.x1) as u32
+            bh = (box.y2 - box.y1) as u32
+        }
+        if gfx_record_read_rect(&v.cmd, from.handle, bx, by, bw, bh, &rbs[i]) != GPU_OK {
+            vk_cmd_abort(v)
+            return false
+        }
+    }
+    for i in 0..v.ext_read_count {
+        let _ = gfx_release_external(&v.cmd, v.ext_reads[i])
+    }
+    v.ext_read_count = 0
+    var ticket: u64
+    let rc = gfx_submit(&v.cmd, &ticket)
+    v.recording = false
+    if rc == GFX_DEVICE_LOST { v.lost = "the graphics card was reset"; return false }
+    if rc != GPU_OK { return false }
+    v.pending_ticket = 0u64
+    v.inflight_ticket = 0u64
+    if !vk_wait_ticket(v, ticket) { return false }
+    var to = c.save as *u8
+    for i in 0..count {
+        let bytes = rbs[i].size
+        if gfx_readback_copy(&v.dev, &rbs[i], to[0..bytes], 0) != GPU_OK { return false }
+        to += bytes
+    }
+    v.settled_done = v.done
+    return true
+}
+
+fn vk_draw(v: *VkRenderer, c: *const RenderCommand) -> bool {
+    if c.kind == RENDER_DRAW {
+        if v.lose_in > 0 { v.lose_in -= 1; if v.lose_in == 0 { v.lost = "a test took it away"; return false } }
+        if v.fail_in > 0 { v.fail_in -= 1; if v.fail_in == 0 { return false } }
+        return vk_step(v, c.draw)
+    }
+    if c.kind == RENDER_SAVE {
+        let from = vk_image(v, &c.source, false)
+        if from == null || from.handle.id == 0u64 { return false }
+        return vk_save_boxes(v, from, c)
+    }
+    if c.output.buffer != null { return false }
+    var base: *VkImage
+    if c.base.copy != null { base = vk_image(v, &c.base, false); if base == null { return false } }
+    let output = vk_image(v, &c.output, true)
+    if output == null { return false }
+    var source: *VkImage
+    if c.kind == RENDER_COPY {
+        source = vk_image(v, &c.source, false)
+        if source == null { return false }
+    }
+    if base != null && base != output {
+        if c.repair == null {
+            if gfx_copy_rect(&v.cmd, output.handle, 0u32, 0u32, base.handle, 0u32, 0u32, output.width, output.height) != GPU_OK {
+                return false
+            }
+        } else {
+            for i in 0..c.repairs {
+                let b = c.repair[i]
+                let w = (b.x2 - b.x1) as u32
+                let h = (b.y2 - b.y1) as u32
+                if w == 0u32 || h == 0u32 { continue }
+                if gfx_copy_rect(&v.cmd, output.handle, b.x1 as u32, b.y1 as u32, base.handle, b.x1 as u32, b.y1 as u32, w, h) != GPU_OK {
+                    return false
+                }
+            }
+        }
+    }
+    if c.kind == RENDER_COPY {
+        return vk_copy_boxes(v, source, output, c.boxes, c.count, c.dx as i32, c.dy as i32)
+    }
+    if c.kind == RENDER_FILL {
+        return vk_fill_boxes(v, output, c.pixel, c.boxes, c.count, false)
+    }
+    return false
+}

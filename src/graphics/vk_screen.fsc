@@ -1,0 +1,145 @@
+// Monitor scanout buffers and color-table/rotation output in native Vulkan.
+import std.gpu
+import std.gfx
+import std.mem
+import std.sync
+import gpu.dri3
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+import graphics.vk
+import graphics.vk_probe
+import graphics.vk_shaders
+import graphics.vk_stream
+
+fn vk_show(v: *VkRenderer, c: *const RenderCommand, skipped: bool) {
+    var result = RenderResult { id: c.id, skipped: skipped }
+    if !skipped && v.lost == null && c.kind == RENDER_PROVE {
+        result.ok = vk_prove_screen(v, c.output.buffer)
+    } else if !skipped && v.lost == null {
+        if c.fenced && vk_flush_fence(v, &result.fence) {
+            result.ok = result.fence != 0
+        }
+        if !result.ok {
+            result.ok = vk_flush_wait(v)
+            if !result.ok && v.lost == null { v.lost = "it does not finish its work" }
+        }
+    }
+    result.lost = v.lost
+    mutex_lock(&v.lock)
+    v.results[(v.result_head + v.result_count) % VK_RESULTS] = result
+    v.result_count += 1
+    mutex_unlock(&v.lock)
+    vk_wake(v.fd)
+}
+
+fn vk_table(v: *VkRenderer, d: *const RenderDraw, output: *VkImage) -> bool {
+    let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+    let source = vk_image(v, &from, false)
+    if source == null { return false }
+    let plain = d.mask.pixels == null
+    var table_handle = v.dummy
+    if !plain {
+        let table = vk_scratch(v, VK_SCRATCH_MASK, 256, 1)
+        if table == null { return false }
+        if gfx_upload_rect(&v.cmd, table.handle, 0u32, 0u32, 256u32, 1u32,
+                           (d.mask.pixels as *const u8)[0..1024], 1024) != GPU_OK {
+            return false
+        }
+        table_handle = table.handle
+    }
+    if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK ||
+       gfx_bind_image(&v.cmd, 1, table_handle, false) != GPU_OK { return false }
+    let around = vk_around(d.boxes, d.count)
+    let pass = vk_pass_for(output, around)
+    var pipe = v.pipes[VK_PIPE_TABLE]
+    if output.format == GFX_RGBA8 { pipe = v.pipes[VK_PIPE_TABLE_RGBA] }
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    let cfg = i32x4(output.turned as i32, plain as i32, d.rotation as i32, 0)
+    let dims = i32x4(d.copy.width as i32, d.copy.height as i32, 0, 0)
+    let ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_table, cfg, dims) == GPU_OK &&
+             vk_draw_boxes(v, d.boxes, d.count)
+    if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+    return ok
+}
+
+fn vk_proof_seen(k: i64, turned: bool) -> u32 {
+    let word = vk_proof_pixel(k % VK_PROOF_W, k / VK_PROOF_W)
+    if !turned { return word }
+    return (word & 0xff00u32) | ((word & 255u32) << 16u32) | ((word >> 16u32) & 255u32)
+}
+
+fn vk_prove_screen(v: *VkRenderer, buf: *DriBuffer) -> bool {
+    let width = buf.layout.width as i32
+    let height = buf.layout.height as i32
+    if width < VK_PROOF_W as i32 || height < VK_PROOF_H as i32 { return false }
+    // Settle any pending stream work before starting proof commands.
+    if v.recording && !vk_flush_wait(v) { return false }
+    let p = heap_alloc_zeroed(sizeof(VkProof)) as *VkProof
+    if p == null { return false }
+    defer heap_free(p as *u8)
+    let copies: [4]*DeviceCopy = [&p.a, &p.b, &p.c, &p.d]
+    for copy in copies { copy[0] = DeviceCopy { width: VK_PROOF_W, height: VK_PROOF_H, depth: 32 } }
+    p.c = DeviceCopy { width: width as i64, height: height as i64, depth: 24 }
+    p.d = p.c
+    defer { for copy in copies { vk_drop(v, copy) } }
+    for y in 0..VK_PROOF_H { for x in 0..VK_PROOF_W { p.from[y * 64 + x] = vk_proof_pixel(x, y) } }
+    var plain = DriBuffer { fd: buf.fd, layout: buf.layout }
+    plain.layout.depth = 32
+    if !vk_proof_kept(v, p) { return false }
+    let pattern = RenderInput { copy: &p.a, load: &p.from[0], pitch: 64 }
+    let drawn = RenderInput { copy: &p.c, buffer: buf }
+    let from = vk_image(v, &pattern, false)
+    let to = vk_image(v, &drawn, true)
+    if from == null || to == null { vk_cmd_abort(v); return false }
+    let places: [5][2]i32 = [[0, 0], [width - VK_PROOF_W as i32, 0], [0, height - VK_PROOF_H as i32],
+        [width - VK_PROOF_W as i32, height - VK_PROOF_H as i32],
+        [(width - VK_PROOF_W as i32) / 2, (height - VK_PROOF_H as i32) / 2]]
+    var blit_ok = true
+    for at in places {
+        if !blit_ok { break }
+        if from.format == to.format {
+            blit_ok = gfx_copy_rect(&v.cmd, to.handle, at[0] as u32, at[1] as u32, from.handle,
+                                    0u32, 0u32, VK_PROOF_W as u32, VK_PROOF_H as u32) == GPU_OK
+        } else {
+            blit_ok = gfx_blit_rect(&v.cmd, to.handle, at[0], at[1], at[0] + VK_PROOF_W as i32, at[1] + VK_PROOF_H as i32,
+                                    from.handle, 0i32, 0i32, VK_PROOF_W as i32, VK_PROOF_H as i32, false) == GPU_OK
+        }
+    }
+    if !blit_ok { vk_cmd_abort(v); return false }
+    let whole = PxBox { x2: VK_PROOF_W as i32, y2: VK_PROOF_H as i32 }
+    var same = vk_flush_wait(v)
+    for i in 0..5 {
+        var covered: bool
+        for k in i + 1..5 { covered = covered || vk_proof_meets(places[i], places[k]) }
+        if covered || !same { continue }
+        let copy = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.d, buffer: &plain },
+            output: RenderInput { copy: &p.b }, boxes: &whole, count: 1,
+            dx: -places[i][0] as i64, dy: -places[i][1] as i64 }
+        same = vk_run(v, &copy) && vk_proof_save(v, p, &p.b)
+        for k in 0..VK_PROOF_W * VK_PROOF_H {
+            if same && ((p.back[k] ^ vk_proof_seen(k, buf.turned)) & 0xffffffu32) != 0u32 { same = false }
+        }
+    }
+    return same
+}
+
+fn vk_proof_kept(v: *VkRenderer, p: *VkProof) -> bool {
+    let kept = v.kept.data as *VkImage
+    if kept == null || kept.handle.id == 0u64 { return false }
+    let whole = PxBox { x2: VK_PROOF_W as i32, y2: VK_PROOF_H as i32 }
+    let copy = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &v.kept },
+        output: RenderInput { copy: &p.b }, boxes: &whole, count: 1 }
+    if !vk_run(v, &copy) || !vk_proof_save(v, p, &p.b) { return false }
+    for i in 0..VK_PROOF_W * VK_PROOF_H {
+        if p.back[i] != vk_proof_pixel(i % VK_PROOF_W, i / VK_PROOF_W) { return false }
+    }
+    return true
+}
+
+fn vk_proof_meets(a: [2]i32, b: [2]i32) -> bool {
+    return a[0] < b[0] + VK_PROOF_W as i32 && b[0] < a[0] + VK_PROOF_W as i32 &&
+           a[1] < b[1] + VK_PROOF_H as i32 && b[1] < a[1] + VK_PROOF_H as i32
+}

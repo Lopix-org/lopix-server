@@ -1,0 +1,515 @@
+// Vulkan graphics shaders for Lopix, compiled natively to SPIR-V by ficshc.
+//
+// Internal images and DMA-BUFs use GFX_BGRA8 (little-endian X11 0xAARRGGBB:
+// bytes [B, G, R, A]), so shader channels [0..3] are (R, G, B, A).
+// Single-byte alpha scratch textures (GFX_R8) are swizzled (R, 0, R, 1) so
+// byte 0 is always at channel [2] for both GFX_R8 and depth-8 GFX_BGRA8 images.
+//
+// Blending arithmetic matches pixman bit-for-bit in whole numbers.
+import std.gpu
+import std.gfx
+
+fn vk_min255(v: i32) -> i32 {
+    if v > 255 { return 255 }
+    return v
+}
+
+fn vk_clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn vk_times_c(a: i32, b: i32) -> i32 {
+    let t = a * b + 128
+    return (t + (t >> 8)) >> 8
+}
+
+fn vk_times(a: i32x4, b: i32x4) -> i32x4 {
+    return i32x4(vk_times_c(a[0], b[0]), vk_times_c(a[1], b[1]),
+                 vk_times_c(a[2], b[2]), vk_times_c(a[3], b[3]))
+}
+
+fn vk_whole_fast(v: f32x4, format: i32) -> i32x4 {
+    let p = i32x4((v[0] * 255.0f32 + 0.5f32) as i32, (v[1] * 255.0f32 + 0.5f32) as i32,
+                  (v[2] * 255.0f32 + 0.5f32) as i32, (v[3] * 255.0f32 + 0.5f32) as i32)
+    if format == 1 { return i32x4(p[0], p[1], p[2], 255) }
+    return p
+}
+
+fn vk_over_exact(s: i32x4, d: i32x4) -> i32x4 {
+    let ia = 255 - s[3]
+    let r = s + vk_times(d, i32x4(ia, ia, ia, ia))
+    return i32x4(vk_min255(r[0]), vk_min255(r[1]), vk_min255(r[2]), vk_min255(r[3]))
+}
+
+@device
+fn vk_at0_fast(w: i32, h: i32, fmt: i32, rep: i32, x: i32, y: i32) -> i32x4 {
+    var px = x
+    var py = y
+    if px < 0 || py < 0 || px >= w || py >= h {
+        if rep == 0 { return i32x4(0, 0, 0, 0) }
+        px = vk_again(px, w, rep)
+        py = vk_again(py, h, rep)
+    }
+    return vk_whole_fast(@tex_read_2d(0, px as u32, py as u32), fmt)
+}
+
+@device
+fn vk_fuse_tap(w: i32, h: i32, fmt: i32, rep: i32, sx: i32, sy: i32, tap: i32x4) -> i32x4 {
+    let s = vk_at0_fast(w, h, fmt, rep, sx + tap[0], sy + tap[1])
+    if tap[2] < 255 {
+        return vk_times(s, i32x4(tap[2], tap[2], tap[2], tap[2]))
+    }
+    return s
+}
+
+fn vk_whole(v: f32x4, format: i32) -> i32x4 {
+    let p = i32x4((v[0] * 255.0f32 + 0.5f32) as i32, (v[1] * 255.0f32 + 0.5f32) as i32,
+                  (v[2] * 255.0f32 + 0.5f32) as i32, (v[3] * 255.0f32 + 0.5f32) as i32)
+    if format == 0 { return p }
+    if format == 1 { return i32x4(p[0], p[1], p[2], 255) }
+    if format == 2 { return i32x4(0, 0, 0, p[2]) }
+    if format == 3 { return i32x4(0, 0, 0, (p[2] & 15) * 17) }
+    if format == 4 { return i32x4(0, 0, 0, (p[2] & 1) * 255) }
+    let w = p[2] | (p[1] << 8)
+    let b = w & 31
+    let g = (w >> 5) & 63
+    let r = (w >> 11) & 31
+    return i32x4((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255)
+}
+
+fn vk_again(v: i32, n: i32, how: i32) -> i32 {
+    if how == 2 { return vk_clamp(v, 0, n - 1) }
+    var m = n
+    if how == 3 { m = n * 2 }
+    var r = v
+    if r < 0 { r = m - 1 - ((-1 - r) % m) } else { r = r % m }
+    if r < n { return r }
+    return m - 1 - r
+}
+
+@device
+fn vk_at0(size: i32x4, how: i32x4, x: i32, y: i32) -> i32x4 {
+    var px = x
+    var py = y
+    if px < 0 || py < 0 || px >= size[2] || py >= size[3] {
+        if how[1] == 0 { return i32x4(0, 0, 0, 0) }
+        px = vk_again(px, size[2], how[1])
+        py = vk_again(py, size[3], how[1])
+    }
+    return vk_whole(@tex_read_2d(0, px as u32, py as u32), how[0])
+}
+
+@device
+fn vk_at1(size: i32x4, how: i32x4, x: i32, y: i32) -> i32x4 {
+    var px = x
+    var py = y
+    if px < 0 || py < 0 || px >= size[2] || py >= size[3] {
+        if how[1] == 0 { return i32x4(0, 0, 0, 0) }
+        px = vk_again(px, size[2], how[1])
+        py = vk_again(py, size[3], how[1])
+    }
+    return vk_whole(@tex_read_2d(1, px as u32, py as u32), how[0])
+}
+
+@device
+fn vk_moved0(size: i32x4, how: i32x4, vx: i32, vy: i32) -> i32x4 {
+    if how[2] == 0 { return vk_at0(size, how, (vx - 1) >> 16, (vy - 1) >> 16) }
+    let tx = vx - 32768
+    let ty = vy - 32768
+    let fx = (tx >> 9) & 127
+    let fy = (ty >> 9) & 127
+    let px = tx >> 16
+    let py = ty >> 16
+    let wx0 = 128 - fx
+    let wy0 = 128 - fy
+    let top = vk_at0(size, how, px, py) * i32x4(wx0, wx0, wx0, wx0) +
+              vk_at0(size, how, px + 1, py) * i32x4(fx, fx, fx, fx)
+    let low = vk_at0(size, how, px, py + 1) * i32x4(wx0, wx0, wx0, wx0) +
+              vk_at0(size, how, px + 1, py + 1) * i32x4(fx, fx, fx, fx)
+    let sum = top * i32x4(wy0, wy0, wy0, wy0) + low * i32x4(fy, fy, fy, fy)
+    return i32x4(sum[0] >> 14, sum[1] >> 14, sum[2] >> 14, sum[3] >> 14)
+}
+
+@device
+fn vk_moved1(size: i32x4, how: i32x4, vx: i32, vy: i32) -> i32x4 {
+    if how[2] == 0 { return vk_at1(size, how, (vx - 1) >> 16, (vy - 1) >> 16) }
+    let tx = vx - 32768
+    let ty = vy - 32768
+    let fx = (tx >> 9) & 127
+    let fy = (ty >> 9) & 127
+    let px = tx >> 16
+    let py = ty >> 16
+    let wx0 = 128 - fx
+    let wy0 = 128 - fy
+    let top = vk_at1(size, how, px, py) * i32x4(wx0, wx0, wx0, wx0) +
+              vk_at1(size, how, px + 1, py) * i32x4(fx, fx, fx, fx)
+    let low = vk_at1(size, how, px, py + 1) * i32x4(wx0, wx0, wx0, wx0) +
+              vk_at1(size, how, px + 1, py + 1) * i32x4(fx, fx, fx, fx)
+    let sum = top * i32x4(wy0, wy0, wy0, wy0) + low * i32x4(fy, fy, fy, fy)
+    return i32x4(sum[0] >> 14, sum[1] >> 14, sum[2] >> 14, sum[3] >> 14)
+}
+
+@device
+fn vk_eval_source(mode: i32, spot_x: i32, spot_y: i32, u0: i32x4, u1: i32x4, u2: i32x4, u3: i32x4, u4: i32x4) -> i32x4 {
+    if mode == 1 { return u4 }
+    if mode == 2 { return vk_at0(u0, u1, spot_x + u0[0], spot_y + u0[1]) }
+    if mode == 3 {
+        return vk_moved0(u0, u1, u3[0] + spot_x * u2[0] + spot_y * u2[1],
+                         u3[1] + spot_x * u2[2] + spot_y * u2[3])
+    }
+    return i32x4(0, 0, 0, 0)
+}
+
+@device
+fn vk_eval_mask(mode: i32, spot_x: i32, spot_y: i32, u5: i32x4, u6: i32x4, u7: i32x4, u8: i32x4, u9: i32x4) -> i32x4 {
+    if mode == 1 { return u9 }
+    if mode == 2 { return vk_at1(u5, u6, spot_x + u5[0], spot_y + u5[1]) }
+    return vk_moved1(u5, u6, u8[0] + spot_x * u7[0] + spot_y * u7[1],
+                     u8[1] + spot_x * u7[2] + spot_y * u7[3])
+}
+
+// One triangle over the whole image; the scissor cuts out the dirty boxes.
+@vertex
+fn vk_vs_quad() -> f32x4 {
+    let i = @vertex_id()
+    var x = -1.0f32
+    var y = -1.0f32
+    if i == 1u32 { x = 3.0f32 }
+    if i == 2u32 { y = 3.0f32 }
+    return f32x4(x, y, 0.0f32, 1.0f32)
+}
+
+@fragment
+fn vk_fs_solid(color: f32x4) -> f32x4 {
+    return color
+}
+
+@fragment
+fn vk_fs_fetch(offset: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let px = fc[0] as i32 - offset[0]
+    let py = fc[1] as i32 - offset[1]
+    return @tex_read_2d(0, px as u32, py as u32)
+}
+
+// cfg = (turned, plain, rotation, 0), dims = (target_width, target_height, 0, 0).
+@fragment
+fn vk_fs_table(cfg: i32x4, dims: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    var ax = fc[0] as i32
+    var ay = fc[1] as i32
+    let rot = cfg[2]
+    if rot == 2 {
+        let nx = dims[1] - 1 - ay
+        let ny = ax
+        ax = nx
+        ay = ny
+    } else if rot == 4 {
+        ax = dims[0] - 1 - ax
+        ay = dims[1] - 1 - ay
+    } else if rot == 8 {
+        let nx = ay
+        let ny = dims[0] - 1 - ax
+        ax = nx
+        ay = ny
+    }
+    let from = @tex_read_2d(0, ax as u32, ay as u32)
+    var r = from[0]
+    var g = from[1]
+    var b = from[2]
+    if cfg[1] == 0 {
+        let pr = (r * 255.0f32 + 0.5f32) as i32
+        let pg = (g * 255.0f32 + 0.5f32) as i32
+        let pb = (b * 255.0f32 + 0.5f32) as i32
+        r = @tex_read_2d(1, pr as u32, 0u32)[0]
+        g = @tex_read_2d(1, pg as u32, 0u32)[1]
+        b = @tex_read_2d(1, pb as u32, 0u32)[2]
+    }
+    if cfg[0] != 0 { return f32x4(b, g, r, 1.0f32) }
+    return f32x4(r, g, b, 1.0f32)
+}
+
+// Hardware-blended XRender composite (ops 1, 3, 6, 8, 12 without component alpha).
+// u10 = (op, dst_format, component, src_mode | (mask_mode << 4)).
+@fragment
+fn vk_fs_blend(u0: i32x4, u1: i32x4, u2: i32x4, u3: i32x4, u4: i32x4,
+               u5: i32x4, u6: i32x4, u7: i32x4, u8: i32x4, u9: i32x4,
+               u10: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let src_mode = u10[3] & 15
+    let mask_mode = (u10[3] >> 4) & 15
+    var s = vk_eval_source(src_mode, sx, sy, u0, u1, u2, u3, u4)
+    if mask_mode != 0 {
+        var m = vk_eval_mask(mask_mode, sx, sy, u5, u6, u7, u8, u9)
+        if u10[2] == 0 { m = i32x4(m[3], m[3], m[3], m[3]) }
+        s = vk_times(s, m)
+    }
+    if u10[1] == 2 { s = i32x4(s[3], s[3], s[3], s[3]) }
+    return f32x4(s[0] as f32 / 255.0f32, s[1] as f32 / 255.0f32,
+                 s[2] as f32 / 255.0f32, s[3] as f32 / 255.0f32)
+}
+
+// Bit-exact integer XRender composite reading a copy of the target in slot 2.
+// u11 = (around.x1, around.y1, 0, 0).
+@fragment
+fn vk_fs_blend_exact(u0: i32x4, u1: i32x4, u2: i32x4, u3: i32x4, u4: i32x4,
+                     u5: i32x4, u6: i32x4, u7: i32x4, u8: i32x4, u9: i32x4,
+                     u10: i32x4, u11: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let src_mode = u10[3] & 15
+    let mask_mode = (u10[3] >> 4) & 15
+    var s = vk_eval_source(src_mode, sx, sy, u0, u1, u2, u3, u4)
+    var a = i32x4(s[3], s[3], s[3], s[3])
+    if mask_mode != 0 {
+        var m = vk_eval_mask(mask_mode, sx, sy, u5, u6, u7, u8, u9)
+        if u10[2] == 0 { m = i32x4(m[3], m[3], m[3], m[3]) }
+        s = vk_times(s, m)
+        a = vk_times(a, m)
+    }
+    let d = vk_whole(@tex_read_2d(2, (sx - u11[0]) as u32, (sy - u11[1]) as u32), u10[1])
+    var fx = i32x4(0, 0, 0, 0)
+    var fy = i32x4(0, 0, 0, 0)
+    let op = u10[0]
+    if op == 1 || op == 3 || op == 12 { fx = i32x4(255, 255, 255, 255) }
+    if op == 4 || op == 7 || op == 10 || op == 11 {
+        let ida = 255 - d[3]
+        fx = i32x4(ida, ida, ida, ida)
+    }
+    if op == 5 || op == 9 { fx = i32x4(d[3], d[3], d[3], d[3]) }
+    if op == 2 || op == 4 || op == 12 { fy = i32x4(255, 255, 255, 255) }
+    if op == 3 || op == 8 || op == 9 || op == 11 {
+        fy = i32x4(255 - a[0], 255 - a[1], 255 - a[2], 255 - a[3])
+    }
+    if op == 6 || op == 10 { fy = a }
+    let blended = vk_times(s, fx) + vk_times(d, fy)
+    s = i32x4(vk_min255(blended[0]), vk_min255(blended[1]),
+              vk_min255(blended[2]), vk_min255(blended[3]))
+    if u10[1] == 2 { s = i32x4(s[3], s[3], s[3], s[3]) }
+    return f32x4(s[0] as f32 / 255.0f32, s[1] as f32 / 255.0f32,
+                 s[2] as f32 / 255.0f32, s[3] as f32 / 255.0f32)
+}
+
+// Specialized bilinear Src shader (op=1, no mask, ARGB/RGB source & target).
+// u0 = (src_w, src_h, src_fmt, src_rep), u1 = (m0, m1, m2, m3), u2 = (base0, base1, 0, 0).
+@fragment
+fn vk_fs_src_bilinear(u0: i32x4, u1: i32x4, u2: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let vx = u2[0] + sx * u1[0] + sy * u1[1]
+    let vy = u2[1] + sx * u1[2] + sy * u1[3]
+    let tx = vx - 32768
+    let ty = vy - 32768
+    let fx = (tx >> 9) & 127
+    let fy = (ty >> 9) & 127
+    let px = tx >> 16
+    let py = ty >> 16
+    let wx0 = 128 - fx
+    let wy0 = 128 - fy
+    let w = u0[0]
+    let h = u0[1]
+    let fmt = u0[2]
+    let rep = u0[3]
+    var c00 = i32x4(0, 0, 0, 0)
+    var c10 = i32x4(0, 0, 0, 0)
+    var c01 = i32x4(0, 0, 0, 0)
+    var c11 = i32x4(0, 0, 0, 0)
+    if rep == 2 {
+        let x0 = vk_clamp(px, 0, w - 1) as u32
+        let x1 = vk_clamp(px + 1, 0, w - 1) as u32
+        let y0 = vk_clamp(py, 0, h - 1) as u32
+        let y1 = vk_clamp(py + 1, 0, h - 1) as u32
+        c00 = vk_whole_fast(@tex_read_2d(0, x0, y0), fmt)
+        c10 = vk_whole_fast(@tex_read_2d(0, x1, y0), fmt)
+        c01 = vk_whole_fast(@tex_read_2d(0, x0, y1), fmt)
+        c11 = vk_whole_fast(@tex_read_2d(0, x1, y1), fmt)
+    } else {
+        c00 = vk_at0_fast(w, h, fmt, rep, px, py)
+        c10 = vk_at0_fast(w, h, fmt, rep, px + 1, py)
+        c01 = vk_at0_fast(w, h, fmt, rep, px, py + 1)
+        c11 = vk_at0_fast(w, h, fmt, rep, px + 1, py + 1)
+    }
+    let top = c00 * i32x4(wx0, wx0, wx0, wx0) + c10 * i32x4(fx, fx, fx, fx)
+    let low = c01 * i32x4(wx0, wx0, wx0, wx0) + c11 * i32x4(fx, fx, fx, fx)
+    let sum = top * i32x4(wy0, wy0, wy0, wy0) + low * i32x4(fy, fy, fy, fy)
+    let s = i32x4(sum[0] >> 14, sum[1] >> 14, sum[2] >> 14, sum[3] >> 14)
+    return f32x4(s[0] as f32 / 255.0f32, s[1] as f32 / 255.0f32,
+                 s[2] as f32 / 255.0f32, s[3] as f32 / 255.0f32)
+}
+
+// Fused multi-tap exact blend starting with Src (tap 0) followed by up to 7 Over taps
+// and a solid color over all of them. A clear tint changes nothing.
+// Zero destination readback/copy needed!
+// cfg = (src_w, src_h, src_fmt | (src_rep << 4) | (dst_fmt << 8), tap_count).
+// Each tap = (dx, dy, alpha, 0).
+@fragment
+fn vk_fs_fuse_src(cfg: i32x4,
+                  t0: i32x4, t1: i32x4, t2: i32x4, t3: i32x4,
+                  t4: i32x4, t5: i32x4, t6: i32x4, t7: i32x4, tint: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let w = cfg[0]
+    let h = cfg[1]
+    let sfmt = cfg[2] & 15
+    let rep = (cfg[2] >> 4) & 15
+    let dfmt = (cfg[2] >> 8) & 15
+    let n = cfg[3]
+    var acc = vk_fuse_tap(w, h, sfmt, rep, sx, sy, t0)
+    if dfmt == 1 { acc = i32x4(acc[0], acc[1], acc[2], 255) }
+    if n > 1 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t1), acc) }
+    if n > 2 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t2), acc) }
+    if n > 3 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t3), acc) }
+    if n > 4 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t4), acc) }
+    if n > 5 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t5), acc) }
+    if n > 6 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t6), acc) }
+    if n > 7 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t7), acc) }
+    acc = vk_over_exact(tint, acc)
+    return f32x4(acc[0] as f32 / 255.0f32, acc[1] as f32 / 255.0f32,
+                 acc[2] as f32 / 255.0f32, acc[3] as f32 / 255.0f32)
+}
+
+// Fused multi-tap exact Over (1..8 taps) reading destination once from slot 2.
+@fragment
+fn vk_fs_fuse_over(cfg: i32x4, under_off: i32x4,
+                   t0: i32x4, t1: i32x4, t2: i32x4, t3: i32x4,
+                   t4: i32x4, t5: i32x4, t6: i32x4, t7: i32x4, tint: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let w = cfg[0]
+    let h = cfg[1]
+    let sfmt = cfg[2] & 15
+    let rep = (cfg[2] >> 4) & 15
+    let dfmt = (cfg[2] >> 8) & 15
+    let n = cfg[3]
+    var acc = vk_whole_fast(@tex_read_2d(2, (sx - under_off[0]) as u32, (sy - under_off[1]) as u32), dfmt)
+    acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t0), acc)
+    if n > 1 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t1), acc) }
+    if n > 2 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t2), acc) }
+    if n > 3 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t3), acc) }
+    if n > 4 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t4), acc) }
+    if n > 5 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t5), acc) }
+    if n > 6 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t6), acc) }
+    if n > 7 { acc = vk_over_exact(vk_fuse_tap(w, h, sfmt, rep, sx, sy, t7), acc) }
+    acc = vk_over_exact(tint, acc)
+    return f32x4(acc[0] as f32 / 255.0f32, acc[1] as f32 / 255.0f32,
+                 acc[2] as f32 / 255.0f32, acc[3] as f32 / 255.0f32)
+}
+
+// Instanced quad vertex shader for up to 8 non-overlapping rects in one draw call.
+// inv_dims = (2.0 / dst_w, 2.0 / dst_h, 0.0, 0.0).
+// r_k = (x1 | (y1 << 16), x2 | (y2 << 16), dx, (dy & 0xffff) | (alpha << 16)).
+@vertex
+fn vk_vs_batch(inv_dims: f32x4,
+               r0: i32x4, r1: i32x4, r2: i32x4, r3: i32x4,
+               r4: i32x4, r5: i32x4, r6: i32x4, r7: i32x4) -> f32x4 {
+    let inst = @instance_id()
+    var r = r0
+    if inst == 1u32 { r = r1 }
+    else if inst == 2u32 { r = r2 }
+    else if inst == 3u32 { r = r3 }
+    else if inst == 4u32 { r = r4 }
+    else if inst == 5u32 { r = r5 }
+    else if inst == 6u32 { r = r6 }
+    else if inst == 7u32 { r = r7 }
+    let x1 = (r[0] & 65535) as f32
+    let y1 = ((r[0] >> 16) & 65535) as f32
+    let x2 = (r[1] & 65535) as f32
+    let y2 = ((r[1] >> 16) & 65535) as f32
+    let v = @vertex_id()
+    var px = x1
+    var py = y1
+    if v == 1u32 || v == 4u32 || v == 5u32 { px = x2 }
+    if v == 2u32 || v == 3u32 || v == 5u32 { py = y2 }
+    let dx = r[2] as f32 + 65536.0f32
+    let dy = ((r[3] << 16) >> 16) as f32 + 65536.0f32
+    let alpha = ((r[3] >> 16) & 255) as f32
+    @vary_out(0, f32x4(dx, dy, alpha, 0.0f32))
+    return f32x4(px * inv_dims[0] - 1.0f32, 1.0f32 - py * inv_dims[1], 0.0f32, 1.0f32)
+}
+
+@fragment
+fn vk_fs_batch_over(cfg: i32x4, under_off: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let v = @vary_in(0)
+    let dx = (v[0] + 0.5f32) as i32 - 65536
+    let dy = (v[1] + 0.5f32) as i32 - 65536
+    let alpha = (v[2] + 0.5f32) as i32
+    let w = cfg[0]
+    let h = cfg[1]
+    let sfmt = cfg[2] & 15
+    let rep = (cfg[2] >> 4) & 15
+    let dfmt = (cfg[2] >> 8) & 15
+    var s = vk_at0_fast(w, h, sfmt, rep, sx + dx, sy + dy)
+    if alpha < 255 { s = vk_times(s, i32x4(alpha, alpha, alpha, alpha)) }
+    let d = vk_whole_fast(@tex_read_2d(2, (sx - under_off[0]) as u32, (sy - under_off[1]) as u32), dfmt)
+    let acc = vk_over_exact(s, d)
+    return f32x4(acc[0] as f32 / 255.0f32, acc[1] as f32 / 255.0f32,
+                 acc[2] as f32 / 255.0f32, acc[3] as f32 / 255.0f32)
+}
+
+fn vk_shade(p: i32x4) -> f32x4 {
+    return f32x4(p[0] as f32 / 255.0f32, p[1] as f32 / 255.0f32, p[2] as f32 / 255.0f32, p[3] as f32 / 255.0f32)
+}
+
+// One exact Over of a cluster, if its box covers the pixel. Pixels that no box
+// covers keep every byte, also the spare one. r is as in vk_vs_batch; bit 24 of
+// r[3] marks a solid color, already masked, in r[2].
+@device
+fn vk_cluster_tap(cfg: i32x4, r: i32x4, sx: i32, sy: i32, acc: i32x4) -> i32x4 {
+    if sx < (r[0] & 65535) || sy < ((r[0] >> 16) & 65535) || sx >= (r[1] & 65535) || sy >= ((r[1] >> 16) & 65535) { return acc }
+    var d = acc
+    if ((cfg[2] >> 8) & 15) == 1 { d = i32x4(acc[0], acc[1], acc[2], 255) }
+    if (r[3] & 16777216) != 0 {
+        return vk_over_exact(i32x4((r[2] >> 16) & 255, (r[2] >> 8) & 255, r[2] & 255, (r[2] >> 24) & 255), d)
+    }
+    let alpha = (r[3] >> 16) & 255
+    var s = vk_at0_fast(cfg[0], cfg[1], cfg[2] & 15, (cfg[2] >> 4) & 15, sx + r[2], sy + ((r[3] << 16) >> 16))
+    if alpha < 255 { s = vk_times(s, i32x4(alpha, alpha, alpha, alpha)) }
+    return vk_over_exact(s, d)
+}
+
+// Up to 16 exact Over boxes that may overlap, in the order of the commands. Each
+// fragment works out all of them from the copy in slot 2, so boxes drawn on top
+// of each other write the same pixel again. under = (x, y, box count, 0).
+@fragment
+fn vk_fs_cluster(cfg: i32x4, under: i32x4,
+                 r0: i32x4, r1: i32x4, r2: i32x4, r3: i32x4,
+                 r4: i32x4, r5: i32x4, r6: i32x4, r7: i32x4,
+                 r8: i32x4, r9: i32x4, r10: i32x4, r11: i32x4,
+                 r12: i32x4, r13: i32x4, r14: i32x4, r15: i32x4) -> f32x4 {
+    let fc = @frag_coord()
+    let sx = fc[0] as i32
+    let sy = fc[1] as i32
+    let n = under[2]
+    var acc = vk_whole_fast(@tex_read_2d(2, (sx - under[0]) as u32, (sy - under[1]) as u32), 0)
+    acc = vk_cluster_tap(cfg, r0, sx, sy, acc)
+    if n > 1 { acc = vk_cluster_tap(cfg, r1, sx, sy, acc) }
+    if n > 2 { acc = vk_cluster_tap(cfg, r2, sx, sy, acc) }
+    if n > 3 { acc = vk_cluster_tap(cfg, r3, sx, sy, acc) }
+    if n <= 4 { return vk_shade(acc) }
+    acc = vk_cluster_tap(cfg, r4, sx, sy, acc)
+    if n > 5 { acc = vk_cluster_tap(cfg, r5, sx, sy, acc) }
+    if n > 6 { acc = vk_cluster_tap(cfg, r6, sx, sy, acc) }
+    if n > 7 { acc = vk_cluster_tap(cfg, r7, sx, sy, acc) }
+    if n <= 8 { return vk_shade(acc) }
+    acc = vk_cluster_tap(cfg, r8, sx, sy, acc)
+    if n > 9 { acc = vk_cluster_tap(cfg, r9, sx, sy, acc) }
+    if n > 10 { acc = vk_cluster_tap(cfg, r10, sx, sy, acc) }
+    if n > 11 { acc = vk_cluster_tap(cfg, r11, sx, sy, acc) }
+    if n <= 12 { return vk_shade(acc) }
+    acc = vk_cluster_tap(cfg, r12, sx, sy, acc)
+    if n > 13 { acc = vk_cluster_tap(cfg, r13, sx, sy, acc) }
+    if n > 14 { acc = vk_cluster_tap(cfg, r14, sx, sy, acc) }
+    if n > 15 { acc = vk_cluster_tap(cfg, r15, sx, sy, acc) }
+    return vk_shade(acc)
+}

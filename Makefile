@@ -2,7 +2,8 @@
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 FLAGS ?= -O2 --memory=fast
-COMPILE = $(FICSHC) -I src -I tests -I . -I $(FICSH_ROOT) $(FLAGS)
+GPU_FLAGS ?= --gpu=vulkan:1.4,vulkan:1.3,vulkan:1.2 --gpu-trap=off
+COMPILE = $(FICSHC) -I src -I tests -I . -I $(FICSH_ROOT) $(GPU_FLAGS) $(FLAGS)
 # Other flags than last time build everything again.
 FLAGS_USED := build/flags
 $(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
@@ -60,8 +61,8 @@ build/test-live: tests/crowd_live.fsc
 build/test-crowd_measure: tests/crowd_live.fsc tests/process_stats.fsc
 build/test-draw build/test-arc_cases build/test-regions_cases build/test-dri3_cases: tests/paint_kit.fsc
 build/test-metrics_cases: tests/metrics_report.fsc
-build/test-visible_cases build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/picture_script.fsc
-build/test-renderer_cases build/test-gles_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
+build/test-visible_cases build/test-image_cases build/test-renderer_cases build/test-gles_cases build/test-vk_cases build/test-stream_cases: tests/picture_script.fsc
+build/test-renderer_cases build/test-gles_cases build/test-vk_cases build/test-stream_cases: tests/fake_renderer.fsc tests/render_pair.fsc
 build/test-present_metrics: tests/metrics_report.fsc tests/present_live.fsc
 build/test-scene_cases: tests/picture_script.fsc
 build/test-paint_cases: tests/damage_visibility.fsc tests/fake_renderer.fsc
@@ -159,7 +160,7 @@ test-picture: build/test-picture_card build/drm-stand-in.so
 build/test-picture_live: tests/present_live.fsc tests/metrics_report.fsc tests/process_stats.fsc
 .PHONY: picture-live picture-measure
 picture-live: $(BINARY) build/test-picture_live
-	@echo "build/test-picture_live"; list=; for renderer in cpu gles; do \
+	@echo "build/test-picture_live"; list=; for renderer in cpu gles vulkan; do \
 	    $(SOFTWARE_SESSION) timeout 60 build/test-picture_live check $$renderer & list="$$list $$!"; done; \
 	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
 
@@ -251,6 +252,23 @@ gles-software: $(BINARY) build/test-gles_cases build/test-stream_cases
 
 test-software: gles-software
 
+# Drawing with native Vulkan in Mesa's Lavapipe software driver, compared with the processor.
+.PHONY: vulkan-software
+vulkan-software: $(BINARY) build/test-vk_cases build/test-stream_cases build/test-plate_cases build/test-picture_card build/drm-stand-in.so
+	@echo "build/test-vk_cases"; $(SOFTWARE_SESSION) timeout 60 build/test-vk_cases
+	@echo "build/test-stream_cases (vulkan)"; list=; for part in 1 2 3 4 6 7; do \
+	    $(SOFTWARE_SESSION) env LOPIX_TEST_RENDERER=vulkan timeout 90 build/test-stream_cases $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+	@echo "build/test-plate_cases (vulkan)"; list=; for part in 1 2 3 4 5 6 7 8 9 a b c; do \
+	    $(SOFTWARE_SESSION) env LOPIX_TEST_RENDERER=vulkan LD_PRELOAD=/work/build/drm-stand-in.so timeout 60 build/test-plate_cases $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+	@echo "build/test-picture_card (vulkan)"; list=; for part in 1 2 3 4; do \
+	    $(SOFTWARE_SESSION) env LOPIX_TEST_RENDERER=vulkan LD_PRELOAD=/work/build/drm-stand-in.so timeout 90 build/test-picture_card $$part & list="$$list $$!"; done; \
+	    bad=0; for one in $$list; do wait $$one || bad=1; done; exit $$bad
+	@$(SOFTWARE_SESSION) env VK_DRIVER_FILES=/dev/null timeout 20 build/test-vk_cases no-driver
+
+test-software: vulkan-software
+
 # DANGER: OpenGL ES and buffers on a real graphics card. The driver or the card can hang
 # from this and take the computer down. Save everything first. One step in each run, in
 # this order. Nothing is on the screen:
@@ -260,9 +278,11 @@ test-software: gles-software
 RENDER_NODE ?=
 STEP ?=
 I_ACCEPT_THE_CARD_MAY_HANG ?=
+GPU_RENDERER ?= gles
+GPU_SECONDS ?= 20
 GPU_STEPS = import timeline draw-1 draw-2 draw-3 draw-4 screens layouts copy window frames
 GPU_LOG = build/gpu-check/steps.log
-GPU_RUN = /tmp/gpu_check /tmp/lopix-server "$(RENDER_NODE)" $(STEP)
+GPU_RUN = /tmp/gpu_check /tmp/lopix-server "$(RENDER_NODE)" $(STEP) $(GPU_SECONDS)
 ifneq ($(filter draw-% screens,$(STEP)),)
 GPU_RUN = /tmp/stream_cases $(patsubst draw-%,%,$(subst screens,5,$(STEP))) card "$(RENDER_NODE)"
 endif
@@ -275,15 +295,15 @@ gpu-check: $(BINARY) build/test-gpu_check build/test-stream_cases build/test-dri
 	@test -c "$(RENDER_NODE)" || { echo "Name the graphics card, for example RENDER_NODE=/dev/dri/renderD128"; exit 2; }
 	@mkdir -p build/gpu-check; touch $(GPU_LOG)
 	@if tail -n 1 $(GPU_LOG) | grep -q '^  \| begins'; then echo "The run before this one did not end. Its last line:"; tail -n 1 $(GPU_LOG); fi
-	@echo "$$(date '+%F %T') $(STEP) begins, $(RENDER_NODE)" >> $(GPU_LOG); sync $(GPU_LOG) build/gpu-check
+	@echo "$$(date '+%F %T') $(STEP) ($(GPU_RENDERER)) begins, $(RENDER_NODE)" >> $(GPU_LOG); sync $(GPU_LOG) build/gpu-check
 	@bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
 	    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /sys /sys --proc /proc \
 	    --dev /dev --dev-bind "$(RENDER_NODE)" "$(RENDER_NODE)" --tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix \
-	    --setenv PATH /usr/bin --setenv HOME /tmp --bind "$(CURDIR)/build/gpu-check" /log --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
+	    --setenv PATH /usr/bin --setenv HOME /tmp --setenv LOPIX_TEST_RENDERER "$(GPU_RENDERER)" --bind "$(CURDIR)/build/gpu-check" /log --ro-bind "$(CURDIR)/$(BINARY)" /tmp/lopix-server \
 	    --ro-bind "$(CURDIR)/build/test-gpu_check" /tmp/gpu_check --ro-bind "$(CURDIR)/build/test-stream_cases" /tmp/stream_cases \
 	    --ro-bind "$(CURDIR)/build/test-dri3_cases" /tmp/import --ro-bind "$(CURDIR)/build/test-timeline_cases" /tmp/timeline \
 	    --setenv I_ACCEPT_THE_CARD_MAY_HANG 1 timeout -k 10 90 $(GPU_RUN); code=$$?; \
-	    echo "$$(date '+%F %T') $(STEP) ended, exit $$code" >> $(GPU_LOG); sync $(GPU_LOG); exit $$code
+	    echo "$$(date '+%F %T') $(STEP) ($(GPU_RENDERER)) ended, exit $$code" >> $(GPU_LOG); sync $(GPU_LOG); exit $$code
 else
 gpu-check:
 	@echo "This can hang the graphics card and take the computer down."
@@ -300,7 +320,7 @@ PAINT_CASES ?= "1920 1080 1" "3840 2160 2"
 build/lopix-server-probe: $(SOURCES) tests/paint_probe.patch VERSION Makefile $(FLAGS_USED) | build
 	rm -rf build/probe && mkdir -p build/probe && cp -r src VERSION build/probe/
 	patch -s -d build/probe/src -p1 < tests/paint_probe.patch
-	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) src/main.fsc -o ../lopix-server-probe
+	cd build/probe && $(FICSHC) -I src -I $(FICSH_ROOT) $(GPU_FLAGS) $(FLAGS) src/main.fsc -o ../lopix-server-probe
 build/test-paint_cost: tests/present_live.fsc
 paint-cost: SOFTWARE_FIXTURES = --ro-bind "$(LOPIX_COMPOSITE)" /work/build/lopix-composite --ro-bind "$(CURDIR)/tests/paint_cost.sh" /work/paint_cost.sh
 paint-cost: build/lopix-server-probe build/test-paint_cost

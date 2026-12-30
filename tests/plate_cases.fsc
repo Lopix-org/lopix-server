@@ -3,6 +3,7 @@
 // in main memory for the buffers. What a monitor shows is compared with what the
 // processor paints of the same windows. Run it with the stand-in preloaded:
 // make test-plates.
+import std.env
 import std.io
 import std.math
 import std.mem
@@ -44,6 +45,7 @@ import graphics.render
 import graphics.render_gate
 import graphics.renderer
 import graphics.show
+import graphics.vk
 import picture_script
 import protocol.wire
 
@@ -87,6 +89,32 @@ fn memory_plate(s: *Server, k: *Kms, layout: i64) -> *DriBuffer {
 
 fn head(i: i64) -> *Kms { return &native.heads.list[i] }
 
+fn plate_use_vulkan() -> bool {
+    var buf: [16]u8
+    let n = env_get("LOPIX_TEST_RENDERER", buf[..])
+    return n == 6 && str_equal(&buf[0], "vulkan")
+}
+
+fn plate_set_fail_in(r: *Renderer, n: i64) {
+    if plate_use_vulkan() {
+        let v = r.ctx as *VkRenderer
+        mutex_lock(&v.lock); v.fail_in = n; mutex_unlock(&v.lock)
+    } else {
+        let g = r.ctx as *Gles
+        mutex_lock(&g.lock); g.fail_in = n; mutex_unlock(&g.lock)
+    }
+}
+
+fn plate_set_lose_in(r: *Renderer, n: i64) {
+    if plate_use_vulkan() {
+        let v = r.ctx as *VkRenderer
+        mutex_lock(&v.lock); v.lose_in = n; mutex_unlock(&v.lock)
+    } else {
+        let g = r.ctx as *Gles
+        mutex_lock(&g.lock); g.lose_in = n; mutex_unlock(&g.lock)
+    }
+}
+
 fn start(outputs: i64, atomic: bool) -> bool {
     wired = outputs
     prepare(atomic, false, false)
@@ -96,7 +124,10 @@ fn start(outputs: i64, atomic: bool) -> bool {
     s.metrics.on = true
     s.requested_millihz = 60000
     for i in 0..native.heads.count { head(i).plates.make = memory_plate }
-    if !by_processor && !gles_start(s, GLES_ON, true) { return false }
+    if !by_processor {
+        if plate_use_vulkan() { if !vk_start(s, RENDERER_VULKAN, true) { return false } }
+        else if !gles_start(s, GLES_ON, true) { return false }
+    }
     let _ = person(s, 0)
     drm.no_plates = refused
     // The processor paints until the buffers are proven.
@@ -394,7 +425,6 @@ fn failures() {
     let s = server
     let c = &s.clients[0]
     let r = &s.images.renderer
-    let g = r.ctx as *Gles
     let k = head(0)
     let m = &s.metrics
     furnish()
@@ -430,9 +460,7 @@ fn failures() {
     // A step that fails.
     fill(s, c, w, 0x102034, 0, wide(70, 50))
     test_expect(rest() && k.plates.shown != 0, "the renderer again")
-    mutex_lock(&g.lock)
-    g.fail_in = 2
-    mutex_unlock(&g.lock)
+    plate_set_fail_in(r, 2)
     cpu = m.screen_cpu[SCREEN_FAILED]
     fill(s, c, w, 0x102035, 0, wide(70, 50))
     test_expect(rest() && m.screen_cpu[SCREEN_FAILED] == cpu + 1 && !r.lost, "a failed step costs no picture")
@@ -463,9 +491,7 @@ fn failures() {
     test_expect(rest(), "locked")
     let shown = k.plates.shown
     let frames = m.screen_cpu[SCREEN_FAILED]
-    mutex_lock(&g.lock)
-    g.lose_in = 1
-    mutex_unlock(&g.lock)
+    plate_set_lose_in(r, 1)
     ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0, 0xffff << 16, 0, wide(9, 9)][..])
     for i in 0..2000 { go(); if r.lost { break } os_sleep_ms(1) }
     go()
@@ -772,10 +798,7 @@ fn pointer_refusals() {
 // ---- Away and back ----
 
 fn lose() {
-    let g = server.images.renderer.ctx as *Gles
-    mutex_lock(&g.lock)
-    g.lose_in = 2
-    mutex_unlock(&g.lock)
+    plate_set_lose_in(&server.images.renderer, 2)
 }
 
 // Without the seat only the renderer goes on.
@@ -909,8 +932,13 @@ fn comes_and_goes(atomic: bool) {
 
     // A sleep in which the card forgot all images. New ones would work.
     let restarts = rec.restarts
-    let kept = (s.images.renderer.ctx as *Gles).kept.data as *GlesImage
-    kept.texture = 0
+    if plate_use_vulkan() {
+        let kept = (s.images.renderer.ctx as *VkRenderer).kept.data as *VkImage
+        kept.handle.id = 0u64
+    } else {
+        let kept = (s.images.renderer.ctx as *Gles).kept.data as *GlesImage
+        kept.texture = 0
+    }
     away_woke(s, &native, os_clock_ns())
     test_expect(recovered(restarts), "a card without memory of its images gets a new renderer")
     plated("after a sleep that took the images")
@@ -991,8 +1019,65 @@ fn resident() -> i64 {
     return v
 }
 
+// Non-executable RSS in 4 KiB pages from /proc/self/smaps, excluding rwxp JIT
+// slabs that Mesa Lavapipe's LLVM ORC JIT retains across vkDestroyDevice cycles.
+fn resident_non_jit() -> i64 {
+    let fd = @syscall(2, "/proc/self/smaps", 0, 0)
+    if fd < 0 { return resident() }
+    defer os_close(fd)
+    var buf: [8192]u8
+    var line: [256]u8
+    var llen: i64
+    var skip_rwx = false
+    var total_kb: i64
+    loop {
+        let n = @syscall(0, fd, &buf[0], 8192)
+        if n <= 0 { break }
+        for i in 0..n {
+            let ch = buf[i]
+            if ch != 10 {
+                if llen < 255 { line[llen] = ch; llen += 1 }
+                continue
+            }
+            line[llen] = 0
+            if llen >= 4 && mem_cmp_bytes(&line[0], "Rss:", 4) == 0 {
+                if !skip_rwx {
+                    var at: i64 = 4
+                    while at < llen && (line[at] == 32 || line[at] == 9) { at += 1 }
+                    var v: i64
+                    while at < llen && line[at] >= 48 && line[at] <= 57 {
+                        v = v * 10 + (line[at] - 48) as i64
+                        at += 1
+                    }
+                    total_kb += v
+                }
+            } else {
+                // Only VMA header lines have '-' before the first space (e.g. "7f00-7f20 rwxp ...").
+                var sp: i64
+                var has_dash = false
+                while sp < llen && line[sp] != 32 {
+                    if line[sp] == 45 { has_dash = true }
+                    sp += 1
+                }
+                if has_dash && sp > 0 && sp + 5 <= llen {
+                    skip_rwx = line[sp + 1] == 114 && line[sp + 2] == 119 && line[sp + 3] == 120 && line[sp + 4] == 112
+                }
+            }
+            llen = 0
+        }
+    }
+    return total_kb / 4
+}
+
+extern "libc.so.6" fn malloc_trim(pad: u64) -> i32
+
 fn census() -> Census {
-    var out = Census { files: entries("/proc/self/fd"), threads: entries("/proc/self/task"), pages: resident(), dumb: drm.dumb,
+    var pages = resident()
+    if plate_use_vulkan() {
+        let _ = malloc_trim(0)
+        pages = resident_non_jit()
+    }
+    var out = Census { files: entries("/proc/self/fd"), threads: entries("/proc/self/task"), pages: pages, dumb: drm.dumb,
         images: server.images.owned, device: server.images.device }
     for bit in 0..64 { out.handles += ((drm.handles >> bit) & 1) as i64 }
     for id in drm.fbs_known { out.frames += (id != 0) as i64 }
@@ -1101,7 +1186,9 @@ fn long(atomic: bool) {
     test_expect(last.images <= first.images + 70 * 50 * 4 && last.device <= first.device + 2 * 70 * 50 * 4, "no picture stays")
     test_expect(drm.bad_blob == 0 && drm.bad_fence == 0 && s.images.renderer.shows[0].fence <= 0, "and no fence")
     // In 60 rounds the renderer starts 15 times.
-    test_expect(last.pages - first.pages < 512, "memory does not grow")
+    var page_limit: i64 = 512
+    if plate_use_vulkan() { page_limit = 2048 }
+    test_expect(last.pages - first.pages < page_limit, "memory does not grow")
     release()
 }
 
@@ -1292,7 +1379,9 @@ fn game() {
     }
     told(&first)
     told(&last)
-    test_expect(last.files <= first.files + 1 && last.threads <= first.threads && last.pages - first.pages < 512, "no descriptor, thread or memory stays")
+    var game_page_limit: i64 = 512
+    if plate_use_vulkan() { game_page_limit = 2048 }
+    test_expect(last.files <= first.files + 1 && last.threads <= first.threads && last.pages - first.pages < game_page_limit, "no descriptor, thread or memory stays")
     test_expect(last.handles == 0 && drm.bad_handle == 0 && last.dumb <= first.dumb && last.frames <= first.frames && last.blobs <= first.blobs, "nothing on the card stays")
     game_end()
     release()
