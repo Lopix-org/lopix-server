@@ -64,7 +64,8 @@ struct AtomRecord {
     next_selection: u32,
 }
 
-// The encoded value immediately follows the record in the same allocation.
+// Growable storage keeps append and prepend O(1) amortized while preserving
+// the property record address across updates.
 struct WindowProperty {
     next: *WindowProperty,
     window: u32,
@@ -72,6 +73,9 @@ struct WindowProperty {
     kind: u32,
     format: u8,
     bytes: i64,
+    data: *u8,
+    cap: i64,
+    head: i64,
 }
 
 struct AtomState {
@@ -83,6 +87,7 @@ struct AtomState {
     properties: [4096]*WindowProperty,
     prop_count: i64,
     prop_bytes: i64,
+    prop_copy_bytes: i64,
 }
 
 fn property_state(s: *Server) -> *AtomState {
@@ -143,6 +148,7 @@ fn release_property(state: *AtomState, link: **WindowProperty) {
     *link = p.next
     state.prop_bytes -= p.bytes
     state.prop_count -= 1
+    if p.data != null { heap_free(p.data) }
     heap_free(p as *u8)
 }
 
@@ -254,7 +260,25 @@ fn handle_atom(s: *Server, c: *Client, q: []const u8) {
 }
 
 fn property_data(p: *WindowProperty) -> *u8 {
-    return (p as *u8) + sizeof(WindowProperty)
+    if p.data == null { return null }
+    return p.data + p.head
+}
+
+fn prop_alloc_buf(cap: i64) -> *u8 {
+    if cap <= 0 || cap > MAX_PROP_BYTES { return null }
+    return heap_alloc(cap)
+}
+
+fn prop_grow_cap(current: i64, needed: i64) -> i64 {
+    if needed <= 0 { return 0 }
+    if needed > MAX_PROP_BYTES { return -1 }
+    var cap = current
+    if cap < 64 { cap = 64 }
+    while cap < needed && cap < MAX_PROP_BYTES {
+        if cap > MAX_PROP_BYTES / 2 { cap = MAX_PROP_BYTES } else { cap *= 2 }
+    }
+    if cap > MAX_PROP_BYTES { cap = MAX_PROP_BYTES }
+    return cap
 }
 
 // Validate and allocate first, committing in one link update. Even an empty
@@ -292,33 +316,124 @@ fn store_property(s: *Server, w: *Window, name: u32, kind: u32, format: u8, mode
     if n < 0 || n > MAX_PROP_BYTES || kept < 0 || kept > MAX_PROP_BYTES - n { return 11 }
     let bytes = n + kept
     if state.prop_bytes - removed > MAX_PROP_STORAGE - bytes { return 11 }
-    // Programs set many properties again and again to a value of the same size.
-    if old != null && mode == 0 && removed == n {
-        old.kind = kind
-        old.format = format
-        if n > 0 { prop_copy(property_data(old), src.ptr, n, format, big) }
+    // Programs set many properties again and again, or grow one by appending/prepending.
+    if old != null {
+        if mode == 0 {
+            if n == 0 {
+                if old.data != null { heap_free(old.data); old.data = null; old.cap = 0; old.head = 0 }
+            } else if n <= old.cap && (old.cap <= 4096 || old.cap <= n * 2) {
+                old.head = 0
+                prop_copy(old.data, src.ptr, n, format, big)
+            } else {
+                let buf = prop_alloc_buf(n)
+                if buf == null { return 11 }
+                prop_copy(buf, src.ptr, n, format, big)
+                if old.data != null { heap_free(old.data) }
+                old.data = buf
+                old.cap = n
+                old.head = 0
+            }
+            old.kind = kind
+            old.format = format
+            old.bytes = n
+            state.prop_bytes += n - removed
+            if n >= 4096 { work_charge(s, n >> 12) }
+            property_notify(s, w, name, false)
+            return 0
+        }
+        if n == 0 {
+            property_notify(s, w, name, false)
+            return 0
+        }
+        if mode == 2 {
+            // Append: fast O(1) path when tail capacity already holds the new bytes.
+            if old.data != null && n <= old.cap - old.head - old.bytes {
+                prop_copy(old.data + old.head + old.bytes, src.ptr, n, format, big)
+                old.bytes = bytes
+                state.prop_bytes += n
+                if n >= 4096 { work_charge(s, n >> 12) }
+                property_notify(s, w, name, false)
+                return 0
+            }
+            var new_cap = prop_grow_cap(old.cap, bytes)
+            if new_cap == old.cap && old.cap < MAX_PROP_BYTES {
+                if old.cap > MAX_PROP_BYTES / 2 { new_cap = MAX_PROP_BYTES } else { new_cap = old.cap * 2 }
+            }
+            let buf = prop_alloc_buf(new_cap)
+            if buf == null { return 11 }
+            var new_head: i64 = 0
+            if old.head > 0 { new_head = (new_cap - bytes) / 2 }
+            if kept > 0 {
+                mem_copy_bytes(buf + new_head, old.data + old.head, kept)
+                state.prop_copy_bytes += kept
+            }
+            prop_copy(buf + new_head + kept, src.ptr, n, format, big)
+            if old.data != null { heap_free(old.data) }
+            old.data = buf
+            old.cap = new_cap
+            old.head = new_head
+            old.bytes = bytes
+            state.prop_bytes += n
+            work_charge(s, (kept + n) >> 12)
+            property_notify(s, w, name, false)
+            return 0
+        }
+        // Prepend: fast O(1) path when headroom before `head` holds the new bytes.
+        if old.data != null && n <= old.head {
+            old.head -= n
+            prop_copy(old.data + old.head, src.ptr, n, format, big)
+            old.bytes = bytes
+            state.prop_bytes += n
+            if n >= 4096 { work_charge(s, n >> 12) }
+            property_notify(s, w, name, false)
+            return 0
+        }
+        var new_cap = prop_grow_cap(old.cap, bytes)
+        if new_cap == old.cap && old.cap < MAX_PROP_BYTES {
+            if old.cap > MAX_PROP_BYTES / 2 { new_cap = MAX_PROP_BYTES } else { new_cap = old.cap * 2 }
+        }
+        let buf = prop_alloc_buf(new_cap)
+        if buf == null { return 11 }
+        var new_head = new_cap - bytes
+        if old.head + old.bytes < old.cap { new_head = (new_cap - bytes) / 2 }
+        prop_copy(buf + new_head, src.ptr, n, format, big)
+        if kept > 0 {
+            mem_copy_bytes(buf + new_head + n, old.data + old.head, kept)
+            state.prop_copy_bytes += kept
+        }
+        if old.data != null { heap_free(old.data) }
+        old.data = buf
+        old.cap = new_cap
+        old.head = new_head
+        old.bytes = bytes
+        state.prop_bytes += n
+        work_charge(s, (kept + n) >> 12)
         property_notify(s, w, name, false)
         return 0
     }
-    let p = heap_alloc(sizeof(WindowProperty) + bytes) as *WindowProperty
+    let p = heap_alloc_zeroed(sizeof(WindowProperty)) as *WindowProperty
     if p == null { return 11 }
+    if bytes > 0 {
+        let buf = prop_alloc_buf(bytes)
+        if buf == null { heap_free(p as *u8); return 11 }
+        prop_copy(buf, src.ptr, n, format, big)
+        p.next = *link
+        *link = p
+        p.data = buf
+    } else {
+        p.next = *link
+        *link = p
+    }
     p.window = w.id
     p.name = name
     p.kind = kind
     p.format = format
     p.bytes = bytes
-    let data = property_data(p)
-    var pos: i64
-    if mode == 2 { pos = kept }
-    var old_pos: i64
-    if mode == 1 { old_pos = n }
-    if kept > 0 { mem_copy_bytes(data + old_pos, property_data(old), kept) }
-    if n > 0 { prop_copy(data + pos, src.ptr, n, format, big) }
-    if old != null { release_property(state, link) }
-    p.next = *link
-    *link = p
+    p.cap = bytes
+    p.head = 0
     state.prop_count += 1
     state.prop_bytes += bytes
+    if bytes >= 4096 { work_charge(s, bytes >> 12) }
     property_notify(s, w, name, false)
     return 0
 }
