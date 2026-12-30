@@ -3,8 +3,8 @@
 // A request that needs pixels of an image which a job still writes, or which
 // only the device has, stays in its client's input, and the contents are asked
 // for. Everybody else goes on. A request that is not known here waits until no
-// job is left. All of this only saves waiting: image_open keeps the rules for
-// what is not foreseen, such as the tile of a graphics context.
+// job is left. The gate may predict a device draw, but only the completed
+// command decides. See gate_fallback for a refusal before submission.
 import std.math
 import std.os
 import backends.native.direct
@@ -14,6 +14,7 @@ import core.windows
 import display.aim
 import display.composite
 import display.scanout
+import gpu.dri3
 import graphics.draw
 import graphics.draw_device
 import graphics.image
@@ -60,22 +61,60 @@ fn gate_image(g: *Gate, image: *Image, write: bool) {
         }
     }
     if !busy {
-        if image.memory == image.serial || r.lost || g.device { return }
+        if r.lost { return }
+        if g.device {
+            // Let a waiting main-memory request go before new device writes,
+            // so writers cannot advance the image ahead of its readback forever.
+            if write && image.cpu_asked && renderer_yields(image.asked_ns) {
+                let expiry = image.asked_ns + RENDER_YIELD_NS
+                if r.yield_ns == 0 || expiry < r.yield_ns { r.yield_ns = expiry }
+                g.held = true
+            }
+            return
+        }
+        if image.memory == image.serial { return }
         if g.draws && image.asked_ns == 0 { stream_bounced(image) }
-        // The time is up. Then the request waits for the pixels itself.
-        // Behind a device that is silent it would hold up everybody.
-        if image.asked_ns != 0 && !renderer_yields(image.asked_ns) && !renderer_silent(r) { return }
-        let _ = renderer_save(r, image, false)
+        // An old request may use the reserved slot. It still stays in the input.
+        let must = image.asked_ns != 0 && !renderer_yields(image.asked_ns)
+        if !renderer_save(r, image, must) && !renderer_saving(r) { return }
     }
-    if image.asked_ns == 0 || (busy && !renderer_yields(image.asked_ns)) { image.asked_ns = os_clock_ns() }
+    if !renderer_yields(image.asked_ns) { image.asked_ns = os_clock_ns(); image.cpu_asked = false }
+    if !g.device { image.cpu_asked = true }
     g.held = true
 }
 
-// Nothing was heard of the device for longer than any request may wait. It
-// answers soon, or renderer_poll gives it up.
-fn renderer_silent(r: *Renderer) -> bool {
-    let oldest = renderer_oldest(r)
-    return oldest != 0 && !renderer_yields(oldest)
+fn gate_backdrop(g: *Gate, w: *Window) {
+    if w == null { return }
+    var x: i64
+    var y: i64
+    let from = window_backdrop(w, &x, &y)
+    if from.meta.background_pixmap == null { return }
+    // Even a device draw may first give the window a main-memory image.
+    let device = g.device
+    g.device = false
+    gate_pixmap(g, from.meta.background_pixmap, false)
+    g.device = device
+}
+
+fn gate_inferiors(g: *Gate, top: *Window) {
+    if top == null || !has_inferiors(top) { return }
+    g.reads = PxBox {}
+    for i in 0..g.s.window_top {
+        let w = &g.s.windows[i]
+        if w.id != 0 && w != top && window_viewable(w) && gate_seen(g, top, w) { gate_window(g, w, true) }
+    }
+}
+
+fn gate_gc(g: *Gate, gc_id: u32, target_id: u32) {
+    if g.device { return }
+    let gc = draw_gc(g.s, gc_id)
+    if gc == null { return }
+    if gc.values[8] == 1 && gc.tile != null { gate_pixmap(g, gc.tile, false) }
+    if gc.values[8] >= 2 && gc.stipple != null { gate_pixmap(g, gc.stipple, false) }
+    if gc.clip_mask != null { gate_pixmap(g, gc.clip_mask, false) }
+    if gc.values[15] != 0 && target_id != 0 {
+        gate_inferiors(g, find_window(g.s, target_id))
+    }
 }
 
 fn gate_window(g: *Gate, w: *Window, write: bool) {
@@ -83,6 +122,7 @@ fn gate_window(g: *Gate, w: *Window, write: bool) {
     // The name of a backing and its window follow each other when a job is
     // published. Until then nothing may come between them.
     if g.r.pending != 0 && renderer_derived(g.r) { g.held = true; return }
+    if w.image == null { gate_backdrop(g, w) }
     gate_image(g, w.image, write)
 }
 
@@ -108,8 +148,12 @@ fn gate_pixmap(g: *Gate, pm: *Pixmap, write: bool) {
 fn gate_drawable(g: *Gate, id: u32, write: bool) {
     let w = find_window(g.s, id)
     if w == null { gate_pixmap(g, pixmap_lookup(g.s, id), write); return }
-    // Reading a window can take in the windows inside.
-    if !write && w.meta.top != null && !g.device { g.draws = false; gate_scene(g, w); return }
+    // Reading a window can take in the windows inside, or its background/border pixmaps.
+    if !write && !g.device {
+        if has_inferiors(w) { g.draws = false; gate_scene(g, w); return }
+        gate_backdrop(g, w)
+        if w.meta.border_pixmap != null { gate_pixmap(g, w.meta.border_pixmap, false) }
+    }
     gate_window(g, w, write)
 }
 
@@ -119,6 +163,7 @@ fn gate_picture(g: *Gate, id: u32, write: bool) {
     if !write && picture_deep(p) { gate_scene(g, p.window) }
     else if p.window != null { gate_window(g, p.window, write) }
     else { gate_pixmap(g, p.pixmap, write) }
+    if p.alpha != null { gate_pixmap(g, p.alpha.pixmap, write) }
 }
 
 // What a request reads of this window and the windows inside. A window that only
@@ -128,7 +173,10 @@ fn gate_scene(g: *Gate, top: *Window) {
     if g.held || g.s.images.copies == null { return }
     for i in 0..g.s.window_top {
         let w = &g.s.windows[i]
-        if w.id != 0 && w.image != null && w.image.memory != w.image.serial && window_viewable(w) && gate_seen(g, top, w) { gate_image(g, w.image, false) }
+        if w.id == 0 || !window_viewable(w) || !gate_seen(g, top, w) { continue }
+        gate_image(g, w.image, false)
+        gate_backdrop(g, w)
+        if w.meta.border_pixmap != null { gate_pixmap(g, w.meta.border_pixmap, false) }
     }
 }
 
@@ -174,10 +222,36 @@ fn gate_word(c: *Client, q: []const u8, at: i64) -> u32 {
 fn gate_core(g: *Gate, c: *Client, op: u8, q: []const u8) {
     let first = gate_word(c, q, 4)
     match op {
-        // ConfigureWindow. Only a new size needs the old pixels.
+        // MapWindow / MapSubwindows: background-less windows snapshot parent & lower siblings.
+        8 => {
+            gate_all(g)
+            let w = find_window(g.s, first)
+            if w != null && w.meta.parent != null && !window_has_background(w) { gate_scene(g, w.meta.parent) }
+        }
+        9 => {
+            gate_all(g)
+            let w = find_window(g.s, first)
+            if w != null {
+                var child = w.meta.top
+                while child != null {
+                    if !window_has_background(child) { gate_scene(g, w); break }
+                    child = child.meta.below
+                }
+            }
+        }
+        // ConfigureWindow. Only a new size needs the old pixels, or parent/siblings
+        // when the window has no background.
         12 => {
             gate_all(g)
-            if q.len >= 12 && (read16(q, 8, c.big) & 12) != 0 { gate_window(g, find_window(g.s, first), false) }
+            let w = find_window(g.s, first)
+            if w != null && q.len >= 12 {
+                if (read16(q, 8, c.big) & 12) != 0 {
+                    gate_window(g, w, false)
+                    gate_backdrop(g, w)
+                    if !window_has_background(w) && w.meta.parent != null { gate_scene(g, w.meta.parent) }
+                }
+                if w.store != null && (g.r.tired || !g.r.draws) { gate_window(g, w, true) }
+            }
         }
         // Pixmaps and graphics contexts. The name of a backing counts as a
         // drawing until it is gone.
@@ -186,21 +260,52 @@ fn gate_core(g: *Gate, c: *Client, op: u8, q: []const u8) {
             let pm = pixmap_lookup(g.s, first)
             if pm != null && pm.backing != null { gate_pixmap(g, pm, true) }
         }
-        61, 64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77 => { gate_drawable(g, first, true) }
+        61 => {
+            gate_drawable(g, first, true)
+            if !g.device { gate_backdrop(g, find_window(g.s, first)) }
+        }
+        64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77 => {
+            gate_drawable(g, first, true)
+            gate_gc(g, gate_word(c, q, 8), first)
+        }
         62, 63 => {
             gate_reads(g, c, q, 16, 24)
             gate_drawable(g, first, false)
-            gate_drawable(g, gate_word(c, q, 8), true)
+            let dst = gate_word(c, q, 8)
+            gate_drawable(g, dst, true)
+            gate_gc(g, gate_word(c, q, 12), dst)
         }
         73 => { gate_reads(g, c, q, 8, 12); gate_drawable(g, first, false) }
+        93 => {
+            gate_all(g)
+            gate_pixmap(g, pixmap_lookup(g.s, gate_word(c, q, 8)), false)
+            let mask = gate_word(c, q, 12)
+            if mask != 0 { gate_pixmap(g, pixmap_lookup(g.s, mask), false) }
+        }
         _ => { gate_all(g) }
     }
 }
 
+fn gate_render_clip_bitmap(g: *Gate, c: *Client, minor: u8, q: []const u8) {
+    var pos: i64 = 12
+    if minor == 4 { pos = 20 }
+    if q.len < pos { return }
+    let mask = read32(q, pos - 4, c.big)
+    if (mask & 64) == 0 { return }
+    var at = pos
+    for bit in 0..6 {
+        if (mask & (1u32 << bit)) != 0 { at += 4 }
+    }
+    let id = gate_word(c, q, at)
+    if id != 0 { gate_pixmap(g, pixmap_lookup(g.s, id), false) }
+}
+
 fn gate_render(g: *Gate, c: *Client, minor: u8, q: []const u8) {
+    if !render_request_valid(minor, q.len) { return }
     match minor {
         // Versions, formats, pictures, glyphs and sources without pixels.
-        0, 1, 2, 4, 5, 6, 7, 17, 18, 19, 20, 22, 28, 29, 30, 33, 34, 35, 36 => {}
+        0, 1, 2, 6, 7, 17, 18, 19, 20, 22, 28, 29, 30, 33, 34, 35, 36 => {}
+        4, 5 => { gate_render_clip_bitmap(g, c, minor, q) }
         8 => {
             gate_picture(g, gate_word(c, q, 8), false)
             gate_picture(g, gate_word(c, q, 12), false)
@@ -219,11 +324,12 @@ fn gate_render(g: *Gate, c: *Client, minor: u8, q: []const u8) {
 
 // Whether the renderer draws this one, as far as it can be told.
 fn gate_draws(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
+    if c.draw_stage == DRAW_CPU { return false }
     if op < 128 {
         var plan: CorePlan
         return core_plan(s, c, op, minor, q, &plan) == GPU_FB_NONE
     }
-    if op != RENDER_OPCODE || q.len < 20 { return false }
+    if op != RENDER_OPCODE || q.len < 20 || !render_request_valid(minor, q.len) { return false }
     var mask: *Picture
     var target: i64 = 12
     match minor {
@@ -235,6 +341,35 @@ fn gate_draws(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool 
     var source: *Picture
     if minor != 26 { source = render_picture(s, gate_word(c, q, 8)); if source == null { return false } }
     return device_render_plan(s, q[4], source, mask, render_picture(s, gate_word(c, q, target))) == GPU_FB_NONE
+}
+
+// A request in run_batch goes through at most two passes. Only commands
+// which have not changed the target can get here. The brush is all or
+// nothing, and the only commands it may have sent are uploads of unchanged
+// pixels. No request pointer, resource name or mapping survives a pass.
+const DRAW_TRY: u8 = 1
+const DRAW_PARK: u8 = 2
+const DRAW_CPU: u8 = 3
+
+fn gate_fallback(s: *Server, c: *Client, q: []const u8) -> bool {
+    if c.draw_stage != DRAW_TRY { return false }
+    var g = Gate { s: s, r: &s.images.renderer, draws: true }
+    if q[0] == RENDER_OPCODE { gate_render(&g, c, q[1], q) }
+    else { gate_core(&g, c, q[0], q) }
+    // A driver mapping may have been skipped by cpu_waits on the first pass.
+    if !g.held && s.images.buffers == null { return false }
+    c.draw_stage = DRAW_PARK
+    if !g.held { g.r.moved = true }
+    return true
+}
+
+// The request already has its sequence number and RECORD entry. Restore
+// the extended length for the next pass, which looks up all resources anew.
+fn gate_parked(c: *Client, b: []u8, skip: i64, len: i64) -> bool {
+    if c.draw_stage != DRAW_PARK { c.draw_stage = 0; return false }
+    c.draw_stage = DRAW_CPU
+    if skip != 0 { write32(b, 4, (len / 4) as u32, c.big) }
+    return true
 }
 
 // Notes where the request that comes now writes, so that a copy on the device
@@ -309,6 +444,7 @@ fn renderer_area(s: *Server, c: *Client, q: []const u8) {
 // Whether this request has to stay where it is for now.
 fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> bool {
     let r = &s.images.renderer
+    r.planned = false
     if !r.on { return false }
     if r.draws {
         let st = &r.stream
@@ -322,19 +458,39 @@ fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> 
         let way = read_gate(s, c, op, minor, q)
         if way != READ_OTHER { return way == READ_WAIT }
     }
-    if op == 62 && s.dri3 != null {
+    if op == 62 && s.dri3 != null && c.draw_stage != DRAW_CPU {
         let way = aim_gate(s, c, op, q)
         if way != READ_OTHER { return way == READ_WAIT }
     }
-    if (r.pending == 0 && s.images.copies == null) || direct_ignores(op) { return false }
+    if (r.pending == 0 && s.images.copies == null && s.images.buffers == null) || direct_ignores(op) { return false }
     var g = Gate { s: s, r: r, device: r.draws && gate_draws(s, c, op, minor, q) }
     g.draws = r.draws && !g.device && (op < 128 && op != 73 && op != 12)
     if r.draws && (op == RENDER_OPCODE || (op == SHM_OPCODE && minor == 3)) { g.draws = !g.device }
-    if g.device && r.stream.first != null && stream_waits(&r.stream, c.slot, os_clock_ns()) { return true }
+    if g.device && stream_waits(&r.stream, c.slot, os_clock_ns()) { return true }
     if op < 128 { gate_core(&g, c, op, q) }
     else if op == RENDER_OPCODE { gate_render(&g, c, minor, q) }
-    else if op == SHM_OPCODE && (minor == 3 || minor == 4) { if minor == 4 { gate_reads(&g, c, q, 8, 12) } gate_drawable(&g, gate_word(c, q, 4), minor == 3) }
+    else if op == SHM_OPCODE && (minor == 3 || minor == 4) {
+        let dst = gate_word(c, q, 4)
+        if minor == 4 { gate_reads(&g, c, q, 8, 12) }
+        gate_drawable(&g, dst, minor == 3)
+        if minor == 3 { gate_gc(&g, gate_word(c, q, 8), dst) }
+    }
+    else if op == DRI3_OPCODE && (minor == 3 || minor == 8) {
+        let pm = pixmap_lookup(s, gate_word(c, q, 4))
+        if pm != null && pm.backing == null && pm.dma == null { gate_pixmap(&g, pm, true) }
+        else { gate_all(&g) }
+    }
+    else if op == SHAPE_OPCODE && minor == 2 {
+        gate_all(&g)
+        let id = gate_word(c, q, 16)
+        if id != 0 { gate_pixmap(&g, pixmap_lookup(s, id), false) }
+    }
     // Regions, and what is still to be repaired of a drawable.
+    else if op == FIXES_OPCODE && minor == 6 { gate_pixmap(&g, pixmap_lookup(s, gate_word(c, q, 8)), false) }
+    else if op == FIXES_OPCODE && minor == 8 {
+        let gc = draw_gc(s, gate_word(c, q, 8))
+        if gc != null && gc.clip_mask != null { gate_pixmap(&g, gc.clip_mask, false) }
+    }
     else if op == FIXES_OPCODE && minor >= 5 && minor <= 20 {}
     else if op == DAMAGE_OPCODE && minor <= 3 {}
     else { gate_all(&g) }
@@ -343,6 +499,7 @@ fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> 
         r.asked_ns = os_clock_ns()
         r.asked_slot = c.slot
     } else if !g.held && r.asked_slot == c.slot { r.asked_ns = 0 }
+    r.planned = g.device && !g.held
     return g.held
 }
 

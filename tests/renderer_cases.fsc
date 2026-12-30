@@ -4,6 +4,7 @@ import std.mem
 import std.os
 import std.testing
 import core.model
+import core.stall
 import core.slots
 import core.windows
 import backends.native.native_display
@@ -777,7 +778,80 @@ fn queue_reserve() {
     test_expect(stream_waits(&st, 2, late + 1), "a stalled stream admits nobody")
 }
 
+// The device may decline even a perfectly valid request. No part of it may
+// reach the target, or get a second sequence number, while its pixels travel.
+fn late_fallback() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let c = &s.clients[0]
+    let other = person(s, 1)
+    let base = c.base as i64
+    let a = c.base + 1
+    let b = c.base + 2
+    pixmap(s, c, a, 8, 8)
+    pixmap(s, c, b, 8, 8)
+    ask(s, c, RENDER_OPCODE, 4, [base + 3, base + 1, RF_RGB as i64, 0][..])
+    let r = &s.images.renderer
+    r.draws = true
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 0x112233, null) == RENDER_SENT && renderer_poll(s), "only the device has the target")
+    let from = image_named(s, a)
+    let serial = from.serial
+    f.manual = true
+    let waits = loop_stall.blocked[STALL_RENDERER]
+    var input: [1024]u8
+    c.input = &input[0]
+    c.in_cap = 1024
+    // 65 overlapping translucent layers. A BIG-REQUESTS length word is
+    // replaced in place during dispatch, so it must survive the retry too.
+    let size = 24 + 65 * 8
+    c.large = true
+    input[0] = RENDER_OPCODE
+    input[1] = 26
+    write32(input[..], 4, (size / 4) as u32, false)
+    write32(input[..], 8, 3, false)
+    write32(input[..], 12, c.base + 3, false)
+    write32(input[..], 16, 0x8000, false)
+    write32(input[..], 20, 0x80000000, false)
+    for i in 0..65 { write32(input[..], 28 + 8 * i, 0x10001, false) }
+    c.in_len = size
+    let seq = c.seq
+    let _ = run(s, c)
+    if c.start == 0 && f.count == 0 { let _ = run(s, c) }
+    test_expect(c.start == 0 && from.serial == serial && f.count == 1 && f.blocked == 0, "a failed brush waits before opening the target")
+    test_expect(passes(s, other, 14, 0, [base + 1][..]), "an unrelated client runs beside the readback")
+    if from.asked_ns != 0 { from.asked_ns -= RENDER_YIELD_NS }
+    let _ = run(s, c)
+    test_expect(c.start == 0 && f.blocked == 0 && from.serial == serial, "the yield deadline never turns a dependency into a wait")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    let _ = run(s, c)
+    test_expect(c.start == size && !c.request_error && c.seq == seq + 1 && from.serial == serial + 1 &&
+        from.pixels[0] != 0x112233 && from.pixels[1] == 0x112233 && f.blocked == 0 && loop_stall.blocked[STALL_RENDERER] == waits,
+        "the extended request runs once on the right generation without a wait")
+    c.input = null
+    c.in_cap = 0
+    c.in_len = 0
+    c.start = 0
+    from.pin.until_ns = 0
+    test_expect(device_fill(s, 0, a, Spot { w: 8, h: 8 }, 7, null) == RENDER_SENT, "prepare an indirect source")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    ask(s, c, 56, 0, [base + GC as i64, 1280, 1, base + 1][..])
+    test_expect(!passes(s, c, 70, 0, [base + 2, base + GC as i64, 0, wide(1, 1)][..]) && f.count == 1,
+        "a GC tile is an input too")
+    test_expect(!passes(s, c, DRI3_OPCODE, 3, [base + 1][..]) && !passes(s, c, DRI3_OPCODE, 8, [base + 1][..]),
+        "first export of an ordinary pixmap asks for its contents")
+    from.asked_ns = os_clock_ns() - RENDER_YIELD_NS
+    test_expect(!passes(s, c, DRI3_OPCODE, 8, [base + 1][..]) && f.blocked == 0, "an old readback stays asynchronous")
+    f.manual = false
+    let _ = renderer_poll(s)
+    test_expect(passes(s, c, DRI3_OPCODE, 3, [base + 1][..]) && from.pixels[0] == 7, "the export can now read it")
+}
+
 fn main() -> i64 {
+    late_fallback()
     queue_reserve()
     in_turn()
     gone_early()
