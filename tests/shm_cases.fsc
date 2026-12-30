@@ -1,9 +1,12 @@
 // Linux MIT-SHM tests exercise real SysV mappings, memfd descriptors and
 // SCM_RIGHTS over a private socketpair. No live user display is involved.
 import core.slots
+import core.stall
+import protocol.transport
 import std.testing
 import std.os
 import std.mem
+import std.sync
 import core.model
 import graphics.draw
 import protocol.wire
@@ -855,6 +858,190 @@ fn bulk_shm_multistrip(depth: u8, use_fd: bool, big: bool) {
     }
 }
 
+var async_gate_open: bool
+var async_pread_calls: i64
+var async_pwrite_calls: i64
+
+fn gated_file_size(fd: i64, readonly: bool) -> i64 {
+    return shm_os_file_size(fd, readonly)
+}
+
+fn gated_pread(fd: i64, ptr: *u8, len: i64, off: i64) -> i64 {
+    while !@atomic_load(&async_gate_open, acquire) { os_sleep_ms(1) }
+    @atomic_fetch_add(&async_pread_calls, 1, seq_cst)
+    return shm_os_pread(fd, ptr, len, off)
+}
+
+fn gated_pwrite(fd: i64, ptr: *const u8, len: i64, off: i64) -> i64 {
+    while !@atomic_load(&async_gate_open, acquire) { os_sleep_ms(1) }
+    @atomic_fetch_add(&async_pwrite_calls, 1, seq_cst)
+    return shm_os_pwrite(fd, ptr, len, off)
+}
+
+fn wait_wake_fd(fd: i64) -> bool {
+    var p = ShmIoPoll { fd: fd as i32, events: 1 }
+    if @syscall(7, &p, 1, 2000) != 1 { return false }
+    var v: u64
+    return os_read(fd, &v as *u8, 8) == 8
+}
+
+fn async_file_io_cases() {
+    let s = server_new(16, 16)
+    if s == null { test_expect(false, "async SHM server"); return }
+    let wake = @syscall(290, 0, 0x80800)
+    if wake < 0 { server_free(s); test_expect(false, "async SHM wake fd"); return }
+    s.wake_fd = wake
+    defer {
+        shm_io_ops = ShmIoOps {}
+        server_free(s)
+        os_close(wake)
+    }
+    @atomic_store(&async_gate_open, false, release)
+    async_pread_calls = 0
+    async_pwrite_calls = 0
+    shm_io_ops = ShmIoOps { file_size: gated_file_size, pread: gated_pread, pwrite: gated_pwrite }
+    let a = client_open(s, 0)
+    let b = client_open(s, 1)
+    a.active = true
+    b.active = true
+    make_context(s, a)
+    let fd = @syscall(319, "lopix-async-shm", 1)
+    test_expect(fd >= 0 && @syscall(77, fd, 4096) == 0, "unsealed memfd for async SHM")
+    if fd < 0 { return }
+    let seg_id = a.base + 0x70
+    var attach: [12]u8
+    attach[1] = 6
+    write32(attach[..], 4, seg_id, false)
+    a.received[0] = fd
+    a.received_count = 1
+    test_expect(request_shm(s, a, attach[..]).len == 0 && shm_has_id(s, seg_id), "attach unsealed memfd")
+    let seg = shm_lookup(s, seg_id)
+    test_expect(seg != null && seg.address == null, "unsealed memfd is unmapped")
+    // Write 4x4 pixels directly to the memfd at offset 64.
+    var pixels: [64]u8
+    for i in 0..16 { write32(pixels[..], i * 4, 0x00112200u32 + i as u32, false) }
+    test_expect(shm_os_pwrite(fd, &pixels[0], 64, 64) == 64, "seed unsealed file pixels")
+
+    // Queue ShmPutImage on A and NoOp on B.
+    var put: [40]u8
+    put[0] = SHM_OPCODE
+    put[1] = 3
+    write16(put[..], 2, 10, false)
+    write32(put[..], 4, ROOT, false)
+    write32(put[..], 8, a.base + 1, false)
+    write16(put[..], 12, 4, false)
+    write16(put[..], 14, 4, false)
+    write16(put[..], 16, 1, false)
+    write16(put[..], 18, 1, false)
+    write16(put[..], 20, 2, false)
+    write16(put[..], 22, 2, false)
+    write16(put[..], 24, 3, false)
+    write16(put[..], 26, 2, false)
+    put[28] = 24
+    put[29] = 2
+    put[30] = 1
+    write32(put[..], 32, seg_id, false)
+    write32(put[..], 36, 64, false)
+    var noop: [4]u8
+    noop[0] = 127
+    write16(noop[..], 2, 1, false)
+
+    a.input = &put[0]
+    a.in_len = 40
+    a.start = 0
+    a.out_len = 0
+    b.input = &noop[0]
+    b.in_len = 4
+    b.start = 0
+    b.seq = 0
+    shm_sync_io_ops = 0
+    loop_stall = Stall { quiet: true }
+    var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.shm_wait && a.start == 0,
+        "unmapped ShmPutImage parks only its client off the loop")
+    test_expect(shm_sync_io_ops == 0 && loop_stall.blocked[STALL_SHM] == 0,
+        "no synchronous file I/O occurs on the event loop during PutImage")
+    test_expect(run_batch(s, b, &budget) == BATCH_IDLE && b.start == 4 && b.seq == 1,
+        "another client runs while SHM file read is in flight")
+    @atomic_store(&async_gate_open, true, release)
+    test_expect(wait_wake_fd(wake) && shm_tick(s) && !a.shm_wait, "worker wakes loop after ShmPutImage read")
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.start == 40 && a.out_len == 32 &&
+        a.output[0] == SHM_COMPLETION && shm_sync_io_ops == 0 && async_pread_calls > 0,
+        "resumed ShmPutImage completes with completion event and zero loop file reads")
+    let dst = s.windows[0].pixels
+    test_expect(dst != null && dst[2 * 16 + 3] == 0x112205 && dst[2 * 16 + 4] == 0x112206 &&
+        dst[3 * 16 + 3] == 0x112209 && dst[3 * 16 + 4] == 0x11220a,
+        "staged ShmPutImage paints exact cropped pixels")
+
+    // Unmapped ShmGetImage stages write off-loop and keeps intervening events ordered behind reply.
+    @atomic_store(&async_gate_open, false, release)
+    var get: [32]u8
+    get[0] = SHM_OPCODE
+    get[1] = 4
+    write16(get[..], 2, 8, false)
+    write32(get[..], 4, ROOT, false)
+    write16(get[..], 8, 3, false)
+    write16(get[..], 10, 2, false)
+    write16(get[..], 12, 2, false)
+    write16(get[..], 14, 2, false)
+    write32(get[..], 16, 0xffffff, false)
+    get[20] = 2
+    write32(get[..], 24, seg_id, false)
+    write32(get[..], 28, 256, false)
+    a.input = &get[0]
+    a.in_len = 32
+    a.start = 0
+    a.out_len = 0
+    a.written = 0
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.shm_wait && a.start == 0 && a.taken_at != 0,
+        "unmapped ShmGetImage snapshots and parks for off-loop write")
+    var ev: [32]u8
+    ev[0] = 22
+    send_event(a, ev[..])
+    b.start = 0
+    test_expect(run_batch(s, b, &budget) == BATCH_IDLE && b.start == 4 && b.seq == 2,
+        "another client runs while SHM file write is in flight")
+    @atomic_store(&async_gate_open, true, release)
+    test_expect(wait_wake_fd(wake) && shm_tick(s) && !a.shm_wait, "worker wakes loop after ShmGetImage write")
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.start == 32 && a.out_len == 64 &&
+        a.output[0] == 1 && a.output[32] == 22 && shm_sync_io_ops == 0 && async_pwrite_calls > 0,
+        "resumed ShmGetImage replies before intervening event with zero loop file writes")
+    var readback: [16]u8
+    test_expect(shm_os_pread(fd, &readback[0], 16, 256) == 16 &&
+        read32(readback[..], 0, false) == 0x112205 && read32(readback[..], 12, false) == 0x11220a,
+        "off-loop ShmGetImage wrote exact pixels to the file")
+
+    // Shrunk file fails off-loop with BadAccess without loop I/O.
+    test_expect(@syscall(77, fd, 4) == 0, "shrink unsealed file before async PutImage")
+    a.input = &put[0]
+    a.in_len = 40
+    a.start = 0
+    a.out_len = 0
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.shm_wait, "shrunk PutImage still checks off-loop")
+    test_expect(wait_wake_fd(wake) && shm_tick(s) && !a.shm_wait, "shrunk check completes")
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && shm_fault(a, a.output[0..a.out_len], 3, 10) &&
+        shm_sync_io_ops == 0, "shrunk file returns BadAccess off-loop")
+
+    // Client disconnect cancels an in-flight transfer and closes its segment descriptor cleanly.
+    test_expect(@syscall(77, fd, 4096) == 0, "regrow file for disconnect test")
+    @atomic_store(&async_gate_open, false, release)
+    a.input = &put[0]
+    a.in_len = 40
+    a.start = 0
+    a.out_len = 0
+    test_expect(run_batch(s, a, &budget) == BATCH_IDLE && a.shm_wait, "start transfer before disconnect")
+    a.input = null
+    a.in_len = 0
+    b.input = null
+    b.in_len = 0
+    server_disconnect(s, a.slot)
+    test_expect(!shm_has_id(s, seg_id) && @syscall(72, fd, 1) == -9,
+        "disconnect closes segment fd immediately while worker uses dup")
+    @atomic_store(&async_gate_open, true, release)
+    test_expect(wait_wake_fd(wake), "cancelled worker job finishes cleanly")
+    let _ = shm_tick(s)
+}
+
 fn main() -> i64 {
     let s = server_new(8, 6)
     if s == null { return 1 }
@@ -886,5 +1073,6 @@ fn main() -> i64 {
     bulk_shm_multistrip(24, false, false)
     bulk_shm_multistrip(32, true, true)
     read_plan_cases()
+    async_file_io_cases()
     return test_finish()
 }

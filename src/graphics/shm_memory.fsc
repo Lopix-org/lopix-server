@@ -1,4 +1,5 @@
-// Memory that the server shares with a client, or keeps for one of its replies.
+// Memory that the server shares with a client, or keeps for one of its replies,
+// plus the bounded background I/O worker for unmapped file-backed SHM segments.
 //
 // The renderer may still write into it when the client has given the segment up or is
 // gone, so it goes with the last user.
@@ -7,9 +8,18 @@
 // has one size for ever, and a file is mapped when it is sealed against shrinking. The
 // client may write at any time. So nothing that decides something is read from here
 // twice, and nothing that the server has written is taken for what is there.
+//
+// Unsealed or unmapped files cannot be mmap'd safely without risking SIGBUS, and
+// synchronous pread/pwrite in the event loop would stall the desktop on slow storage.
+// ShmIoWork runs those transfers on a single bounded worker thread and wakes the loop
+// through Server.wake_fd.
+import core.clock
 import core.model
+import std.fs
+import std.math
 import std.mem
 import std.os
+import std.sync
 
 const MEMORY_SYSV: u8 = 1
 const MEMORY_FILE: u8 = 2
@@ -87,4 +97,320 @@ fn memory_drop(@consume m: *ShmMemory) {
     if m.refs != 0 { return }
     if m.kind == MEMORY_HEAP { heap_free(m.address) } else { memory_unmap(m.kind, m.address as i64, m.guard, m.pages) }
     heap_free(m as *u8)
+}
+
+// ---- Bounded background I/O worker for unmapped file-backed SHM ----
+
+const SHM_IO_READ: u8 = 1
+const SHM_IO_WRITE: u8 = 2
+const SHM_IO_MAX_JOBS: i64 = 16
+const SHM_IO_MAX_BYTES: i64 = 64 * 1024 * 1024
+const SHM_IO_CHUNK: i64 = 65536
+
+// A file I/O job longer than this counts as hung so other clients are not stuck.
+var shm_io_hang_ns: i64 = 2000000000
+
+struct ShmIoPoll { fd: i32, events: i16, ready: i16 }
+
+// Overridable in tests to inject slow, failing or hung file I/O without sleeping on real disks.
+struct ShmIoOps {
+    file_size: fn(i64, bool) -> i64,
+    pread: fn(i64, *u8, i64, i64) -> i64,
+    pwrite: fn(i64, *const u8, i64, i64) -> i64,
+}
+var shm_io_ops: ShmIoOps
+
+fn shm_os_file_size(fd: i64, readonly: bool) -> i64 {
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE { return -1 }
+    let flags = @syscall(72, fd, 3) // fcntl F_GETFL
+    if flags < 0 || (flags & 3) == 1 || (flags & 0x200000) != 0 { return -1 }
+    if !readonly && ((flags & 3) != 2 || (flags & 0x400) != 0) { return -1 }
+    return st.size
+}
+
+fn shm_os_pread(fd: i64, ptr: *u8, len: i64, off: i64) -> i64 {
+    return @syscall(17, fd, ptr, len, off)
+}
+
+fn shm_os_pwrite(fd: i64, ptr: *const u8, len: i64, off: i64) -> i64 {
+    return @syscall(18, fd, ptr, len, off)
+}
+
+fn shm_active_ops() -> ShmIoOps {
+    var ops = shm_io_ops
+    if ops.file_size == null { ops.file_size = shm_os_file_size }
+    if ops.pread == null { ops.pread = shm_os_pread }
+    if ops.pwrite == null { ops.pwrite = shm_os_pwrite }
+    return ops
+}
+
+// One file transfer owned by the worker while in flight and returned to the loop
+// on completion. Holds a dup'd descriptor so detach/disconnect can close seg.fd at once.
+struct ShmIoJob {
+    next: *ShmIoJob,
+    slot: i64, serial: u32,
+    seg_id: u32, seg_gen: u64,
+    kind: u8, readonly: bool,
+    fd: i64,
+    // File validation extent: file size must be >= check_end.
+    offset: i64, check_end: i64,
+    // For SHM_IO_READ: packed >= 24 reads `rows` of `row_read` bytes at `row_stride`,
+    // or planar reads `layers` planes of `rows * row_stride` bytes spaced by `layer_bytes`.
+    // For SHM_IO_WRITE: writes `buf_bytes` contiguously at `offset`.
+    packed24: bool, layers: i64, rows: i64, row_read: i64, row_stride: i64, layer_bytes: i64,
+    first_off: i64,
+    buf: *u8, buf_bytes: i64,
+    // Saved reply metadata for ShmGetImage.
+    depth: u8, visual: u32, total_bytes: i64,
+    // Result status (0 = ok, 10 = BadAccess).
+    err: u8,
+    cancelled: bool,
+}
+
+struct ShmIoWork {
+    lock: Mutex, more: CondVar,
+    first: *ShmIoJob, last: *ShmIoJob, finished: *ShmIoJob,
+    queued_jobs: i64, queued_bytes: i64,
+    begun: i64, stop: bool, ended: bool, detached: bool,
+    wake_fd: i64, done_fd: i64, thread: Thread,
+    ops: ShmIoOps,
+}
+
+fn shm_io_wake(fd: i64) {
+    if fd < 0 { return }
+    var one: u64 = 1
+    let _ = os_write(fd, &one as *u8, 8)
+}
+
+fn shm_io_job_free(@consume job: *ShmIoJob) {
+    if job == null { return }
+    if job.fd >= 0 { os_close(job.fd) }
+    if job.buf != null { heap_free(job.buf) }
+    heap_free(job as *u8)
+}
+
+fn shm_io_pread_all(w: *ShmIoWork, job: *ShmIoJob, dst: *u8, len: i64, off: i64) -> bool {
+    var done: i64
+    while done < len {
+        if @atomic_load(&job.cancelled, acquire) { return false }
+        let chunk = min_i64(len - done, SHM_IO_CHUNK)
+        let n = w.ops.pread(job.fd, dst + done, chunk, off + done)
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        done += n
+    }
+    return true
+}
+
+fn shm_io_pwrite_all(w: *ShmIoWork, job: *ShmIoJob, src: *const u8, len: i64, off: i64) -> bool {
+    var done: i64
+    while done < len {
+        if @atomic_load(&job.cancelled, acquire) { return false }
+        let chunk = min_i64(len - done, SHM_IO_CHUNK)
+        let n = w.ops.pwrite(job.fd, src + done, chunk, off + done)
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        done += n
+    }
+    return true
+}
+
+fn shm_io_run(w: *ShmIoWork, job: *ShmIoJob) {
+    if @atomic_load(&job.cancelled, acquire) { return }
+    let size = w.ops.file_size(job.fd, job.readonly)
+    if size < job.check_end { job.err = 10; return }
+    if job.buf_bytes == 0 { job.err = 0; return }
+    if job.kind == SHM_IO_WRITE {
+        if !shm_io_pwrite_all(w, job, job.buf, job.buf_bytes, job.offset) { job.err = 10 }
+        return
+    }
+    // SHM_IO_READ
+    if job.packed24 {
+        if job.row_read == job.row_stride {
+            if !shm_io_pread_all(w, job, job.buf, job.buf_bytes, job.first_off) { job.err = 10 }
+            return
+        }
+        for r in 0..job.rows {
+            if !shm_io_pread_all(w, job, job.buf + r * job.row_read, job.row_read, job.first_off + r * job.row_stride) {
+                job.err = 10
+                return
+            }
+        }
+        return
+    }
+    // Planar or packed < 24: read each plane's contiguous span of `rows * row_stride`.
+    let plane_bytes = job.rows * job.row_stride
+    for n in 0..job.layers {
+        if !shm_io_pread_all(w, job, job.buf + n * plane_bytes, plane_bytes, job.first_off + n * job.layer_bytes) {
+            job.err = 10
+            return
+        }
+    }
+}
+
+fn shm_io_thread(w: *ShmIoWork) {
+    loop {
+        mutex_lock(&w.lock)
+        while w.first == null && !w.stop { cond_wait(&w.more, &w.lock) }
+        let job = w.first
+        if job == null {
+            w.ended = true
+            let done_fd = w.done_fd
+            let detached = w.detached
+            mutex_unlock(&w.lock)
+            if detached {
+                os_close(done_fd)
+                heap_free(w as *u8)
+            } else {
+                shm_io_wake(done_fd)
+            }
+            return
+        }
+        w.first = job.next
+        if w.first == null { w.last = null }
+        job.next = null
+        w.begun = clock_ns()
+        mutex_unlock(&w.lock)
+        shm_io_run(w, job)
+        mutex_lock(&w.lock)
+        w.begun = 0
+        w.queued_jobs -= 1
+        w.queued_bytes -= job.buf_bytes
+        let cancelled = @atomic_load(&job.cancelled, acquire) || w.stop
+        if !cancelled {
+            job.next = w.finished
+            w.finished = job
+        }
+        let wake_fd = w.wake_fd
+        mutex_unlock(&w.lock)
+        if cancelled { shm_io_job_free(job) }
+        shm_io_wake(wake_fd)
+    }
+}
+
+fn shm_io_start(wake_fd: i64) -> *ShmIoWork {
+    let w = heap_alloc_zeroed(sizeof(ShmIoWork)) as *ShmIoWork
+    if w == null { return null }
+    w.ops = shm_active_ops()
+    w.wake_fd = wake_fd
+    w.done_fd = @syscall(290, 0, 0x80800)
+    if w.done_fd < 0 { heap_free(w as *u8); return null }
+    w.thread = thread_spawn(shm_io_thread, w)
+    if !thread_valid(w.thread) { os_close(w.done_fd); heap_free(w as *u8); return null }
+    return w
+}
+
+fn shm_io_close(@consume w: *ShmIoWork) {
+    if w == null { return }
+    let until = clock_ns() + min_i64(shm_io_hang_ns, 200000000)
+    mutex_lock(&w.lock)
+    w.stop = true
+    var q = w.first
+    w.first = null
+    w.last = null
+    var done = w.finished
+    w.finished = null
+    w.queued_jobs = 0
+    w.queued_bytes = 0
+    mutex_unlock(&w.lock)
+    while q != null { let n = q.next; shm_io_job_free(q); q = n }
+    while done != null { let n = done.next; shm_io_job_free(done); done = n }
+    cond_notify_one(&w.more)
+    loop {
+        mutex_lock(&w.lock)
+        let ended = w.ended
+        mutex_unlock(&w.lock)
+        if ended { break }
+        let left = until - clock_ns()
+        if left <= 0 {
+            mutex_lock(&w.lock)
+            let finished = w.ended
+            if !finished { w.detached = true }
+            mutex_unlock(&w.lock)
+            if finished { break }
+            let _ = thread_detach(&w.thread)
+            return
+        }
+        var p = ShmIoPoll { fd: w.done_fd as i32, events: 1 }
+        let _ = @syscall(7, &p, 1, left / 1000000 + 1)
+        var count: u64
+        let _ = os_read(w.done_fd, &count as *u8, 8)
+    }
+    let _ = thread_join(&w.thread)
+    os_close(w.done_fd)
+    heap_free(w as *u8)
+}
+
+fn shm_io_abandon(@consume w: *ShmIoWork) {
+    if w == null { return }
+    mutex_lock(&w.lock)
+    w.stop = true
+    var q = w.first
+    w.first = null
+    w.last = null
+    var done = w.finished
+    w.finished = null
+    w.queued_jobs = 0
+    w.queued_bytes = 0
+    let finished = w.ended
+    if !finished { w.detached = true }
+    mutex_unlock(&w.lock)
+    while q != null { let n = q.next; shm_io_job_free(q); q = n }
+    while done != null { let n = done.next; shm_io_job_free(done); done = n }
+    cond_notify_one(&w.more)
+    if finished {
+        let _ = thread_join(&w.thread)
+        os_close(w.done_fd)
+        heap_free(w as *u8)
+    } else {
+        let _ = thread_detach(&w.thread)
+    }
+}
+
+fn shm_io_submit(w: *ShmIoWork, job: *ShmIoJob) -> bool {
+    mutex_lock(&w.lock)
+    if w.stop || w.queued_jobs >= SHM_IO_MAX_JOBS ||
+       (w.queued_jobs > 0 && w.queued_bytes + job.buf_bytes > SHM_IO_MAX_BYTES) {
+        mutex_unlock(&w.lock)
+        return false
+    }
+    job.next = null
+    if w.first == null { w.first = job; w.last = job }
+    else { w.last.next = job; w.last = job }
+    w.queued_jobs += 1
+    w.queued_bytes += job.buf_bytes
+    mutex_unlock(&w.lock)
+    cond_notify_one(&w.more)
+    return true
+}
+
+fn shm_io_take(w: *ShmIoWork) -> *ShmIoJob {
+    mutex_lock(&w.lock)
+    let list = w.finished
+    w.finished = null
+    mutex_unlock(&w.lock)
+    return list
+}
+
+fn shm_io_hung(w: *ShmIoWork) -> bool {
+    mutex_lock(&w.lock)
+    let begun = w.begun
+    mutex_unlock(&w.lock)
+    return begun != 0 && clock_ns() - begun > shm_io_hang_ns
+}
+
+fn shm_io_active(w: *ShmIoWork) -> bool {
+    mutex_lock(&w.lock)
+    let busy = w.queued_jobs > 0 || w.finished != null
+    mutex_unlock(&w.lock)
+    return busy
+}
+
+fn shm_io_next_deadline(w: *ShmIoWork) -> i64 {
+    mutex_lock(&w.lock)
+    let begun = w.begun
+    mutex_unlock(&w.lock)
+    if begun == 0 { return -1 }
+    return begun + shm_io_hang_ns + 1
 }
