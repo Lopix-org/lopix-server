@@ -23,6 +23,7 @@ import display.scanout
 import display.frameclock
 import display.monitors
 import display.dpms
+import display.output_color
 
 const TOKEN_SEAT: u64 = TOKEN_OWN | 4
 const TOKEN_INPUT: u64 = TOKEN_OWN | 5
@@ -122,6 +123,7 @@ fn lose_device(s: *Server, n: *NativeDisplay) {
 fn native_close(s: *Server, n: *NativeDisplay) {
     native_input_close(&n.devices)
     release_output(s, n)
+    for i in 0..MAX_OUTPUTS { color_free(&n.heads.list[i].color) }
     ports_close(&n.ports)
     seat_close(&n.session)
 }
@@ -147,15 +149,20 @@ fn publish_head(s: *Server, k: *Kms, st: *MonState) {
     output_non_desktop(s, st, k.non_desktop)
     output_modes(s, st, &k.options)
     output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel)
-    var edid: [MAX_OUT_PROP_DATA]u8
-    output_edid(s, st, edid[..kms_edid(k, edid[..])])
+    output_edid(s, st, k.edid.data[..k.edid.length])
+    k.edid.changed = false
+    k.review_ns = os_clock_ns() + PORT_SLOW_NS
 }
 
 fn open_card(s: *Server, n: *NativeDisplay, ep: i64) -> bool {
     let a = &n.heads.list[0]
     a.fd = seat_open_device(&n.session, s.native_path)
     if a.fd < 0 { return false }
-    if drmIsMaster(a.fd as i32) != 1 || !watch_fd(ep, 1, a.fd, 1, TOKEN_DRM) ||
+    // Readiness can be stale after flip_drain. The seat supplies the file
+    // description, so preserve its other status flags.
+    let flags = @syscall(72, a.fd, 3, 0)
+    if flags < 0 || ((flags & 0x800) == 0 && @syscall(72, a.fd, 4, flags | 0x800) != 0) ||
+       drmIsMaster(a.fd as i32) != 1 || !watch_fd(ep, 1, a.fd, 1, TOKEN_DRM) ||
        !kms_read_card(&n.card, a.fd as i32, s.old_kms || n.old_way) {
         release_output(s, n)
         return false
@@ -472,13 +479,20 @@ fn search_heads(s: *Server, n: *NativeDisplay) -> i64 {
 fn tick_head(s: *Server, n: *NativeDisplay, k: *Kms, st: *MonState, now: i64) -> i64 {
     let news = flip_watch(k, s, now)
     if k.flip.gone { return 0 }
+    // Skip routine checks during direct scanout. A probe, an explicit
+    // retry or a failed wake must still take effect immediately.
+    if now >= k.poll_ns && k.poll_ns != 0 && k.active && !k.relight && !k.look &&
+       now < k.review_ns && direct_hides(s, k) { k.poll_ns = now + PORT_LOOK_NS }
     if now >= k.poll_ns {
-        // Reconfiguration may move the viewport or wake the screen.
-        n.heads.sample = PointerSample {}
         if k.active {
             let same = !k.relight && kms_connected(k)
-            if same { output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel); vrr_publish(s, k) }
-            else if k.relight || k.look {
+            k.review_ns = now + PORT_SLOW_NS
+            if same {
+                output_connector(s, st, true, k.mm_w, k.mm_h, k.subpixel)
+                if k.edid.changed { output_edid(s, st, k.edid.data[..k.edid.length]); k.edid.changed = false }
+                vrr_publish(s, k)
+            } else if k.relight || k.look {
+                n.heads.sample = PointerSample {}
                 retire_head(s, n, k, st)
                 if k.flip.gone { return 0 }
                 k.look = true
@@ -489,6 +503,7 @@ fn tick_head(s: *Server, n: *NativeDisplay, k: *Kms, st: *MonState, now: i64) ->
         // A monitor that cannot be used is left alone until its port was probed
         // again. A refused commit may pass by itself.
         if !k.active && look {
+            n.heads.sample = PointerSample {}
             let max = &s.outputs[0].monitor.list.entries[0]
             if kms_prepare_head(k, s, max.width, max.height, &st.list) {
                 if kms_activate(k, s) {
@@ -504,7 +519,7 @@ fn tick_head(s: *Server, n: *NativeDisplay, k: *Kms, st: *MonState, now: i64) ->
             if kms_others_lit(k) { k.card.refused = false }
             else { k.flip.gone = true; return 0 }
         }
-        k.poll_ns = now + 1000000000
+        k.poll_ns = now + PORT_LOOK_NS
     }
     if !kms_present(k, s, now) {
         retire_head(s, n, k, st)
@@ -553,7 +568,7 @@ fn output_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
     }
     if !gone { delay = earlier_delay(delay, search_heads(s, n)) }
     if !gone { delay = earlier_delay(delay, lone_tick(s, n, now)) }
-    if !gone { delay = earlier_delay(delay, ports_tick(&n.ports, &n.heads, s.ports_asked, now)) }
+    if !gone { delay = earlier_delay(delay, ports_tick(&n.ports, &n.heads, s, now)) }
     if !gone && lease_any_active(s) {
         if n.ports.lease_event { n.ports.lease_event = false; n.lease_ns = 0 }
         if now >= n.lease_ns {
@@ -567,7 +582,6 @@ fn output_tick(s: *Server, n: *NativeDisplay, now: i64) -> i64 {
         n.ports.lease_event = false
         n.lease_ns = 0
     }
-    s.ports_asked = false
     for i in 0..n.heads.count { gone = gone || n.heads.list[i].flip.gone }
     if gone { lose_device(s, n); return 0 }
     // A mode change has no event. Frames that waited for it go on at once.

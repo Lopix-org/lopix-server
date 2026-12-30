@@ -18,6 +18,7 @@ import std.mem
 import std.os
 import std.sync
 import core.model
+import core.stall
 import gpu.dri3
 import gpu.gbm
 import graphics.gles_calls
@@ -64,7 +65,7 @@ struct Gles {
     results: [GLES_RESULTS]RenderResult, result_head: i64, result_count: i64,
     gone: *DeviceCopy, sent: u64, stop: bool,
     // 1 when the renderer works, 2 when `why` tells what is wrong.
-    state: i64, why: *const u8, ended: bool,
+    state: i64, why: *const u8, ended: bool, abandoned: bool,
     // How far the stream is, what the server has heard of it, and the command
     // that failed, if any.
     passed: u64, told: u64, failed: u64, gave_up: *const u8,
@@ -74,7 +75,7 @@ struct Gles {
     wake: i64, fd: i64,
     thread: Thread, software: bool, auto: bool, path: [32]u8, side: i64, name: [96]u8,
     // Memory for images, in bytes.
-    memory: i64,
+    memory: i64, priority: i32,
     // Only for the thread.
     done: u64, card: i64, device: *void, display: *void, context: *void, wanted: [2]GlesLayouts,
     program: u32, offset: i32, lost: *const u8, gl: GlesCalls,
@@ -133,13 +134,9 @@ fn gles_start(s: *Server, mode: u8, software: bool) -> bool {
     if software { let _ = env_set("LIBGL_ALWAYS_SOFTWARE", "1") }
     let g = gles_begin(s)
     if g == null { recover_close(&s.images); return false }
-    if gles_await(g, GLES_START_MS) && gles_attach(s, g) {
-        io_eprint("Drawing with OpenGL ES: ")
-        io_eprintln(&g.name[0])
-        return true
-    }
+    if gles_await(g, GLES_START_MS) && gles_attach(s, g) { return true }
     gles_say(gles_why(g))
-    let _ = gles_close(g as *void)
+    if !gles_abandon_start(g) { let _ = gles_close(g as *void) }
     recover_close(&s.images)
     return false
 }
@@ -188,6 +185,10 @@ fn gles_attach(s: *Server, g: *Gles) -> bool {
     r.draws = true
     r.stream.epoch = 1
     r.eager = g.software
+    io_eprint("Drawing with OpenGL ES: ")
+    io_eprint(&g.name[0])
+    io_eprint(", context priority ")
+    io_eprintln(gles_priority(g.priority))
     return true
 }
 
@@ -221,7 +222,23 @@ fn gles_drain(fd: i64) {
 }
 
 // The answer of the thread to its start.
+// The worker still probing after the startup deadline owns only its
+// private context and duplicate descriptors. No command has been sent.
+// Hand it final cleanup under the lock. A late success cannot attach.
+fn gles_abandon_start(g: *Gles) -> bool {
+    mutex_lock(&g.lock)
+    defer mutex_unlock(&g.lock)
+    if g.state != 0 { return false }
+    g.stop = true
+    g.left = true
+    g.abandoned = true
+    let _ = thread_detach(&g.thread)
+    return true
+}
+
 fn gles_await(g: *Gles, ms: i64) -> bool {
+    let mine = stall_wait_begin(STALL_RENDERER)
+    defer stall_wait_end(mine)
     let until = os_clock_ns() + ms * 1000000
     loop {
         let state = gles_answer(g)
@@ -349,6 +366,8 @@ fn gles_leave(g: *Gles) {
 // A thread that hangs in the driver is left behind with all it may still use.
 // The end of the process takes it along.
 fn gles_close(ctx: *void) -> bool {
+    let mine = stall_wait_begin(STALL_RENDERER)
+    defer stall_wait_end(mine)
     let g = ctx as *Gles
     let until = os_clock_ns() + GLES_STOP_MS * 1000000
     while !gles_quit(g) {
@@ -364,7 +383,7 @@ fn gles_close(ctx: *void) -> bool {
 
 fn gles_thread(g: *Gles) {
     var why = gles_open(g)
-    if why == null { why = gles_prove(g) }
+    if why == null && !gles_stopped(g) { why = gles_prove(g) }
     mutex_lock(&g.lock)
     g.why = why
     g.state = 1
@@ -374,6 +393,11 @@ fn gles_thread(g: *Gles) {
     if why == null { gles_work(g) }
     gles_shut(g)
     mutex_lock(&g.lock)
+    if g.abandoned {
+        mutex_unlock(&g.lock)
+        gles_free(g)
+        return
+    }
     g.ended = true
     let fd = g.fd
     mutex_unlock(&g.lock)
@@ -485,6 +509,45 @@ fn gles_drop(g: *Gles, copy: *DeviceCopy) {
     heap_free(image as *u8)
 }
 
+const EGL_PRIORITY: i32 = 0x3100
+const EGL_HIGH: i32 = 0x3101
+const EGL_MEDIUM: i32 = 0x3102
+const EGL_LOW: i32 = 0x3103
+const EGL_END: i32 = 0x3038
+
+fn gles_priority(level: i32) -> *const u8 {
+    if level == EGL_HIGH { return "high" }
+    if level == EGL_MEDIUM { return "normal" }
+    if level == EGL_LOW { return "low" }
+    return "unknown"
+}
+
+// EGL_IMG_context_priority is a hint. A driver may reject the request
+// outright or succeed at a lower level. Keep robustness on both attempts.
+fn gles_create_context(g: *Gles, list: *const u8) {
+    var options: [11]i32 = [0x3098, 3, 0x30fb, 0, EGL_END, 0, EGL_END, 0, EGL_END, 0, EGL_END]
+    var at: i64 = 4
+    if gles_has(list, "EGL_EXT_create_context_robustness") {
+        options[4] = 0x30bf // robust access
+        options[5] = 1
+        options[6] = 0x3138 // reset notification
+        options[7] = 0x31bf // lose context on reset
+        at = 8
+    }
+    let priority = gles_has(list, "EGL_IMG_context_priority")
+    g.priority = EGL_MEDIUM
+    if priority {
+        options[at] = EGL_PRIORITY
+        options[at + 1] = EGL_HIGH
+        g.context = g.gl.egl_context(g.display, null, null, &options[0])
+        options[at] = EGL_END
+    }
+    if g.context == null { g.context = g.gl.egl_context(g.display, null, null, &options[0]) }
+    if priority && g.context != null && g.gl.egl_query_context(g.display, g.context, EGL_PRIORITY, &g.priority) == 0 {
+        g.priority = 0
+    }
+}
+
 fn gles_open(g: *Gles) -> *const u8 {
     let missing = gles_load(&g.gl)
     if missing != null { return missing }
@@ -503,15 +566,7 @@ fn gles_open(g: *Gles) -> *const u8 {
         "EGL_KHR_no_config_context", "EGL_KHR_surfaceless_context"]
     for name in needed { if !gles_has(list, name) { return "EGL lacks an extension it needs" } }
     if gl.egl_bind(0x30a0) == 0 { return "EGL has no OpenGL ES" }
-    // Version 3.0, and with robustness word of a reset of the graphics card.
-    var options: [9]i32 = [0x3098, 3, 0x30fb, 0, 0x3038, 0, 0x3038, 0, 0x3038]
-    if gles_has(list, "EGL_EXT_create_context_robustness") {
-        options[4] = 0x30bf // robust access
-        options[5] = 1
-        options[6] = 0x3138 // reset notification
-        options[7] = 0x31bf // lose context on reset
-    }
-    g.context = gl.egl_context(g.display, null, null, &options[0])
+    gles_create_context(g, list)
     if g.context == null { return "there is no OpenGL ES 3 for this graphics card" }
     if gl.egl_current(g.display, null, null, g.context) == 0 { return "OpenGL ES cannot be used without a window" }
     let extensions = gl.string(0x1f03)

@@ -27,6 +27,8 @@ import input.gestures
 import input.input
 import input.frozen
 import input.accessx
+import input.xkb
+import graphics.colors
 import core.syncproto
 import display.present
 import backends.native.direct
@@ -53,6 +55,7 @@ const TOKEN_LISTENER: u64 = TOKEN_OWN | 0
 const TOKEN_ABSTRACT: u64 = TOKEN_OWN | 1
 const TOKEN_STOP: u64 = TOKEN_OWN | 2
 const TOKEN_HOST: u64 = TOKEN_OWN | 3
+const TOKEN_KEYMAP: u64 = TOKEN_OWN | 1u64 << 60
 const TOKEN_REPORT: u64 = TOKEN_OWN | 1u64 << 61
 // Outside the numbers of the seat and of ready fences.
 const TOKEN_RENDER: u64 = TOKEN_OWN | 1u64 << 62
@@ -217,7 +220,7 @@ fn input_full(c: *Client) -> bool {
 
 // Requests of this client can run now: nothing else holds it back.
 fn may_run(s: *Server, c: *Client) -> bool {
-    return !c.closing && !c.sync_wait && c.wake_ns == 0 && c.out_len <= MAX_OUTPUT / 2 &&
+    return !c.closing && !c.sync_wait && !c.xkb_parked && c.wake_ns == 0 && c.out_len <= MAX_OUTPUT / 2 &&
         (s.grab < 0 || s.grab == c.slot || !c.active || c.impervious)
 }
 
@@ -549,6 +552,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
             if ran { outcome = BATCH_YIELD } else { outcome = BATCH_EXPIRED }
             break
         }
+        if b[0] == XKB_OP && b[1] == 23 && xkb_waits(s, c, b[skip..len]) { outcome = BATCH_IDLE; break }
         if s.dri3 != null && cpu_waits(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
         if measure && c.pending_input_ns != 0 {
             metrics_input_wait(&s.metrics, max_i64(0, clock_ns() - c.pending_input_ns))
@@ -560,7 +564,8 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
             b[5] = b[1]
             write16(b, 6, ((len - 4) / 4) as u16, c.big)
         }
-        if c.taken_at == 0 { c.seq += 1 }
+        if c.taken_at == 0 && c.draw_stage != DRAW_CPU { c.seq += 1 }
+        if s.images.renderer.planned { c.draw_stage = DRAW_TRY }
         c.minor = b[1] as u16
         if s.images.renderer.draws { renderer_area(s, c, b[skip..len]) }
         let answer = c.passed + c.out_len as u64
@@ -573,8 +578,9 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         } else {
             dispatch_request(s, c, b[skip..len])
         }
-        if c.taken_at != 0 { output_taken(c, answer) }
         s.images.area_of = null
+        if gate_parked(c, b, skip, len) { outcome = BATCH_IDLE; break }
+        if c.taken_at != 0 { output_taken(c, answer) }
         c.start += len
         ran = true
         if request_light(b[skip], len) { budget.light += 1 } else { budget.light = 0 }
@@ -738,6 +744,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         deadline = deadline_earlier(deadline, accessx_deadline(s))
         deadline = deadline_earlier(deadline, renderer_deadline(s))
         deadline = deadline_earlier(deadline, card_deadline(s))
+        deadline = deadline_earlier(deadline, xkb_deadline(s))
         if accept_ns != 0 {
             if clock_ns() >= accept_ns {
                 accept_ns = 0
@@ -759,6 +766,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         poll_now = false
         freeze_expire(s)
         gesture_expire(s)
+        xkb_expire(s)
         if s.native_path != null && !native_event_batch(s, native, ep, events[..count]) { return 1 }
         var host_ready: bool
         for i in 0..count {
@@ -770,6 +778,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                 let _ = os_read(s.images.renderer.fd, &count as *u8, 8)
                 continue
             }
+            if token == TOKEN_KEYMAP { xkb_drain(s); continue }
             if token == TOKEN_REPORT {
                 var info: [128]u8
                 if os_read(s.metrics.asked, &info[0], 128) == 128 { metrics_report(&s.metrics, &s.images) }
@@ -904,6 +913,7 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8, own_auth: bool, s
     let ep = @syscall(291, 0x80000)
     if ep < 0 { return 1 }
     defer os_close(ep)
+    load_rgb_text()
     var host: HostDisplay
     defer host_close(&host)
     if s.nested {
@@ -963,6 +973,8 @@ fn run_server(s: *Server, display: *const u8, auth: *const u8, own_auth: bool, s
     // Threads of the renderer inherit the signal mask as well.
     let _ = renderer_start(s, renderer, software)
     if s.images.renderer.on && !watch_fd(ep, 1, s.images.renderer.fd, 1, TOKEN_RENDER) { renderer_close(s) }
+    xkb_start(s, ep)
+    defer xkb_close(s)
     io_print("Lopix ready on :")
     io_print(display)
     io_print("   XAUTHORITY=")

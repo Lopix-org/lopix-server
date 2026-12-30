@@ -3,6 +3,9 @@
 import std.fs
 import std.mem
 import std.os
+import std.sync
+import core.clock
+import protocol.transport
 import core.model
 import protocol.wire
 import input.input
@@ -1739,15 +1742,17 @@ fn xkb_parse_types(text: []const u8, rules: *XkbRulesTable,
     return true
 }
 
-fn xkb_parse_kbd_specs(symbols_spec: []const u8, types_spec: []const u8,
-                       compat_spec: []const u8, parsed: *LayoutList) -> bool {
-    var rules: XkbRulesTable
-    defer xkb_rules_free(&rules)
+// Only these three strings affect compilation. Keep the explicit wire
+// lengths as well as the bytes, even for a malformed name containing NUL.
+struct XkbSpec {
+    symbols: [256]u8, types: [256]u8, compat: [256]u8, ns: u8, nt: u8, nc: u8,
+}
+
+fn xkb_parse_kbd_specs(spec: *const XkbSpec, rules: *XkbRulesTable, parsed: *LayoutList) -> bool {
     var opt_count: i64
-    if !xkb_parse_symbols(symbols_spec, &rules, parsed, &opt_count) { return false }
-    if !xkb_parse_types(types_spec, &rules, parsed, &opt_count) { return false }
-    if !xkb_compat_valid(parsed, compat_spec) { return false }
-    return true
+    if !xkb_parse_symbols(spec.symbols[..spec.ns as i64], rules, parsed, &opt_count) { return false }
+    if !xkb_parse_types(spec.types[..spec.nt as i64], rules, parsed, &opt_count) { return false }
+    return xkb_compat_valid(parsed, spec.compat[..spec.nc as i64])
 }
 
 fn xkb_reload_notify(s: *Server, old_repeats: *const u8, group_changed: bool) {
@@ -1840,68 +1845,257 @@ fn xkb_reload_notify(s: *Server, old_repeats: *const u8, group_changed: bool) {
     if group_changed { xkb_state_event(s, 16, 0, 0, 23) }
 }
 
-fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
-    if q.len < 12 { send_error(c, XKB_OP, 16, 0); return }
-    let device = read16(q, 4, c.big)
+const XKB_SUPPORTED: u16 = 0x00bf
+
+// Also used before dispatch, when the first four bytes of a BIG-REQUEST
+// are still its extended length. No side effects or access to system files.
+fn xkb_components(q: []const u8, big: bool, spec: *XkbSpec, bad: *u32) -> u8 {
+    if q.len < 12 { return 16 }
+    let device = read16(q, 4, big)
     if device != 256 && device != 3 && device != 5 {
-        send_error(c, XKB_OP, XKB_ERROR, 0xff000000 | device as u32)
-        return
+        bad[0] = 0xff000000 | device as u32
+        return XKB_ERROR
     }
-    let need = read16(q, 6, c.big)
-    let want = read16(q, 8, c.big)
+    let need = read16(q, 6, big)
+    let want = read16(q, 8, big)
     if ((need | want) & 0xff00u16) != 0 {
-        send_error(c, XKB_OP, 2, (need | want) as u32)
-        return
+        bad[0] = (need | want) as u32
+        return 2
     }
-    if q[10] == 0 {
-        send_error(c, XKB_OP, 8, 0)
-        return
-    }
+    if q[10] == 0 { return 8 }
     var soff: [6]i64
     var slen: [6]i64
     var pos: i64 = 12
     for i in 0..6 {
-        if pos >= q.len { send_error(c, XKB_OP, 16, 0); return }
+        if pos >= q.len { return 16 }
         let n = q[pos] as i64
         pos += 1
-        if n > q.len - pos { send_error(c, XKB_OP, 16, 0); return }
+        if n > q.len - pos { return 16 }
         soff[i] = pos
         slen[i] = n
         pos += n
     }
-    if q.len != pad4(pos) { send_error(c, XKB_OP, 16, 0); return }
-    let supported: u16 = 0x00bf
-    if (need & ~supported) != 0 {
-        send_error(c, XKB_OP, 8, 0)
-        return
-    }
-    let keymap_spec = q[soff[0]..soff[0] + slen[0]]
-    let keycodes_spec = q[soff[1]..soff[1] + slen[1]]
-    let types_spec = q[soff[2]..soff[2] + slen[2]]
-    let compat_spec = q[soff[3]..soff[3] + slen[3]]
-    let symbols_spec = q[soff[4]..soff[4] + slen[4]]
-    let geometry_spec = q[soff[5]..soff[5] + slen[5]]
-    if keymap_spec.len != 0 {
-        send_error(c, XKB_OP, 8, 0)
-        return
-    }
-    if !xkb_accept_keycodes(keycodes_spec) || !xkb_accept_geometry(geometry_spec) {
-        send_error(c, XKB_OP, 8, 0)
-        return
-    }
+    if q.len != pad4(pos) { return 16 }
+    if (need & ~XKB_SUPPORTED) != 0 || slen[0] != 0 { return 8 }
+    if !xkb_accept_keycodes(q[soff[1]..soff[1] + slen[1]]) ||
+       !xkb_accept_geometry(q[soff[5]..soff[5] + slen[5]]) { return 8 }
+    spec.nt = slen[2] as u8
+    spec.nc = slen[3] as u8
+    spec.ns = slen[4] as u8
+    mem_copy_bytes(&spec.types[0], q.ptr + soff[2], slen[2])
+    mem_copy_bytes(&spec.compat[0], q.ptr + soff[3], slen[3])
+    mem_copy_bytes(&spec.symbols[0], q.ptr + soff[4], slen[4])
+    return 0
+}
+
+// A single job. Other requests stay in their own bounded input buffers,
+// with sequence numbers, replies and changes to live state still to come.
+// The worker never receives a Server, Client or pointer into a request.
+const XKB_MAPS = 4
+const XKB_LIMIT_NS: i64 = 5000000000
+struct XkbMap { spec: XkbSpec, build: *LayoutBuild }
+struct XkbWork {
+    lock: Mutex, more: CondVar, stop: bool, pending: bool, event: i64, thread: Thread,
+    // The worker owns the rules and its copy of the API. Job ownership
+    // passes under the lock on submission and back after the event.
+    rules: XkbRulesTable, api: LayoutAPI, job: XkbMap,
+    // Loop only until shutdown. A deadline of zero means a late job.
+    busy: bool, until: i64, slot: i64, serial: u32,
+    cache: [XKB_MAPS]XkbMap, next: i64,
+}
+
+fn xkb_compile_job(w: *XkbWork) -> *LayoutBuild {
     var parsed: LayoutList
-    if slen[4] > 255 || !xkb_parse_kbd_specs(symbols_spec, types_spec, compat_spec, &parsed) {
-        send_error(c, XKB_OP, 8, 0)
+    if !xkb_parse_kbd_specs(&w.job.spec, &w.rules, &parsed) { return null }
+    let build = heap_alloc(sizeof(LayoutBuild)) as *LayoutBuild
+    if build == null { return null }
+    if layout_build(&parsed, &w.api, build) { return build }
+    heap_free(build as *u8)
+    return null
+}
+
+fn xkb_worker(w: *XkbWork) {
+    loop {
+        mutex_lock(&w.lock)
+        while !w.pending && !w.stop { cond_wait(&w.more, &w.lock) }
+        if w.stop { mutex_unlock(&w.lock); break }
+        w.pending = false
+        mutex_unlock(&w.lock)
+        let build = xkb_compile_job(w)
+        mutex_lock(&w.lock)
+        w.job.build = build
+        mutex_unlock(&w.lock)
+        var one: u64 = 1
+        while os_write(w.event, &one as *u8, 8) == -4 {}
+    }
+    // The loop relinquishes all ownership at stop, even if the compiler
+    // still has not returned. Its eventfd stays valid until the last write.
+    os_close(w.event)
+    xkb_rules_free(&w.rules)
+    if w.job.build != null { heap_free(w.job.build as *u8) }
+    for i in 0..XKB_MAPS {
+        if w.cache[i].build != null { heap_free(w.cache[i].build as *u8) }
+    }
+    heap_free(w as *u8)
+}
+
+fn xkb_start(s: *Server, ep: i64) {
+    if !layout_open() || s.keymaps != null { return }
+    let w = heap_alloc_zeroed(sizeof(XkbWork)) as *XkbWork
+    if w == null { return }
+    w.api = layout_library.api
+    w.event = @syscall(290, 0, 0x80800)
+    if w.event < 0 { heap_free(w as *u8); return }
+    if watch_fd(ep, 1, w.event, 1, TOKEN_KEYMAP) {
+        w.thread = thread_spawn(xkb_worker, w)
+        if thread_valid(w.thread) {
+            s.keymaps = w
+            return
+        }
+    }
+    os_close(w.event)
+    heap_free(w as *u8)
+}
+
+struct XkbPoll { fd: i32, events: i16, ready: i16 }
+
+fn xkb_close(s: *Server) {
+    let w = s.keymaps
+    if w == null { return }
+    s.keymaps = null
+    // Dispatch has ended. Join the idle worker before the process checks
+    // for leaks. Only an unfinished compile can still be in outside code.
+    var idle = !w.busy
+    if !idle {
+        var event = XkbPoll { fd: w.event as i32, events: 1 }
+        let until = clock_ns() + 250000000
+        loop {
+            let left = until - clock_ns()
+            var ms: i64
+            if w.until != 0 && left > 0 { ms = left / 1000000 + 1 }
+            let n = @syscall(7, &event, 1, ms)
+            if n == -4 && ms > 0 { continue }
+            idle = n == 1 && (event.ready & 1) != 0
+            break
+        }
+    }
+    var thread = w.thread
+    mutex_lock(&w.lock)
+    w.stop = true
+    cond_notify_one(&w.more)
+    mutex_unlock(&w.lock)
+    if idle { let _ = thread_join(&thread) }
+    else { let _ = thread_detach(&thread) }
+}
+
+fn xkb_cached(w: *XkbWork, spec: *const XkbSpec) -> *LayoutBuild {
+    for i in 0..XKB_MAPS {
+        let m = &w.cache[i]
+        if m.build != null && mem_cmp_bytes(&m.spec as *const u8, spec as *const u8, sizeof(XkbSpec)) == 0 {
+            return m.build
+        }
+    }
+    return null
+}
+
+fn xkb_owner(s: *Server, w: *XkbWork) -> bool {
+    let c = &s.clients[w.slot]
+    return c.active && !c.failed && c.serial == w.serial && c.xkb_parked
+}
+
+// A stuck compiler costs one job. Keep serving cached maps and fail
+// misses with BadAlloc until it returns. Never start a replacement.
+fn xkb_deadline(s: *Server) -> i64 {
+    let w = s.keymaps
+    if w == null || !w.busy || w.until == 0 { return -1 }
+    return w.until
+}
+
+// Expire before visiting any client, even when the owner disconnected.
+// All parked clients then get one pass before the loop can sleep again.
+fn xkb_expire(s: *Server) {
+    let deadline = xkb_deadline(s)
+    if deadline < 0 || clock_ns() < deadline { return }
+    let w = s.keymaps
+    w.until = 0
+    if xkb_owner(s, w) { s.clients[w.slot].xkb_error = 11 }
+}
+
+fn xkb_drain(s: *Server) {
+    let w = s.keymaps
+    var count: u64
+    if w == null || os_read(w.event, &count as *u8, 8) != 8 { return }
+    mutex_lock(&w.lock)
+    let job = w.job
+    w.job.build = null
+    mutex_unlock(&w.lock)
+    xkb_expire(s)
+    w.busy = false
+    if w.until == 0 || !xkb_owner(s, w) {
+        if job.build != null { heap_free(job.build as *u8) }
         return
     }
-    var symbols_text: [256]u8
-    mem_copy_bytes(&symbols_text[0], q.ptr + soff[4], slen[4])
-    symbols_text[slen[4]] = 0
+    if job.build == null { s.clients[w.slot].xkb_error = 8; return }
+    let m = &w.cache[w.next]
+    if m.build != null { heap_free(m.build as *u8) }
+    m[0] = job
+    w.next = (w.next + 1) % XKB_MAPS
+}
+
+fn xkb_waits(s: *Server, c: *Client, q: []const u8) -> bool {
+    c.xkb_parked = false
+    if c.xkb_error != 0 { return false }
+    var spec: XkbSpec
+    var bad: u32
+    if xkb_components(q, c.big, &spec, &bad) != 0 { return false }
+    let w = s.keymaps
+    if w == null { c.xkb_error = 11; return false }
+    if xkb_cached(w, &spec) != null { return false }
+    if w.busy && w.until == 0 { c.xkb_error = 11; return false }
+    c.xkb_parked = true
+    if w.busy { return true }
+    w.slot = c.slot
+    w.serial = c.serial
+    w.busy = true
+    w.until = clock_ns() + XKB_LIMIT_NS
+    mutex_lock(&w.lock)
+    w.job.spec = spec
+    w.pending = true
+    cond_notify_one(&w.more)
+    mutex_unlock(&w.lock)
+    return true
+}
+
+fn xkb_install(s: *Server, spec: *const XkbSpec) -> bool {
+    if s.keymaps == null {
+        // Direct handler calls outside the transport (protocol unit tests).
+        // The live request gate fails closed if the worker could not start.
+        var rules: XkbRulesTable
+        defer xkb_rules_free(&rules)
+        var parsed: LayoutList
+        return xkb_parse_kbd_specs(spec, &rules, &parsed) && layout_reload(s, &parsed, &spec.symbols[0])
+    }
+    let build = xkb_cached(s.keymaps, spec)
+    return build != null && layout_commit(s, build, &spec.symbols[0])
+}
+
+fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
+    var spec: XkbSpec
+    var bad: u32
+    let error = xkb_components(q, c.big, &spec, &bad)
+    if error != 0 { send_error(c, XKB_OP, error, bad); return }
+    if c.xkb_error != 0 {
+        send_error(c, XKB_OP, c.xkb_error, 0)
+        c.xkb_error = 0
+        return
+    }
+    let need = read16(q, 6, c.big)
+    let want = read16(q, 8, c.big)
     let state = s.input as *InputState
     let old_group = state.group
     var old_repeats: [32]u8
     mem_copy_bytes(&old_repeats[0], &state.control.repeats[0], 32)
-    if !layout_reload(s, &parsed, &symbols_text[0]) {
+    if !xkb_install(s, &spec) {
         send_error(c, XKB_OP, 8, 0)
         return
     }
@@ -1910,7 +2104,7 @@ fn xkb_get_kbd_by_name(s: *Server, c: *Client, q: []const u8) {
     state.group = effective
     xkb_reload_notify(s, &old_repeats[0], group_changed)
 
-    let requested = (need | want) & supported
+    let requested = (need | want) & XKB_SUPPORTED
     let found = requested
     let reported = requested
     var mapbuf: [122880]u8

@@ -35,6 +35,7 @@ import display.composite_device
 import display.fronts
 import display.scene_part
 import gpu.dri3
+import gpu.card_work
 import graphics.draw
 import graphics.image
 import graphics.pixman
@@ -44,6 +45,7 @@ import graphics.render_gate
 import graphics.shm_memory
 import graphics.show
 import graphics.stream
+import graphics.stream_replay
 import graphics.transfer
 
 // Commands on the way. They bound what a slow device can hold back, and one
@@ -93,7 +95,7 @@ struct DeviceCopy { id: u64, width: i64, height: i64, depth: u8, bytes: i64, dat
     // Its renderer has ended. Only the memory is left to free.
     dead: bool,
     // Its contents in main memory while a failure is made good.
-    shadow: *u32, exact: bool, owed: bool }
+    shadow: *u32, exact: bool, owed: bool, recovering: bool }
 
 // What a command reads: an image of the device, or a graphics buffer when there
 // is one. Then `copy` is only a place for what the renderer makes of the buffer.
@@ -156,8 +158,8 @@ struct RenderJob {
     command: RenderCommand, sent_ns: i64, account: *Account,
     source: *Image, target: *Image, region: PxRegion, save_bytes: i64,
     repair: PxRegion,
-    // The contents go here and not to the image.
-    shadow: *u32,
+    // A shadow save hands its owned buffer to this exact copy on success.
+    shadow: *DeviceCopy, maps: ReplayMaps,
     drawable: u32, x: i32, y: i32, done: fn(*Server, *RenderJob, bool), data: *void,
     // A RENDER_SAVE that goes straight into the memory of a client, and whoever waits
     // for it. See graphics/read.fsc.
@@ -201,8 +203,14 @@ struct Renderer {
     // A result was taken or published since the last look.
     moved: bool,
     failures: i64,
+    // Failed jobs waiting for a mapping or another turn.
+    retry_ns: i64, map_key: u64, prepared: bool,
     // A request of this client waits for all jobs since then.
     asked_ns: i64, asked_slot: i64,
+    // Earliest expiry of an image yield that held a device writer.
+    yield_ns: i64,
+    // Only between the gate and dispatch of this request.
+    planned: bool,
     // The picture on the screen waits for contents since then.
     paint_ns: i64,
     // The device painted a monitor for the last time then, or never.
@@ -254,6 +262,7 @@ fn renderer_bury(r: *Renderer) {
 
 // Whether opening this image has to wait.
 fn renderer_conflict(r: *Renderer, image: *Image, write: bool) -> bool {
+    if stream_recovering(image) { return true }
     if r.open == 0 || image == null { return false }
     for i in 0..RENDER_JOBS {
         let job = &r.jobs[i]
@@ -316,7 +325,15 @@ fn renderer_trim(all: *Images) {
 fn renderer_ensure(r: *Renderer, image: *Image) -> bool {
     r.stream.uses += 1
     image.used = r.stream.uses
-    if image.copy != null { return true }
+    if image.copy != null {
+        // Keep resident copies newest first, so a large allocation only
+        // walks the eviction candidates once, regardless of its size.
+        if image.buffer == null && image.prev != null {
+            image_unlink(&image.all.copies, image)
+            image_link(&image.all.copies, image)
+        }
+        return true
+    }
     if image.buffer != null {
         // The buffer has the pixels, so this takes nothing from the limit.
         let copy = heap_alloc_zeroed(sizeof(DeviceCopy)) as *DeviceCopy
@@ -388,6 +405,7 @@ fn renderer_submit(s: *Server, ask: *const RenderAsk) -> i64 {
     let r = &s.images.renderer
     let target = ask.target
     let source = ask.source
+    if r.stream.replay.cursor != null { return RENDER_WAIT }
     if !r.on || r.lost || r.tired || r.resting || target == null || (ask.kind != RENDER_FILL && ask.kind != RENDER_COPY) { return RENDER_NO }
     if ask.kind == RENDER_COPY && (source == null || source.depth != target.depth || image_same_storage(source, target)) { return RENDER_NO }
     if ask.kind == RENDER_FILL && source != null { return RENDER_NO }
@@ -417,6 +435,7 @@ fn renderer_submit(s: *Server, ask: *const RenderAsk) -> i64 {
         }
     }
     if ready && region.extents.x1 == region.extents.x2 { ready = false }
+    stream_begin(r)
     if ready && source != null { ready = renderer_ensure(r, source) && (!r.draws || stream_sync(r, source)) }
     var command = RenderCommand { kind: ask.kind, dx: ask.dx, dy: ask.dy, pixel: ask.pixel }
     if ready && target.buffer != null {
@@ -574,7 +593,11 @@ fn renderer_count(r: *Renderer, job: *RenderJob) {
 fn renderer_saved(r: *Renderer, job: *RenderJob, ok: bool) {
     let image = job.source
     if job.shadow != null {
-        if ok { mem_copy_bytes(job.shadow as *u8, job.command.save as *u8, image.width * image.height * 4) }
+        if ok {
+            job.shadow.shadow = job.command.save
+            job.command.save = null
+            job.save_bytes = 0
+        }
         return
     }
     if image.saving == job.serial { image.saving = 0 }
@@ -618,6 +641,7 @@ fn renderer_redo(r: *Renderer, job: *RenderJob) {
     r.moved = true
     let source = job.source
     let target = job.target
+    if job.maps.failed { return }
     if source != null && !image_open(source, false) { return }
     if !image_open(target, true) { return }
     var from: RenderRows
@@ -647,7 +671,19 @@ fn renderer_rows(image: *Image, read_only: bool, rows: *RenderRows) -> bool {
     let buf = image.buffer
     if buf == null { rows[0] = RenderRows { pixels: image.pixels, pitch: image.width }; return true }
     let before = buf.pixels != null
-    if !dri3_begin(buf, read_only) { return false }
+    let key = image.all.renderer.map_key
+    if key != 0 && card_serves(buf) {
+        let previous = buf.state.card.key
+        buf.state.card.key = key
+        defer buf.state.card.key = previous
+        if !dri3_begin(buf, read_only) { return false }
+    } else if buf.mapping != null && image.all.renderer.prepared {
+        // Recheck a linear fence without waiting if it changed after the poll.
+        let previous = buf.state.expired
+        buf.state.expired = buf
+        defer buf.state.expired = previous
+        if !dri3_begin(buf, read_only) { return false }
+    } else if !dri3_begin(buf, read_only) { return false }
     rows[0] = RenderRows { pixels: buf.pixels, pitch: buf.pitch }
     if !before { rows.opened = buf }
     return true
@@ -673,7 +709,7 @@ fn renderer_lose(all: *Images, why: *const u8) {
     io_eprintln(". The processor draws")
     var image = all.copies
     while image != null {
-        if image.memory != image.serial {
+        if image.memory != image.serial && !stream_recovering(image) {
             image_changed(image)
             image.memory = image.serial
             image.lost = true
@@ -701,6 +737,15 @@ fn renderer_lose(all: *Images, why: *const u8) {
 // Take one more result, or give the renderer up.
 fn renderer_step(all: *Images) {
     let r = &all.renderer
+    if r.stream.replay.cursor == null { renderer_wait(all) }
+    while r.stream.replay.cursor != null {
+        stream_replay_tick(all, true)
+        if r.stream.replay.cursor != null && r.stream.replay.wake < 0 { renderer_wait(all) }
+    }
+}
+
+fn renderer_wait(all: *Images) {
+    let r = &all.renderer
     if r.lost { return }
     var result: RenderResult
     let from = os_clock_ns()
@@ -722,9 +767,16 @@ fn renderer_settle(r: *Renderer, image: *Image, write: bool) {
 }
 
 fn renderer_redo_one(r: *Renderer) -> bool {
-    if r.open == 0 { return false }
+    if r.open == 0 || r.stream.replay.cursor != null { return false }
     for i in 0..RENDER_JOBS {
-        if r.jobs[i].state == JOB_FAILED { renderer_redo(r, &r.jobs[i]); return true }
+        let job = &r.jobs[i]
+        if job.state == JOB_FAILED {
+            var source: *DriBuffer
+            if job.source != null { source = job.source.buffer }
+            replay_release(&job.maps, source, job.target.buffer)
+            renderer_redo(r, job)
+            return true
+        }
     }
     return false
 }
@@ -743,6 +795,7 @@ fn renderer_save_bytes(image: *Image) -> i64 {
 // contents, because commands before it have run and later ones have not.
 fn renderer_save(r: *Renderer, image: *Image, must: bool) -> bool {
     // What was drawn since then is asked for after that.
+    if stream_recovering(image) { return false }
     if image.saving == image.serial || (image.saving != 0 && r.draws) { return true }
     if !r.on || r.lost || image.copy == null { return false }
     var job: *RenderJob
@@ -791,7 +844,7 @@ fn renderer_free(job: *RenderJob) {
     if job.memory != null {
         memory_drop(job.memory)
         pixman_region32_fini(&job.region)
-    } else if job.command.save != null {
+    } else if job.command.save != null || job.shadow != null {
         job.source.all.owned -= job.save_bytes
         job.source.all.server.owned -= job.save_bytes
         heap_free(job.command.save as *u8)
@@ -833,6 +886,36 @@ fn renderer_saving_bytes(r: *Renderer, image: *Image) -> i64 {
 
 fn renderer_saving(r: *Renderer) -> bool {
     for i in RENDER_JOBS..RENDER_PLACES { if r.jobs[i].state == JOB_SENT { return true } }
+    return false
+}
+
+// Two windows may update the same backing even when they do not share
+// their own pixels. The outermost backing covers nested redirects too.
+fn renderer_backing(s: *Server, job: *RenderJob) -> *CompositeBacking {
+    var w = find_window(s, job.drawable)
+    if w == null || w.image != job.target { return null }
+    var back = w.store
+    while w != null {
+        let redirect = w.composite as *Redirect
+        if redirect != null && redirect.backing != null { back = redirect.backing }
+        w = w.meta.parent
+    }
+    return back
+}
+
+// A delayed save or retry orders subsequent events for its client and
+// its images. Another client's independent frame can already be published.
+fn renderer_preceded(s: *Server, job: *RenderJob) -> bool {
+    let r = &s.images.renderer
+    let back = renderer_backing(s, job)
+    for i in 0..RENDER_JOBS {
+        let earlier = &r.jobs[i]
+        if earlier.state == JOB_FREE || earlier.command.id >= job.command.id { continue }
+        if earlier.account == job.account || image_same_storage(earlier.target, job.target) ||
+            (earlier.source != null && image_same_storage(earlier.source, job.target)) ||
+            (job.source != null && image_same_storage(job.source, earlier.target)) ||
+            (back != null && back == renderer_backing(s, earlier)) { return true }
+    }
     return false
 }
 
@@ -889,6 +972,38 @@ fn renderer_expose_lost(s: *Server) {
     while image != null { image.lost = false; image = image.next }
 }
 
+// A failed job keeps both images until publication. First ask for all its
+// inputs. A ready pair is used immediately, under the same mapping key.
+fn renderer_retries(r: *Renderer, room: *i64) {
+    r.retry_ns = -1
+    for i in 0..RENDER_JOBS {
+        let job = &r.jobs[i]
+        if job.state != JOB_FAILED { continue }
+        if room[0] == 0 { r.retry_ns = 0; return }
+        var waits: bool
+        for image in [job.source, job.target] {
+            if image == null || image.memory == image.serial { continue }
+            if renderer_save(r, image, true) || renderer_saving(r) { waits = true }
+            else { job.maps.failed = true }
+        }
+        if waits { continue }
+        var source: *DriBuffer
+        if job.source != null { source = job.source.buffer }
+        let target = job.target.buffer
+        let a = replay_wait_map(&job.maps, source, CARD_READ)
+        let b = replay_wait_map(&job.maps, target, CARD_BOTH)
+        if !job.maps.failed && (a || b) { r.retry_ns = os_clock_ns() + CARD_LOOK_NS; continue }
+        r.map_key = job.maps.key
+        r.prepared = true
+        renderer_redo(r, job)
+        r.prepared = false
+        r.map_key = 0
+        replay_release(&job.maps, source, target)
+        room[0] -= 1
+        if job.target.bytes >= REPLAY_BYTES { room[0] = 0 }
+    }
+}
+
 // Take what is ready and tell everybody. Never waits. True when requests that
 // were held back may go on.
 fn renderer_poll(s: *Server) -> bool {
@@ -901,8 +1016,25 @@ fn renderer_poll(s: *Server) -> bool {
     }
     let late = renderer_oldest(r)
     if late != 0 && os_clock_ns() - late >= RENDER_WAIT_NS { renderer_lose(&s.images, RENDER_SILENT) }
-    while renderer_redo_one(r) {}
-    stream_quiet(&s.images)
+    if r.yield_ns != 0 && os_clock_ns() >= r.yield_ns { r.yield_ns = 0; r.moved = true }
+    if r.stream.replay.cursor != null { stream_replay_tick(&s.images, false) }
+    if r.stream.replay.cursor != null {
+        let moved = r.moved
+        r.moved = false
+        return moved
+    }
+    var room: i64 = 4
+    if r.open != 0 && r.pending != 0 {
+        renderer_retries(r, &room)
+        // Some renderers already have the requested saves. Take ready
+        // answers without extending the work limit or waiting for one.
+        if room != 0 && renderer_saving(r) && r.ops.next(r.ctx, 0, &result) {
+            renderer_take(&s.images, &result)
+            if r.stream.replay.cursor != null { return true }
+            renderer_retries(r, &room)
+        }
+    }
+    if !s.reset_pending { stream_quiet(&s.images) }
     for i in 0..RENDER_JOBS {
         if r.jobs[i].state == JOB_DONE { let _ = renderer_ready(s, &r.jobs[i]) }
     }
@@ -910,9 +1042,10 @@ fn renderer_poll(s: *Server) -> bool {
         var first: *RenderJob
         for k in 0..RENDER_JOBS {
             let job = &r.jobs[k]
-            if job.state == JOB_DONE && (first == null || job.command.id < first.command.id) { first = job }
+            if job.state == JOB_DONE && !job.waits && (first == null || job.command.id < first.command.id) { first = job }
         }
-        if first == null || !renderer_ready(s, first) { break }
+        if first == null { break }
+        if renderer_preceded(s, first) { first.waits = true; continue }
         renderer_publish(s, first)
     }
     if r.lost { renderer_expose_lost(s) }
@@ -930,7 +1063,7 @@ fn renderer_oldest(r: *Renderer) -> i64 {
     // own deadline and the worker still wakes the loop.
     if r.lost { return 0 }
     var oldest: i64
-    if r.stream.first != null { oldest = r.stream.first.sent_ns }
+    if r.stream.first != null && r.stream.replay.cursor == null { oldest = r.stream.first.sent_ns }
     oldest = show_oldest(r, oldest)
     if r.open == 0 && oldest == 0 { return 0 }
     for i in 0..RENDER_PLACES {
@@ -960,23 +1093,43 @@ fn renderer_wakes(s: *Server) -> i64 {
 
 fn renderer_due(s: *Server) -> i64 {
     let r = &s.images.renderer
-    for i in 0..RENDER_JOBS {
-        if r.jobs[i].state == JOB_FAILED || (r.jobs[i].state == JOB_DONE && !r.jobs[i].waits) { return 0 }
-    }
-    // Also for what another part of the loop has taken since the last poll.
     if r.moved { return 0 }
-    if r.lost && r.paint_ns != 0 && os_clock_ns() < r.lost_ns + PAINT_LOST_NS { return r.lost_ns + PAINT_LOST_NS }
+    var due: i64 = -1
+    if r.stream.replay.cursor != null { due = r.stream.replay.wake }
+    else {
+        for i in 0..RENDER_JOBS {
+            if r.jobs[i].state == JOB_DONE && !r.jobs[i].waits { return 0 }
+            if r.jobs[i].state == JOB_FAILED { due = r.retry_ns }
+        }
+    }
+    if r.yield_ns != 0 && (due < 0 || r.yield_ns < due) { due = r.yield_ns }
+    if r.lost && r.paint_ns != 0 && os_clock_ns() < r.lost_ns + PAINT_LOST_NS {
+        let lost_due = r.lost_ns + PAINT_LOST_NS
+        if due < 0 || lost_due < due { due = lost_due }
+    }
     let oldest = renderer_oldest(r)
-    if oldest == 0 { return stream_deadline(r) }
+    if oldest == 0 {
+        if r.stream.replay.cursor != null || s.reset_pending { return due }
+        let quiet = stream_deadline(r)
+        if quiet >= 0 && (due < 0 || quiet < due) { due = quiet }
+        return due
+    }
     // The screen waits for a shorter time than others.
     if r.paint_ns != 0 {
         let patience = r.paint_ns + PAINT_PATIENCE_NS
-        if patience > os_clock_ns() { return patience }
+        if patience > os_clock_ns() && (due < 0 || patience < due) { return patience }
     }
-    return oldest + RENDER_WAIT_NS
+    let wait_due = oldest + RENDER_WAIT_NS
+    if due < 0 || wait_due < due { due = wait_due }
+    return due
 }
 
-fn renderer_busy(s: *Server) -> bool { return s.images.renderer.pending != 0 }
+// The old session must reach renderer_drain with no work left to wait
+// for. Saves have no pending frame, and the stream has no job slot.
+fn renderer_busy(s: *Server) -> bool {
+    let r = &s.images.renderer
+    return r.pending != 0 || r.open != 0 || r.stream.first != null
+}
 
 // Finish all jobs while the windows and pixmaps they were for still exist.
 fn renderer_drain(s: *Server) {
@@ -995,10 +1148,11 @@ fn renderer_close(s: *Server) {
     let r = &s.images.renderer
     if !r.on { return }
     renderer_drain(s)
-    // Those that main memory did after a failure are done here as well then.
+    // Take only completions already here. The worker keeps its remaining
+    // commands until close joins it, when renderer_bury releases them.
     var result: RenderResult
     for i in 0..RENDER_PLACES {
-        if r.stream.kept == null || !r.ops.next(r.ctx, RENDER_WAIT_NS / 10, &result) { break }
+        if r.stream.kept == null || r.lost || !r.ops.next(r.ctx, 0, &result) { break }
         renderer_take(&s.images, &result)
     }
     while s.images.copies != null {

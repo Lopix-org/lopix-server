@@ -198,10 +198,14 @@ fn lay_pointer(i: i64, onto: *u32, width: i64, height: i64) -> bool {
 
 // The number of pixels where the monitor differs from the processor's picture.
 fn differs(i: i64) -> i64 {
+    if head(i).plates.shown == 0 && !by_processor { return -1 }
+    return display_difference(i, -1, false)
+}
+
+fn display_difference(i: i64, lock: i64, corner: bool) -> i64 {
     let s = server
     let k = head(i)
     let plate = k.plates.shown
-    if plate == 0 && !by_processor { return -1 }
     let width = k.mode.width as i64
     let height = k.mode.height as i64
     let pixels = heap_alloc_zeroed(width * height * 8) as *u32
@@ -220,19 +224,29 @@ fn differs(i: i64) -> i64 {
         for y in 0..height { mem_copy_bytes((shown + y * width) as *u8, (buf.pixels as *u8) + y * buf.pitch as i64, width * 4) }
     }
     if !lay_pointer(i, shown, width, height) { return -1 }
-    var want = ScanBuffer { pixels: pixels, pitch: width as u32 * 4, size: (width * height * 4) as u64 }
-    s.metrics.on = false
-    k.disabled = false
-    let bare = k.pointer.bare
-    k.pointer.bare = false
-    let list = &s.outputs[i].monitor.list
-    let view = rr.mode_active(&k.options)
-    let rot = rr.mode_rotation(list)
-    renderer_paint_now(s)
-    if view != null && view.scale != 0 { let _ = scale_paint(k, s, &want, list.x, list.y, view, &k.mode, rot) }
-    else { let _ = kms_paint(k, s, &want, list.x, list.y, &k.mode, rot) }
-    s.metrics.on = true
-    k.pointer.bare = bare
+    if lock >= 0 {
+        // Check every pixel against the lock itself. Reading the renderer
+        // for a reference here would also save the lock to main memory
+        // before loss, masking an old desktop in the processor's copy.
+        if width != WIDE || height != HIGH { return -1 }
+        for n in 0..width * height { pixels[n] = lock as u32 }
+        if corner { for y in 0..9 { for x in 0..9 { pixels[y * width + x] = 0xff0000 } } }
+        scanout_cursor(s, pixels, width)
+    } else {
+        var want = ScanBuffer { pixels: pixels, pitch: width as u32 * 4, size: (width * height * 4) as u64 }
+        s.metrics.on = false
+        k.disabled = false
+        let bare = k.pointer.bare
+        k.pointer.bare = false
+        let list = &s.outputs[i].monitor.list
+        let view = rr.mode_active(&k.options)
+        let rot = rr.mode_rotation(list)
+        renderer_paint_now(s)
+        if view != null && view.scale != 0 { let _ = scale_paint(k, s, &want, list.x, list.y, view, &k.mode, rot) }
+        else { let _ = kms_paint(k, s, &want, list.x, list.y, &k.mode, rot) }
+        s.metrics.on = true
+        k.pointer.bare = bare
+    }
     var wrong: i64
     for y in 0..height { for x in 0..width { if ((shown[y * width + x] ^ pixels[y * width + x]) & 0xffffff) != 0 { wrong += 1 } } }
     return wrong
@@ -420,6 +434,46 @@ fn retry_wake(k: *Kms) {
     test_expect(tick_head(server, &native, k, &server.outputs[k.index].monitor, now + 1000000) == 3, "an early turn leaves three milliseconds")
 }
 
+// Compare each buffer when it reaches the monitor. The second change is
+// cursor damage only, so repainting the other buffer needs its own history.
+fn both_pictures(plates: bool) -> bool { return both_match(plates, -1, false) }
+
+fn both_match(plates: bool, lock: i64, corner: bool) -> bool {
+    let k = head(0)
+    var first: u32
+    for turn in 0..2 {
+        if !rest() || (k.plates.shown != 0) != plates || display_difference(0, lock, corner) != 0 { return false }
+        if plates && shows(0) != k.plates.list[k.plates.shown - 1].fb { return false }
+        if turn == 0 { first = shows(0); k.cursor_dirty = true }
+    }
+    return shows(0) != first
+}
+
+fn small_repairs() {
+    let s = server
+    let c = &s.clients[0]
+    let k = head(0)
+    let w = c.base + 10
+    test_expect(both_pictures(false), "both processor buffers start with the scene")
+    let bytes = s.metrics.screen_cpu_bytes
+    for j in 0..3 {
+        fill(s, c, w, 0x884422 + j, wide(2 + j * 6, 3), wide(4, 5))
+        test_expect(both_pictures(false), "both processor buffers after a small change with the renderer on")
+    }
+    let written = s.metrics.screen_cpu_bytes - bytes
+    test_expect(written >= 6 * 4 * 5 * 4 && written < WIDE * HIGH * 4, "six little repairs cost less than one full frame")
+    if k.plates.state != PLATES_READY { return }
+    k.plates.until_ns = 0
+    fill(s, c, w, 0x123456, wide(3, 12), wide(4, 5))
+    test_expect(both_pictures(true), "both plates after the processor")
+    let before = s.metrics.screen_cpu_bytes
+    drm.fail_at = drm.commits + 1
+    drm.fail = -22
+    fill(s, c, w, 0x654321, wide(16, 17), wide(4, 5))
+    test_expect(both_pictures(false), "both buffers catch up with the plates and the refused flip")
+    test_expect(s.metrics.screen_cpu_bytes - before < WIDE * HIGH * 4, "plate flips keep the processor's damage history")
+}
+
 fn failures() {
     if !start(1, true) { test_expect(false, "an output"); return }
     let s = server
@@ -439,6 +493,7 @@ fn failures() {
     fill(s, c, w, 0x102030, 0, wide(70, 50))
     var cpu = m.screen_cpu[SCREEN_FAILED]
     test_expect(rest() && k.plates.shown == 0 && m.screen_cpu[SCREEN_FAILED] > cpu && blank(0) > 1000, "after a refusal the processor paints")
+    small_repairs()
     k.plates.until_ns = 0
     fill(s, c, w, 0x102031, 0, wide(70, 50))
     test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "and later the renderer again")
@@ -477,7 +532,11 @@ fn failures() {
     fill(s, c, c.base + 70, 0x55, 0, wide(WIDE, HIGH))
     power_wake(s)
     test_expect(ours(k, 0) && k.screens[k.front].pixels[WIDE * 50 + 80] == 0x55, "the lock is there with the light")
-    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "and stays")
+    test_expect(both_match(true, 0x55, false), "the lock stays on both plates")
+    k.plates.until_ns = os_clock_ns() + PLATES_REST_NS
+    k.cursor_dirty = true
+    test_expect(both_match(false, 0x55, false), "the lock covers both processor buffers")
+    k.plates.until_ns = 0
 
     // A compositor paints everything in the overlay, and then the device goes.
     ask(s, c, 10, 0, [(c.base + 70) as i64][..])
@@ -485,10 +544,14 @@ fn failures() {
     let overlay = read32(c.output[0..c.out_len], 8, false)
     ask(s, c, RENDER_OPCODE, 4, [(c.base + 120) as i64, overlay as i64, RF_RGB as i64, 0][..])
     ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0x8000, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
-    test_expect(rest() && k.plates.shown != 0 && differs(0) == 0, "the overlay")
+    k.plates.until_ns = os_clock_ns() + PLATES_REST_NS
+    test_expect(both_pictures(false), "both processor buffers hold the unlocked desktop")
+    k.plates.until_ns = 0
+    k.cursor_dirty = true
+    test_expect(both_pictures(true), "both plates hold the unlocked desktop")
     // The desktop from before comes back to main memory, the lock does not.
     ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
-    test_expect(rest(), "locked")
+    test_expect(both_match(true, 0, false), "the lock replaces the desktop on both plates")
     let shown = k.plates.shown
     let frames = m.screen_cpu[SCREEN_FAILED]
     plate_set_lose_in(r, 1)
@@ -497,18 +560,18 @@ fn failures() {
     go()
     test_expect(r.lost && k.plates.shown == shown && m.screen_cpu[SCREEN_FAILED] == frames, "the last picture stays for a moment")
     r.lost_ns = 1
-    test_expect(rest() && k.plates.shown == 0 && (k.screens[k.front].pixels[WIDE * 50 + 80] & 0xffffff) == 0, "no desktop from before the lock")
+    test_expect(both_match(false, 0, false), "no desktop on either processor buffer after loss")
     // Neither when a new renderer loads what main memory has, nor when only a
     // corner is drawn again.
     test_expect(recovered(0), "another renderer")
     for i in 0..5 { s.repaint = true; test_expect(rest(), "it paints"); if k.plates.shown != 0 { break } }
-    test_expect(k.plates.shown != 0 && plate_pixel(0, 80, 50) == 0, "and shows no desktop either")
+    test_expect(both_match(true, 0, false), "neither new plate shows the desktop")
     ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0xffff, 0xffff << 16, 0, wide(9, 9)][..])
-    test_expect(rest() && k.plates.shown != 0 && plate_pixel(0, 80, 50) == 0 && plate_pixel(0, 4, 4) == 0xff0000, "with a corner of the lock drawn again")
+    test_expect(both_match(true, 0, true), "both new plates with only a corner of the lock drawn again")
     ask(s, c, 73, 2, [ROOT as i64, wide(80, 50), wide(1, 1), 0xffffffff][..])
     test_expect(c.out_len >= 36 && (read32(c.output[0..c.out_len], c.out_len - 4, false) & 0xffffff) == 0, "nor to a program that reads the screen")
     ask(s, c, RENDER_OPCODE, 26, [1, (c.base + 120) as i64, 0xffff, 0xffff << 16, 0, wide(WIDE, HIGH)][..])
-    test_expect(rest() && plate_pixel(0, 80, 50) == 0xff0000, "drawn again, it is shown")
+    test_expect(both_match(true, 0xff0000, false), "the fully redrawn lock on both plates")
     release()
     test_expect(drm.shown_removed == 0, "all buffers were off the screen when they went")
 }
@@ -532,6 +595,7 @@ fn refusals() {
             let tries = made
             fill(server, &server.clients[0], server.clients[0].base + 10, 0x334455, 0, wide(70, 50))
             test_expect(rest() && made == tries, "and nobody tries again for each picture")
+            small_repairs()
         }
         release()
     }
@@ -1326,6 +1390,53 @@ fn registrations() {
     test_expect(!registered(id), "S15: dropping the buffer drops its registration")
 }
 
+// The driver only finds out about a cable at a full probe. Keep sending
+// frames while plugging and unplugging the other monitor, then the game's.
+fn game_ports() {
+    refresh = 2
+    pointer_planes = true
+    if !start(2, true) || !game_start() { test_expect(false, "a game with two monitors"); return }
+    let s = server
+    let p = &native.ports
+    drm.lazy = true
+    game_runs("the first monitor shows the game")
+    for way in 0..2 {
+        // Start with a lit second head. It returns disabled after a replug.
+        if way == 0 { p.fd = -1 } else { p.fd = queue }
+        for plug in 0..2 {
+            test_expect(game_frame(plug) && held(), "another frame before changing the cable")
+            drm.links[1].connection = (2 - plug) as i32
+            if way == 1 { ports_event(p, os_clock_ns() - PORT_REST_NS) }
+            else { p.slow_ns = os_clock_ns() }
+            for i in 0..8 { game_turn() }
+            test_expect(held() && head(1).active == (plug == 1), "a cable change during direct scanout, by event or slow probe")
+            if way == 1 && plug == 0 {
+                let checks = drm.queries[0]
+                let probes = drm.probes[1]
+                for i in 0..4 {
+                    p.look_ns = 1
+                    head(0).poll_ns = os_clock_ns()
+                    p.ask_ns = 1
+                    s.ports_asked = true
+                    game_turn()
+                }
+                test_expect(held() && drm.queries[0] == checks && drm.probes[1] == probes,
+                    "no speculative look at the game or full probe for a client while events work")
+            }
+        }
+    }
+    p.fd = -1
+    drm.links[0].connection = 2
+    p.slow_ns = os_clock_ns()
+    for i in 0..8 { game_turn() }
+    test_expect(!head(0).active && !direct_busy(s), "a silent unplug of the game monitor itself releases its image")
+    if direct_busy(s) { let _ = game_rest() }
+    game_end()
+    release()
+    pointer_planes = false
+    refresh = 0
+}
+
 fn game() {
     refresh = 2
     pointer_planes = true
@@ -1336,6 +1447,13 @@ fn game() {
     rec.rest_ns = 1000000
     registrations()
     game_runs("its own images, and the monitor waits for them")
+
+    head(0).plates.until_ns = os_clock_ns() + PLATES_REST_NS
+    test_expect(game_rest() && both_pictures(false), "both processor buffers after direct scanout")
+    head(0).plates.until_ns = 0
+    s.repaint = true
+    test_expect(both_pictures(true), "both plates after direct scanout")
+    game_runs("direct scanout takes over again")
 
     // Another VT, without the control and with it.
     for way in 0..2 {
@@ -1415,6 +1533,18 @@ fn game() {
     if plate_use_vulkan() { game_page_limit = 2048 }
     test_expect(last.files <= first.files + 1 && last.threads <= first.threads && last.pages - first.pages < game_page_limit, "no descriptor, thread or memory stays")
     test_expect(last.handles == 0 && drm.bad_handle == 0 && last.dumb <= first.dumb && last.frames <= first.frames && last.blobs <= first.blobs, "nothing on the card stays")
+    // Cover an actual directly scanned game. Previously displayed game
+    // frames must stay hidden on both output paths and on both buffers.
+    game_runs("direct scanout before a lock")
+    head(0).plates.until_ns = os_clock_ns() + PLATES_REST_NS
+    let cover = w.base + 70
+    ask(s, w, 1, 24, [cover as i64, ROOT as i64, 0, wide(WIDE, HIGH), 0, VISUAL as i64, 2, 0x77][..])
+    ask(s, w, 8, 0, [cover as i64][..])
+    fill(s, w, cover, 0x55, 0, wide(WIDE, HIGH))
+    test_expect(game_rest() && both_match(false, 0x55, false), "both processor buffers hide the game behind the lock")
+    head(0).plates.until_ns = 0
+    head(0).cursor_dirty = true
+    test_expect(both_match(true, 0x55, false), "both plates keep the game behind the lock")
     game_end()
     release()
     test_expect(vrr_value() == 0 && no_blobs_left() && drm.dumb == 0, "the card goes back at the fixed refresh")
@@ -1548,7 +1678,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         53 => { comes_and_goes(true); comes_and_goes(false) }
         54 => { long(true) }
         55 => { long(false) }
-        56 => { game() }
+        56 => { game_ports(); game() }
         57 => { pointer_planes = true; pictures(true) }
         97 => { pointers(); pointer_images(); pointer_refusals() }
         98 => { by_processor = true; pointers(); pointer_images(); pointer_refusals() }
