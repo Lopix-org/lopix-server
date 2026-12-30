@@ -17,6 +17,8 @@ import std.math
 import std.mem
 import std.os
 import std.testing
+import core.log
+import core.metrics
 import core.model
 import protocol.wire
 import display.frameclock
@@ -642,7 +644,91 @@ fn large_pictures() {
     test_expect(other.request_error && other.out_len == 32 && other.output[1] == 11, "BadAlloc for a picture above the limit of all")
 }
 
+fn trace_has(hay: []const u8, needle: *const u8) -> bool {
+    let n = str_len(needle)
+    if n <= 0 || hay.len < n { return false }
+    for i in 0..(hay.len - n + 1) {
+        if mem_cmp_bytes(hay.ptr + i, needle, n) == 0 { return true }
+    }
+    return false
+}
+
+fn trace_full_pipe_case() {
+    var fds: [2]i32
+    if @syscall(293, &fds[0], 0x80000) != 0 { test_expect(false, "trace pipe"); return }
+    defer os_close(fds[0] as i64)
+    defer os_close(fds[1] as i64)
+    // Fill the blocking pipe so any synchronous write stalls immediately.
+    var block: [4096]u8
+    var p = PollFd { fd: fds[1], events: 4 }
+    var filled: i64
+    while @syscall(7, &p, 1, 0) == 1 && (p.ready & 4) != 0 {
+        let w = os_write(fds[1] as i64, &block[0], 4096)
+        if w <= 0 { break }
+        filled += w
+    }
+    let saved_out = @syscall(72, 1, 1030, 0)
+    if saved_out < 0 { test_expect(false, "dup stdout"); return }
+    log_close()
+    log_reset_drops()
+    let _ = @syscall(33, fds[1] as i64, 1)
+    let s = server_new(32, 16)
+    var ran = false
+    if s != null {
+        s.trace = true
+        s.metrics.on = true
+        let c = client_open(s, 0)
+        c.active = true
+        var q: [4]u8
+        q[0] = 127
+        write16(q[..], 2, 1, false)
+        for i in 0..4000 {
+            c.seq += 1
+            dispatch_request(s, c, q[..])
+        }
+        metrics_report_async(&s.metrics, &s.images)
+        c.reason = "full pipe drop check"
+        report_drop(c)
+        c.reason = null
+        ran = true
+    }
+    let drops = log_dropped()
+    // Drain the filler bytes so the background log thread can flush into the pipe.
+    var left = filled
+    while left > 0 {
+        let want = min_i64(left, 4096)
+        let r = os_read(fds[0] as i64, &block[0], want)
+        if r <= 0 { break }
+        left -= r
+    }
+    // Enqueue one final line after space reopens so the drop notice flushes.
+    let _ = log_line(1, "end-of-trace\n"[..])
+    log_close()
+    let _ = @syscall(33, saved_out, 1)
+    os_close(saved_out)
+    if s != null { server_free(s) }
+    // Read all logged bytes that reached the pipe.
+    let out = heap_alloc(LOG_RING_BYTES * 2)
+    var got: i64
+    if out != null {
+        var rp = PollFd { fd: fds[0], events: 1 }
+        while got < LOG_RING_BYTES * 2 && @syscall(7, &rp, 1, 0) == 1 && (rp.ready & 1) != 0 {
+            let r = os_read(fds[0] as i64, out + got, min_i64(4096, LOG_RING_BYTES * 2 - got))
+            if r <= 0 { break }
+            got += r
+        }
+    }
+    test_expect(ran && drops > 0, "traced requests and diagnostics do not block on a full pipe and count drops")
+    test_expect(out != null && got > 0 && trace_has(out[0..got], " op 127 bytes 4\n") &&
+        trace_has(out[0..got], "[lopix: dropped "),
+        "drained pipe receives queued trace lines and the drop notice")
+    if out != null { heap_free(out) }
+}
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
 fn main() -> i64 {
+    trace_full_pipe_case()
     large_pictures()
     foreign_cases()
     slot_cases()

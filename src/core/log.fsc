@@ -1,0 +1,247 @@
+// Bounded non-blocking diagnostic log ring drained by a background thread.
+//
+// Trace, drop reasons, on-demand metrics and stall notices must never block
+// the event loop when stdout or stderr is a full pipe. Messages are copied
+// into a fixed ring buffer; when the ring is full new messages are dropped
+// and counted, and the count is reported once space reopens.
+//
+// Ownership: callers pass temporary slices; the ring owns copied bytes.
+// Shutdown: log_close() wakes the drain thread and waits briefly before
+// detaching if the consumer pipe is stuck.
+import std.math
+import std.mem
+import std.os
+import std.sync
+import core.clock
+
+const LOG_RING_BYTES: i64 = 65536
+const LOG_MAX_LINE: i64 = 8192
+const LOG_HEADER_BYTES: i64 = 8
+
+// How long log_close waits for a stuck consumer before detaching the thread.
+var log_close_ns: i64 = 200000000
+
+struct LogPoll { fd: i32, events: i16, ready: i16 }
+
+struct LogRing {
+    lock: Mutex, more: CondVar,
+    data: [LOG_RING_BYTES]u8,
+    head: i64, tail: i64, used: i64,
+    dropped: i64, pending_drops: i64,
+    stop: bool, ended: bool, detached: bool,
+    done_fd: i64, thread: Thread,
+}
+
+var loop_log: *LogRing
+var loop_log_drops: i64
+
+fn log_os_write(fd: i64, ptr: *const u8, len: i64) -> i64 {
+    var done: i64
+    while done < len {
+        let n = os_write(fd, ptr + done, len - done)
+        if n == -4 { continue } // EINTR
+        if n <= 0 { return done }
+        done += n
+    }
+    return done
+}
+
+fn log_put(buf: []u8, at: i64, text: *const u8) -> i64 {
+    var n = at
+    var i: i64
+    while text[i] != 0 && n < buf.len { buf[n] = text[i]; n += 1; i += 1 }
+    return n
+}
+
+fn log_put_i64(buf: []u8, at: i64, value: i64) -> i64 {
+    var n = at
+    var mag: u64
+    if value < 0 {
+        if n < buf.len { buf[n] = 45; n += 1 }
+        mag = 0u64 - value as u64
+    } else {
+        mag = value as u64
+    }
+    var digits: [20]u8
+    var count: i64
+    loop {
+        digits[count] = 48 + (mag % 10u64) as u8
+        count += 1
+        mag /= 10u64
+        if mag == 0 { break }
+    }
+    for i in 0..count { if n < buf.len { buf[n] = digits[count - 1 - i]; n += 1 } }
+    return n
+}
+
+fn log_ring_write(r: *LogRing, src: *const u8, len: i64) {
+    var off: i64
+    while off < len {
+        let chunk = min_i64(len - off, LOG_RING_BYTES - r.tail)
+        mem_copy_bytes(&r.data[r.tail], src + off, chunk)
+        r.tail += chunk
+        if r.tail == LOG_RING_BYTES { r.tail = 0 }
+        off += chunk
+    }
+    r.used += len
+}
+
+fn log_ring_read(r: *LogRing, dst: *u8, len: i64) {
+    var off: i64
+    while off < len {
+        let chunk = min_i64(len - off, LOG_RING_BYTES - r.head)
+        mem_copy_bytes(dst + off, &r.data[r.head], chunk)
+        r.head += chunk
+        if r.head == LOG_RING_BYTES { r.head = 0 }
+        off += chunk
+    }
+    r.used -= len
+}
+
+fn log_encode_u32(dst: []u8, off: i64, v: u32) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+    dst[off + 2] = ((v >> 16) & 255) as u8
+    dst[off + 3] = ((v >> 24) & 255) as u8
+}
+
+fn log_decode_u32(src: []const u8, off: i64) -> u32 {
+    return src[off] as u32 | (src[off + 1] as u32 << 8) | (src[off + 2] as u32 << 16) | (src[off + 3] as u32 << 24)
+}
+
+fn log_wake(fd: i64) {
+    if fd < 0 { return }
+    var one: u64 = 1
+    let _ = os_write(fd, &one as *u8, 8)
+}
+
+fn log_thread(r: *LogRing) {
+    var buf: [LOG_MAX_LINE]u8
+    var hdr: [LOG_HEADER_BYTES]u8
+    loop {
+        mutex_lock(&r.lock)
+        while r.used < LOG_HEADER_BYTES && !r.stop { cond_wait(&r.more, &r.lock) }
+        if r.used < LOG_HEADER_BYTES {
+            let pending = r.pending_drops
+            r.pending_drops = 0
+            r.ended = true
+            let done_fd = r.done_fd
+            let detached = r.detached
+            mutex_unlock(&r.lock)
+            if pending > 0 {
+                var notice: [96]u8
+                var n = log_put(notice[..], 0, "[lopix: dropped ")
+                n = log_put_i64(notice[..], n, pending)
+                n = log_put(notice[..], n, " log messages]\n")
+                let _ = log_os_write(2, &notice[0], n)
+            }
+            if detached {
+                os_close(done_fd)
+                heap_free(r as *u8)
+            } else {
+                log_wake(done_fd)
+            }
+            return
+        }
+        log_ring_read(r, &hdr[0], LOG_HEADER_BYTES)
+        let fd = log_decode_u32(hdr[..], 0) as i32 as i64
+        let len = log_decode_u32(hdr[..], 4) as i64
+        if len > 0 && len <= LOG_MAX_LINE && len <= r.used {
+            log_ring_read(r, &buf[0], len)
+        } else {
+            r.head = 0
+            r.tail = 0
+            r.used = 0
+            mutex_unlock(&r.lock)
+            continue
+        }
+        let drops = r.pending_drops
+        r.pending_drops = 0
+        mutex_unlock(&r.lock)
+        if drops > 0 {
+            var notice: [96]u8
+            var n = log_put(notice[..], 0, "[lopix: dropped ")
+            n = log_put_i64(notice[..], n, drops)
+            n = log_put(notice[..], n, " log messages]\n")
+            let _ = log_os_write(fd, &notice[0], n)
+        }
+        let _ = log_os_write(fd, &buf[0], len)
+    }
+}
+
+fn log_ensure() -> *LogRing {
+    if loop_log != null { return loop_log }
+    let r = heap_alloc_zeroed(sizeof(LogRing)) as *LogRing
+    if r == null { return null }
+    r.done_fd = @syscall(290, 0, 0x80800)
+    if r.done_fd < 0 { heap_free(r as *u8); return null }
+    r.thread = thread_spawn(log_thread, r)
+    if !thread_valid(r.thread) { os_close(r.done_fd); heap_free(r as *u8); return null }
+    loop_log = r
+    return r
+}
+
+// Enqueue one complete diagnostic message without blocking. False when dropped.
+fn log_line(fd: i64, data: []const u8) -> bool {
+    if fd < 0 || data.len <= 0 { return true }
+    var len = data.len
+    if len > LOG_MAX_LINE { len = LOG_MAX_LINE }
+    let r = log_ensure()
+    if r == null { loop_log_drops += 1; return false }
+    let need = LOG_HEADER_BYTES + len
+    var hdr: [LOG_HEADER_BYTES]u8
+    log_encode_u32(hdr[..], 0, fd as i32 as u32)
+    log_encode_u32(hdr[..], 4, len as u32)
+    mutex_lock(&r.lock)
+    if r.stop || r.used + need > LOG_RING_BYTES {
+        r.dropped += 1
+        r.pending_drops += 1
+        loop_log_drops += 1
+        mutex_unlock(&r.lock)
+        return false
+    }
+    log_ring_write(r, &hdr[0], LOG_HEADER_BYTES)
+    log_ring_write(r, data.ptr, len)
+    mutex_unlock(&r.lock)
+    cond_notify_one(&r.more)
+    return true
+}
+
+fn log_dropped() -> i64 { return loop_log_drops }
+
+fn log_reset_drops() { loop_log_drops = 0 }
+
+// Drain pending lines up to log_close_ns, then stop or detach if the consumer is stuck.
+fn log_close() {
+    let r = loop_log
+    if r == null { return }
+    loop_log = null
+    let until = clock_ns() + log_close_ns
+    mutex_lock(&r.lock)
+    r.stop = true
+    mutex_unlock(&r.lock)
+    cond_notify_one(&r.more)
+    loop {
+        mutex_lock(&r.lock)
+        let ended = r.ended
+        mutex_unlock(&r.lock)
+        if ended { break }
+        let left = until - clock_ns()
+        if left <= 0 {
+            mutex_lock(&r.lock)
+            let finished = r.ended
+            if !finished { r.detached = true }
+            mutex_unlock(&r.lock)
+            if finished { break }
+            let _ = thread_detach(&r.thread)
+            return
+        }
+        var p = LogPoll { fd: r.done_fd as i32, events: 1 }
+        let _ = @syscall(7, &p, 1, left / 1000000 + 1)
+        var count: u64
+        let _ = os_read(r.done_fd, &count as *u8, 8)
+    }
+    let _ = thread_join(&r.thread)
+    os_close(r.done_fd)
+    heap_free(r as *u8)
+}
