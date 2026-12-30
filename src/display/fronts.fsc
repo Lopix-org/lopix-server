@@ -73,21 +73,29 @@ fn front_far(s: *Server, job: *PresentJob) -> bool {
     return buf.mapping == null && r.on && r.draws && !r.lost && !buf.failed && job.pixmap.image != null && r.ops.accepts(r.ctx, buf)
 }
 
-// The outputs whose image cannot be read, one bit each. Their games have to be copied.
-fn fronts_closed(s: *Server) -> u32 {
+// The outputs in `mask` whose image cannot be read, one bit each. Their games have to
+// be copied. With `probe` an unproven driver-managed front is mapped once and kept open
+// until dri3_finish, so front_rows reuses the mapping instead of opening it twice.
+fn fronts_closed_on(s: *Server, mask: u32, probe: bool) -> u32 {
     let state = s.present as *PresentState
-    if state == null { return 0 }
+    if state == null || mask == 0 { return 0 }
     var closed: u32
     for i in 0..s.output_count {
+        if (mask & (1u32 << i)) == 0 { continue }
         let d = &state.direct[i]
         let job = d.front.job
-        if job == null || d.leaving || job.steps.cancelled || front_far(s, job) { continue }
+        if job == null || d.leaving || job.steps.cancelled { continue }
         let buf = job.pixmap.dma as *DriBuffer
-        // direct_prove has read one like this.
-        if buf.mapping != null || (!buf.failed && direct_known(d, buf)) { continue }
-        let good = present_map(job)
-        dri3_finish(s)
-        if !good { closed |= 1u32 << i }
+        if buf.failed { closed |= 1u32 << i; continue }
+        if buf.mapping != null { continue }
+        if !probe {
+            if card_serves(buf) && card_failed(buf, job.opening) { closed |= 1u32 << i }
+            continue
+        }
+        // direct_prove has read one like this. Without card_work, front_rows maps it once.
+        if !card_serves(buf) && direct_known(d, buf) { continue }
+        if card_serves(buf) && card_failed(buf, job.opening) { closed |= 1u32 << i; continue }
+        if !present_map(job) { closed |= 1u32 << i }
     }
     return closed
 }
@@ -99,17 +107,26 @@ fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
     if state == null || direct_ignores(q[0]) { return false }
     var held: bool
     var touched: u32
+    var reads: u32
     var asked: bool
     for i in 0..s.output_count {
         let d = &state.direct[i]
-        var job = d.front.job
-        if job == null { job = d.next.job }
-        if job == null || d.leaving || !card_serves(job.pixmap.dma as *DriBuffer) { continue }
-        if !asked { touched = request_touches(s, c, q); asked = true }
-        if (touched & (1u32 << i)) != 0 { if direct_fetches(s, d) { held = true } continue }
-        let reads = q[0] == 62 || q[0] == 63 || q[0] == 73 || (q[0] == SHM_OPCODE && q[1] == 4)
-        if !reads || d.front.job == null || job.steps.cancelled || front_far(s, job) { continue }
-        if present_opens(job) { direct_stays(s, d); held = true } else { direct_goes_on(s, d) }
+        if d.leaving { continue }
+        let front_card = d.front.job != null && card_serves(d.front.job.pixmap.dma as *DriBuffer)
+        let next_card = d.next.job != null && card_serves(d.next.job.pixmap.dma as *DriBuffer)
+        if !front_card && !next_card { continue }
+        if !asked {
+            touched = request_touches_plan(s, c, q, false)
+            reads = request_read_outputs(s, c, q)
+            asked = true
+        }
+        let bit = 1u32 << i
+        if (touched & bit) != 0 { if direct_fetches(s, d) { held = true } continue }
+        if (reads & bit) == 0 || !front_card || d.front.job.steps.cancelled { continue }
+        if present_opens(d.front.job) { direct_stays(s, d); held = true }
+        else if card_failed(d.front.job.pixmap.dma as *DriBuffer, d.front.job.opening) {
+            if direct_fetches(s, d) { held = true }
+        } else { direct_goes_on(s, d) }
     }
     if held { wait.wake_ns = os_clock_ns() + CARD_LOOK_NS }
     return held
