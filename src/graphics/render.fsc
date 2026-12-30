@@ -318,6 +318,8 @@ fn handle_render(s: *Server, c: *Client, q: []const u8) -> bool {
 // rebuilt per operation, so a window resize cannot leave stale driver pointers.
 struct PicturePlane {
     image: *void, surface: Surface, packed: *u8, stride: i64,
+    // Origin of a cropped source or mask in picture coordinates.
+    left: i64, top: i64,
     // Set when the packed rows belong to the images kept for pixmaps.
     kept: *PackedImage, images: *PackedImages,
 }
@@ -382,11 +384,12 @@ fn picture_clip_region(p: *Picture, region: *PxRegion, dst: bool) -> bool {
     return visible != null && pixman_region32_intersect(region, region, visible) != 0
 }
 
-fn picture_clip_to_image(p: *Picture, image: *void, width: i64, height: i64, dst: bool) -> bool {
+fn picture_clip_to_image(p: *Picture, v: *PicturePlane, dst: bool) -> bool {
+    let image = v.image
     if dst && p.window != null && p.attr[8] != 0 { storage_over(p.window, OVER_STORE) }
     if !picture_clipped(p, dst) { return true }
     var region: PxRegion
-    pixman_region32_init_rect(&region, 0, 0, width as u32, height as u32)
+    pixman_region32_init_rect(&region, 0, 0, v.surface.width as u32, v.surface.height as u32)
     defer pixman_region32_fini(&region)
     if p.clip != null {
         pixman_image_set_has_client_clip(image, 1)
@@ -394,7 +397,7 @@ fn picture_clip_to_image(p: *Picture, image: *void, width: i64, height: i64, dst
         // A source with a transform has its clip outside its own size too.
         if !dst {
             if pixman_region32_copy(&region, p.clip) == 0 { return false }
-            pixman_region32_translate(&region, p.attr[4] as i16 as i32, p.attr[5] as i16 as i32)
+            pixman_region32_translate(&region, p.attr[4] as i16 as i32 - v.left as i32, p.attr[5] as i16 as i32 - v.top as i32)
             return pixman_image_set_clip_region32(image, &region) != 0
         }
     }
@@ -475,13 +478,12 @@ fn plane_open(s: *Server, p: *Picture, v: *PicturePlane, dst: bool) -> bool {
 }
 
 fn plane_configure(p: *Picture, v: *PicturePlane, dst: bool) -> bool {
-    let d = &v.surface
     if v.image == null { return false }
     if !dst && p.transformed && pixman_image_set_transform(v.image, &p.matrix[0]) == 0 { return false }
     if !dst && p.filter != 0 && pixman_image_set_filter(v.image, p.filter, null, 0) == 0 { return false }
     pixman_image_set_repeat(v.image, p.attr[0])
     pixman_image_set_component_alpha(v.image, p.attr[12] as i32)
-    return picture_clip_to_image(p, v.image, d.width, d.height, dst)
+    return picture_clip_to_image(p, v, dst)
 }
 
 fn view_open(s: *Server, p: *Picture, v: *PictureView, dst: bool) -> bool {
@@ -493,30 +495,42 @@ fn view_open(s: *Server, p: *Picture, v: *PictureView, dst: bool) -> bool {
     return true
 }
 
-// A copy out of a window with the windows in it needs only the part that it takes.
-// False when that is not certain, then the whole window is put together. The part
-// begins at 0, 0 of the image.
+// Without a transform the pixel centres coincide, also for bilinear filtering.
+// With RepeatNone the part outside stays transparent. Keep a one-pixel strip
+// outside the sampling area when it misses the picture altogether.
 fn part_open(s: *Server, p: *Picture, v: *PicturePlane, x: i64, y: i64, width: i64, height: i64) -> bool {
-    if !picture_deep(p) || p.transformed || (p.filter != 0 && p.filter != 3) || p.clip != null || p.alpha != null { return false }
-    if width <= 0 || height <= 0 || x < 0 || y < 0 || x + width > p.window.width as i64 || y + height > p.window.height as i64 { return false }
+    if !picture_deep(p) || p.transformed || (p.filter != 0 && p.filter != 3 && p.filter != 4) || p.alpha != null { return false }
+    let w = p.window.width as i64
+    let h = p.window.height as i64
+    if width <= 0 || height <= 0 || w == 0 || h == 0 { return false }
+    if p.attr[0] != 0 && (x < 0 || y < 0 || x + width > w || y + height > h) { return false }
+    let left = min_i64(max_i64(x, 0), w - 1)
+    let top = min_i64(max_i64(y, 0), h - 1)
+    let wide = max_i64(1, min_i64(x + width, w) - left)
+    let high = max_i64(1, min_i64(y + height, h) - top)
+    let bytes = wide * high * 4
+    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
     let d = &v.surface
     if draw_open(s, p.window.id, d, false) != 0 { return false }
-    let bytes = width * height * 4
-    if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
     let rows = heap_alloc_zeroed(bytes)
     if rows == null { return false }
     v.packed = rows
-    v.stride = width * 4
-    if draw_bulk_render(d, x, y, width, height, rows as *u32, width) {
-        v.image = pixman_image_create_bits(px_format(p.format), width as i32, height as i32, rows as *u32, v.stride as i32)
-        if v.image != null {
-            pixman_image_set_component_alpha(v.image, p.attr[12] as i32)
+    v.stride = wide * 4
+    if draw_bulk_render(d, left, top, wide, high, rows as *u32, wide) {
+        v.image = pixman_image_create_bits(px_format(p.format), wide as i32, high as i32, rows as *u32, v.stride as i32)
+        v.left = left
+        v.top = top
+        if plane_configure(p, v, false) {
             metrics_xrender_deep(&s.metrics)
             return true
         }
     }
     plane_finish(v, false)
     return false
+}
+
+fn view_source(s: *Server, p: *Picture, v: *PictureView, x: i64, y: i64, width: i64, height: i64) -> bool {
+    return part_open(s, p, &v.color, x, y, width, height) || view_open(s, p, v, false)
 }
 
 fn clip_from_bitmap(s: *Server, pm: *Pixmap) -> *PxRegion {
@@ -693,6 +707,7 @@ fn render_composite(s: *Server, c: *Client, q: []const u8) {
     let place: [8]i64 = [render_i16(c, q, 20) as i64, render_i16(c, q, 22) as i64, render_i16(c, q, 24) as i64, render_i16(c, q, 26) as i64,
         render_i16(c, q, 28) as i64, render_i16(c, q, 30) as i64, read16(q, 32, c.big) as i64, read16(q, 34, c.big) as i64]
     var fb: u8
+    if c.draw_stage == DRAW_CPU { fb = GPU_FB_SUBMIT }
     if c.draw_stage != DRAW_CPU && s.images.renderer.draws {
         fb = device_render_plan(s, q[4], source, mask, target)
         if fb == GPU_FB_NONE {
@@ -707,14 +722,12 @@ fn render_composite(s: *Server, c: *Client, q: []const u8) {
     defer view_finish(&src, false)
     defer view_finish(&alpha, false)
     defer view_finish(&dst, true)
-    var x = place[0]
-    var y = place[1]
-    if part_open(s, source, &src.color, x, y, place[6], place[7]) { x = 0; y = 0 }
-    else if !view_open(s, source, &src, false) { render_error(c, 11, 0); return }
-    if (mask != null && !view_open(s, mask, &alpha, false)) ||
+    if !view_source(s, source, &src, place[0], place[1], place[6], place[7]) ||
+        (mask != null && !view_source(s, mask, &alpha, place[2], place[3], place[6], place[7])) ||
         !view_open(s, target, &dst, true) { render_error(c, 11, 0); return }
     pixman_image_composite32(q[4] as u32, src.color.image, alpha.color.image, dst.color.image,
-        x as i32, y as i32, render_i16(c, q, 24), render_i16(c, q, 26),
+        (place[0] - src.color.left) as i32, (place[1] - src.color.top) as i32,
+        (place[2] - alpha.color.left) as i32, (place[3] - alpha.color.top) as i32,
         render_i16(c, q, 28), render_i16(c, q, 30), read16(q, 32, c.big) as i32, read16(q, 34, c.big) as i32)
     if s.metrics.on {
         if fb != GPU_FB_NONE { metrics_gpu_fallback(&s.metrics, fb) }
@@ -762,6 +775,7 @@ fn render_fill(s: *Server, c: *Client, q: []const u8) {
     if target.source != null { render_error(c, 8, dst_id); return }
     let color = render_color(c, q, 12)
     var fb: u8
+    if c.draw_stage == DRAW_CPU { fb = GPU_FB_SUBMIT }
     if c.draw_stage != DRAW_CPU && s.images.renderer.draws {
         fb = device_render_plan(s, q[4], null, null, target)
         if fb == GPU_FB_NONE {
@@ -1176,6 +1190,7 @@ fn glyph_composite(s: *Server, c: *Client, q: []const u8) {
     if !glyph_walk(s, c, q, &run, false) { return }
     text_note(s.render as *RenderState, &run)
     var fb: u8
+    if c.draw_stage == DRAW_CPU { fb = GPU_FB_SUBMIT }
     if c.draw_stage != DRAW_CPU && s.images.renderer.draws && glyph_device(s, c, q, source, target, format, &run, &fb) { return }
     if gate_fallback(s, c, q) { return }
     var src: PictureView
@@ -1336,6 +1351,7 @@ fn render_triangles(s: *Server, c: *Client, q: []const u8) {
     let x = render_i16(c, q, 20) - (shapes[anchor] >> 16)
     let y = render_i16(c, q, 22) - (shapes[anchor + 1] >> 16)
     var fb: u8
+    if c.draw_stage == DRAW_CPU { fb = GPU_FB_SUBMIT }
     if c.draw_stage != DRAW_CPU && s.images.renderer.draws {
         fb = device_shapes_plan(s, q[4], source, target, count, format == 0)
         if fb == GPU_FB_NONE {
