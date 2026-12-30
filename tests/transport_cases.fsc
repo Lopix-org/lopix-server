@@ -1031,7 +1031,8 @@ fn nonreading_client_cases() {
         "events stay behind a pending answer even at the throttle")
     send_bytes(c, rep[..])
     output_taken(c, at)
-    test_expect(!c.failed && c.out_len == half + 96 && c.output[half] == 1 && c.output[half + 64] == 28,
+    test_expect(!c.failed && c.out_len == half + 96 && c.prefix == half && c.first_out.len == half &&
+        c.output[0] == 1 && c.output[64] == 28,
         "the reply and event remain in order at the throttle")
     c.written = c.out_len
     flush_client(c)
@@ -1097,8 +1098,93 @@ fn fragmented_input() {
     test_expect(exact && request_waits(c) && moves == 0, "no recopy as a multi-megabyte request grows")
 }
 
+// A partial write followed by new output must not move the pending body.
+// A descriptor belongs to the first byte after it, even over a queue boundary.
+fn partial_output() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "partial server"); return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    let peer = client_open(s, 1)
+    c.active = true
+    peer.active = true
+    var pair: [2]i32
+    if @syscall(53, 1, 0x80801, 0, &pair[0]) != 0 { test_expect(false, "partial pair"); return }
+    c.fd = pair[0] as i64
+    peer.fd = pair[1] as i64
+    let bulk = 4 * LARGE_BUFFER
+    let body = send_room(c, bulk)
+    if body == null { test_expect(false, "partial body"); return }
+    mem_set_bytes(body, 65, bulk)
+    body[0] = 53
+    send_room_end(c, bulk)
+    c.written = 2 * LARGE_BUFFER + 4
+    c.out_blocked = true
+    flush_client(c)
+    test_expect(c.output == body && body[0] == 53, "large partial writes leave the allocation and bytes in place")
+    let left = bulk - 2 * LARGE_BUFFER - 4
+    let pass = @syscall(32, c.fd)
+    send_fd(c, pass)
+    var tail: [32]u8
+    tail[0] = 42
+    send_bytes(c, tail[..])
+    c.stop_at = bulk as u64 + 1
+    var exact = true
+    for i in 0..200 {
+        c.out_blocked = false
+        flush_client(c)
+        receive(peer)
+        if peer.received_count != 0 { exact = false; break }
+        if peer.in_len == left { break }
+    }
+    test_expect(exact && peer.in_len == left && c.out_len - c.written == 32 &&
+        c.passed + c.written as u64 == bulk as u64, "the absolute stop holds the descriptor after every body byte")
+    c.stop_at = 0
+    c.out_blocked = false
+    flush_client(c)
+    receive(peer)
+    if peer.in_len < left + 32 { receive(peer) }
+    if peer.in_len == left + 32 {
+        for i in 0..left { if peer.input[i] != 65 { exact = false; break } }
+    } else { exact = false }
+    test_expect(exact && peer.received_count == 1 && peer.input[left] == 42 && c.outgoing_count == 0 &&
+        c.passed == (bulk + 32) as u64, "the first tail byte takes the descriptor after the immutable prefix")
+}
+
+// Record a long input burst during a capture. The event arena must stop
+// moving and must travel behind the reply without a second large copy.
+fn capture_burst() {
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "capture burst server"); return }
+    defer server_free(s)
+    let c = client_open(s, 0)
+    c.active = true
+    output_take(c)
+    var event: [32]u8
+    event[0] = 28
+    var arena: *u8
+    for i in 0..65536 {
+        if i == 16384 { arena = c.held_out }
+        write32(event[..], 8, i as u32, false)
+        send_event(c, event[..])
+    }
+    test_expect(arena != null && c.held_out == arena && c.held_len == 2 * LARGE_BUFFER,
+        "a large burst behind capture grows in place")
+    var reply: [32]u8
+    reply[0] = 1
+    send_bytes(c, reply[..])
+    output_taken(c, 0)
+    test_expect(!c.failed && c.held_out == null && c.out_cap < LARGE_BUFFER && c.out_len == 32 + 2 * LARGE_BUFFER,
+        "the capture adopts the burst without another large allocation")
+    test_expect(c.first_out != null && c.first_out.len == 32 && output_front(c)[0] == 1 &&
+        c.last_out.data.bytes == arena && read32(c.last_out.data.bytes[0..2 * LARGE_BUFFER], 2 * LARGE_BUFFER - 24, false) == 65535,
+        "the reply precedes the original event bytes through the last event")
+}
+
 fn main() -> i64 {
+    capture_burst()
     fragmented_input()
+    partial_output()
     nonreading_client_cases()
     work_slice_cases()
     server_grab_cases()

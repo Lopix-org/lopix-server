@@ -91,7 +91,7 @@ fn record_has_id(s: *Server, id: u32) -> bool { return record_find(s, id) != nul
 
 // One reply to RecordEnableContext. `c` is the client whose protocol this is, null for
 // a device and for the ends. `head` comes before `data`.
-fn record_put(s: *Server, ctx: *RecordContext, c: *Client, category: u8, swapped: bool, head: []const u8, data: []const u8) {
+fn record_put(s: *Server, ctx: *RecordContext, c: *Client, category: u8, swapped: bool, head: []const u8, data: []const u8, shared: *OutputData) {
     let to = &s.clients[ctx.data]
     if to.failed { return }
     var b: [40]u8
@@ -118,7 +118,7 @@ fn record_put(s: *Server, ctx: *RecordContext, c: *Client, category: u8, swapped
     if to.out_len - to.written > RECORD_EAGER { flush_client(to) }
     send_bytes(to, b[..n])
     send_bytes(to, head)
-    send_bytes(to, data)
+    if shared == null { send_bytes(to, data) } else { output_share(to, shared, data.len) }
     var zero: [4]u8
     send_bytes(to, zero[..pad4(bytes) - bytes])
 }
@@ -135,9 +135,36 @@ fn record_wants(set: *const RecordSet, r: *const Recorded, request: bool, elemen
     return record_bit(&set.ext_replies[0], (r.op as i64 - 128) * 256 + r.minor as i64)
 }
 
+// A whole reply can give its allocation to the queue. Never pin a big
+// reusable buffer for a smaller sample. A split reply was already assembled
+// once, while a request must outlive its mutable input arena.
+fn record_payload(r: *Recorded, c: *Client, request: bool, data: []const u8) -> *OutputData {
+    if !request && r.part != null && r.part == data.ptr {
+        let shared = output_data(r.part)
+        if shared != null { r.part = null }
+        return shared
+    }
+    if !request && c.output == data.ptr && c.out_start == 0 && c.out_len - c.prefix == data.len &&
+       c.out_cap <= data.len * 2 && (c.taken_at == 0 || c.taken_at == c.passed + c.prefix as u64 + 1) &&
+       output_seal(c) {
+        let shared = c.last_out.data
+        shared.refs += 1
+        return shared
+    }
+    if data.len <= 0 || data.len > MAX_OUTPUT { return null }
+    let shared = output_data(null)
+    if shared == null { return null }
+    shared.bytes = heap_alloc(data.len)
+    if shared.bytes == null { heap_free(shared as *u8); return null }
+    mem_copy_bytes(shared.bytes, data.ptr, data.len)
+    return shared
+}
+
 fn record_element(r: *Recorded, c: *Client, request: bool, head: []const u8, data: []const u8, only_ask: bool) -> bool {
     let state = r.server.record as *RecordState
     var category = RECORD_FROM_SERVER
+    var shared: *OutputData
+    defer { if shared != null { output_drop(shared) } }
     if request { category = RECORD_FROM_CLIENT }
     var ctx = state.first
     while ctx != null {
@@ -146,7 +173,12 @@ fn record_element(r: *Recorded, c: *Client, request: bool, head: []const u8, dat
         if head.len != 0 { element = head }
         if ctx.data >= 0 && set != null && record_wants(set, r, request, element) {
             if only_ask { return true }
-            record_put(r.server, ctx, c, category, c.big != r.server.clients[ctx.data].big, head, data)
+            let to = &r.server.clients[ctx.data]
+            if !to.failed && shared == null && data.len >= OUTPUT_SPLIT {
+                shared = record_payload(r, c, request, data)
+                if shared == null { client_fail(to, "no memory for a recording") }
+            }
+            record_put(r.server, ctx, c, category, c.big != to.big, head, data, shared)
         }
         ctx = ctx.next
     }
@@ -195,8 +227,7 @@ fn record_sent(c: *Client, data: []const u8) {
         at += n
         if r.need == 0 && r.part != null {
             let _ = record_element(r, c, false, r.part[0..0], r.part[0..r.got], false)
-            heap_free(r.part)
-            r.part = null
+            if r.part != null { heap_free(r.part); r.part = null }
         }
     }
 }
@@ -210,7 +241,7 @@ fn record_started(s: *Server, c: *Client, setup: []const u8) {
         if ctx.future != null {
             ctx.sets[c.slot] = ctx.future
             ctx.future.refs += 1
-            if ctx.data >= 0 && ctx.future.started { record_put(s, ctx, c, RECORD_STARTED, c.big != s.clients[ctx.data].big, setup[..0], setup) }
+            if ctx.data >= 0 && ctx.future.started { record_put(s, ctx, c, RECORD_STARTED, c.big != s.clients[ctx.data].big, setup[..0], setup, null) }
         }
         ctx = ctx.next
     }
@@ -236,7 +267,7 @@ fn record_device(s: *Server, kind: u8, detail: u8, time: u32, x: i64, y: i64) {
             write16(b[..], 26, y as u16, big)
             write16(b[..], 28, s.input_state, big)
             b[30] = 1
-            record_put(s, ctx, null, RECORD_FROM_SERVER, false, b[..0], b[..])
+            record_put(s, ctx, null, RECORD_FROM_SERVER, false, b[..0], b[..], null)
         }
         ctx = ctx.next
     }
@@ -322,7 +353,7 @@ fn record_stop(s: *Server, ctx: *RecordContext) {
     if ctx.data < 0 { return }
     let c = &s.clients[ctx.data]
     var none: [1]u8
-    record_put(s, ctx, null, RECORD_END, c.big, none[..0], none[..0])
+    record_put(s, ctx, null, RECORD_END, c.big, none[..0], none[..0], null)
     ctx.data = -1
     c.sync_wait = false
     let sync = s.sync_state as *SyncState
@@ -357,7 +388,7 @@ fn record_left(s: *Server, slot: i64) {
         let set = ctx.sets[slot]
         if set != null {
             var none: [1]u8
-            if ctx.data >= 0 && set.died { record_put(s, ctx, c, RECORD_DIED, c.big != s.clients[ctx.data].big, none[..0], none[..0]) }
+            if ctx.data >= 0 && set.died { record_put(s, ctx, c, RECORD_DIED, c.big != s.clients[ctx.data].big, none[..0], none[..0], null) }
             record_release(s, ctx, &ctx.sets[slot])
         }
         ctx = ctx.next
@@ -558,7 +589,7 @@ fn record_enable(s: *Server, c: *Client, ctx: *RecordContext) {
     if s.grab == c.slot { sync_check_grab(s) }
     record_refresh(s)
     var none: [1]u8
-    record_put(s, ctx, null, RECORD_START, c.big, none[..0], none[..0])
+    record_put(s, ctx, null, RECORD_START, c.big, none[..0], none[..0], null)
 }
 
 fn record_extension(s: *Server, c: *Client, q: []const u8) {

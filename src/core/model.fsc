@@ -125,7 +125,11 @@ struct Client {
     // What a client past a limit gets to read instead of a connection.
     refusal: *const u8,
     input: *u8, in_cap: i64, in_mapped: bool,
-    output: *u8, out_cap: i64,
+    // out_len counts the immutable prefix and the writable tail together.
+    // written, descriptor offsets and the three absolute stops keep one
+    // stream position independent of the allocation boundaries.
+    output: *u8, out_cap: i64, out_start: i64,
+    first_out: *OutputPart, last_out: *OutputPart, prefix: i64,
     // Events diverted while an asynchronous reply (output_take) is in flight.
     held_out: *u8, held_len: i64, held_cap: i64,
     // Bytes of a GetImage reply that may wait beside MAX_OUTPUT, 0 for none.
@@ -328,40 +332,144 @@ fn held_alloc(cap: i64) -> *u8 {
     return heap_alloc(cap)
 }
 
-// Keep copies of pending output independent of the caller and request arena.
-// Room for so many bytes at the end of what the client is to get. The caller writes
-// all of them and calls send_room_end. Null when the client has ended for it.
-fn send_room(c: *Client, bytes: i64) -> *u8 {
-    if c.failed || bytes <= 0 { return null }
-    let limit = MAX_OUTPUT + c.picture
-    if c.written > 0 && (c.out_len + c.held_len > limit - bytes || c.out_len + bytes > c.out_cap) {
-        c.passed += c.written as u64
-        c.out_len -= c.written
-        for i in 0..c.outgoing_count { c.offsets[i] -= c.written }
-        if c.out_len > 0 { mem_move_bytes(c.output, c.output + c.written, c.out_len) }
-        c.written = 0
-        // picture_next may already have reserved the reply now being written.
+// The dispatch thread owns every part. A recorder can keep the same
+// immutable bytes after the original connection or another reader leaves.
+// Only large writes split the queue, at most one header per shared body.
+const OUTPUT_SPLIT = LARGE_BUFFER / 2
+struct OutputData { bytes: *u8, refs: i64, mapped: bool }
+struct OutputPart { next: *OutputPart, data: *OutputData, at: i64, len: i64 }
+
+fn output_data(bytes: *u8) -> *OutputData {
+    let data = heap_alloc(sizeof(OutputData)) as *OutputData
+    if data != null { data[0] = OutputData { bytes: bytes, refs: 1 } }
+    return data
+}
+
+fn output_drop(data: *OutputData) {
+    data.refs -= 1
+    if data.refs == 0 {
+        if data.mapped { table_free(data.bytes, MAX_OUTPUT) } else { heap_free(data.bytes) }
+        heap_free(data as *u8)
     }
-    if c.out_len < 0 || c.out_len > limit || bytes > limit - c.out_len - c.held_len { client_fail(c, "it does not read its replies and events"); return null }
-    let end = c.out_len + bytes
-    if end > c.out_cap {
+}
+
+fn output_link(c: *Client, at: i64, len: i64) -> *OutputPart {
+    let part = heap_alloc(sizeof(OutputPart)) as *OutputPart
+    if part == null { return null }
+    part[0] = OutputPart { at: at, len: len }
+    if c.last_out == null { c.first_out = part } else { c.last_out.next = part }
+    c.last_out = part
+    c.prefix += len
+    return part
+}
+
+// Transfer the tail's allocation, including any partially written prefix.
+// The payload itself never moves, even if the next reply needs a new tail.
+fn output_seal(c: *Client) -> bool {
+    if c.out_len == c.prefix { return true }
+    let data = output_data(c.output)
+    if data == null { return false }
+    let part = output_link(c, c.out_start, c.out_len - c.prefix)
+    if part == null { heap_free(data as *u8); return false }
+    part.data = data
+    c.output = null
+    c.out_start = 0
+    c.out_cap = 0
+    return true
+}
+
+fn output_pop(c: *Client) {
+    let part = c.first_out
+    c.first_out = part.next
+    if c.first_out == null { c.last_out = null }
+    c.prefix -= part.len
+    output_drop(part.data)
+    heap_free(part as *u8)
+}
+
+// Forget a partial send without sliding a large image back to the front.
+// send_packet never crosses a part or a descriptor boundary.
+fn output_consume(c: *Client) {
+    let n = c.written
+    c.passed += n as u64
+    c.out_len -= n
+    c.written = 0
+    for i in 0..c.outgoing_count { c.offsets[i] -= n }
+    let part = c.first_out
+    if part != null {
+        if part.len == n { output_pop(c) }
+        else { part.at += n; part.len -= n; c.prefix -= n }
+    } else {
+        c.out_start += n
+        if c.out_len < OUTPUT_SPLIT {
+            if c.out_len > 0 { mem_move_bytes(c.output, c.output + c.out_start, c.out_len) }
+            c.out_start = 0
+        }
+    }
+}
+
+fn output_check(c: *Client, bytes: i64) -> bool {
+    let limit = MAX_OUTPUT + c.picture
+    if c.written > 0 && c.out_len + c.held_len > limit - bytes { output_consume(c) }
+    if c.out_len < 0 || c.out_len > limit || bytes > limit - c.out_len - c.held_len {
+        client_fail(c, "it does not read its replies and events")
+        return false
+    }
+    return true
+}
+
+fn output_share(c: *Client, data: *OutputData, len: i64) {
+    if c.failed || !output_check(c, len) { return }
+    if !output_seal(c) { client_fail(c, "no memory for its replies and events"); return }
+    let part = output_link(c, 0, len)
+    if part == null { client_fail(c, "no memory for its replies and events"); return }
+    part.data = data
+    data.refs += 1
+    c.out_len += len
+}
+
+// Room for so many bytes at the end of what the client is to get. The caller
+// writes all of them and calls send_room_end. Keep small writes together.
+fn send_room(c: *Client, bytes: i64) -> *u8 {
+    if c.failed || bytes <= 0 || !output_check(c, bytes) { return null }
+    var used = c.out_len - c.prefix
+    if c.first_out == null && c.written > 0 && c.out_start + used + bytes > c.out_cap {
+        output_consume(c)
+        used = c.out_len
+    }
+    if c.out_start + used + bytes > c.out_cap {
+        // A pending capture can still reorder bytes after its mark. Those
+        // alone must remain writable until output_taken fixes their order.
+        if used >= OUTPUT_SPLIT && (c.taken_at == 0 || c.passed + c.out_len as u64 < c.taken_at) {
+            if !output_seal(c) { client_fail(c, "no memory for its replies and events"); return null }
+            used = 0
+        }
+        let limit = MAX_OUTPUT + c.picture
+        let end = used + bytes
         var cap: i64 = 1024
         while cap < end && cap < MAX_OUTPUT { cap *= 2 }
-        // Beside a picture there is room for events, in steps.
         if cap < end { cap = min_i64(end + 4 * LARGE_BUFFER, limit) }
         if cap < end || cap > limit { client_fail(c, "it does not read its replies and events"); return null }
         if cap <= 0 || cap > MAX_OUTPUT + MAX_PICTURES { return null }
         let p = heap_alloc(cap)
         if p == null { client_fail(c, "no memory for its replies and events"); return null }
         if c.output != null {
-            mem_copy_bytes(p, c.output, c.out_len)
+            if used > 0 { mem_copy_bytes(p, c.output + c.out_start, used) }
             heap_free(c.output)
         }
         c.output = p
+        c.out_start = 0
         c.out_cap = cap
     }
-    if end > LARGE_BUFFER / 2 { c.buffer_idle_ns = -1 }
-    return c.output + c.out_len
+    if used + bytes > LARGE_BUFFER / 2 { c.buffer_idle_ns = -1 }
+    return c.output + c.out_start + used
+}
+
+// At most the rest of the first part can be in a single sendmsg.
+fn output_front(c: *Client) -> []u8 {
+    let part = c.first_out
+    if part != null { return part.data.bytes[part.at..part.at + part.len] }
+    return c.output[c.out_start..c.out_start + c.out_len]
 }
 
 // How far the output may go.
@@ -384,6 +492,14 @@ fn output_take(c: *Client) {
     c.taken_at = c.passed + c.out_len as u64 + 1
 }
 
+fn held_release(c: *Client) {
+    if c.held_out == null { return }
+    if c.held_cap == MAX_OUTPUT { table_free(c.held_out, MAX_OUTPUT) }
+    else { heap_free(c.held_out) }
+    c.held_out = null
+    c.held_cap = 0
+}
+
 fn send_event_held(c: *Client, data: []const u8) {
     if c.failed || data.len <= 0 { return }
     let max_hold = MAX_OUTPUT
@@ -396,12 +512,13 @@ fn send_event_held(c: *Client, data: []const u8) {
         var cap: i64 = 256
         if c.held_cap > 0 { cap = c.held_cap * 2 }
         while cap < end && cap < max_hold { cap *= 2 }
-        if cap > max_hold { cap = max_hold }
-        let p = held_alloc(cap)
+        var p: *u8
+        if cap >= OUTPUT_SPLIT { cap = max_hold; p = table_alloc(cap) }
+        else { p = held_alloc(cap) }
         if p == null { client_fail(c, "no memory for its events"); return }
         if c.held_out != null {
             if c.held_len > 0 { mem_copy_bytes(p, c.held_out, c.held_len) }
-            heap_free(c.held_out)
+            held_release(c)
         }
         c.held_out = p
         c.held_cap = cap
@@ -417,6 +534,7 @@ fn output_taken(c: *Client, from: u64) {
     c.taken_at = 0
     if mark >= c.passed + c.written as u64 && from > mark {
         let at = (mark - c.passed) as i64
+        let tail = c.output + c.out_start + (at - c.prefix)
         let events = (from - mark) as i64
         let answer = c.out_len - at - events
         if answer > 0 && events > 0 && events <= MAX_OUTPUT {
@@ -424,9 +542,9 @@ fn output_taken(c: *Client, from: u64) {
             if kept == null { client_fail(c, "no memory for its events") } else {
                 defer heap_free(kept)
                 output_taken_moves += 1
-                mem_copy_bytes(kept, c.output + at, events)
-                mem_move_bytes(c.output + at, c.output + at + events, answer)
-                mem_copy_bytes(c.output + at + answer, kept, events)
+                mem_copy_bytes(kept, tail, events)
+                mem_move_bytes(tail, tail + events, answer)
+                mem_copy_bytes(tail + answer, kept, events)
                 for i in 0..c.outgoing_count { if c.offsets[i] >= at && c.offsets[i] < at + events { c.offsets[i] += answer } }
             }
         }
@@ -434,19 +552,27 @@ fn output_taken(c: *Client, from: u64) {
     if c.held_len > 0 {
         let n = c.held_len
         c.held_len = 0
+        if c.held_cap == MAX_OUTPUT && !c.failed {
+            let data = output_data(c.held_out)
+            if data != null {
+                data.mapped = true
+                c.held_out = null
+                c.held_cap = 0
+                output_share(c, data, n)
+                if !c.failed && c.records != null { record_sent(c, data.bytes[0..n]) }
+                output_drop(data)
+                return
+            }
+        }
         send_bytes(c, c.held_out[0..n])
     }
-    if c.held_out != null {
-        heap_free(c.held_out)
-        c.held_out = null
-        c.held_cap = 0
-    }
+    held_release(c)
 }
 
 fn send_room_end(c: *Client, bytes: i64) {
-    let from = c.out_len
+    let from = c.out_start + c.out_len - c.prefix
     c.out_len += bytes
-    if c.records != null { record_sent(c, c.output[from..c.out_len]) }
+    if c.records != null { record_sent(c, c.output[from..from + bytes]) }
 }
 
 fn send_bytes(c: *Client, data: []const u8) {
@@ -506,8 +632,9 @@ fn input_release(c: *Client) {
 fn reset_client(c: *Client, slot: i64) {
     for i in 0..c.received_count { os_close(c.received[i]) }
     for i in 0..c.outgoing_count { os_close(c.outgoing[i]) }
+    while c.first_out != null { output_pop(c) }
     if c.output != null { heap_free(c.output) }
-    if c.held_out != null { heap_free(c.held_out) }
+    held_release(c)
     input_release(c)
     c[0] = client_empty(slot)
 }
