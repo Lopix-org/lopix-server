@@ -82,6 +82,8 @@ struct ScanBuffer {
     rotation: u16,
     frame_width: u16, frame_height: u16, gamma: bool, saver: bool, saver_window: bool,
     painted: ScanRect,
+    // A lost or replaced renderer can change every pixel of an overlay.
+    renderer_born: u64, renderer_lost: bool,
     // What a valid buffer lacks beside the pointer.
     lacks: Lacks,
     // The output whose gamma it is painted with.
@@ -119,6 +121,9 @@ struct Kms {
     pointer: Pointer,
     // The port was probed, or a commit failed: compare the monitor and light it.
     look: bool,
+    // Direct scanout has a slower safety check between kernel events.
+    review_ns: i64,
+    edid: HeadEdid,
     poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor, metrics: *Metrics,
 }
 
@@ -141,18 +146,12 @@ const KMS_PRESENT_PARTS: i64 = 3
 
 // libdrm numbers Unknown through None from 1 to 6. RENDER and RandR
 // use the same ordering from 0 to 5. Never retain a pointer into libdrm.
-fn kms_connector_non_desktop(k: *Kms, c: *Connector) -> bool {
-    if k.card == null { return false }
-    return card_look_non_desktop(k.card, c.id, c.property_count, c.properties, c.values)
-}
-
 fn kms_panel(k: *Kms, c: *Connector) {
     k.mode_count = c.count
     k.mm_w = c.mm_w
     k.mm_h = c.mm_h
     k.subpixel = 0
     if c.subpixel >= 1 && c.subpixel <= 6 { k.subpixel = (c.subpixel - 1) as u8 }
-    k.non_desktop = kms_connector_non_desktop(k, c)
 }
 
 fn kms_timing(m: *Mode) -> FrameMode {
@@ -641,7 +640,8 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
                 k.crtc = 0
             }
         }
-        let nd = kms_connector_non_desktop(k, c)
+        let panel = card_panel(k.card, c.id, c.property_count, c.properties, c.values)
+        let nd = panel.non_desktop
         var index = mode_nearest(c, width, height, millihz)
         if index < 0 && (k.index > 0 || nd) && !old.native { index = mode_nearest(c, 0, 0, millihz) }
         // The list of one output ends at its first mode. After a replacement that
@@ -670,7 +670,9 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
             k.port_kind = c.kind
             k.port_number = c.number
             k.known = true
+            k.non_desktop = nd
             kms_panel(k, c)
+            kms_describe(k, panel.edid)
         }
         drmModeFreeConnector(c)
         if ok { return true }
@@ -798,9 +800,10 @@ fn kms_modeset(k: *Kms, fb: u32, m: *Mode) -> bool {
 }
 
 fn kms_color_open(k: *Kms, spec: *const u8) -> bool {
-    if spec == null { return true }
+    if spec == null { color_free(&k.color); return true }
     k.transformed = true
     if !color_parse(&k.color, spec) { return false }
+    if k.color.profile == null { color_free(&k.color) }
     var planes: [MAX_OUTPUTS]u32
     for i in 0..kms_count(k) { let o = kms_at(k, i); if o != k { planes[i] = o.hdr.plane } }
     if k.color.hdr { k.hdr.mine = away_metadata(k.card, k.connector) }
@@ -868,13 +871,14 @@ fn kms_retire(k: *Kms, restore: bool) {
         else { io_eprintln("KMS could not retire the previous CRTC") }
     }
     hc.hdr_drop(&k.hdr)
-    color_free(&k.color)
     for i in 0..2 { kms_free_buffer(k, &k.screens[i]); kms_free_buffer(k, &k.maybe[i]) }
     plates_free(k)
     pointer_free(k)
     if k.staging != null { heap_free(k.staging as *u8) }
     if k.way.connector != null { k.way.connector.held = false }
-    let next = Kms { fd: k.fd, card: k.card, all: k.all, index: k.index, clock: k.clock,
+    // Only the CPU transform follows the output slot across a seat change.
+    // icc_open revalidates it before use. native_close releases it for good.
+    let next = Kms { color: OutputColor { icc: k.color.icc }, fd: k.fd, card: k.card, all: k.all, index: k.index, clock: k.clock,
         cursor: k.cursor, metrics: k.metrics, known: k.known, port_kind: k.port_kind, port_number: k.port_number, replaced: k.replaced, tag: k.tag,
         plates: Plates { make: k.plates.make, told: k.plates.told, worked: k.plates.worked },
         flip: FlipState { gone: k.flip.gone, image_shown: k.flip.image_shown, own_shown: k.flip.own_shown } }
@@ -1054,13 +1058,17 @@ fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
     return true
 }
 
-fn kms_lighten(k: *Kms, s: *Server) {
+fn kms_lighten(k: *Kms, s: *Server, painted: bool) {
     if !k.dark { return }
     k.dark = false
     k.scene_dirty = true
-    for i in 0..2 { kms_buffer_invalidate(&k.screens[i]) }
     let want: [1]AtomicSet = [kms_wanted(k)]
-    if kms_repaint_front(k, s) && kms_set(want[..]) == 0 {
+    // A refused group commit did not change the freshly painted front.
+    // Still check ownership and the monitor on each separate attempt.
+    var ready: bool
+    if painted { ready = drmIsMaster(k.fd as i32) == 1 && kms_connected(k) }
+    else { ready = kms_repaint_front(k, s) }
+    if ready && kms_set(want[..]) == 0 {
         var timing = kms_timing(&k.mode)
         frame_attach(k.clock, &timing, os_clock_ns() as u64 / 1000)
         return
@@ -1084,9 +1092,12 @@ fn kms_lighten_all(owner: *Kms, s: *Server) {
         for j in 0..2 { kms_buffer_invalidate(&k.screens[j]) }
         ready = ready && kms_atomic(k)
     }
+    // Only this wake can use these pictures. No input or requests run
+    // between preparing them and retrying a failed group transaction.
+    var painted: i64
     if n > 1 && ready {
-        for want in list[..n] { ready = ready && kms_repaint_front(want.k, s) }
-        if ready && kms_set(list[..n]) == 0 {
+        while painted < n && kms_repaint_front(list[painted].k, s) { painted += 1 }
+        if painted == n && kms_set(list[..n]) == 0 {
             let now = os_clock_ns() as u64 / 1000
             for want in list[..n] {
                 want.k.dark = false
@@ -1097,7 +1108,7 @@ fn kms_lighten_all(owner: *Kms, s: *Server) {
             return
         }
     }
-    for want in list[..n] { kms_lighten(want.k, s) }
+    for i in 0..n { kms_lighten(list[i].k, s, i < painted) }
 }
 
 fn kms_darken_all(owner: *Kms) -> bool {
@@ -1197,9 +1208,9 @@ fn kms_connected(k: *Kms) -> bool {
     if c == null { return false }
     defer drmModeFreeConnector(c)
     k.unplugged = c.connection == 2
-    if k.card != null { card_look_vrr(k.card, c.id, c.property_count, c.properties, c.values) }
-    if k.card != null && card_look_non_desktop(k.card, c.id, c.property_count, c.properties, c.values) != k.non_desktop { return false }
-    let same = k.card == null || card_same_monitor(k.card, c.id, c.property_count, c.properties, c.values)
+    let panel = card_panel(k.card, c.id, c.property_count, c.properties, c.values)
+    if k.card != null && panel.non_desktop != k.non_desktop { return false }
+    let same = kms_describe(k, panel.edid)
     if c.kind != k.port_kind || c.number != k.port_number || c.connection != 1 ||
        c.count != k.mode_count || c.modes == null || !same { return false }
     if k.color.hdr && !hc.hdr_same(&k.hdr, c.property_count, c.properties, c.values) { return false }
@@ -1212,13 +1223,28 @@ fn kms_connected(k: *Kms) -> bool {
     return true
 }
 
-// The description of the connected monitor, 0 bytes without one.
-fn kms_edid(k: *Kms, out: []u8) -> i64 {
-    if k.card == null { return 0 }
-    let c = drmModeGetConnectorCurrent(k.fd as i32, k.connector)
-    if c == null { return 0 }
-    defer drmModeFreeConnector(c)
-    return card_edid(k.card, c.property_count, c.properties, c.values, out)
+// Read the identity and the part published by RandR together, after the
+// probe. A blob number belongs only to this acquisition of this head.
+struct HeadEdid {
+    id: u32, monitor: u64, length: i64, data: [mon.MAX_OUT_PROP_DATA]u8, changed: bool,
+}
+
+fn kms_describe(k: *Kms, id: u32) -> bool {
+    let e = &k.edid
+    if e.id == id { return true }
+    let before = e.monitor
+    if id == 0 { e[0] = HeadEdid { changed: true }; return true }
+    let b = hc.drmModeGetPropertyBlob(k.fd as i32, id)
+    // A failed read is not proof of a replacement. Try again next time.
+    if b == null { return true }
+    defer hc.drmModeFreePropertyBlob(b)
+    if b.data == null { return true }
+    e.id = id
+    e.monitor = hc.hdr_sum(b)
+    e.length = min_i64(b.length as i64, mon.MAX_OUT_PROP_DATA)
+    mem_copy_bytes(&e.data[0], b.data, e.length)
+    e.changed = e.changed || before != e.monitor
+    return before == 0 || e.monitor == before
 }
 
 fn kms_buffer_invalidate(buf: *ScanBuffer) {
@@ -1235,6 +1261,7 @@ fn kms_gamma(s: *Server, buf: *ScanBuffer) -> *mon.OutputGamma {
 
 fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, rot: u16) -> bool {
     if !buf.valid || buf.pixels == null { return false }
+    if buf.renderer_born != s.images.renderer.born || buf.renderer_lost != s.images.renderer.lost { return false }
     let root = &s.windows[0]
     if buf.view_x != x || buf.view_y != y || buf.view_width != w || buf.view_height != h || buf.rotation != rot { return false }
     if buf.frame_width != root.width || buf.frame_height != root.height { return false }
@@ -1248,7 +1275,9 @@ fn kms_scene_same(s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, 
 
 fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, rot: u16, time_ms: u32) {
     buf.valid = true
-    buf.lacks = Lacks { late: s.images.renderer.on }
+    buf.renderer_born = s.images.renderer.born
+    buf.renderer_lost = s.images.renderer.lost
+    buf.lacks = Lacks { all: s.images.renderer.owed }
     buf.stride = buf.pitch
     buf.view_x = x
     buf.view_y = y
@@ -1436,7 +1465,7 @@ fn kms_paint_cursor_rect(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, 
 // pointer is in the region as a whole, so no part of an older image stays. Idle
 // when the whole output has to be painted. `view` is a scaled one or null.
 fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16, h: u16, m: *Mode, view: *rr.ScreenMode, rot: u16) -> i64 {
-    if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { return KMS_PRESENT_IDLE }
+    if buf.lacks.all { return KMS_PRESENT_IDLE }
     let time = now_ms()
     let next = pointer_rect(k, s, time, x as i64, y as i64, w as i64, h as i64)
     var region: PxRegion
@@ -1473,7 +1502,7 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
             let action = kms_paint_parts(k, s, buf, x, y, lw, lh, m, view, rot)
             if action != KMS_PRESENT_IDLE { return action }
             if buf.lacks.complex { full_why = SCANOUT_FULL_COMPLEX }
-            else if buf.lacks.all || (buf.lacks.count != 0 && (buf.lacks.late || !lacks_fits(s))) { full_why = SCANOUT_FULL_REPAINT }
+            else if buf.lacks.all { full_why = SCANOUT_FULL_REPAINT }
             else { full_why = SCANOUT_FULL_COMPLEX }
         } else {
             full_why = SCANOUT_FULL_INVALID
@@ -1531,8 +1560,7 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
     s.scene.count = 0
     if k.cursor != null { k.cursor.native_dirty = false }
     s.scene.heads = lit > 1
-    s.scene.on = false
-    for i in 0..kms_count(k) { let o = kms_at(k, i); s.scene.on = s.scene.on || o.plates.state == PLATES_READY || (kms_lit(o) && lacks_fits(s)) }
+    s.scene.on = lit != 0
 }
 
 fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
@@ -1542,8 +1570,10 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let dirty = k.cursor_dirty || (one && k.cursor != null && k.cursor.native_dirty)
     let scene = k.scene_dirty || (one && s.repaint)
     if !scene && !dirty { return KMS_PRESENT_IDLE }
-    // The renderer wakes the loop when the contents are there.
-    if scene && renderer_paint_waits(s) { return KMS_PRESENT_IDLE }
+    // Even a pointer move can expose damage in the other buffer. The renderer
+    // wakes us when the contents arrive. If it lets us paint an older copy,
+    // neither buffer is a base for partial repairs until the save completes.
+    if renderer_paint_waits(s) { return KMS_PRESENT_IDLE }
     let list = &s.outputs[k.index].monitor.list
     let x = list.x
     let y = list.y
@@ -1554,7 +1584,7 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let area = kms_area(s, k)
     if area.x2 > s.windows[0].width as i32 || area.y2 > s.windows[0].height as i32 { return KMS_PRESENT_ERROR }
     // kms_latch_damage tells the buffers what they lack.
-    return kms_paint_target(k, s, buf, x, y, &k.mode, view, rot, scene && ((one && s.repaint) || !lacks_fits(s)))
+    return kms_paint_target(k, s, buf, x, y, &k.mode, view, rot, (one && s.repaint) || s.images.renderer.owed)
 }
 
 fn kms_commit_present(k: *Kms, s: *Server) {
