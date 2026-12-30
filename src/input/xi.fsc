@@ -831,14 +831,65 @@ fn xi_property_notify(s: *Server, device: u16, atom: u32, what: u8) {
     }
 }
 
-fn xi_list_properties(s: *Server, c: *Client, q: []const u8) {
-    let id = read16(q, 4, c.big)
-    if !xi_device(s, c, id, false) { return }
+// XI1 and XI2 share the property store and payload encoding. Only the
+// request headers and the XI1 reply tags differ.
+struct XiPropRequest {
+    id: u16, detail: u8, mode: u8, format: u8,
+    atom: u32, kind: u32, offset: u32, length: u32,
+}
+
+fn xi_properties(s: *Server, c: *Client, q: []const u8) {
+    let minor = q[1]
+    if (minor == 37 || minor == 57) && q.len < 20 { send_error(c, XI_OPCODE, 16, 0); return }
+    var r: XiPropRequest
+    if minor < 40 {
+        r.detail = minor
+        match minor {
+            36 => { r.id = q[4] as u16 }
+            37 => {
+                r.atom = read32(q, 4, c.big)
+                r.kind = read32(q, 8, c.big)
+                r.id = q[12] as u16
+                r.format = q[13]
+                r.mode = q[14]
+            }
+            38 => { r.atom = read32(q, 4, c.big); r.id = q[8] as u16 }
+            39 => {
+                r.atom = read32(q, 4, c.big)
+                r.kind = read32(q, 8, c.big)
+                r.offset = read32(q, 12, c.big)
+                r.length = read32(q, 16, c.big)
+                r.id = q[20] as u16
+                r.mode = q[21]
+            }
+        }
+    } else {
+        r.id = read16(q, 4, c.big)
+        r.mode = q[6]
+        r.format = q[7]
+        if minor != 56 { r.atom = read32(q, 8, c.big) }
+        if minor == 57 || minor == 59 { r.kind = read32(q, 12, c.big) }
+        if minor == 59 {
+            r.offset = read32(q, 16, c.big)
+            r.length = read32(q, 20, c.big)
+        }
+    }
+    if !xi_device(s, c, r.id, false) { return }
+    match minor {
+        36, 56 => { xi_list_properties(s, c, &r) }
+        37, 57 => { xi_change_property(s, c, &r, q) }
+        38, 58 => { xi_delete_property(s, c, &r) }
+        39, 59 => { xi_get_property(s, c, &r) }
+    }
+}
+
+fn xi_list_properties(s: *Server, c: *Client, r: *const XiPropRequest) {
+    let id = r.id
     let state = s.xi as *XiState
     let d = id as i64
     let count = state.prop_counts[d] + 1
     var b: [32]u8
-    reply_header(c, b[..], 0, count * 4)
+    reply_header(c, b[..], r.detail, count * 4)
     write16(b[..], 8, count as u16, c.big)
     send_bytes(c, b[..])
     var atom_buf: [4]u8
@@ -852,21 +903,19 @@ fn xi_list_properties(s: *Server, c: *Client, q: []const u8) {
     }
 }
 
-fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
-    if q.len < 20 { send_error(c, XI_OPCODE, 16, 0); return }
-    let id = read16(q, 4, c.big)
-    if !xi_device(s, c, id, false) { return }
-    let mode = q[6]
-    let format = q[7]
+fn xi_change_property(s: *Server, c: *Client, r: *const XiPropRequest, q: []const u8) {
+    let id = r.id
+    let mode = r.mode
+    let format = r.format
     if mode > 2 { send_error(c, XI_OPCODE, 2, mode as u32); return }
     if format != 8 && format != 16 && format != 32 { send_error(c, XI_OPCODE, 2, format as u32); return }
     let count = read32(q, 16, c.big) as i64
     let items = count * ((format as i64) / 8)
     let expected = 20 + pad4(items)
     if items < 0 || expected < 0 || q.len != expected { send_error(c, XI_OPCODE, 16, 0); return }
-    let atom = read32(q, 8, c.big)
+    let atom = r.atom
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
-    let kind = read32(q, 12, c.big)
+    let kind = r.kind
     if !valid_atom(s, kind) { send_error(c, XI_OPCODE, 5, kind); return }
     let state = s.xi as *XiState
     if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
@@ -935,10 +984,9 @@ fn xi_change_property(s: *Server, c: *Client, q: []const u8) {
     xi_property_notify(s, id, atom, what)
 }
 
-fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
-    let id = read16(q, 4, c.big)
-    if !xi_device(s, c, id, false) { return }
-    let atom = read32(q, 8, c.big)
+fn xi_delete_property(s: *Server, c: *Client, r: *const XiPropRequest) {
+    let id = r.id
+    let atom = r.atom
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
     let state = s.xi as *XiState
     if atom == state.enabled { send_error(c, XI_OPCODE, 10, atom); return }
@@ -950,11 +998,15 @@ fn xi_delete_property(s: *Server, c: *Client, q: []const u8) {
     xi_property_notify(s, id, atom, XI_PROP_DELETED)
 }
 
-fn xi_get_enabled(c: *Client, q: []const u8, atom: u32, kind: u32, delete_prop: bool) {
+fn xi_get_enabled(c: *Client, r: *const XiPropRequest) {
+    let kind = r.kind
+    let atom = r.atom
+    let delete_prop = r.mode == 1
     let matches = kind == 0 || kind == XI_ENABLED_TYPE
     var reply: [32]u8
+    if r.detail != 0 { reply[21] = r.id as u8 }
     if !matches {
-        reply_header(c, reply[..], 0, 0)
+        reply_header(c, reply[..], r.detail, 0)
         write32(reply[..], 8, XI_ENABLED_TYPE, c.big)
         write32(reply[..], 12, 1, c.big)
         write32(reply[..], 16, 0, c.big)
@@ -962,16 +1014,16 @@ fn xi_get_enabled(c: *Client, q: []const u8, atom: u32, kind: u32, delete_prop: 
         send_bytes(c, reply[..])
         return
     }
-    let offset = read32(q, 16, c.big)
+    let offset = r.offset
     let start = (offset as i64) * 4
     if start > 1 { send_error(c, XI_OPCODE, 2, offset); return }
-    let len = read32(q, 20, c.big) as i64
+    let len = r.length as i64
     var take = 1 - start
     let bound = len * 4
     if bound < take { take = bound }
     let after = 1 - start - take
     if delete_prop && after == 0 { send_error(c, XI_OPCODE, 10, atom); return }
-    reply_header(c, reply[..], 0, pad4(take))
+    reply_header(c, reply[..], r.detail, pad4(take))
     write32(reply[..], 8, XI_ENABLED_TYPE, c.big)
     write32(reply[..], 12, after as u32, c.big)
     write32(reply[..], 16, take as u32, c.big)
@@ -983,31 +1035,31 @@ fn xi_get_enabled(c: *Client, q: []const u8, atom: u32, kind: u32, delete_prop: 
     }
 }
 
-fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
-    let id = read16(q, 4, c.big)
-    if !xi_device(s, c, id, false) { return }
-    if q[6] > 1 { send_error(c, XI_OPCODE, 2, q[6] as u32); return }
-    let atom = read32(q, 8, c.big)
+fn xi_get_property(s: *Server, c: *Client, r: *const XiPropRequest) {
+    let id = r.id
+    if r.mode > 1 { send_error(c, XI_OPCODE, 2, r.mode as u32); return }
+    let atom = r.atom
     if !valid_atom(s, atom) { send_error(c, XI_OPCODE, 5, atom); return }
-    let kind = read32(q, 12, c.big)
+    let kind = r.kind
     if kind != 0 && !valid_atom(s, kind) { send_error(c, XI_OPCODE, 5, kind); return }
     let state = s.xi as *XiState
-    let delete_prop = q[6] == 1
+    let delete_prop = r.mode == 1
     if atom == state.enabled {
-        xi_get_enabled(c, q, atom, kind, delete_prop)
+        xi_get_enabled(c, r)
         return
     }
     let d = id as i64
     let link = xi_property_lookup(state, d, atom)
     let p = *link
     var reply: [32]u8
+    if r.detail != 0 { reply[21] = r.id as u8 }
     if p == null {
-        reply_header(c, reply[..], 0, 0)
+        reply_header(c, reply[..], r.detail, 0)
         send_bytes(c, reply[..])
         return
     }
     if kind != 0 && kind != p.kind {
-        reply_header(c, reply[..], 0, 0)
+        reply_header(c, reply[..], r.detail, 0)
         write32(reply[..], 8, p.kind, c.big)
         write32(reply[..], 12, p.bytes as u32, c.big)
         write32(reply[..], 16, 0, c.big)
@@ -1015,10 +1067,10 @@ fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
         send_bytes(c, reply[..])
         return
     }
-    let offset = read32(q, 16, c.big)
+    let offset = r.offset
     let start = (offset as i64) * 4
     if start > p.bytes { send_error(c, XI_OPCODE, 2, offset); return }
-    let len = read32(q, 20, c.big) as i64
+    let len = r.length as i64
     let bound = len * 4
     var take = p.bytes - start
     if bound < take { take = bound }
@@ -1028,7 +1080,7 @@ fn xi_get_property(s: *Server, c: *Client, q: []const u8) {
         return
     }
     let stride = (p.format as i64) / 8
-    reply_header(c, reply[..], 0, pad4(take))
+    reply_header(c, reply[..], r.detail, pad4(take))
     write32(reply[..], 8, p.kind, c.big)
     write32(reply[..], 12, after as u32, c.big)
     write32(reply[..], 16, (take / stride) as u32, c.big)
@@ -1047,10 +1099,10 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
     var size: i64
     match minor {
         2 => { size = 4 }
-        3, 4, 28, 45, 47, 48, 50, 56, 60 => { size = 8 }
-        40, 44, 52, 58 => { size = 12 }
+        3, 4, 28, 36, 45, 47, 48, 50, 56, 60 => { size = 8 }
+        38, 40, 44, 52, 58 => { size = 12 }
         42, 49 => { size = 16 }
-        59 => { size = 24 }
+        39, 59 => { size = 24 }
         41 => { size = 36 }
     }
     // XI 2.2 made AllowEvents longer.
@@ -1069,10 +1121,7 @@ fn handle_xi(s: *Server, c: *Client, q: []const u8) -> bool {
         49, 50 => { xi_focus(s, c, q) }
         51, 52, 53 => { xi_grab(s, c, q) }
         54, 55 => { xi_passive(s, c, q) }
-        56 => { xi_list_properties(s, c, q) }
-        57 => { xi_change_property(s, c, q) }
-        58 => { xi_delete_property(s, c, q) }
-        59 => { xi_get_property(s, c, q) }
+        36, 37, 38, 39, 56, 57, 58, 59 => { xi_properties(s, c, q) }
         60 => { xi_get_selected(s, c, q) }
         61 => { barrier_release(s, c, q) }
         _ => { send_error(c, XI_OPCODE, 1, 0) }
