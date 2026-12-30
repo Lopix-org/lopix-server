@@ -45,6 +45,7 @@ import display.saver
 import display.dpms
 
 @packed struct PollEvent { flags: u32, token: u64 }
+struct PollEventFd { fd: i32, events: i16, ready: i16 }
 struct Timespec { sec: i64, nsec: i64 }
 // The server's own descriptors have the top bit. A client's token carries its
 // slot and the serial of its connection, so an event for an earlier client in
@@ -211,6 +212,14 @@ fn request_waits(c: *Client) -> bool {
     return n >= len
 }
 
+// UngrabServer is 4 bytes with no reply; let a throttled grab owner release the grab.
+fn request_is_ungrab(c: *Client) -> bool {
+    let n = c.in_len - c.start
+    if !c.active || n < 4 { return false }
+    let b = c.input[c.start..c.in_len]
+    return b[0] == 37 && read16(b, 2, c.big) == 1
+}
+
 // A client can draw faster than a software server paints. Without this limit
 // the unread requests of a busy client grow until its buffer has no room left.
 fn input_full(c: *Client) -> bool {
@@ -225,7 +234,11 @@ fn may_run(s: *Server, c: *Client) -> bool {
 
 fn watch_flags(s: *Server, c: *Client) -> u32 {
     var flags: u32
-    if may_run(s, c) && !input_full(c) { flags = 1 }
+    let grab_owner = s.grab == c.slot && c.active && !c.closing
+    if !c.eof && (may_run(s, c) || (grab_owner && !c.sync_wait && !c.shm_wait && c.wake_ns == 0)) && !input_full(c) {
+        flags = 1
+    }
+    if grab_owner && !c.eof { flags |= 0x2000 }
     if output_end(c) > c.written { flags |= 4 }
     return flags
 }
@@ -266,8 +279,59 @@ fn receive(c: *Client) {
         if c.in_len > LARGE_BUFFER / 2 { c.buffer_idle_ns = -1 }
     }
     // It sent its last requests and left. They run first.
-    else if got == 0 && request_waits(c) { return }
+    else if got == 0 {
+        c.eof = true
+        if request_waits(c) { return }
+        if c.out_len > c.written { c.closing = true; return }
+        socket_failed(c, 0)
+    }
     else if got != -11 && got != -4 { socket_failed(c, got) }
+}
+
+// Check a server-grab owner for a dead peer and log grabs held long without ending living grabs.
+fn grab_tick(s: *Server, now_ns: i64) -> bool {
+    if s.grab < 0 { return false }
+    let c = &s.clients[s.grab]
+    if !c.active || c.failed || c.closing {
+        let slot = c.slot
+        let pid = c.pid
+        server_grab_end(s)
+        stall_grab_released(slot, pid, "its connection is closing")
+        return true
+    }
+    if c.fd >= 0 {
+        var p = PollEventFd { fd: c.fd as i32, events: 0x2000 }
+        if @syscall(7, &p, 1, 0) > 0 {
+            if (p.ready & 24) != 0 {
+                c.failed = true
+                server_disconnect(s, c.slot)
+                return true
+            }
+            if (p.ready & 0x2000) != 0 { c.eof = true }
+        }
+    }
+    if c.eof && !request_waits(c) {
+        let slot = c.slot
+        let pid = c.pid
+        c.closing = true
+        server_grab_end(s)
+        stall_grab_released(slot, pid, "its connection ended")
+        return true
+    }
+    if s.grab_since_ns == 0 { s.grab_since_ns = now_ns; return false }
+    let held = now_ns - s.grab_since_ns
+    if held < GRAB_LONG_NS { return false }
+    if s.grab_said_ns != 0 && now_ns - s.grab_said_ns < s.grab_pause_ns { return false }
+    stall_grab_long(c.slot, c.pid, held)
+    s.grab_said_ns = now_ns
+    s.grab_pause_ns = min_i64(max_i64(s.grab_pause_ns * 2, STALL_SAY_NS), STALL_SAY_MOST_NS)
+    return false
+}
+
+fn grab_deadline(s: *Server) -> i64 {
+    if s.grab < 0 || s.grab_since_ns == 0 { return -1 }
+    if s.grab_said_ns == 0 { return s.grab_since_ns + GRAB_LONG_NS }
+    return s.grab_said_ns + s.grab_pause_ns
 }
 
 fn flush_client(c: *Client) {
@@ -483,7 +547,8 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     var outcome: i64 = BATCH_QUOTA
     for i in 0..quota {
         if c.sync_wait || c.shm_wait || c.wake_ns != 0 { outcome = BATCH_IDLE; break }
-        if c.failed || c.closing || c.start == c.in_len || c.out_len > MAX_OUTPUT / 2 { outcome = BATCH_IDLE; break }
+        if c.failed || c.closing || c.start == c.in_len { outcome = BATCH_IDLE; break }
+        if c.out_len > MAX_OUTPUT / 2 && !(s.grab == c.slot && request_is_ungrab(c)) { outcome = BATCH_IDLE; break }
         let b = c.input[c.start..c.in_len]
         if !c.active {
             if s.reset_pending { outcome = BATCH_IDLE; break }
@@ -527,6 +592,10 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
                 send_error(c, b[0], 16, 0)
                 c.closing = true
                 c.reason = "its request is longer than the server allows"
+                if s.grab == c.slot {
+                    server_grab_end(s)
+                    stall_grab_released(c.slot, c.pid, "its connection is closing")
+                }
                 outcome = BATCH_IDLE
                 break
             }
@@ -684,6 +753,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         if renderer_poll(s) { poll_now = true }
         card_tick(s)
         if shm_tick(s) { poll_now = true }
+        if grab_tick(s, clock_ns()) { poll_now = true }
         let present_deadline = present_poll_ns(s, clock_ns())
         if present_deadline == 0 { poll_now = true }
         else if present_deadline > 0 { deadline = deadline_earlier(deadline, present_deadline) }
@@ -743,6 +813,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
         deadline = deadline_earlier(deadline, renderer_deadline(s))
         deadline = deadline_earlier(deadline, card_deadline(s))
         deadline = deadline_earlier(deadline, shm_deadline(s))
+        deadline = deadline_earlier(deadline, grab_deadline(s))
         if accept_ns != 0 {
             if clock_ns() >= accept_ns {
                 accept_ns = 0
@@ -805,14 +876,28 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             }
             let c = token_client(s, token)
             if c == null { continue }
-            if (events[i].flags & 1) != 0 && !c.closing {
+            if (events[i].flags & 1) != 0 && !c.closing && !c.eof {
                 receive(c)
                 if s.metrics.on && !c.failed && c.pending_input_ns == 0 && request_waits(c) {
                     c.pending_input_ns = clock_ns()
                 }
             }
-            // Reading may be paused when the client leaves. Its requests run first.
-            else if (events[i].flags & 24) != 0 && !(request_waits(c) && may_run(s, c)) { c.failed = true }
+            // Reading may be paused when the client leaves. Its buffered requests run first only if runnable.
+            if !c.failed && (events[i].flags & 24) != 0 {
+                if !(request_waits(c) && (may_run(s, c) || (s.grab == c.slot && request_is_ungrab(c)))) {
+                    c.failed = true
+                }
+            }
+            if !c.failed && (events[i].flags & 0x2000) != 0 {
+                c.eof = true
+                if !request_waits(c) {
+                    if s.grab == c.slot {
+                        server_grab_end(s)
+                        stall_grab_released(c.slot, c.pid, "its connection ended")
+                    }
+                    if c.out_len > c.written { c.closing = true } else { c.failed = true }
+                }
+            }
         }
         if host_ready && s.nested {
             if !host_events(s, host) { return 0 }
@@ -876,6 +961,13 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             } else if stopped && !c.failed && s.metrics.on && !c.closing && request_waits(c) {
                 if c.pending_input_ns == 0 { c.pending_input_ns = clock_ns() }
                 metrics_input_deferred(&s.metrics)
+            }
+            if !c.failed && c.eof && !request_waits(c) {
+                if s.grab == c.slot {
+                    server_grab_end(s)
+                    stall_grab_released(c.slot, c.pid, "its connection ended")
+                }
+                if c.out_len > c.written { c.closing = true } else { c.failed = true }
             }
             if s.grab != grab_before { poll_now = true }
             if !c.failed && !c.active {

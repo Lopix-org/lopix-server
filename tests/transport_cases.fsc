@@ -22,6 +22,8 @@ import core.metrics
 import core.model
 import protocol.wire
 import display.frameclock
+import core.record
+import core.stall
 import protocol.transport
 import protocol.dispatch
 
@@ -727,7 +729,129 @@ fn trace_full_pipe_case() {
 
 struct PollFd { fd: i32, events: i16, ready: i16 }
 
+fn server_grab_cases() {
+    let saved_stall = loop_stall
+    loop_stall = Stall { quiet: true }
+    defer { loop_stall = saved_stall }
+    let s = server_new(32, 16)
+    if s == null { test_expect(false, "grab case server"); return }
+    defer server_free(s)
+    let a = client_open(s, 0)
+    let b = client_open(s, 1)
+    a.active = true
+    b.active = true
+    // 1. GrabServer + SYNC Await on a private counter cannot wake while grabbing -> release grab.
+    var grab_req: [4]u8 = [36, 0, 1, 0]
+    var ungrab_req: [4]u8 = [37, 0, 1, 0]
+    var create_ctr: [16]u8
+    create_ctr[0] = SYNC_OP
+    create_ctr[1] = 2
+    write16(create_ctr[..], 2, 4, false)
+    write32(create_ctr[..], 4, b.base + 1, false)
+    dispatch_request(s, b, create_ctr[..])
+    dispatch_request(s, a, grab_req[..])
+    test_expect(s.grab == a.slot, "owner acquires server grab")
+    var await_req: [32]u8
+    await_req[0] = SYNC_OP
+    await_req[1] = 7
+    write16(await_req[..], 2, 8, false)
+    write32(await_req[..], 4, b.base + 1, false)
+    write32(await_req[..], 16, 1, false) // target value 1 (> 0)
+    write32(await_req[..], 20, 2, false) // PositiveComparison
+    dispatch_request(s, a, await_req[..])
+    test_expect(a.sync_wait && s.grab < 0 && loop_stall.grab_released == 1,
+        "grab owner deadlocked on client SYNC counter releases server grab")
+    a.sync_wait = false
+
+    // 2. GrabServer + SYNC Await on SERVERTIME keeps the server grab because time advances.
+    dispatch_request(s, a, grab_req[..])
+    var time_await: [32]u8
+    time_await[0] = SYNC_OP
+    time_await[1] = 7
+    write16(time_await[..], 2, 8, false)
+    write32(time_await[..], 4, SYNC_TIME, false)
+    write32(time_await[..], 8, 1, false) // relative
+    write32(time_await[..], 16, 60000, false) // +60s
+    write32(time_await[..], 20, 2, false) // PositiveComparison
+    dispatch_request(s, a, time_await[..])
+    test_expect(a.sync_wait && s.grab == a.slot,
+        "grab owner waiting on SERVERTIME keeps its server grab")
+    a.sync_wait = false
+    dispatch_request(s, a, ungrab_req[..])
+
+    // 3. GrabServer + RecordEnableContext releases server grab.
+    var rec_create: [20]u8
+    rec_create[0] = RECORD_OPCODE
+    rec_create[1] = 1
+    write16(rec_create[..], 2, 5, false)
+    write32(rec_create[..], 4, a.base + 2, false)
+    dispatch_request(s, a, rec_create[..])
+    dispatch_request(s, a, grab_req[..])
+    var rec_enable: [8]u8
+    rec_enable[0] = RECORD_OPCODE
+    rec_enable[1] = 5
+    write16(rec_enable[..], 2, 2, false)
+    write32(rec_enable[..], 4, a.base + 2, false)
+    dispatch_request(s, a, rec_enable[..])
+    test_expect(a.sync_wait && s.grab < 0,
+        "grab owner calling RecordEnableContext releases server grab")
+    var rec_free: [8]u8
+    rec_free[0] = RECORD_OPCODE
+    rec_free[1] = 7
+    write16(rec_free[..], 2, 2, false)
+    write32(rec_free[..], 4, a.base + 2, false)
+    dispatch_request(s, b, rec_free[..])
+    test_expect(!a.sync_wait, "freeing record context resumes client")
+
+    // 4. Grab owner with UngrabServer queued behind >16 MiB of replies still runs UngrabServer.
+    dispatch_request(s, a, grab_req[..])
+    a.out_len = MAX_OUTPUT / 2 + 64
+    let wf = watch_flags(s, a)
+    test_expect((wf & 1) != 0 && (wf & 0x2000) != 0,
+        "throttled grab owner keeps watching input and peer hangup")
+    a.input = &ungrab_req[0]
+    a.start = 0
+    a.in_len = 4
+    var budget = BatchBudget { started: true, start_ns: 0, deadline_ns: os_clock_ns() + 10000000000 }
+    let _ = run_batch(s, a, &budget)
+    test_expect(s.grab < 0 && a.start == 4, "throttled grab owner still dispatches queued UngrabServer")
+    a.input = null
+    a.in_len = 0
+    a.start = 0
+    a.out_len = 0
+
+    // 5. Living long grab is logged with backoff and never ended by a clock.
+    dispatch_request(s, a, grab_req[..])
+    let t0 = s.grab_since_ns
+    let _ = grab_tick(s, t0 + GRAB_LONG_NS - 1)
+    test_expect(s.grab == a.slot && loop_stall.grab_long == 0 && grab_deadline(s) == t0 + GRAB_LONG_NS,
+        "short grab is not logged yet")
+    let _ = grab_tick(s, t0 + GRAB_LONG_NS)
+    test_expect(s.grab == a.slot && loop_stall.grab_long == 1 && grab_deadline(s) == t0 + GRAB_LONG_NS + STALL_SAY_NS,
+        "long living grab logs once and keeps the grab")
+    let _ = grab_tick(s, t0 + GRAB_LONG_NS + STALL_SAY_NS - 1)
+    test_expect(s.grab == a.slot && loop_stall.grab_long == 1,
+        "long living grab respects log backoff")
+    let _ = grab_tick(s, t0 + GRAB_LONG_NS + STALL_SAY_NS)
+    test_expect(s.grab == a.slot && loop_stall.grab_long == 2,
+        "long living grab logs again after backoff and still keeps the grab")
+
+    // 6. Dead peer socket on a paused grab owner releases the grab on grab_tick.
+    var pair: [2]i32 = [-1, -1]
+    if @syscall(53, 1, 0x80801, 0, &pair[0]) == 0 {
+        a.fd = pair[0] as i64
+        a.out_len = MAX_OUTPUT / 2 + 64
+        os_close(pair[1] as i64)
+        let released = grab_tick(s, t0 + GRAB_LONG_NS + STALL_SAY_NS)
+        test_expect(released && s.grab < 0 && !a.active,
+            "paused grab owner with closed peer socket is disconnected and releases grab")
+    } else {
+        test_expect(false, "socketpair for dead grab owner case")
+    }
+}
+
 fn main() -> i64 {
+    server_grab_cases()
     trace_full_pipe_case()
     large_pictures()
     foreign_cases()
