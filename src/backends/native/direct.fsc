@@ -27,6 +27,7 @@ import display.scanout
 import display.monitors
 import core.record
 import display.composite
+import display.composite_device
 import graphics.draw
 import graphics.renderer
 import graphics.stream
@@ -72,7 +73,9 @@ struct DirectOps {
 // A kind of image that went through direct_prove, by its size and layout.
 struct DirectKind { layout: DriLayout, good: bool, until: i64 }
 
-struct DirectFrame { job: *PresentJob, id: u32 }
+// Once saved, the window can have newer contents even before a new
+// direct flip replaces this framebuffer.
+struct DirectFrame { job: *PresentJob, id: u32, saved: bool }
 
 struct DirectState {
     front: DirectFrame, next: DirectFrame,
@@ -193,6 +196,17 @@ fn direct_layout(buf: *DriBuffer, w: *Window) -> bool {
         dri3_fits(l, buf.bytes) && l.strides[0] as i64 * l.height as i64 <= buf.bytes
 }
 
+// Names of the game can borrow one whole front. A backing that also
+// contains other windows, borders or tiles must have its own current pixels.
+fn direct_backing_ok(s: *Server, w: *Window) -> bool {
+    if composite_copied(w) { return false }
+    let back = w.store
+    if back == null { return true }
+    if back.window != w || back.border != 0 || back.tile_refs != 0 || !composite_renders(s) { return false }
+    let l = back.lent
+    return l == null || (!l.image.buffer.failed && l.blocked != s.images.renderer.born && l.key == 0 && l.wrote == 0)
+}
+
 // Whether this window alone makes up the whole picture of an output, without a
 // change of its colors or its size. No other output may show a part of it: that
 // one is painted from the window, which does not have the pixels.
@@ -209,6 +223,7 @@ fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
     let area = kms_area(s, k)
     if x != area.x1 as i64 || y != area.y1 as i64 || w.input_only || w.depth != 24 || w.visual != VISUAL ||
        w.width != k.mode.width || w.height != k.mode.height { return false }
+    if !direct_backing_ok(s, w) { return false }
     return window_alone(s, w, &area)
 }
 
@@ -398,6 +413,13 @@ fn direct_give_back(s: *Server, k: *Kms, frame: *DirectFrame) -> *PresentJob {
     frame[0] = DirectFrame {}
     direct_on(s, k).ops.release(k, job.pixmap.dma as *DriBuffer, id)
     present_release(job)
+    if job.release != null {
+        var old = (s.present as *PresentState).behind
+        while old != null {
+            if old.release == job.release && old.read > job.read { job.read = old.read }
+            old = old.after
+        }
+    }
     if !front_busy(s, job) && !job.saving { job.read = 0; present_signal(s, job) }
     return job
 }
@@ -423,7 +445,7 @@ fn direct_settle(s: *Server, k: *Kms, now: i64) -> bool {
         s.dma_frames += 1
         s.direct_frames += 1
         present_finish(s, d.front.job, 1)
-        if d.leaving { direct_save_late(s, k, d.front.job) }
+        if d.leaving { d.front.saved = true; direct_save_late(s, k, d.front.job) }
         // A compositor and recorders hear of the frame, though nothing is copied.
         else if !d.front.job.steps.cancelled { damage_region(s, d.front.job.target.window, &d.front.job.update) }
     }
@@ -508,7 +530,7 @@ fn direct_leave_on(s: *Server, which: u32) {
         d.leaving = true
         d.want_leave = false
         d.want_disturbed = false
-        if d.front.job != null { direct_save(s, d.front.job) }
+        if d.front.job != null && !d.front.saved { d.front.saved = true; direct_save(s, d.front.job) }
         direct_goes_on(s, d)
         // The others have nothing new to show.
         let owner = s.native_ctx as *Kms
@@ -579,7 +601,7 @@ fn direct_ignores(op: u8) -> bool {
 // a fast game would always be one ahead, and this would never end.
 fn direct_fetches(s: *Server, d: *DirectState) -> bool {
     var waits: bool
-    if d.front.job != null && !d.front.job.steps.cancelled { waits = present_opens(d.front.job) }
+    if d.front.job != null && !d.front.saved && !d.front.job.steps.cancelled { waits = present_opens(d.front.job) }
     if d.next.job != null && !d.next.job.steps.cancelled && present_opens(d.next.job) { waits = true }
     if waits { direct_stays(s, d) }
     return waits
@@ -645,7 +667,8 @@ fn direct_tick_on(s: *Server, k: *Kms, now: i64) -> i64 {
         direct_leave_on(s, bit)
         return -1
     }
-    if k.cursor_dirty || k.scene_dirty || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
+    let shown = find_window(s, frame.job.target.window)
+    if k.cursor_dirty || k.scene_dirty || !direct_scene(s, k, shown) || (shown.store != null && !front_gpu(s, frame.job)) {
         if direct_fetches(s, d) { return 1 }
         direct_disturbed(s, bit)
         return -1
@@ -674,6 +697,7 @@ fn direct_suits(s: *Server, k: *Kms, job: *PresentJob) -> bool {
        pm.surface.width != w.width as i64 || pm.surface.height != w.height as i64 ||
        pm.surface.depth != 24 { return false }
     let buf = pm.dma as *DriBuffer
+    if w.store != null && !front_gpu(s, job) { return false }
     if !direct_layout(buf, w) && !direct_tiled(k, buf, w) && !direct_opaque(k, buf, w) { return false }
     // Frames that need not wait are copied unless the driver can keep up.
     if job.hurry && !(job.tear && vrr_tears(k)) { return false }

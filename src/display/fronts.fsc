@@ -12,8 +12,10 @@ import backends.native.direct_apart
 import core.model
 import core.windows
 import display.composite
+import display.composite_device
 import display.present
 import display.present_job
+import display.present_skip
 import display.present_wait
 import gpu.card_work
 import gpu.cpu_wait
@@ -24,18 +26,49 @@ import graphics.pixman
 import graphics.renderer
 import graphics.shm
 
-// Whether one of them is in a window of this storage.
-fn front_inside(s: *Server, store: *CompositeBacking) -> bool {
+// The outputs holding a direct frame inside this storage, one bit each.
+fn front_output_in(s: *Server, store: *CompositeBacking) -> u32 {
     let state = s.present as *PresentState
-    if state == null { return false }
+    if state == null || store == null { return 0 }
+    var mask: u32
     for i in 0..s.output_count {
-        let job = state.direct[i].front.job
-        if job == null { continue }
+        let d = &state.direct[i]
+        let job = d.front.job
+        if job == null || d.leaving || d.front.saved || job.steps.cancelled { continue }
         var at = find_window(s, job.target.window)
         while at != null && at.store != store { at = at.meta.parent }
-        if at != null { return true }
+        if at != null { mask |= 1u32 << i }
     }
-    return false
+    return mask
+}
+
+// Whether one of them is in a window of this storage.
+fn front_inside(s: *Server, store: *CompositeBacking) -> bool {
+    return front_output_in(s, store) != 0
+}
+
+// Whether the GPU renderer can read this direct frame directly without CPU mapping.
+fn front_gpu(s: *Server, job: *PresentJob) -> bool {
+    if job == null || job.pixmap == null || job.pixmap.dma == null { return false }
+    let buf = job.pixmap.dma as *DriBuffer
+    let r = &s.images.renderer
+    return composite_renders(s) && !buf.failed && job.pixmap.image != null && job.pixmap.image.buffer == buf && r.ops.accepts(r.ctx, buf)
+}
+
+// A copy from one front is exact only if the named picture is the whole
+// game. A frame around it or another redirected level needs the stored tree.
+fn fronts_gpu_ok(s: *Server, mask: u32, w: *Window) -> bool {
+    if w == null || w.border != 0 || w.depth != 24 || composite_manual(w) || !window_viewable(w) || !redirected(w) { return false }
+    let state = s.present as *PresentState
+    if state == null || mask == 0 { return true }
+    for i in 0..s.output_count {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let d = &state.direct[i]
+        if d.leaving { continue }
+        if d.front.job != null && (d.front.job.target.window != w.id || !front_gpu(s, d.front.job)) { return false }
+        if d.next.job != null && (d.next.job.target.window != w.id || !front_gpu(s, d.next.job)) { return false }
+    }
+    return true
 }
 
 // The frame that a monitor shows in place of this window's own pixels.
@@ -45,7 +78,7 @@ fn front_of(s: *Server, w: *Window) -> *PresentJob {
     for i in 0..s.output_count {
         let d = &state.direct[i]
         let job = d.front.job
-        if job != null && !d.leaving && !job.steps.cancelled && job.target.window == w.id { return job }
+        if job != null && !d.leaving && !d.front.saved && !job.steps.cancelled && job.target.window == w.id { return job }
     }
     return null
 }
@@ -84,7 +117,7 @@ fn fronts_closed_on(s: *Server, mask: u32, probe: bool) -> u32 {
         if (mask & (1u32 << i)) == 0 { continue }
         let d = &state.direct[i]
         let job = d.front.job
-        if job == null || d.leaving || job.steps.cancelled { continue }
+        if job == null || d.leaving || d.front.saved || job.steps.cancelled { continue }
         let buf = job.pixmap.dma as *DriBuffer
         if buf.failed { closed |= 1u32 << i; continue }
         if buf.mapping != null { continue }
@@ -160,6 +193,18 @@ fn front_read(s: *Server, job: *PresentJob) { job.read = s.images.renderer.clock
 fn front_busy(s: *Server, job: *PresentJob) -> bool {
     let r = &s.images.renderer
     return job.read != 0 && r.on && !r.lost && r.stream.first != null && r.stream.first.command.id <= job.read
+}
+
+// Even after a flip the old image can be in use. A newer signal on the
+// same release timeline would also release that image to the game.
+fn fronts_reading(state: *PresentState, job: *PresentJob) -> bool {
+    if job.pixmap == null { return false }
+    var old = state.behind
+    while old != null {
+        if (job.release != null && job.release == old.release) || present_same_image(job, old) { return true }
+        old = old.after
+    }
+    return false
 }
 
 // The monitor is through with this frame, and all that was to be done with it. The game

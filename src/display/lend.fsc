@@ -13,11 +13,14 @@
 // copy began go out when that copy is complete.
 import std.math
 import std.mem
+import backends.native.direct
 import core.clock
 import core.model
 import display.aim
 import display.composite
 import display.composite_device
+import display.fronts
+import display.present
 import gpu.card_work
 import gpu.dri3
 import gpu.gbm
@@ -42,6 +45,8 @@ struct Lent {
     // This renderer was given up in the middle. It may still write there until the next
     // one begins, so all is brought up to date once more then.
     left: u64,
+    // A renderer which could not paint this buffer must use the stored picture.
+    blocked: u64,
     // The processor writes it through the driver: who asked, for which part, since when,
     // and the number of the write under way.
     key: u64, box: CardBox, since: i64, wrote: u64,
@@ -204,17 +209,30 @@ fn lend_update(s: *Server, l: *Lent) {
     if from.serial != l.serial { l.serial = from.serial; lend_whole(l) }
     if l.missing.extents.x1 == l.missing.extents.x2 { return }
     let buf = l.image.buffer
-    // What the thread has mapped already is filled first.
-    if l.key == 0 && composite_renders(s) && !buf.failed && (image_far(from) || (from.device == from.serial && !r.eager)) {
-        let known = aim_known(s, buf)
-        if known == AIM_PROVING { return }
-        if aim_fits(buf, known) && lend_device(s, l, known) {
-            l.busy = true
-            l.last = r.clock
-            l.epoch = r.stream.epoch
-            for i in 0..l.count { l.clients[i].next = lend_position(&s.clients[l.clients[i].slot]) }
-            lend_none(l)
-            return
+    // Only the displayed front, never a queued frame or the game's old
+    // window pixels. The backing is detached on resize, even for the same XID.
+    let w = l.back.window
+    if w != null && fronts_saving(s, w.id) { return }
+    let front = front_of(s, w)
+    if front != null || (image_far(from) || (from.device == from.serial && !r.eager)) {
+        if l.key == 0 && composite_renders(s) && !buf.failed && (front == null || front_gpu(s, front)) {
+            if stream_full(r) { return }
+            let known = aim_known(s, buf)
+            if known == AIM_PROVING { return }
+            if aim_fits(buf, known) && lend_device(s, l, front, known) {
+                l.busy = true
+                l.last = r.clock
+                l.epoch = r.stream.epoch
+                for i in 0..l.count { l.clients[i].next = lend_position(&s.clients[l.clients[i].slot]) }
+                lend_none(l)
+                return
+            }
+            l.blocked = r.born
+        }
+        if front != null {
+            if direct_leave_async(s, front_output_in(s, l.back), true) || fronts_saving(s, w.id) { return }
+            l.serial = from.serial
+            lend_whole(l)
         }
     }
     if card_serves(buf) && lend_through(s, l) { return }
@@ -264,12 +282,23 @@ fn lend_through(s: *Server, l: *Lent) -> bool {
     return true
 }
 
-fn lend_device(s: *Server, l: *Lent, known: u8) -> bool {
+fn lend_device(s: *Server, l: *Lent, front: *PresentJob, known: u8) -> bool {
     let r = &s.images.renderer
     stream_begin(r)
     let onto = aim_onto(s, l.image.buffer, known)
     if onto == null { return false }
-    return stream_copy(r, onto, l.back.image, &l.missing, 0, 0) && aim_done(s, l.image.buffer, &l.missing)
+    var source = l.back.image
+    if front != null {
+        source = front.pixmap.image
+        if source.width != onto.width || source.height != onto.height || image_same_storage(source, onto) { return false }
+        lend_whole(l)
+    }
+    // The source belongs to Present, not to the last request's client.
+    let prev = r.stream.reads[r.stream.asking]
+    defer r.stream.reads[r.stream.asking] = prev
+    if !stream_copy(r, onto, source, &l.missing, 0, 0) { return false }
+    if front != null { front_read(s, front) }
+    return aim_done(s, l.image.buffer, &l.missing)
 }
 
 fn lend_memory(l: *Lent) {
