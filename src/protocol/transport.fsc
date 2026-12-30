@@ -216,12 +216,14 @@ fn request_waits(c: *Client) -> bool {
     return n >= len
 }
 
-// UngrabServer is 4 bytes with no reply; let a throttled grab owner release the grab.
+// UngrabServer has no reply. Both short and extended forms may release a throttled owner.
 fn request_is_ungrab(c: *Client) -> bool {
     let n = c.in_len - c.start
     if !c.active || n < 4 { return false }
     let b = c.input[c.start..c.in_len]
-    return b[0] == 37 && read16(b, 2, c.big) == 1
+    if b[0] != 37 { return false }
+    let words = read16(b, 2, c.big)
+    return words == 1 || (words == 0 && c.large && n >= 8 && read32(b, 4, c.big) == 2)
 }
 
 // A client can draw faster than a software server paints. Without this limit
@@ -242,7 +244,8 @@ fn watch_flags(s: *Server, c: *Client) -> u32 {
     if !c.eof && (may_run(s, c) || (grab_owner && !c.sync_wait && !c.shm_wait && c.wake_ns == 0)) && !input_full(c) {
         flags = 1
     }
-    if grab_owner && !c.eof { flags |= 0x2000 }
+    // HUP and ERR remain active even with no interests. RDHUP on a
+    // half-closed socket does not mean the last request has been read.
     if output_end(c) > c.written { flags |= 4 }
     return flags
 }
@@ -306,15 +309,12 @@ fn grab_tick(s: *Server, now_ns: i64) -> bool {
         stall_grab_released(slot, pid, "its connection is closing")
         return true
     }
-    if c.fd >= 0 {
-        var p = PollEventFd { fd: c.fd as i32, events: 0x2000 }
-        if @syscall(7, &p, 1, 0) > 0 {
-            if (p.ready & 24) != 0 {
-                c.failed = true
-                server_disconnect(s, c.slot)
-                return true
-            }
-            if (p.ready & 0x2000) != 0 { c.eof = true }
+    if c.fd >= 0 && !may_run(s, c) && !request_is_ungrab(c) {
+        var p = PollEventFd { fd: c.fd as i32 }
+        if @syscall(7, &p, 1, 0) > 0 && (p.ready & 24) != 0 {
+            c.failed = true
+            server_disconnect(s, c.slot)
+            return true
         }
     }
     if c.eof && !request_waits(c) {
@@ -965,20 +965,13 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                     c.pending_input_ns = clock_ns()
                 }
             }
-            // Reading may be paused when the client leaves. Its buffered requests run first only if runnable.
-            if !c.failed && (events[i].flags & 24) != 0 {
+            // A final EPOLLIN may be only the first part of a large
+            // request. Only recvmsg returning zero sets eof. A paused
+            // connection with a full hangup cannot make progress.
+            if !c.failed && (events[i].flags & 24) != 0 &&
+               (!may_run(s, c) || (events[i].flags & 1) == 0 || c.eof) {
                 if !(request_waits(c) && (may_run(s, c) || (s.grab == c.slot && request_is_ungrab(c)))) {
                     c.failed = true
-                }
-            }
-            if !c.failed && (events[i].flags & 0x2000) != 0 {
-                c.eof = true
-                if !request_waits(c) {
-                    if s.grab == c.slot {
-                        server_grab_end(s)
-                        stall_grab_released(c.slot, c.pid, "its connection ended")
-                    }
-                    if c.out_len > c.written { c.closing = true } else { c.failed = true }
                 }
             }
         }
