@@ -1075,7 +1075,7 @@ install: $(BINARY) install-license
 	install -Dm755 $(BINARY) "$(DESTDIR)$(BINDIR)/lopix-server"
 	install -Dm644 docs/lopix-server.1 "$(DESTDIR)$(MANDIR)/man1/lopix-server.1"
 	install -dm755 "$(DESTDIR)$(DOCDIR)"
-	install -m644 README.md docs/*.md "$(DESTDIR)$(DOCDIR)/"
+	install -m644 docs/package.md "$(DESTDIR)$(DOCDIR)/README.md"
 
 # Build both archives from one local commit, even with a dirty working tree.
 ifneq ($(filter dist package verify-package verify-virtual-package,$(MAKECMDGOALS)),)
@@ -1132,7 +1132,7 @@ verify-package: package
 	 test -s "$$stage/usr/share/man/man1/lopix-server.1"; \
 	 test -s "$$stage/usr/share/man/man1/lopix-display-check.1"; \
 	 "$$stage/usr/bin/lopix-display-check" --help >/dev/null; \
-	 test -s "$$stage/usr/share/doc/lopix-server/status.md"; \
+	 test -s "$$stage/usr/share/doc/lopix-server/README.md"; \
 	 $(MAKE) -C "$$stage/$$name" check-installed INSTALLED_SERVER="$$stage/usr/bin/lopix-server" \
 	   FICSH_ROOT="$$toolchain_root" FICSHC="$$compiler"
 

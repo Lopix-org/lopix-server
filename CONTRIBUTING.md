@@ -1,16 +1,16 @@
 # Contributing to Lopix Server
 
-Follow the [source register](docs/clean-room.md). Base protocol changes on public specifications, public headers and observations from independent clients. Include an isolated client test for new protocol behavior.
+Read the [implementation provenance and source guidelines](docs/clean-room.md)
+before working on the protocol. Use the published interfaces and add an
+independent client test for new behavior.
 
-Use the compiler and prerequisites in the [build guide](README.md). Run
-the relevant tests in a disposable environment. Keep your own X11 session,
-session bus, files and hardware separate from integration tests.
+Follow the [build instructions](README.md). Run `make check` for compiler
+checks and `make test` for unit tests. Some targets can use the host GPU.
+To exercise isolated software displays, use `make test-software` with
+Bubblewrap, system X11 clients and libraries, SDL3 and software graphics
+drivers. Keep integration tests separate from your everyday desktop.
 
-```sh
-make -j4
-make -j4 test
-```
-
-Keep each change focused. Explain the behavior that changed, how to
-reproduce it, which checks passed and what remains untested. For a UI
-change, include a screenshot made with sample data.
+Describe how to reproduce the original behavior, what changed and which
+checks you ran. Identify the display mode and rendering path for graphics
+changes. Use synthetic data for screenshots and omit authority files and
+other private session data from reports.
