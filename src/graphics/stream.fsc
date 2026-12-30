@@ -33,6 +33,11 @@ import graphics.stream_memory
 const STREAM_BUSY = 512
 const STREAM_BUSY_BYTES = 64 * 1024 * 1024
 const STREAM_BUSY_NS: i64 = 12000000
+// Start throttling producers before the shared admission limits. Leave room
+// for short bursts from clients with little work already in the queue.
+const STREAM_RESERVE = 16
+const STREAM_RESERVE_BYTES = 2 * 1024 * 1024
+const STREAM_BURST = 4
 // The renderer has places for some more, for what one request can cause.
 const STREAM_FULL = 3500
 // So many failures at all, and the renderer gets nothing more.
@@ -80,7 +85,7 @@ struct RenderDraw {
     // in source.pixels.
     region: PxRegion, boxes: *const PxBox, count: i64, dx: i32, dy: i32, pixel: u32,
     // The contents of the target before.
-    before: u64, sent_ns: i64, bytes: i64,
+    before: u64, sent_ns: i64, bytes: i64, owner: i64,
 }
 
 struct Stream {
@@ -94,7 +99,7 @@ struct Stream {
     // Counts uses of images. Those of the current request are not taken away.
     uses: i64, begun: i64,
     // The client whose request runs.
-    asking: i64,
+    asking: i64, outstanding: [CLIENT_SLOTS]i64,
     // The client's next requests wait for this command, because it reads a
     // buffer that the client may write again.
     reads: [CLIENT_SLOTS]u64,
@@ -117,7 +122,18 @@ fn stream_begin(r: *Renderer) { r.stream.begun = r.stream.uses }
 fn stream_full(r: *Renderer) -> bool {
     let st = &r.stream
     if st.first == null { return false }
-    return st.count >= STREAM_BUSY || st.bytes >= STREAM_BUSY_BYTES || os_clock_ns() - st.first.sent_ns > STREAM_BUSY_NS
+    return stream_waits(st, -1, os_clock_ns())
+}
+
+// Admission only. Never reorder draws, bypass a buffer dependency or let
+// even a new client extend a stalled stream beyond the normal limits.
+fn stream_waits(st: *const Stream, slot: i64, now: i64) -> bool {
+    if st.first == null { return false }
+    let age = now - st.first.sent_ns
+    if st.count >= STREAM_BUSY || st.bytes >= STREAM_BUSY_BYTES || age > STREAM_BUSY_NS { return true }
+    if slot < 0 || st.outstanding[slot] < STREAM_BURST { return false }
+    return st.count >= STREAM_BUSY - STREAM_RESERVE || st.bytes >= STREAM_BUSY_BYTES - STREAM_RESERVE_BYTES ||
+        age >= STREAM_BUSY_NS * 2 / 3
 }
 
 // Return GPU_FB_NONE when the renderer can draw into this image. A
@@ -227,6 +243,8 @@ fn stream_send(r: *Renderer, @consume d: *RenderDraw) {
     d.before = target.serial
     if st.first == null { st.first = d; st.heard_ns = d.sent_ns } else { st.last.next = d }
     st.last = d
+    d.owner = st.asking
+    st.outstanding[d.owner] += 1
     st.count += 1
     st.bytes += d.bytes
     st.draws += 1
@@ -448,6 +466,7 @@ fn stream_done(r: *Renderer, id: u64) {
     while st.first != null && st.first.command.id <= id {
         let d = st.first
         st.first = d.next
+        st.outstanding[d.owner] -= 1
         st.count -= 1
         st.bytes -= d.bytes
         stream_free(d)
@@ -503,6 +522,7 @@ fn stream_redo(all: *Images) {
     st.last = null
     st.count = 0
     st.bytes = 0
+    for slot in 0..CLIENT_SLOTS { st.outstanding[slot] = 0 }
     var ok = true
     var d = first
     while d != null {
