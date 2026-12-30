@@ -332,36 +332,40 @@ fn win_destroy(s: *Server, w: *Window) {
     if w.id == ROOT { return }
     win_take_off(s, w, 0, false)
     var at = w
-    loop {
-        while at.meta.bottom != null { at = at.meta.bottom }
-        let parent = at.meta.parent
-        win_notify(s, at, 17, 0)
-        input_forget_window(s, at)
-        xi_free_window(s, at)
-        present_forget(s, -1, at.id)
-        composite_free_window(s, at)
-        glx_free_window(s, at)
-        regions_free_window(s, at)
-        win_detach(at)
-        properties_free_window(s, at)
-        render_free_window(s, at)
-        draw_free_window(s, at)
-        composite_tile_use(at.meta.background_pixmap, -1)
-        composite_tile_use(at.meta.border_pixmap, -1)
-        pixmap_drop(s, at.meta.background_pixmap)
-        pixmap_drop(s, at.meta.border_pixmap)
-        cursor_drop(s, at.meta.cursor)
-        if s.focus == at.id { s.focus = 1 }
-        slot_free(&at.masks)
-        slot_free(&at.randr_masks)
-        slot_free(&at.meta.saved)
-        visible_lost(at)
-        window_lost(s, at, null)
-        picture_free_clip(at.meta.cover)
-        at[0] = Window {}
-        if at == w { return }
-        at = parent
-    }
+    while at != null { at = win_destroy_step(s, w, at) }
+}
+
+// One edge down or one leaf up, including its DestroyNotify. The same
+// postorder walk serves DestroyWindow and the resumable disconnect path.
+fn win_destroy_step(s: *Server, w: *Window, at: *Window) -> *Window {
+    if at.meta.bottom != null { return at.meta.bottom }
+    let parent = at.meta.parent
+    win_notify(s, at, 17, 0)
+    input_forget_window(s, at)
+    xi_free_window(s, at)
+    present_forget(s, -1, at.id)
+    composite_free_window(s, at)
+    glx_free_window(s, at)
+    regions_free_window(s, at)
+    win_detach(at)
+    properties_free_window(s, at)
+    render_free_window(s, at)
+    draw_free_window(s, at)
+    composite_tile_use(at.meta.background_pixmap, -1)
+    composite_tile_use(at.meta.border_pixmap, -1)
+    pixmap_drop(s, at.meta.background_pixmap)
+    pixmap_drop(s, at.meta.border_pixmap)
+    cursor_drop(s, at.meta.cursor)
+    if s.focus == at.id { s.focus = 1 }
+    slot_free(&at.masks)
+    slot_free(&at.randr_masks)
+    slot_free(&at.meta.saved)
+    visible_lost(at)
+    window_lost(s, at, null)
+    picture_free_clip(at.meta.cover)
+    at[0] = Window {}
+    if at == w { return null }
+    return parent
 }
 
 // Apply to a temporary Window. No resource references or selections are
@@ -722,46 +726,80 @@ fn window_background(w: *Window, x: i64, y: i64) -> u32 {
     return draw_tile_sample(pm, u, v)
 }
 
-fn windows_disconnect(s: *Server, slot: i64) {
-    for i in 0..s.window_top {
-        let w = &s.windows[i]
-        // server_disconnect already removed subscriptions, also for
-        // retained clients, before delivering any save-set notifications.
-        if w.meta.saved.count == 0 { continue }
-        let saved = slot_get(&w.meta.saved, slot)
-        if w.id == 0 || (saved & SAVED) == 0 { continue }
-        let _ = slot_put(&w.meta.saved, slot, 0)
-        let to_root = (saved & SAVED_ROOT) != 0
-        let unmap = (saved & SAVED_UNMAP) != 0
-        // Preserve the outer corner while moving above the highest ancestor
-        // owned by the exiting client. Unsaved children stay with the window.
-        var target = w.meta.parent
-        var at = target
-        var dx = w.x as i64
-        var dy = w.y as i64
-        var x = dx
-        var y = dy
-        while at != null {
-            dx += at.x as i64 + at.border as i64
-            dy += at.y as i64 + at.border as i64
-            if at.owner == slot { target = at.meta.parent; x = dx; y = dy }
-            at = at.meta.parent
-        }
-        if to_root && w.id != ROOT { target = &s.windows[0]; x = dx; y = dy }
-        if unmap { win_unmap(s, w, 0) }
-        if target != w.meta.parent {
-            win_reparent(s, w, target, x as i16, y as i16, slot)
-        }
-        if !unmap && !w.mapped { win_map(s, w, slot) }
-        s.repaint = true
+fn win_save(s: *Server, slot: i64, w: *Window, saved: u32) {
+    let _ = slot_put(&w.meta.saved, slot, 0)
+    let to_root = (saved & SAVED_ROOT) != 0
+    let unmap = (saved & SAVED_UNMAP) != 0
+    // Preserve the outer corner while moving above the highest ancestor
+    // owned by the exiting client. Unsaved children stay with the window.
+    var target = w.meta.parent
+    var at = target
+    var dx = w.x as i64
+    var dy = w.y as i64
+    var x = dx
+    var y = dy
+    while at != null {
+        dx += at.x as i64 + at.border as i64
+        dy += at.y as i64 + at.border as i64
+        if at.owner == slot { target = at.meta.parent; x = dx; y = dy }
+        at = at.meta.parent
     }
-    for i in 1..s.window_top {
-        let w = &s.windows[i]
+    if to_root && w.id != ROOT { target = &s.windows[0]; x = dx; y = dy }
+    if unmap { win_unmap(s, w, 0) }
+    if target != w.meta.parent {
+        win_reparent(s, w, target, x as i16, y as i16, slot)
+    }
+    if !unmap && !w.mapped { win_map(s, w, slot) }
+    s.repaint = true
+}
+
+// Windows and their slots stay put during cleanup. A saver wake can
+// independently destroy the whole subtree, so validate its root on resume.
+struct WindowCleanup { saved: bool, index: i64, root: *Window, id: u32, node: *Window }
+
+fn windows_release(s: *Server, slot: i64, walk: *WindowCleanup) -> bool {
+    var work: i64 = 64
+    var scan: i64 = 4096
+    if !walk.saved {
+        while walk.index < s.window_top {
+            if scan == 0 || work == 0 { return false }
+            let w = &s.windows[walk.index]
+            walk.index += 1
+            scan -= 1
+            if w.id == 0 || w.meta.saved.count == 0 { continue }
+            let saved = slot_get(&w.meta.saved, slot)
+            if (saved & SAVED) == 0 { continue }
+            win_save(s, slot, w, saved)
+            work -= 1
+        }
+        walk.saved = true
+        walk.index = 1
+    }
+    while walk.node != null || walk.index < s.window_top {
+        if work == 0 || scan == 0 { return false }
+        if walk.node != null {
+            if walk.root.id != walk.id { walk.node = null; continue }
+            walk.node = win_destroy_step(s, walk.root, walk.node)
+            work -= 1
+            continue
+        }
+        let w = &s.windows[walk.index]
+        walk.index += 1
+        scan -= 1
         if w.id == 0 || w.owner != slot { continue }
         if !window_unseen(w) { s.repaint = true }
-        win_destroy(s, w)
+        walk.root = w
+        walk.id = w.id
+        walk.node = w
+        win_take_off(s, w, 0, false)
     }
     while s.window_top > 1 && s.windows[s.window_top - 1].id == 0 { s.window_top -= 1 }
+    return true
+}
+
+fn windows_disconnect(s: *Server, slot: i64) {
+    var walk: WindowCleanup
+    while !windows_release(s, slot, &walk) {}
 }
 
 // Both windows must be mapped to participate in conditional stacking.

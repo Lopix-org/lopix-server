@@ -175,6 +175,7 @@ struct Server {
     saver: Saver, native_path: *const u8, preferred: bool, native_flips: i64, old_kms: bool, atomic_kms: bool, drawn_pointer: bool, seat_pauses: i64, output_losses: i64,
     frames: i64, dma_frames: i64, direct_frames: i64, direct_enabled: bool, direct_wish: u8,
     nested_paints: i64, nested_pixels: i64, nested_sent: i64, metrics: Metrics,
+    cleanup: ClientCleanup,
     reset_pending: bool, keep_session: bool, layout_name: *const u8, render_path: *const u8,
     trace: bool, nested: bool, repaint: bool, scene: SceneParts, focus_time: i64, input_state: u16, keys: [32]u8,
     glyphs: [32768]u8, glyphs_ready: bool,
@@ -507,19 +508,72 @@ fn client_empty(slot: i64) -> Client {
     return Client { fd: -1, slot: slot, uid: @syscall(102) as u32, base: base, free_end: base + ID_MASK + 1 }
 }
 
-// The XID prefix stays reserved for a retained client until its resources
-// are destroyed. File descriptors and subscriptions always die on close.
-fn drop_resources(s: *Server, slot: i64) {
-    lease_disconnect(s, slot)
-    record_disconnect(s, slot)
-    saver_drop_owner(s, slot)
-    glx_disconnect(s, slot)
-    dri3_disconnect(s, slot)
-    windows_disconnect(s, slot)
-    render_disconnect(s, slot)
-    shm_disconnect(s, slot)
-    draw_disconnect(s, slot)
-    for i in 0..s.item_top {
+// Only one disconnect changes the tree at a time. Until the last portion
+// the slot remains in live, unavailable to accept_slot. The service loop
+// still handles devices, display, workers and socket I/O between portions.
+const CLEAN_MASKS = 1
+const CLEAN_WINDOWS = 2
+const CLEAN_RENDER = 3
+const CLEAN_SHM = 4
+const CLEAN_DRAW = 5
+const CLEAN_ITEMS = 6
+const CLEAN_PORTION = 512
+struct ClientCleanup {
+    phase: i64, slot: i64, serial: u32, index: i64, windows: WindowCleanup,
+    temporary: bool,
+}
+
+// A pair of tables in dependency order (pictures before glyph names,
+// contexts before pixmaps). Their high water marks stay fixed until the
+// final portion. Outside a disconnect the same routines clear whole tables.
+struct CleanupRange { first: i64, end: i64, next: i64, last: i64, more: bool }
+
+fn cleanup_range(s: *Server, phase: i64, first: i64, second: i64) -> CleanupRange {
+    if s.cleanup.phase != phase { return CleanupRange { end: first, last: second } }
+    let begin = s.cleanup.index
+    let end = min_i64(first + second, begin + CLEAN_PORTION)
+    let more = end < first + second
+    s.cleanup.index = 0
+    if more { s.cleanup.index = end }
+    return CleanupRange { first: min_i64(first, begin), end: min_i64(first, end),
+        next: max_i64(0, begin - first), last: max_i64(0, end - first), more: more }
+}
+
+fn cleanup_portion(s: *Server, job: *ClientCleanup) -> bool {
+    let slot = job.slot
+    if job.phase == CLEAN_MASKS {
+        let end = min_i64(job.index + 4096, s.window_top)
+        for i in job.index..end {
+            let w = &s.windows[i]
+            if w.randr_masks.count != 0 { let _ = slot_put(&w.randr_masks, slot, 0) }
+            if w.masks.count != 0 { let _ = slot_put(&w.masks, slot, 0) }
+        }
+        if end < s.window_top { job.index = end; return false }
+        if s.clients[slot].retained { return true }
+        lease_disconnect(s, slot)
+        record_disconnect(s, slot)
+        saver_drop_owner(s, slot)
+        glx_disconnect(s, slot)
+        dri3_disconnect(s, slot)
+        job.phase = CLEAN_WINDOWS
+        job.index = 0
+    }
+    if job.phase == CLEAN_WINDOWS {
+        if !windows_release(s, slot, &job.windows) { return false }
+        job.phase = CLEAN_RENDER
+    }
+    // Keep references alive in the same order as a synchronous close.
+    while job.phase < CLEAN_ITEMS {
+        match job.phase {
+            CLEAN_RENDER => { render_disconnect(s, slot) }
+            CLEAN_SHM => { shm_disconnect(s, slot) }
+            _ => { draw_disconnect(s, slot) }
+        }
+        if job.index != 0 { return false }
+        job.phase += 1
+    }
+    let end = min_i64(job.index + CLEAN_PORTION, s.item_top)
+    for i in job.index..end {
         let it = &s.items[i]
         if it.owner != slot || it.id == 0 { continue }
         if it.kind == 78 { free_colormap(s, it.id); s.repaint = true }
@@ -527,7 +581,26 @@ fn drop_resources(s: *Server, slot: i64) {
         if it.id == s.installed_map { s.installed_map = 0 }
         it.id = 0
     }
+    if end < s.item_top { job.index = end; return false }
     while s.item_top > 0 && s.items[s.item_top - 1].id == 0 { s.item_top -= 1 }
+    return true
+}
+
+fn cleanup_resume(s: *Server) {
+    let job = &s.cleanup
+    let slot = job.slot
+    let c = &s.clients[slot]
+    if !live_has(s, slot) || c.serial != job.serial { job[0] = ClientCleanup {}; return }
+    if !cleanup_portion(s, job) { return }
+    let temporary = job.temporary
+    job[0] = ClientCleanup {}
+    if !c.retained { client_close(s, slot) }
+    s.cursor_pending = true
+    if temporary { destroy_temporary(s) }
+}
+
+fn cleanup_finish(s: *Server) {
+    while s.cleanup.phase != 0 { cleanup_resume(s) }
 }
 
 fn destroy_retained(s: *Server, slot: i64) {
@@ -538,16 +611,29 @@ fn destroy_retained(s: *Server, slot: i64) {
     regions_disconnect(s, slot)
     sync_disconnect(s, slot)
     composite_disconnect(s, slot)
-    drop_resources(s, slot)
-    client_close(s, slot)
+    s.cleanup = ClientCleanup { phase: CLEAN_MASKS, slot: slot, serial: c.serial, index: s.window_top }
+    cleanup_resume(s)
+}
+
+fn destroy_temporary(s: *Server) {
+    for i in 0..s.live_count rev {
+        let other = s.live[i] as i64
+        if s.clients[other].close_mode != 2 || !s.clients[other].retained { continue }
+        destroy_retained(s, other)
+        if s.cleanup.phase != 0 { s.cleanup.temporary = true; return }
+    }
 }
 
 fn server_disconnect(s: *Server, slot: i64) {
-    direct_disconnects(s, slot)
     let c = &s.clients[slot]
+    // Other dead connections are already on the live list. watch_clients
+    // takes the next one when this walk finishes, without another queue.
+    if c.active && s.cleanup.phase != 0 { c.failed = true; return }
+    direct_disconnects(s, slot)
     let mode = c.close_mode
+    let active = c.active
     report_drop(c)
-    if c.active {
+    if active {
         record_left(s, slot)
         c.active = false
         c.retained = mode != 0
@@ -564,37 +650,34 @@ fn server_disconnect(s: *Server, slot: i64) {
         sync_disconnect(s, slot)
         lend_disconnect(s, slot)
         composite_disconnect(s, slot)
-        for i in 0..s.window_top {
-            let w = &s.windows[i]
-            if w.randr_masks.count != 0 { let _ = slot_put(&w.randr_masks, slot, 0) }
-            if w.masks.count != 0 { let _ = slot_put(&w.masks, slot, 0) }
-        }
-        // A retained XID does not retain an unfinished client request.
-        if c.retained { shm_slot_clear(s, slot) }
-        if !c.retained {
-            drop_resources(s, slot)
-            if !s.keep_session {
-                s.reset_pending = true
-                for i in 0..s.live_count {
-                    if s.clients[s.live[i] as i64].active { s.reset_pending = false; break }
-                }
-                if s.reset_pending { s.repaint = true }
+        // Cancel in-flight work before returning to the loop, even for
+        // retained resources or when the SHM table will be reached later.
+        shm_slot_clear(s, slot)
+        if !c.retained && !s.keep_session {
+            s.reset_pending = true
+            for i in 0..s.live_count {
+                if s.clients[s.live[i] as i64].active { s.reset_pending = false; break }
             }
+            if s.reset_pending { s.repaint = true }
         }
         if c.impervious && s.grab >= 0 { sync_check_grab(s) }
-        // Touch handoff can check the cursor before window teardown.
-        s.cursor_pending = true
     }
     if c.fd >= 0 { os_close(c.fd) }
     let last_id = c.last_id
     let free_end = c.free_end
+    let serial = c.serial
     reset_client(c, slot)
-    // What it leaves behind still has its IDs.
     c.last_id = last_id
     c.free_end = free_end
     c.close_mode = mode
     c.retained = mode != 0
-    if !c.retained { client_close(s, slot) }
+    if !active {
+        if !c.retained { client_close(s, slot) }
+        return
+    }
+    c.serial = serial
+    s.cleanup = ClientCleanup { phase: CLEAN_MASKS, slot: slot, serial: serial }
+    cleanup_resume(s)
 }
 
 fn close_down_request(s: *Server, c: *Client, q: []const u8) {
@@ -608,10 +691,7 @@ fn close_down_request(s: *Server, c: *Client, q: []const u8) {
     if q.len != 8 { send_error(c, op, 16, 0); return }
     let id = read32(q, 4, c.big)
     if id == 0 {
-        for i in 0..s.live_count rev {
-            let other = s.live[i] as i64
-            if s.clients[other].close_mode == 2 { destroy_retained(s, other) }
-        }
+        destroy_temporary(s)
         return
     }
     let slot = client_slot(id)
@@ -660,7 +740,7 @@ fn start_session(s: *Server, width: u16, height: u16) -> bool {
 fn end_session(s: *Server, closing: bool) {
     direct_leave(s)
     renderer_drain(s)
-    for i in 0..s.live_count rev { destroy_retained(s, s.live[i] as i64) }
+    for i in 0..s.live_count rev { destroy_retained(s, s.live[i] as i64); cleanup_finish(s) }
     present_destroy(s)
     glx_destroy(s)
     sync_destroy(s)
@@ -721,7 +801,7 @@ fn send_fd(c: *Client, fd: i64) {
 // Reset the protocol generation in place. Keep the display backend, cookie,
 // transport, connections awaiting setup and accumulated frame statistics.
 fn reset_session(s: *Server) -> bool {
-    if !s.reset_pending { return true }
+    if !s.reset_pending || s.cleanup.phase != 0 { return true }
     // The images belong to the old session. Wait until the display lets go of
     // them; run_batch lets no new client in before.
     for i in 0..s.live_count {
@@ -734,6 +814,10 @@ fn reset_session(s: *Server) -> bool {
     if r.on && (renderer_busy(s) || r.open != 0 || r.stream.first != null) {
         r.resting = true
         return true
+    }
+    for i in 0..s.live_count rev {
+        destroy_retained(s, s.live[i] as i64)
+        if s.cleanup.phase != 0 { return true }
     }
     s.reset_pending = false
     power_wake(s)
@@ -796,7 +880,8 @@ fn server_new(width: u16, height: u16) -> *Server {
 }
 
 fn server_free(@consume s: *Server) {
-    for i in 0..s.live_count rev { server_disconnect(s, s.live[i] as i64) }
+    cleanup_finish(s)
+    for i in 0..s.live_count rev { server_disconnect(s, s.live[i] as i64); cleanup_finish(s) }
     lease_revoke_all(s)
     end_session(s, true)
     renderer_close(s)
