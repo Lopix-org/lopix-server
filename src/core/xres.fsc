@@ -80,7 +80,7 @@ struct XResSink {
     atoms: ResTypeAtoms,
     client_limited: bool, client_slot: i64,
     spec_type: u32,
-    write: bool, big: bool,
+    big: bool, lookup: *ResInfo, visits: i64,
     buf: *u8, buf_len: i64, pos: i64,
     count: i64, bytes: i64,
     max_bytes: i64,
@@ -469,8 +469,43 @@ fn xres_find(s: *Server, id: u32, out: *ResInfo) -> bool {
     return false
 }
 
+// At most XRES_MAX_SPECS keys in twice as many slots. This table belongs
+// to just one request, so pointers cannot outlive the named resources.
+const XRES_INDEX = XRES_MAX_SPECS * 2
+fn xres_index(table: *ResInfo, id: u32) -> *ResInfo {
+    var at = ((id * 2654435761u32) >> 19) as i64
+    while table[at].id != 0 && table[at].id != id { at = (at + 1) % XRES_INDEX }
+    return &table[at]
+}
+
+// Grow the wire snapshot geometrically within the same per-client limit as
+// the final reply. A failed query must leave no partial reply in the queue.
+fn xres_room(sink: *XResSink, bytes: i64) -> bool {
+    if bytes < 0 || bytes > sink.max_bytes - sink.bytes { return false }
+    let end = sink.pos + bytes
+    if end <= sink.buf_len { return true }
+    var cap: i64 = 128
+    while cap < end && cap < MAX_OUTPUT { cap *= 2 }
+    if cap < end || cap > MAX_OUTPUT { return false }
+    let buf = heap_alloc(cap)
+    if buf == null { return false }
+    if sink.buf != null {
+        mem_copy_bytes(buf, sink.buf, sink.pos)
+        heap_free(sink.buf)
+    } else { mem_set_bytes(buf, 0, 32) }
+    sink.buf = buf
+    sink.buf_len = cap
+    return true
+}
+
 fn xres_offer(s: *Server, sink: *XResSink, id: u32, owner: i64, kind: u8, ptr: *void) {
     var info = ResInfo { id: id, owner: owner, kind: kind, ptr: ptr }
+    sink.visits += 1
+    if sink.lookup != null {
+        let found = xres_index(sink.lookup, id)
+        if found.id == id { found[0] = info }
+        return
+    }
     xres_consider(s, sink, &info)
 }
 
@@ -483,13 +518,12 @@ fn xres_consider(s: *Server, sink: *XResSink, info: *const ResInfo) {
     var nrefs: i64
     xres_cross_refs(info, refs[..], &nrefs)
     let entry = 24 + nrefs * 20
-    if sink.count >= 4294967295 || entry > sink.max_bytes - sink.bytes {
+    if !xres_room(sink, entry) {
         sink.overflow = true
         return
     }
     sink.count += 1
     sink.bytes += entry
-    if !sink.write { return }
     let b = sink.buf[0..sink.buf_len]
     let off = sink.pos
     let big = sink.big
@@ -513,9 +547,12 @@ fn xres_consider(s: *Server, sink: *XResSink, info: *const ResInfo) {
     sink.pos = pos
 }
 
+var xres_table_visits: i64
+
 fn xres_scan(s: *Server, sink: *XResSink, only_kind: i64) {
     if only_kind < 0 || sink.overflow { return }
     if only_kind == 0 || only_kind == (XRES_K_WINDOW as i64) {
+        xres_table_visits += s.window_top
         for i in 0..s.window_top {
             let w = &s.windows[i]
             if w.id == 0 { continue }
@@ -683,20 +720,35 @@ fn xres_scan(s: *Server, sink: *XResSink, only_kind: i64) {
     }
 }
 
-fn xres_bytes_process(s: *Server, q: []const u8, n_specs: i64, sink: *XResSink) {
+struct XResBlock { at: i64, bytes: i64, count: i64 }
+
+// Repeated wildcard specs must repeat their matches in order. Reuse even
+// an empty result, which is common with a narrow owner filter.
+fn xres_bytes_process(s: *Server, q: []const u8, n_specs: i64, sink: *XResSink, explicit: *ResInfo) {
+    var blocks: [XRES_KINDS + 1]XResBlock
     for idx in 0..n_specs {
         let off = 12 + idx * 8
         let resource = read32(q, off, sink.big)
-        let rtype = read32(q, off + 4, sink.big)
-        sink.spec_type = rtype
+        sink.spec_type = read32(q, off + 4, sink.big)
         if resource != 0 {
-            var info: ResInfo
-            if xres_find(s, resource, &info) {
-                xres_consider(s, sink, &info)
-            }
+            xres_consider(s, sink, &explicit[idx])
         } else {
-            let only = xres_filter_kind(rtype, &sink.atoms)
-            xres_scan(s, sink, only)
+            let only = xres_filter_kind(sink.spec_type, &sink.atoms)
+            if only < 0 { continue }
+            let block = &blocks[only]
+            if block.at == 0 {
+                block.at = sink.pos
+                let before = sink.count
+                xres_scan(s, sink, only)
+                block.bytes = sink.pos - block.at
+                block.count = sink.count - before
+            } else if block.bytes != 0 {
+                if !xres_room(sink, block.bytes) { sink.overflow = true; return }
+                mem_copy_bytes(sink.buf + sink.pos, sink.buf + block.at, block.bytes)
+                sink.pos += block.bytes
+                sink.bytes += block.bytes
+                sink.count += block.count
+            }
         }
         if sink.overflow { return }
     }
@@ -1083,6 +1135,38 @@ fn xres_query_resource_bytes(s: *Server, c: *Client, q: []const u8) {
         client_limited = true
         client_slot = slot
     }
+    var sink = XResSink {
+        client_limited: client_limited, client_slot: client_slot,
+        big: c.big, pos: 32, max_bytes: MAX_OUTPUT - 32 - c.out_len,
+    }
+    defer { if sink.buf != null { heap_free(sink.buf) } }
+    defer work_charge(s, sink.visits >> 8)
+    var explicit: *ResInfo
+    var index: *ResInfo
+    defer heap_free(explicit as *u8)
+    defer heap_free(index as *u8)
+    var ids: i64
+    for idx in 0..n_specs {
+        if read32(q, 12 + idx * 8, c.big) != 0 { ids += 1 }
+    }
+    if ids > 0 {
+        if n_specs < 1 || n_specs > XRES_MAX_SPECS { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
+        explicit = heap_alloc_zeroed(n_specs * sizeof(ResInfo)) as *ResInfo
+        if explicit == null { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
+    }
+    if ids > 16 {
+        index = heap_alloc_zeroed(XRES_INDEX * sizeof(ResInfo)) as *ResInfo
+        if index == null { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
+        for idx in 0..n_specs {
+            let id = read32(q, 12 + idx * 8, c.big)
+            if id != 0 { xres_index(index, id).id = id }
+        }
+        sink.lookup = index
+        xres_scan(s, &sink, 0)
+        sink.lookup = null
+    }
+    // Keep the original validation and error order, including explicit IDs
+    // filtered out by an owner or type.
     for idx in 0..n_specs {
         let off = 12 + idx * 8
         let resource = read32(q, off, c.big)
@@ -1092,62 +1176,24 @@ fn xres_query_resource_bytes(s: *Server, c: *Client, q: []const u8) {
             return
         }
         if resource != 0 {
-            var info: ResInfo
-            if !xres_find(s, resource, &info) {
+            if index != null { explicit[idx] = xres_index(index, resource)[0] }
+            else { let _ = xres_find(s, resource, &explicit[idx]) }
+            if explicit[idx].kind == 0 {
                 send_error(c, XRES_OPCODE, XRES_BAD_VALUE, resource)
                 return
             }
         }
     }
-    let atoms = xres_atoms(s)
-    if !xres_atoms_ok(&atoms) { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
-    let max_bytes = MAX_OUTPUT - 32 - c.out_len
-    if max_bytes < 0 { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
-    var sink = XResSink {
-        atoms: atoms,
-        client_limited: client_limited,
-        client_slot: client_slot,
-        spec_type: 0,
-        write: false,
-        big: c.big,
-        buf_len: 0,
-        pos: 0,
-        count: 0,
-        bytes: 0,
-        max_bytes: max_bytes,
-        overflow: false,
-    }
-    xres_bytes_process(s, q, n_specs, &sink)
-    if sink.overflow {
+    sink.atoms = xres_atoms(s)
+    if !xres_atoms_ok(&sink.atoms) || !xres_room(&sink, 0) {
         send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0)
         return
     }
-    let payload = sink.bytes
-    if payload < 0 || payload > MAX_OUTPUT - 32 || payload > max_bytes {
-        send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0)
-        return
-    }
-    let total = 32 + payload
-    let count = sink.count
-    let buf = heap_alloc_zeroed(total)
-    if buf == null { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
-    defer heap_free(buf)
-    sink.write = true
-    sink.buf = buf
-    sink.buf_len = total
-    sink.pos = 32
-    sink.count = 0
-    sink.bytes = 0
-    sink.max_bytes = payload
-    sink.overflow = false
-    xres_bytes_process(s, q, n_specs, &sink)
-    if sink.overflow || sink.count != count || sink.pos != total {
-        send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0)
-        return
-    }
-    let b = buf[0..total]
-    reply_header(c, b, 0, payload)
-    write32(b, 8, count as u32, c.big)
+    xres_bytes_process(s, q, n_specs, &sink, explicit)
+    if sink.overflow { send_error(c, XRES_OPCODE, XRES_BAD_ALLOC, 0); return }
+    let b = sink.buf[0..sink.pos]
+    reply_header(c, b, 0, sink.bytes)
+    write32(b, 8, sink.count as u32, c.big)
     send_bytes(c, b)
 }
 
