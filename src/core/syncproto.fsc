@@ -54,6 +54,7 @@ struct SyncState {
     counters: [SYNC_COUNTERS]SyncCounter, alarms: [SYNC_ALARMS]SyncAlarm,
     counter_top: i64, alarm_top: i64,
     waits: [MAX_CLIENTS]SyncWait, priorities: [MAX_CLIENTS]i32,
+    poll_slots: [MAX_CLIENTS]u16, listed: [MAX_CLIENTS]bool, poll_count: i64, poll_since_ns: i64,
     poll_waits: bool, woke: bool, next_ms: i64, recalculate: bool,
     idle_start_ns: i64, next_idle_ms: i64, idle_observed: bool,
 }
@@ -268,7 +269,7 @@ fn sync_release(s: *Server, slot: i64, destroyed: *SyncCounter) {
         }
     }
     wait.count = 0
-    state.recalculate = true
+    if !wait.fences { state.recalculate = true }
 }
 
 fn sync_changed(s: *Server, counter: *SyncCounter, before: i64, destroyed: bool) {
@@ -379,6 +380,19 @@ fn sync_refresh(s: *Server, now_ns: i64) {
     sync_advance_clocks(s, now_ns)
 }
 
+// A shared word has no fd which becomes readable on a client signal.
+// Keep only the waiting slots. A new dependency always restarts fast
+// sampling, including a plain fence first exported during an existing wait.
+fn sync_watch_shared(state: *SyncState, slot: i64) {
+    if !state.listed[slot] {
+        state.listed[slot] = true
+        state.poll_slots[state.poll_count] = slot as u16
+        state.poll_count += 1
+    }
+    state.poll_waits = true
+    state.poll_since_ns = -1
+}
+
 fn sync_tick(s: *Server) -> i64 {
     return sync_tick_at(s, clock_ns())
 }
@@ -389,21 +403,31 @@ fn sync_tick_at(s: *Server, now_ns: i64) -> i64 {
     sync_refresh(s, now_ns)
     // External triggers write shared memory without socket traffic. Only
     // poll while a suspended client actually depends on such a fence.
-    var polling = false
+    var sample_ms: i64 = 2
     if state.poll_waits {
-        for k in 0..s.live_count {
-            let i = s.live[k] as i64
-            if i >= MAX_CLIENTS { break }
+        if state.poll_since_ns < 0 { state.poll_since_ns = now_ns }
+        let age = now_ns - state.poll_since_ns
+        if age >= 250000000 { sample_ms = 8 }
+        else if age >= 50000000 { sample_ms = 4 }
+        var kept: i64
+        for k in 0..state.poll_count {
+            let i = state.poll_slots[k] as i64
             let wait = &state.waits[i]
-            if !wait.fences || wait.count == 0 { continue }
-            for j in 0..wait.count {
-                let fence = wait.items[j].trigger.counter
-                if fence.shared == null { continue }
-                polling = true
-                if sync_poll_fence(s, fence) != 0 { break }
+            // Look up the current wait, never a saved pointer into a past one.
+            var pending: bool
+            if wait.fences {
+                for j in 0..wait.count {
+                    let fence = wait.items[j].trigger.counter
+                    if fence.shared == null { continue }
+                    if sync_poll_fence(s, fence) != 0 { pending = false; break }
+                    pending = true
+                }
             }
+            if pending { state.poll_slots[kept] = i as u16; kept += 1 }
+            else { state.listed[i] = false }
         }
-        state.poll_waits = polling
+        state.poll_count = kept
+        state.poll_waits = kept != 0
     }
     if state.recalculate {
         state.next_ms = -1
@@ -428,7 +452,7 @@ fn sync_tick_at(s: *Server, now_ns: i64) -> i64 {
         let remaining = state.next_idle_ms - state.counters[1].value
         if timeout < 0 || remaining < timeout { timeout = remaining }
     }
-    if polling && (timeout < 0 || timeout > 2) { return 2 }
+    if state.poll_waits && (timeout < 0 || timeout > sample_ms) { return sample_ms }
     if timeout > 1000000 { return 1000000 }
     return timeout
 }
@@ -495,7 +519,16 @@ fn sync_export_fence(s: *Server, id: u32) -> i64 {
             return -2
         }
         // Another client may already be waiting on this formerly plain fence.
-        (s.sync_state as *SyncState).poll_waits = true
+        let state = s.sync_state as *SyncState
+        for k in 0..s.live_count {
+            let slot = s.live[k] as i64
+            if slot >= MAX_CLIENTS { break }
+            let wait = &state.waits[slot]
+            if !wait.fences { continue }
+            for j in 0..wait.count {
+                if wait.items[j].trigger.counter == fence { sync_watch_shared(state, slot); break }
+            }
+        }
     }
     let copy = @syscall(72, fence.shared_fd, 1030, 0)
     if copy < 0 { return -2 }
@@ -588,9 +621,9 @@ fn sync_await(s: *Server, c: *Client, q: []const u8, fences: bool) {
     if ready {
         sync_release(s, c.slot, null)
     } else {
-        if shared { state.poll_waits = true }
+        if shared { sync_watch_shared(state, c.slot) }
         c.sync_wait = true
-        state.recalculate = true
+        if !fences { state.recalculate = true }
         if s.grab == c.slot {
             var can_wake = shared
             if !can_wake {
