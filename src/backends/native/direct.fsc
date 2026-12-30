@@ -165,7 +165,9 @@ fn direct_refused(d: *DirectState, job: *PresentJob, now: i64) -> bool {
 }
 
 fn direct_refuse(d: *DirectState, job: *PresentJob, now: i64) {
-    d.kind = DirectKind { layout: (job.pixmap.dma as *DriBuffer).layout, until: now + DIRECT_BAR_NS }
+    let buf = job.pixmap.dma as *DriBuffer
+    direct_unlink(&buf.registration)
+    d.kind = DirectKind { layout: buf.layout, until: now + DIRECT_BAR_NS }
 }
 
 // An image like this one went through direct_prove.
@@ -227,9 +229,54 @@ fn direct_scene(s: *Server, k: *Kms, w: *Window) -> bool {
     return window_alone(s, w, &area)
 }
 
-// Keep a read-only DMA sync interval open for the possible exit snapshot.
-// The display and CPU are readers. No pixels are touched on a replacement.
+// One registration per buffer. Only the event loop changes these links.
+// A mode change unlinks even the two live pictures. Their DirectFrames
+// still own the IDs until the display has certainly stopped reading them.
+struct DirectFB {
+    owner: *Kms, prev: *DirectFB, next: *DirectFB, id: u32,
+    flags: u32, layout: DriLayout, live: bool,
+}
+
+fn direct_remove(k: *Kms, id: u32) {
+    if k.fd >= 0 && drmModeRmFB(k.fd as i32, id) != 0 { io_eprintln("Could not remove direct framebuffer") }
+}
+
+fn direct_unlink(fb: *DirectFB) {
+    let k = fb.owner
+    if k == null { return }
+    if fb.prev == null { k.registrations = fb.next } else { fb.prev.next = fb.next }
+    if fb.next != null { fb.next.prev = fb.prev }
+    if !fb.live { direct_remove(k, fb.id) }
+    fb[0] = DirectFB {}
+}
+
+fn direct_invalidate(k: *Kms) {
+    while k.registrations != null { direct_unlink(k.registrations) }
+}
+
+// Keep a read-only DMA sync interval open for each possible exit snapshot,
+// including on a cache hit. Only the registration spans several flips.
 fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
+    let l = &buf.layout
+    let fb = &buf.registration
+    if k.fd < 0 || fb.live { return 0 }
+    // With modifiers, unless nobody named one or the driver has none at all.
+    var flags: u32 = 2
+    if l.modifier == DRM_MOD_INVALID || (l.modifier == DRM_MOD_LINEAR && k.way.plane != null && k.way.plane.layout_count == 0) { flags = 0 }
+    if fb.owner != null && (fb.owner != k || fb.flags != flags || !direct_same_layout(&fb.layout, l)) { direct_unlink(fb) }
+    if fb.owner == null {
+        let id = direct_register(k, buf, flags)
+        if id == 0 { return 0 }
+        fb[0] = DirectFB { owner: k, next: k.registrations, id: id, layout: l[0], flags: flags }
+        if fb.next != null { fb.next.prev = fb }
+        k.registrations = fb
+    }
+    if buf.mapping != null && !dma_sync(buf.fd, false, true) { direct_unlink(fb); return 0 }
+    fb.live = true
+    return fb.id
+}
+
+fn direct_register(k: *Kms, buf: *DriBuffer, flags: u32) -> u32 {
     let fd = k.fd as i32
     var handles: [4]u32
     var mods: [4]u64
@@ -240,21 +287,20 @@ fn direct_acquire(k: *Kms, buf: *DriBuffer) -> u32 {
     for i in 0..kms_count(k) { for own in kms_at(k, i).screens { if handles[0] == own.handle { return 0 } } }
     defer drmCloseBufferHandle(fd, handles[0])
     for i in 1..l.count { handles[i] = handles[0] }
-    // With modifiers, unless nobody named one or the driver has none at all.
-    var flags: u32 = 2
-    if l.modifier == DRM_MOD_INVALID || (l.modifier == DRM_MOD_LINEAR && k.way.plane != null && k.way.plane.layout_count == 0) { flags = 0 }
     if flags != 0 { for i in 0..l.count { mods[i] = l.modifier } }
     if drmModeAddFB2WithModifiers(fd, l.width, l.height, DRM_XRGB8888, &handles[0],
         &l.strides[0], &l.offsets[0], &mods[0], &id, flags) != 0 { return 0 }
     kms_new_picture(k, id)
-    if buf.mapping != null && !dma_sync(buf.fd, false, true) { drmModeRmFB(fd, id); return 0 }
     return id
 }
 
 // Closing the device has removed its framebuffers already.
 fn direct_release(k: *Kms, buf: *DriBuffer, id: u32) {
-    if k.fd >= 0 && drmModeRmFB(k.fd as i32, id) != 0 { io_eprintln("Could not remove direct framebuffer") }
     if buf.mapping != null && !dma_sync(buf.fd, true, true) { buf.failed = true }
+    let fb = &buf.registration
+    if fb.owner == null { direct_remove(k, id); return }
+    fb.live = false
+    if k.fd < 0 || buf.failed { direct_unlink(fb) }
 }
 
 fn direct_flip(k: *Kms, id: u32) -> i64 {
@@ -499,6 +545,8 @@ fn direct_advance(s: *Server, now: i64) -> bool {
 fn direct_end(s: *Server, owner: *Kms, now: i64) {
     for i in 0..kms_count(owner) {
         let k = kms_at(owner, i)
+        direct_invalidate(k)
+        if s.present != null { direct_on(s, k).kind = DirectKind {} }
         k.flip.own_shown = true
         direct_settle(s, k, now)
     }
