@@ -39,12 +39,18 @@ import graphics.regions
 
 const PRESENT_OPCODE: u8 = 144
 const PRESENT_JOBS = 4096
+const PRESENT_PER_CLIENT = 256
+const PRESENT_BATCH = 32
+const PRESENT_BUCKETS = 1024
 const PRESENT_LISTENERS = 8192
 const PRESENT_EXTRA = 128
 
 struct PresentNotice { window: u32, serial: u32 }
-struct PresentListener { id: u32, window: u32, slot: i64, mask: u32 }
-struct PresentCount { crtc: u32, output_msc: u64, window_msc: u64 }
+struct PresentListener { id: u32, window: u32, slot: i64, mask: u32, next: i64 }
+// Scratch for a single pass, kept on the window so unrelated windows
+// never have to be compared, even with many clients using the same low IDs.
+struct PresentOrder { pass: u64, next: i64, earliest: u64, pending: bool, holds: bool }
+struct PresentCount { crtc: u32, output_msc: u64, window_msc: u64, order: PresentOrder }
 struct PresentJob {
     slot: i64, due: u64, ust_target: bool, target: PresentNotice,
     crtc: u32, automatic: bool, window_due: u64, estimated_ust: u64,
@@ -68,13 +74,15 @@ struct PresentJob {
     opening: u64,
     // Deferred direct_save waiting for the card thread to map the image.
     saving: bool,
+    admission: *u32, order: *PresentOrder, later: i64,
 }
 struct PresentState {
     // By output, and the last look at the time.
     direct: [MAX_OUTPUTS]DirectState, now: i64,
     listeners: [PRESENT_LISTENERS]PresentListener, used: i64,
     // No listener at or past this is in use.
-    top: i64,
+    top: i64, indexed: i64, buckets: [PRESENT_BUCKETS]i64,
+    admitted: [CLIENT_SLOTS]u32, pass: u64, checks: i64,
     queue: [PRESENT_JOBS]*PresentJob, count: i64,
     // Off the monitor, and the renderer still reads them.
     behind: *PresentJob,
@@ -96,6 +104,13 @@ fn present_find(s: *Server, id: u32) -> *PresentListener {
 
 fn present_has_id(s: *Server, id: u32) -> bool { return present_find(s, id) != null }
 
+fn present_unlisten(state: *PresentState, sub: *PresentListener) {
+    sub.id = 0
+    state.used -= 1
+    state.indexed = -1
+    while state.top > 0 && state.listeners[state.top - 1].id == 0 { state.top -= 1 }
+}
+
 fn present_select(s: *Server, c: *Client, q: []const u8) {
     let id = read32(q, 4, c.big)
     let window = read32(q, 8, c.big)
@@ -108,7 +123,7 @@ fn present_select(s: *Server, c: *Client, q: []const u8) {
         if old.slot != c.slot { send_error(c, PRESENT_OPCODE, 10, id); return }
         if old.window != window { send_error(c, PRESENT_OPCODE, 8, window); return }
         old.mask = mask
-        if mask == 0 { old.id = 0; state.used -= 1 }
+        if mask == 0 { present_unlisten(state, old) }
         return
     }
     if !valid_new_id(s, c, id) { send_error(c, PRESENT_OPCODE, 14, id); return }
@@ -154,12 +169,31 @@ fn present_due(now: u64, target: u64, divisor: u64, remainder: u64, asynchronous
     return aligned + divisor
 }
 
+fn present_bucket(id: u32) -> i64 { return ((id * 2654435761u32) >> 22) as i64 }
+
+// Rebuild once after subscription changes. Reverse insertion keeps the
+// original order of notices for multiple selections on one window.
+fn present_index(state: *PresentState) {
+    mem_set_bytes(&state.buckets[0] as *u8, 0, PRESENT_BUCKETS * 8)
+    for i in 0..state.top rev {
+        let sub = &state.listeners[i]
+        if sub.id == 0 { continue }
+        let head = &state.buckets[present_bucket(sub.window)]
+        sub.next = head[0]
+        head[0] = i + 1
+    }
+    state.indexed = state.used
+}
+
 fn present_event(s: *Server, kind: u16, notice: *PresentNotice, w: *Window, job: *PresentJob,
     stamp: *FrameSample, mode: u8) {
     let state = s.present as *PresentState
     if state == null || state.used == 0 || notice.window == 0 { return }
-    for i in 0..state.top {
-        let sub = &state.listeners[i]
+    if state.indexed != state.used { present_index(state) }
+    var link = state.buckets[present_bucket(notice.window)]
+    while link != 0 {
+        let sub = &state.listeners[link - 1]
+        link = sub.next
         if sub.id == 0 || sub.window != notice.window || (sub.mask & (1u32 << kind)) == 0 { continue }
         let c = &s.clients[sub.slot]
         if !c.active || c.failed { continue }
@@ -219,6 +253,8 @@ fn present_fence_gone(s: *Server, id: u32) {
 fn present_unlink(job: *PresentJob, slot: i64, window: u32) -> bool {
     if job.slot == slot || job.target.window == window {
         present_cancel(job)
+        present_uncharge(job)
+        job.order = null
         job.slot = -1
         job.target.window = 0
         job.count = 0
@@ -235,8 +271,7 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
         for i in 0..state.top {
             let sub = &state.listeners[i]
             if sub.id != 0 && (sub.slot == slot || sub.window == window) {
-                sub.id = 0
-                state.used -= 1
+                present_unlisten(state, sub)
             }
         }
     }
@@ -414,7 +449,7 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     var offset: i64 = 16
     if pixmap { offset = 48 }
     if synced { offset = 64 }
-    if state.count == PRESENT_JOBS || (pixmap && q.len > offset + 24 + PRESENT_EXTRA * 8) {
+    if state.count == PRESENT_JOBS || state.admitted[c.slot] >= PRESENT_PER_CLIENT || (pixmap && q.len > offset + 24 + PRESENT_EXTRA * 8) {
         send_error(c, PRESENT_OPCODE, 11, window)
         return
     }
@@ -477,6 +512,9 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     }
     // The display still shows this image. Start to free it without stalling, the job waits.
     if pixmap { let _ = direct_leave_async(s, direct_sharers(state, job), false) }
+    job.admission = &state.admitted[c.slot]
+    job.admission[0] += 1
+    job.order = &w.present_count.order
     state.queue[state.count] = job
     state.count += 1
     metrics_queued(&s.metrics, pixmap, state.count)
@@ -601,22 +639,28 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     var timeout: i64 = -1
     var n: i64
     var progressed: bool
-    var holding: bool
+    var sent_count: i64
+    present_order(s, state)
     let now_us = (now_ns / 1000) as u64
     for i in 0..state.count {
+        // i - n jobs left the queue. Submitted renderer jobs stay in it.
+        // Keep the rest in order and give input a turn before another batch.
+        if i - n + sent_count >= PRESENT_BATCH {
+            for j in i..state.count { state.queue[n] = state.queue[j]; n += 1 }
+            state.count = n
+            return 0
+        }
         let job = state.queue[i]
         if job.flight == FLIGHT_LANDED { present_landed_end(s, job); progressed = true; continue }
         if job.flight == FLIGHT_SENT {
             job.waiting.holds = true
-            holding = true
-            state.queue[n] = job
+            present_keep(state, job, n)
             n += 1
             continue
         }
         if fronts_reading(state, job) {
             job.waiting.holds = true
-            holding = true
-            state.queue[n] = job
+            present_keep(state, job, n)
             n += 1
             continue
         }
@@ -625,7 +669,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             if sharers == 0 { present_discard(s, job); progressed = true; continue }
             var cwait: i64 = -1
             if direct_leave_async(s, sharers, false) { cwait = present_later(now_ns, CARD_LOOK_NS) }
-            state.queue[n] = job
+            present_keep(state, job, n)
             n += 1
             if cwait >= 0 && (timeout < 0 || cwait < timeout) { timeout = cwait }
             continue
@@ -656,7 +700,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         if !due {
             wait = present_wait_deadline_ns(deadline, now.ust, now_ns)
             var start = direct_start_ns(s, job, clock, deadline, now_ns)
-            if start != DIRECT_NEVER && present_before(state, job, n) { start = DIRECT_NEVER }
+            if start != DIRECT_NEVER && present_before(job) { start = DIRECT_NEVER }
             ahead = start <= now_ns
             if !ahead && start < wait { wait = start }
         }
@@ -667,7 +711,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             present_pass_over(s, job)
             progressed = true
             continue
-        } else if holding && present_behind(state, job, n) {
+        } else if present_behind(job) {
             job.waiting.holds = true
         } else if !present_waits(s, job, now_ns, &wait) {
             let direct = direct_try(s, job, now_ns)
@@ -690,6 +734,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
                     var fb: u8
                     let sent = present_send(s, job, &fb)
                     if sent != RENDER_NO {
+                        if sent == RENDER_SENT { sent_count += 1 }
                         job.waiting.holds = true
                         // Its result wakes the loop, and so do results that it
                         // waits for. A request that goes first may not.
@@ -700,8 +745,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
                 }
             }
         }
-        if job.waiting.holds { holding = true }
-        state.queue[n] = job
+        present_keep(state, job, n)
         n += 1
         if wait >= 0 && (timeout < 0 || wait < timeout) { timeout = wait }
     }
