@@ -121,6 +121,9 @@ struct Kms {
     pointer: Pointer,
     // The port was probed, or a commit failed: compare the monitor and light it.
     look: bool,
+    // Direct scanout has a slower safety check between kernel events.
+    review_ns: i64,
+    edid: HeadEdid,
     poll_ns: i64, flips: i64, clock: *FrameClock, cursor: *ScanCursor, metrics: *Metrics,
 }
 
@@ -143,18 +146,12 @@ const KMS_PRESENT_PARTS: i64 = 3
 
 // libdrm numbers Unknown through None from 1 to 6. RENDER and RandR
 // use the same ordering from 0 to 5. Never retain a pointer into libdrm.
-fn kms_connector_non_desktop(k: *Kms, c: *Connector) -> bool {
-    if k.card == null { return false }
-    return card_look_non_desktop(k.card, c.id, c.property_count, c.properties, c.values)
-}
-
 fn kms_panel(k: *Kms, c: *Connector) {
     k.mode_count = c.count
     k.mm_w = c.mm_w
     k.mm_h = c.mm_h
     k.subpixel = 0
     if c.subpixel >= 1 && c.subpixel <= 6 { k.subpixel = (c.subpixel - 1) as u8 }
-    k.non_desktop = kms_connector_non_desktop(k, c)
 }
 
 fn kms_timing(m: *Mode) -> FrameMode {
@@ -643,7 +640,8 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
                 k.crtc = 0
             }
         }
-        let nd = kms_connector_non_desktop(k, c)
+        let panel = card_panel(k.card, c.id, c.property_count, c.properties, c.values)
+        let nd = panel.non_desktop
         var index = mode_nearest(c, width, height, millihz)
         if index < 0 && (k.index > 0 || nd) && !old.native { index = mode_nearest(c, 0, 0, millihz) }
         // The list of one output ends at its first mode. After a replacement that
@@ -672,7 +670,9 @@ fn kms_choose(k: *Kms, width: u16, height: u16, millihz: i64, old: *rr.DisplayMo
             k.port_kind = c.kind
             k.port_number = c.number
             k.known = true
+            k.non_desktop = nd
             kms_panel(k, c)
+            kms_describe(k, panel.edid)
         }
         drmModeFreeConnector(c)
         if ok { return true }
@@ -1208,9 +1208,9 @@ fn kms_connected(k: *Kms) -> bool {
     if c == null { return false }
     defer drmModeFreeConnector(c)
     k.unplugged = c.connection == 2
-    if k.card != null { card_look_vrr(k.card, c.id, c.property_count, c.properties, c.values) }
-    if k.card != null && card_look_non_desktop(k.card, c.id, c.property_count, c.properties, c.values) != k.non_desktop { return false }
-    let same = k.card == null || card_same_monitor(k.card, c.id, c.property_count, c.properties, c.values)
+    let panel = card_panel(k.card, c.id, c.property_count, c.properties, c.values)
+    if k.card != null && panel.non_desktop != k.non_desktop { return false }
+    let same = kms_describe(k, panel.edid)
     if c.kind != k.port_kind || c.number != k.port_number || c.connection != 1 ||
        c.count != k.mode_count || c.modes == null || !same { return false }
     if k.color.hdr && !hc.hdr_same(&k.hdr, c.property_count, c.properties, c.values) { return false }
@@ -1223,13 +1223,28 @@ fn kms_connected(k: *Kms) -> bool {
     return true
 }
 
-// The description of the connected monitor, 0 bytes without one.
-fn kms_edid(k: *Kms, out: []u8) -> i64 {
-    if k.card == null { return 0 }
-    let c = drmModeGetConnectorCurrent(k.fd as i32, k.connector)
-    if c == null { return 0 }
-    defer drmModeFreeConnector(c)
-    return card_edid(k.card, c.property_count, c.properties, c.values, out)
+// Read the identity and the part published by RandR together, after the
+// probe. A blob number belongs only to this acquisition of this head.
+struct HeadEdid {
+    id: u32, monitor: u64, length: i64, data: [mon.MAX_OUT_PROP_DATA]u8, changed: bool,
+}
+
+fn kms_describe(k: *Kms, id: u32) -> bool {
+    let e = &k.edid
+    if e.id == id { return true }
+    let before = e.monitor
+    if id == 0 { e[0] = HeadEdid { changed: true }; return true }
+    let b = hc.drmModeGetPropertyBlob(k.fd as i32, id)
+    // A failed read is not proof of a replacement. Try again next time.
+    if b == null { return true }
+    defer hc.drmModeFreePropertyBlob(b)
+    if b.data == null { return true }
+    e.id = id
+    e.monitor = hc.hdr_sum(b)
+    e.length = min_i64(b.length as i64, mon.MAX_OUT_PROP_DATA)
+    mem_copy_bytes(&e.data[0], b.data, e.length)
+    e.changed = e.changed || before != e.monitor
+    return before == 0 || e.monitor == before
 }
 
 fn kms_buffer_invalidate(buf: *ScanBuffer) {
