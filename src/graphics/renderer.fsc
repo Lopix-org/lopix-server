@@ -325,7 +325,15 @@ fn renderer_trim(all: *Images) {
 fn renderer_ensure(r: *Renderer, image: *Image) -> bool {
     r.stream.uses += 1
     image.used = r.stream.uses
-    if image.copy != null { return true }
+    if image.copy != null {
+        // Keep resident copies newest first, so a large allocation only
+        // walks the eviction candidates once, regardless of its size.
+        if image.buffer == null && image.prev != null {
+            image_unlink(&image.all.copies, image)
+            image_link(&image.all.copies, image)
+        }
+        return true
+    }
     if image.buffer != null {
         // The buffer has the pixels, so this takes nothing from the limit.
         let copy = heap_alloc_zeroed(sizeof(DeviceCopy)) as *DeviceCopy
@@ -427,6 +435,7 @@ fn renderer_submit(s: *Server, ask: *const RenderAsk) -> i64 {
         }
     }
     if ready && region.extents.x1 == region.extents.x2 { ready = false }
+    stream_begin(r)
     if ready && source != null { ready = renderer_ensure(r, source) && (!r.draws || stream_sync(r, source)) }
     var command = RenderCommand { kind: ask.kind, dx: ask.dx, dy: ask.dy, pixel: ask.pixel }
     if ready && target.buffer != null {
@@ -880,6 +889,36 @@ fn renderer_saving(r: *Renderer) -> bool {
     return false
 }
 
+// Two windows may update the same backing even when they do not share
+// their own pixels. The outermost backing covers nested redirects too.
+fn renderer_backing(s: *Server, job: *RenderJob) -> *CompositeBacking {
+    var w = find_window(s, job.drawable)
+    if w == null || w.image != job.target { return null }
+    var back = w.store
+    while w != null {
+        let redirect = w.composite as *Redirect
+        if redirect != null && redirect.backing != null { back = redirect.backing }
+        w = w.meta.parent
+    }
+    return back
+}
+
+// A delayed save or retry orders subsequent events for its client and
+// its images. Another client's independent frame can already be published.
+fn renderer_preceded(s: *Server, job: *RenderJob) -> bool {
+    let r = &s.images.renderer
+    let back = renderer_backing(s, job)
+    for i in 0..RENDER_JOBS {
+        let earlier = &r.jobs[i]
+        if earlier.state == JOB_FREE || earlier.command.id >= job.command.id { continue }
+        if earlier.account == job.account || image_same_storage(earlier.target, job.target) ||
+            (earlier.source != null && image_same_storage(earlier.source, job.target)) ||
+            (job.source != null && image_same_storage(job.source, earlier.target)) ||
+            (back != null && back == renderer_backing(s, earlier)) { return true }
+    }
+    return false
+}
+
 fn renderer_publish(s: *Server, job: *RenderJob) {
     let r = &s.images.renderer
     r.pending -= 1
@@ -1003,9 +1042,10 @@ fn renderer_poll(s: *Server) -> bool {
         var first: *RenderJob
         for k in 0..RENDER_JOBS {
             let job = &r.jobs[k]
-            if job.state == JOB_DONE && (first == null || job.command.id < first.command.id) { first = job }
+            if job.state == JOB_DONE && !job.waits && (first == null || job.command.id < first.command.id) { first = job }
         }
-        if first == null || !renderer_ready(s, first) { break }
+        if first == null { break }
+        if renderer_preceded(s, first) { first.waits = true; continue }
         renderer_publish(s, first)
     }
     if r.lost { renderer_expose_lost(s) }

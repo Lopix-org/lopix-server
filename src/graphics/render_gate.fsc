@@ -11,6 +11,7 @@ import backends.native.direct
 import core.metrics
 import core.model
 import core.windows
+import core.xres
 import display.aim
 import display.composite
 import display.scanout
@@ -37,7 +38,9 @@ const PAINT_PATIENCE_NS: i64 = 16000000
 const PAINT_LOST_NS: i64 = 500000000
 
 struct Gate {
-    s: *Server, r: *Renderer, held: bool,
+    s: *Server, r: *Renderer, held: bool, all: bool,
+    // A capture only needs frames sent before it first reached the gate.
+    after: u64,
     // The renderer does this one, in the order of the requests.
     device: bool,
     // Drawing that needs main memory. What comes back for it is counted.
@@ -46,7 +49,7 @@ struct Gate {
     reads: PxBox,
 }
 
-fn gate_all(g: *Gate) { if g.r.stream.replay.cursor != null || g.r.pending != 0 { g.held = true } }
+fn gate_all(g: *Gate) { if g.r.stream.replay.cursor != null || g.r.pending != 0 { g.held = true; g.all = true } }
 
 fn gate_image(g: *Gate, image: *Image, write: bool) {
     if image == null { return }
@@ -58,7 +61,7 @@ fn gate_image(g: *Gate, image: *Image, write: bool) {
         // order of the drawing.
         for i in 0..RENDER_JOBS {
             let job = &r.jobs[i]
-            if job.state == JOB_FREE { continue }
+            if job.state == JOB_FREE || (g.after != 0 && job.command.id > g.after) { continue }
             if image_same_storage(job.target, image) || (write && job.source != null && image_same_storage(job.source, image)) { busy = true; break }
         }
     }
@@ -93,7 +96,7 @@ fn gate_backdrop(g: *Gate, w: *Window) {
     if from.meta.background_pixmap == null { return }
     // Even a device draw may first give the window a main-memory image.
     let device = g.device
-    g.device = false
+    g.device = g.after != 0
     gate_pixmap(g, from.meta.background_pixmap, false)
     g.device = device
 }
@@ -123,7 +126,7 @@ fn gate_window(g: *Gate, w: *Window, write: bool) {
     if w == null { return }
     // The name of a backing and its window follow each other when a job is
     // published. Until then nothing may come between them.
-    if g.r.pending != 0 && renderer_derived(g.r) { g.held = true; return }
+    if g.r.pending != 0 && renderer_derived(g.r) { gate_all(g); return }
     if w.image == null { gate_backdrop(g, w) }
     gate_image(g, w.image, write)
 }
@@ -133,11 +136,11 @@ fn gate_pixmap(g: *Gate, pm: *Pixmap, write: bool) {
     if pm.backing != null && g.r.pending != 0 {
         for i in 0..RENDER_JOBS {
             let job = &g.r.jobs[i]
-            if job.state == JOB_FREE { continue }
-            if job.target.derived { g.held = true; return }
+            if job.state == JOB_FREE || (g.after != 0 && job.command.id > g.after) { continue }
+            if job.target.derived { gate_all(g); return }
             var at = find_window(g.s, job.drawable)
             while at != null {
-                if at == pm.backing.window { g.held = true; return }
+                if at == pm.backing.window { gate_all(g); return }
                 at = at.meta.parent
             }
         }
@@ -171,8 +174,8 @@ fn gate_picture(g: *Gate, id: u32, write: bool) {
 // What a request reads of this window and the windows inside. A window that only
 // a compositor shows is not part of it, and one that is elsewhere neither.
 fn gate_scene(g: *Gate, top: *Window) {
-    gate_all(g)
-    if g.held || g.s.images.copies == null { return }
+    if g.r.pending != 0 && renderer_derived(g.r) { gate_all(g); return }
+    if g.s.images.copies == null && g.r.pending == 0 { return }
     for i in 0..g.s.window_top {
         let w = &g.s.windows[i]
         if w.id == 0 || !window_viewable(w) || !gate_seen(g, top, w) { continue }
@@ -187,6 +190,13 @@ fn gate_seen(g: *Gate, top: *Window, w: *Window) -> bool {
     var up: i64
     var right = w.width as i64
     var down = w.height as i64
+    // A capture can meet the border without meeting the interior.
+    if w != top && w.meta.border_pixmap != null {
+        left -= w.border as i64
+        up -= w.border as i64
+        right += w.border as i64
+        down += w.border as i64
+    }
     var at = w
     while at != top {
         if at.meta.parent == null || composite_manual(at) { return false }
@@ -495,12 +505,16 @@ fn renderer_blocks(s: *Server, c: *Client, op: u8, minor: u8, q: []const u8) -> 
     }
     else if op == FIXES_OPCODE && minor >= 5 && minor <= 20 {}
     else if op == DAMAGE_OPCODE && minor <= 3 {}
+    // BIG-REQUESTS, XTEST, XINERAMA, Generic Events, XC-MISC, XKEYBOARD,
+    // X-Resource and segment management need no drawable contents.
+    else if op == 128 || op == 129 || op == 131 || op == 135 || op == 136 || op == 137 ||
+        op == XRES_OPCODE || op == SHM_OPCODE {}
     else { gate_all(&g) }
     // Frames that are not sent yet let it go first, or it could wait for ever.
-    if g.held && (r.asked_ns == 0 || !renderer_yields(r.asked_ns)) && r.pending != 0 {
+    if g.all && (r.asked_ns == 0 || !renderer_yields(r.asked_ns)) && r.pending != 0 {
         r.asked_ns = os_clock_ns()
         r.asked_slot = c.slot
-    } else if !g.held && r.asked_slot == c.slot { r.asked_ns = 0 }
+    } else if !g.all && r.asked_slot == c.slot { r.asked_ns = 0 }
     r.planned = g.device && !g.held
     return g.held
 }
