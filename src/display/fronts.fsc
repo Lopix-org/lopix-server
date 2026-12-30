@@ -100,11 +100,33 @@ fn fronts_closed_on(s: *Server, mask: u32, probe: bool) -> u32 {
     return closed
 }
 
+// Whether any direct-scanout frame is still waiting on the card thread to save
+// its pixels into its window (or into `window`, when nonzero).
+fn fronts_saving(s: *Server, window: u32) -> bool {
+    let state = s.present as *PresentState
+    if state == null { return false }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if d.front.job != null && d.front.job.saving && (window == 0 || d.front.job.target.window == window) { return true }
+        if d.next.job != null && d.next.job.saving && (window == 0 || d.next.job.target.window == window) { return true }
+    }
+    var job = state.behind
+    while job != null {
+        if job.saving && (window == 0 || job.target.window == window) { return true }
+        job = job.after
+    }
+    return false
+}
+
 // Whether this request has to wait for the image of a game that a monitor shows: it
 // reads it, or the game has to leave the monitor for it and its window needs the pixels.
 fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
     let state = s.present as *PresentState
     if state == null || direct_ignores(q[0]) { return false }
+    if fronts_saving(s, 0) {
+        wait.wake_ns = os_clock_ns() + CARD_LOOK_NS
+        return true
+    }
     var held: bool
     var touched: u32
     var reads: u32
@@ -141,23 +163,31 @@ fn front_busy(s: *Server, job: *PresentJob) -> bool {
 }
 
 // The monitor is through with this frame, and all that was to be done with it. The game
-// has heard so from direct_give_back, unless the renderer still read it then.
+// has heard so from direct_give_back, unless the renderer still read it or a deferred
+// save still needs it.
 fn front_back(s: *Server, @consume job: *PresentJob) {
-    if job.read == 0 { present_free(s, job); return }
+    if job.read == 0 && !job.saving { present_free(s, job); return }
     let state = s.present as *PresentState
     job.after = state.behind
     state.behind = job
 }
 
-// Frames whose last step is done go back. Runs after each look at the renderer.
+// Frames whose last step is done go back. Runs after each look at the renderer or card thread.
 fn fronts_tick(s: *Server) {
     let state = s.present as *PresentState
-    if state == null || state.behind == null { return }
+    if state == null { return }
+    for i in 0..s.output_count {
+        let d = &state.direct[i]
+        if d.front.job != null && d.front.job.saving { direct_save_tick(s, d.front.job, i) }
+        if d.next.job != null && d.next.job.saving { direct_save_tick(s, d.next.job, i) }
+    }
     var link = &state.behind
     while link[0] != null {
         let job = link[0]
-        if front_busy(s, job) { link = &job.after; continue }
+        if job.saving { direct_save_tick(s, job, -1) }
+        if job.saving || front_busy(s, job) { link = &job.after; continue }
         link[0] = job.after
+        job.read = 0
         present_signal(s, job)
         present_free(s, job)
     }
@@ -169,6 +199,7 @@ fn fronts_end(s: *Server) {
     while state.behind != null {
         let job = state.behind
         state.behind = job.after
+        job.saving = false
         present_signal(s, job)
         present_free(s, job)
     }

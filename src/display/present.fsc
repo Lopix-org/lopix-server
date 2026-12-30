@@ -66,6 +66,8 @@ struct PresentJob {
     read: u64, after: *PresentJob,
     // Who it is for the thread that fetches its image, see gpu/card_work.fsc.
     opening: u64,
+    // Deferred direct_save waiting for the card thread to map the image.
+    saving: bool,
 }
 struct PresentState {
     // By output, and the last look at the time.
@@ -473,8 +475,8 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
         job.tear = (options & 16) != 0 || !vrr_offers_tearing(s, crtc) || !dri3_explicit_sync(s)
         job.whole = (options & 6) == 0 && read32(q, 16, c.big) == 0 && read32(q, 20, c.big) == 0
     }
-    // The display still shows this image. Start to free it, the job waits.
-    if pixmap { direct_leave_on(s, direct_sharers(state, job)) }
+    // The display still shows this image. Start to free it without stalling, the job waits.
+    if pixmap { let _ = direct_leave_async(s, direct_sharers(state, job), false) }
     state.queue[state.count] = job
     state.count += 1
     metrics_queued(&s.metrics, pixmap, state.count)
@@ -614,9 +616,11 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
         if job.steps.cancelled {
             let sharers = direct_sharers(state, job)
             if sharers == 0 { present_discard(s, job); progressed = true; continue }
-            direct_leave_on(s, sharers)
+            var cwait: i64 = -1
+            if direct_leave_async(s, sharers, false) { cwait = present_later(now_ns, CARD_LOOK_NS) }
             state.queue[n] = job
             n += 1
+            if cwait >= 0 && (timeout < 0 || cwait < timeout) { timeout = cwait }
             continue
         }
         // Never compare MSC across outputs. On removal keep the last
@@ -666,20 +670,26 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             else if ahead { job.refused = true; wait = time }
             else if job.pixmap != null && direct_ahead(state, job) != 0 {
                 // The order of the images would get lost in their timeline.
-                direct_leave_on(s, direct_ahead(state, job))
+                if direct_leave_async(s, direct_ahead(state, job), false) { wait = present_later(now_ns, CARD_LOOK_NS) }
                 job.waiting.holds = true
             } else {
-                if job.pixmap != null { direct_leave_on(s, direct_touches(s, job.target.window)); refresh_copied(s, job, now_ns) }
-                var fb: u8
-                let sent = present_send(s, job, &fb)
-                if sent != RENDER_NO {
+                let touch = direct_touches(s, job.target.window)
+                if job.pixmap != null && touch != 0 && direct_leave_async(s, touch, false) {
                     job.waiting.holds = true
-                    // Its result wakes the loop, and so do results that it
-                    // waits for. A request that goes first may not.
-                    if sent == RENDER_WAIT { wait = present_later(now_ns, WAIT_POLL_NS) }
-                } else if present_fetches(s, job, now_ns, &wait) {
-                    job.waiting.holds = true
-                } else if present_complete(s, job, now_ns, &wait, fb) { present_free(s, job); progressed = true; continue }
+                    wait = present_later(now_ns, CARD_LOOK_NS)
+                } else {
+                    if job.pixmap != null { direct_leave_on(s, touch); refresh_copied(s, job, now_ns) }
+                    var fb: u8
+                    let sent = present_send(s, job, &fb)
+                    if sent != RENDER_NO {
+                        job.waiting.holds = true
+                        // Its result wakes the loop, and so do results that it
+                        // waits for. A request that goes first may not.
+                        if sent == RENDER_WAIT { wait = present_later(now_ns, WAIT_POLL_NS) }
+                    } else if present_fetches(s, job, now_ns, &wait) {
+                        job.waiting.holds = true
+                    } else if present_complete(s, job, now_ns, &wait, fb) { present_free(s, job); progressed = true; continue }
+                }
             }
         }
         if job.waiting.holds { holding = true }

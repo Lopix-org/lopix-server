@@ -28,6 +28,8 @@ import display.monitors
 import core.record
 import display.composite
 import graphics.draw
+import graphics.renderer
+import graphics.stream
 import gpu.card_work
 import gpu.dri3
 import gpu.gbm
@@ -76,6 +78,8 @@ struct DirectState {
     front: DirectFrame, next: DirectFrame,
     // The server's own picture comes next. The window has the front's pixels.
     leaving: bool,
+    // Waiting on the card thread to map the current frame before leaving.
+    want_leave: bool, want_disturbed: bool,
     // The event of `next` was lost. The window has its pixels.
     lost: bool,
     expires: i64, barred: i64, losses: i64, good: i64,
@@ -275,8 +279,33 @@ fn direct_ahead(state: *PresentState, job: *PresentJob) -> u32 {
     return found
 }
 
-// Copy a held image into its window. The window may have changed since.
-fn direct_save(s: *Server, job: *PresentJob) {
+// Copy an unmapped held image into its window through the GPU renderer so an
+// unplanned leave does not stall the event loop on a driver CPU mapping.
+fn direct_save_gpu(s: *Server, w: *Window, job: *PresentJob) -> bool {
+    let r = &s.images.renderer
+    let buf = job.pixmap.dma as *DriBuffer
+    if s.reset_pending || !r.on || !r.draws || r.lost || buf.failed ||
+       job.pixmap.image == null || !r.ops.accepts(r.ctx, buf) { return false }
+    if !draw_fill_window(s, w) || w.image == null { return false }
+    let width = min_i64(w.width as i64, buf.layout.width as i64)
+    let height = min_i64(w.height as i64, buf.layout.height as i64)
+    if width <= 0 || height <= 0 { return true }
+    var region: PxRegion
+    pixman_region32_init_rect(&region, 0, 0, width as u32, height as u32)
+    defer pixman_region32_fini(&region)
+    if w.store != null && !window_limit(w, &region) { return true }
+    pixman_region32_translate(&region, w.store_x, w.store_y)
+    let prev = r.stream.reads[r.stream.asking]
+    let ok = stream_copy(r, w.image, job.pixmap.image, &region, w.store_x as i64, w.store_y as i64)
+    r.stream.reads[r.stream.asking] = prev
+    if !ok { return false }
+    front_read(s, job)
+    damage_region(s, w.id, &job.update)
+    return true
+}
+
+// Copy a held image into its window via the processor now.
+fn direct_save_now(s: *Server, job: *PresentJob) {
     if job.steps.cancelled { return }
     let w = find_window(s, job.target.window)
     var dst: Surface
@@ -315,6 +344,45 @@ fn direct_save(s: *Server, job: *PresentJob) {
     damage_region(s, w.id, &job.update)
 }
 
+// Copy a held image into its window. The window may have changed since.
+fn direct_save(s: *Server, job: *PresentJob) {
+    if job.steps.cancelled { return }
+    let w = find_window(s, job.target.window)
+    if w == null || w.depth != 24 { return }
+    let buf = job.pixmap.dma as *DriBuffer
+    if buf.mapping == null && !card_ready(buf, job.opening) {
+        if direct_save_gpu(s, w, job) { return }
+        if !s.reset_pending && card_serves(buf) && !card_failed(buf, job.opening) && present_opens(job) {
+            job.saving = true
+            return
+        }
+    }
+    direct_save_now(s, job)
+}
+
+// Finish a deferred direct_save once the card thread has opened its image.
+fn direct_save_tick(s: *Server, job: *PresentJob, output_index: i64) {
+    if !job.saving { return }
+    if job.steps.cancelled { job.saving = false; return }
+    if present_opens(job) { return }
+    job.saving = false
+    direct_save_now(s, job)
+    let owner = s.native_ctx as *Kms
+    if owner != null && output_index >= 0 && output_index < kms_count(owner) {
+        let k = kms_at(owner, output_index)
+        k.scene_dirty = true
+        lacks_all(k)
+        if kms_count(k) > 1 { s.repaint = true }
+    } else if owner != null {
+        for i in 0..kms_count(owner) {
+            let k = kms_at(owner, i)
+            k.scene_dirty = true
+            lacks_all(k)
+        }
+        s.repaint = true
+    } else { s.repaint = true }
+}
+
 // The same on the way out. What it changes is on this output, unless the window has
 // moved since.
 fn direct_save_late(s: *Server, k: *Kms, job: *PresentJob) {
@@ -330,7 +398,7 @@ fn direct_give_back(s: *Server, k: *Kms, frame: *DirectFrame) -> *PresentJob {
     frame[0] = DirectFrame {}
     direct_on(s, k).ops.release(k, job.pixmap.dma as *DriBuffer, id)
     present_release(job)
-    if !front_busy(s, job) { job.read = 0; present_signal(s, job) }
+    if !front_busy(s, job) && !job.saving { job.read = 0; present_signal(s, job) }
     return job
 }
 
@@ -401,6 +469,7 @@ fn direct_advance(s: *Server, now: i64) -> bool {
         let k = kms_at(owner, i)
         if (k.flip.image_shown || k.flip.own_shown) && direct_settle(s, k, now) { news = true }
     }
+    fronts_tick(s)
     return news
 }
 
@@ -437,6 +506,8 @@ fn direct_leave_on(s: *Server, which: u32) {
         let d = &state.direct[i]
         if (which & (1u32 << i)) == 0 || d.leaving || !direct_held(d) { continue }
         d.leaving = true
+        d.want_leave = false
+        d.want_disturbed = false
         if d.front.job != null { direct_save(s, d.front.job) }
         direct_goes_on(s, d)
         // The others have nothing new to show.
@@ -460,6 +531,32 @@ fn direct_disturbed(s: *Server, which: u32) {
         } else { d.short = 0 }
     }
     direct_leave_on(s, which)
+}
+
+// Start leaving `which` without stalling on an unmapped driver buffer.
+// Returns true while the card thread is fetching the frame for direct_save.
+fn direct_leave_async(s: *Server, which: u32, disturbed: bool) -> bool {
+    let state = s.present as *PresentState
+    if state == null || which == 0 { return false }
+    var ready: u32
+    var waits: bool
+    for i in 0..s.output_count {
+        let bit = 1u32 << i
+        if (which & bit) == 0 { continue }
+        let d = &state.direct[i]
+        if d.leaving || !direct_held(d) { continue }
+        if direct_fetches(s, d) {
+            d.want_leave = true
+            if disturbed { d.want_disturbed = true }
+            waits = true
+        } else {
+            ready |= bit
+        }
+    }
+    if ready != 0 {
+        if disturbed { direct_disturbed(s, ready) } else { direct_leave_on(s, ready) }
+    }
+    return waits
 }
 
 // Requests that neither read nor change windows, images or the picture. All
@@ -501,7 +598,13 @@ fn direct_goes_on(s: *Server, d: *DirectState) {
 // When a frame that has to wait may ask again, -1 when an event of the display says so.
 fn direct_until(state: *PresentState, now: i64) -> i64 {
     var until: i64 = -1
-    for i in 0..MAX_OUTPUTS { if state.direct[i].still > now { until = max_i64(until, state.direct[i].still) } }
+    for i in 0..MAX_OUTPUTS {
+        let d = &state.direct[i]
+        if d.want_leave {
+            let soon = now + CARD_LOOK_NS
+            if until < 0 || soon < until { until = soon }
+        } else if d.still > now { until = max_i64(until, d.still) }
+    }
     return until
 }
 
@@ -519,8 +622,20 @@ fn direct_tick(s: *Server, now: i64) -> i64 {
 
 fn direct_tick_on(s: *Server, k: *Kms, now: i64) -> i64 {
     let d = direct_on(s, k)
-    if d.leaving || !direct_held(d) { return -1 }
+    if !direct_held(d) { return -1 }
+    if d.leaving {
+        if (d.front.job != null && d.front.job.saving) || (d.next.job != null && d.next.job.saving) { return 1 }
+        return -1
+    }
     let bit = 1u32 << k.index
+    if d.want_leave {
+        if direct_fetches(s, d) { return 1 }
+        let dist = d.want_disturbed
+        d.want_leave = false
+        d.want_disturbed = false
+        if dist { direct_disturbed(s, bit) } else { direct_leave_on(s, bit) }
+        return -1
+    }
     var frame = &d.next
     if frame.job == null { frame = &d.front }
     let idle = d.next.job == null && now >= d.expires
@@ -530,7 +645,7 @@ fn direct_tick_on(s: *Server, k: *Kms, now: i64) -> i64 {
         direct_leave_on(s, bit)
         return -1
     }
-    if k.cursor_dirty || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
+    if k.cursor_dirty || k.scene_dirty || !direct_scene(s, k, find_window(s, frame.job.target.window)) {
         if direct_fetches(s, d) { return 1 }
         direct_disturbed(s, bit)
         return -1
@@ -611,12 +726,12 @@ fn direct_try(s: *Server, job: *PresentJob, now: i64) -> i64 {
         if other != null && other.target.window == job.target.window { return DIRECT_WAIT }
     }
     let sharers = direct_sharers(state, job)
-    if sharers != 0 { direct_leave_on(s, sharers); return DIRECT_WAIT }
+    if sharers != 0 { let _ = direct_leave_async(s, sharers, false); return DIRECT_WAIT }
     let k = direct_head(s, job)
     if k == null { return DIRECT_NO }
     let d = direct_on(s, k)
     if k.flip.gone || now < d.barred || flip_wants_mode(k, now) || !direct_suits(s, k, job) || direct_refused(d, job, now) { return DIRECT_NO }
-    if k.pending || d.next.job != null || now < d.still { return DIRECT_WAIT }
+    if k.pending || d.next.job != null || now < d.still || d.want_leave || fronts_saving(s, job.target.window) { return DIRECT_WAIT }
     if d.ops.flip == null { d.ops = DirectOps { acquire: direct_acquire, flip: direct_flip, release: direct_release } }
     let buf = job.pixmap.dma as *DriBuffer
     // The proof reads it. Its answer wakes the loop.
