@@ -96,7 +96,7 @@ const BATCH_WORK_LIMIT: i64 = 256
 const MAX_WORK_DEBT: i64 = BATCH_WORK_LIMIT * 8
 const INPUT_DRAIN_BATCH: i64 = 64
 
-struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64, ticks: u64, light: i64, work: i64, work_limit: i64 }
+struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64, ticks: u64, light: i64, work: i64, unopposed: bool }
 
 fn watch_fd(ep: i64, op: i64, fd: i64, flags: u32, token: u64) -> bool {
     var event = PollEvent { flags: flags, token: token }
@@ -489,12 +489,6 @@ fn request_slice_ns(s: *Server) -> i64 {
 }
 
 @inline(always)
-fn batch_work_limit(budget: *BatchBudget) -> i64 {
-    if budget.work_limit > 0 { return budget.work_limit }
-    return BATCH_WORK_LIMIT
-}
-
-@inline(always)
 fn slice_expired_with(budget: *BatchBudget, limit_ns: i64) -> bool {
     if !budget.started {
         if limit_ns < 0 { limit_ns = REQUEST_SLICE_NS }
@@ -504,7 +498,6 @@ fn slice_expired_with(budget: *BatchBudget, limit_ns: i64) -> bool {
         budget.ticks = @rdtsc()
         return false
     }
-    if budget.work >= batch_work_limit(budget) { return true }
     if budget.light > 0 && budget.light < LIGHT_REQUESTS { return false }
     budget.light = 0
     // A counter that went back also reads the clock.
@@ -583,6 +576,11 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     var quota: i64 = 128
     if priority < 0 { quota = 64 }
     if priority > 0 { quota = 192 }
+    // Amortize the trip through epoll for an unopposed stream. Input
+    // and presentation still have exactly the same time deadline.
+    if budget.unopposed { quota = 1024 }
+    let contested = s.live_count > 1
+    s.work_units = 0
     let slice_ns = request_slice_ns(s)
     let measure = s.metrics.on
     var ran: bool
@@ -647,7 +645,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
             skip = 4
         }
         if b.len < len { outcome = BATCH_IDLE; break }
-        if budget.started && slice_expired_with(budget, slice_ns) {
+        if slice_expired_with(budget, slice_ns) {
             if ran { outcome = BATCH_YIELD } else { outcome = BATCH_EXPIRED }
             break
         }
@@ -661,13 +659,12 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
                 if dt > 0 { batch_render_ns += dt }
                 batch_rendered = true
             }
-        } else {
-            if skip == 0 { composite_before_request(s, c, b[..len]) } else { composite_after_requests(s) }
+        } else if skip != 0 {
+            composite_after_requests(s)
+        } else if comp != null && comp.backing_count != 0 {
+            composite_before_request(s, c, b[..len])
         }
-        if renderer_blocks(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
-        if !budget.started {
-            let _ = slice_expired_with(budget, slice_ns)
-        }
+        if s.images.renderer.on && renderer_blocks(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
         if s.dri3 != null && cpu_waits(s, c, b[0], b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
         if b[0] == SHM_OPCODE && shm_waits(s, c, b[1], b[skip..len]) { outcome = BATCH_IDLE; break }
         if measure && c.pending_input_ns != 0 {
@@ -684,7 +681,6 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         c.minor = b[1] as u16
         if s.images.renderer.draws { renderer_area(s, c, b[skip..len]) }
         let answer = c.passed + c.out_len as u64
-        s.work_units = 0
         if measure && request_renders(b[skip], b[skip + 1]) {
             let t0 = clock_ns()
             dispatch_request(s, c, b[skip..len])
@@ -698,37 +694,29 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         s.images.area_of = null
         c.start += len
         ran = true
-        let out_now = c.passed + c.out_len as u64
-        var out_delta: i64
-        if out_now > answer { out_delta = (out_now - answer) as i64 }
-        let cost = (len >> 12) + (out_delta >> 12) + s.work_units
-        s.work_units = 0
-        if cost > 0 {
-            let work_limit = batch_work_limit(budget)
-            let prev_work = budget.work
-            budget.work += cost
-            if budget.work > work_limit {
-                let over = budget.work - max_i64(prev_work, work_limit)
-                if over > 0 { c.work_debt = min_i64(c.work_debt + over, MAX_WORK_DEBT) }
-            }
-            budget.light = 0
-        } else if request_light(b[skip], b[skip + 1], len) {
-            budget.light += 1
-        } else {
-            budget.light = 0
-            // A small-wire request can still run long on CPU (e.g. a huge fill).
-            let ticks = @rdtsc()
-            if ticks - budget.ticks >= SLICE_TICKS {
-                budget.ticks = ticks
-                let now = clock_ns()
-                if now > budget.deadline_ns {
-                    let work_limit = batch_work_limit(budget)
-                    let over_ns = now - budget.deadline_ns
-                    let over_units = max_i64(1, (over_ns * work_limit) / max_i64(1, slice_ns))
-                    c.work_debt = min_i64(c.work_debt + over_units, MAX_WORK_DEBT)
+        if contested {
+            let end = c.passed + c.out_len as u64
+            var cost = (len >> 12) + s.work_units
+            if end > answer { cost += (end - answer) as i64 >> 12 }
+            s.work_units = 0
+            if cost > 0 {
+                budget.light = 0
+                budget.work += cost
+                if budget.work >= BATCH_WORK_LIMIT {
+                    let excess = budget.work - BATCH_WORK_LIMIT
+                    budget.work = 0
+                    if s.grab != c.slot && other_client_waits(s, c.slot) {
+                        c.work_debt = min_i64(c.work_debt + excess, MAX_WORK_DEBT)
+                        outcome = BATCH_YIELD
+                        break
+                    }
+                    c.work_debt = 0
                 }
+                continue
             }
         }
+        if request_light(b[skip], b[skip + 1], len) { budget.light += 1 }
+        else { budget.light = 0 }
     }
     let comp = s.composite as *CompositeState
     if measure && comp != null && comp.late != null {
@@ -739,6 +727,15 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
         batch_rendered = true
     } else {
         composite_after_requests(s)
+    }
+    // A tiny request may paint a very large area. Include backing catch-up
+    // and the last request in a batch without timing each dispatch twice.
+    if ran && contested && s.grab != c.slot && budget.started {
+        let over = clock_ns() - budget.deadline_ns
+        if over > 0 && other_client_waits(s, c.slot) {
+            let units = min_i64(over, slice_ns * 8) * BATCH_WORK_LIMIT / slice_ns
+            c.work_debt = min_i64(MAX_WORK_DEBT, max_i64(units, c.work_debt))
+        }
     }
     if measure {
         if batch_rendered {
@@ -996,7 +993,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             poll_now = true
         }
         if flush_outputs(s) { poll_now = true }
-        var budget = BatchBudget { started: false, start_ns: 0, deadline_ns: 0 }
+        var budget = BatchBudget { unopposed: s.live_count == 1 }
         var stopped = s.thaw_pending
         var worked: bool
         let start_slot = next_slot
@@ -1031,7 +1028,8 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                     if flush_one(s, c) { poll_now = true }
                 }
             }
-            if !stopped && !c.failed && request_waits(c) && client_debt_yield(s, c, BATCH_WORK_LIMIT) {
+            if !stopped && !c.failed && c.work_debt > 0 && may_run(s, c) &&
+               request_waits(c) && client_debt_yield(s, c, BATCH_WORK_LIMIT) {
                 poll_now = true
                 if s.metrics.on {
                     if c.pending_input_ns == 0 { c.pending_input_ns = clock_ns() }
@@ -1039,7 +1037,15 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                 }
             } else if !stopped && !c.failed {
                 let before_start = c.start
-                let result = run_batch(s, c, &budget)
+                var result = run_batch(s, c, &budget)
+                // Idle connections do not compete for a turn. Check once at
+                // quota, never per request, and keep the original deadline.
+                if result == BATCH_QUOTA && !budget.unopposed && !c.failed &&
+                   may_run(s, c) && request_waits(c) && !other_client_waits(s, i) {
+                    budget.unopposed = true
+                    result = run_batch(s, c, &budget)
+                    budget.unopposed = false
+                }
                 if c.start != before_start { worked = true }
                 if s.thaw_pending {
                     poll_now = true
