@@ -62,8 +62,12 @@ struct RegionState {
     hidden: SlotMasks,
     barriers: [BARRIER_LIMIT]PointerBarrier,
     barrier_count: i64, barrier_serial: u32,
+    // Indices into `barriers`, sorted ascending by `position`, to skip positions outside the motion.
+    v_barriers: [BARRIER_LIMIT]u16, v_count: i64,
+    h_barriers: [BARRIER_LIMIT]u16, h_count: i64,
     // Some barrier was hit or holds the pointer.
     barrier_busy: bool, barrier_near: i64,
+    barrier_checks: i64,
 }
 
 fn regions_init(s: *Server) -> bool {
@@ -100,9 +104,58 @@ fn barrier_index(state: *RegionState, id: u32) -> i64 {
     return -1
 }
 
+fn barrier_index_insert(state: *RegionState, idx: i64) {
+    let b = &state.barriers[idx]
+    let pos = b.position
+    if b.vertical {
+        var n = state.v_count
+        while n > 0 && state.barriers[state.v_barriers[n - 1] as i64].position > pos {
+            state.v_barriers[n] = state.v_barriers[n - 1]
+            n -= 1
+        }
+        state.v_barriers[n] = idx as u16
+        state.v_count += 1
+    } else {
+        var n = state.h_count
+        while n > 0 && state.barriers[state.h_barriers[n - 1] as i64].position > pos {
+            state.h_barriers[n] = state.h_barriers[n - 1]
+            n -= 1
+        }
+        state.h_barriers[n] = idx as u16
+        state.h_count += 1
+    }
+}
+
+fn barrier_index_remove(list: *u16, count: *i64, target: u16) {
+    let n = count[0]
+    for i in 0..n {
+        if list[i] != target { continue }
+        for j in i..n - 1 { list[j] = list[j + 1] }
+        count[0] = n - 1
+        return
+    }
+}
+
+fn barrier_index_rename(list: *u16, count: i64, old_idx: u16, new_idx: u16) {
+    for i in 0..count {
+        if list[i] == old_idx { list[i] = new_idx; return }
+    }
+}
+
 fn barrier_drop(state: *RegionState, index: i64) {
-    state.barrier_count -= 1
-    state.barriers[index] = state.barriers[state.barrier_count]
+    let old_vertical = state.barriers[index].vertical
+    let last = state.barrier_count - 1
+    state.barrier_count = last
+    if old_vertical { barrier_index_remove(&state.v_barriers[0], &state.v_count, index as u16) }
+    else { barrier_index_remove(&state.h_barriers[0], &state.h_count, index as u16) }
+    if index != last {
+        state.barriers[index] = state.barriers[last]
+        if state.barriers[index].vertical {
+            barrier_index_rename(&state.v_barriers[0], state.v_count, last as u16, index as u16)
+        } else {
+            barrier_index_rename(&state.h_barriers[0], state.h_count, last as u16, index as u16)
+        }
+    }
 }
 
 fn regions_has_id(s: *Server, id: u32) -> bool {
@@ -1104,7 +1157,9 @@ fn fixes_barrier(s: *Server, c: *Client, q: []const u8) {
     b.directions = read32(q, 20, c.big)
     if b.vertical { b.position = x1; b.low = min_i64(y1, y2); b.high = max_i64(y1, y2) }
     else { b.position = y1; b.low = min_i64(x1, x2); b.high = max_i64(x1, x2) }
+    let idx = state.barrier_count
     state.barrier_count += 1
+    barrier_index_insert(state, idx)
 }
 
 // Return the first crossing along one axis after 'after / total' of the
@@ -1113,19 +1168,42 @@ fn barrier_first(state: *RegionState, vertical: bool, start: i64, target: i64,
                  along: i64, end: i64, after: i64, total: i64) -> i64 {
     let delta = abs_i64(target - start)
     if delta == 0 { return -1 }
+    var list = &state.h_barriers[0]
+    var count = state.h_count
+    if vertical { list = &state.v_barriers[0]; count = state.v_count }
+    if count == 0 { return -1 }
     var allowed = 1u32
     if !vertical { allowed <<= 1 }
     if target < start { allowed <<= 2 }
-    var nearest = -1
-    for i in 0..state.barrier_count {
-        let b = &state.barriers[i]
-        if !b.pointer || b.released || b.vertical != vertical || (b.directions & allowed) != 0 { continue }
-        if (start < b.position) == (target < b.position) { continue }
+    // Binary search for the first barrier with position > start.
+    var lo: i64 = 0
+    var hi: i64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if state.barriers[list[mid] as i64].position <= start { lo = mid + 1 }
+        else { hi = mid }
+    }
+    // A swap on removal can change the table order of equal positions.
+    // As before, the least table index wins a tie in either direction.
+    var step: i64 = 1
+    if target < start { step = -1; lo -= 1 }
+    var nearest: i64 = -1
+    while lo >= 0 && lo < count {
+        let idx = list[lo] as i64
+        lo += step
+        let b = &state.barriers[idx]
+        if (start < b.position) == (target < b.position) { break }
         let distance = abs_i64(b.position - start)
-        if nearest >= 0 && distance >= nearest { continue }
+        if nearest >= 0 && distance > nearest { break }
+        state.barrier_checks += 1
+        if !b.pointer || b.released || (b.directions & allowed) != 0 { continue }
         if distance * total < after * delta { continue }
         let point = along * delta + (end - along) * distance
-        if point >= b.low * delta && point <= b.high * delta { nearest = distance; state.barrier_near = i }
+        if point >= b.low * delta && point <= b.high * delta &&
+           (nearest < 0 || idx < state.barrier_near) {
+            state.barrier_near = idx
+            nearest = distance
+        }
     }
     return nearest
 }

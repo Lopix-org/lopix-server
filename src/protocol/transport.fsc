@@ -94,6 +94,7 @@ const LIGHT_REQUESTS: i64 = 16
 // Work budget per dispatch slice (1 unit ~ 4 KiB of payload/reply/copy work).
 const BATCH_WORK_LIMIT: i64 = 256
 const MAX_WORK_DEBT: i64 = BATCH_WORK_LIMIT * 8
+const INPUT_DRAIN_BATCH: i64 = 64
 
 struct BatchBudget { started: bool, start_ns: i64, deadline_ns: i64, ticks: u64, light: i64, work: i64, work_limit: i64 }
 
@@ -589,6 +590,7 @@ fn run_batch(s: *Server, c: *Client, budget: *BatchBudget) -> i64 {
     var batch_render_ns: i64
     var outcome: i64 = BATCH_QUOTA
     for i in 0..quota {
+        if s.thaw_pending { outcome = BATCH_EXPIRED; break }
         if c.sync_wait || c.shm_wait || c.wake_ns != 0 { outcome = BATCH_IDLE; break }
         if c.failed || c.closing || c.start == c.in_len { outcome = BATCH_IDLE; break }
         if c.out_len > MAX_OUTPUT / 2 && !(s.grab == c.slot && request_is_ungrab(c)) { outcome = BATCH_IDLE; break }
@@ -826,12 +828,16 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
     var next_slot: i64 = 0
     var poll_now: bool
     var precise_wait: bool = true
+    s.input_batch_limit = INPUT_DRAIN_BATCH
     loop {
         var deadline: i64 = -1
         if renderer_poll(s) { poll_now = true }
         card_tick(s)
         if shm_tick(s) { poll_now = true }
-        if grab_tick(s, clock_ns()) { poll_now = true }
+        if s.grab >= 0 && grab_tick(s, clock_ns()) { poll_now = true }
+        // Keep input sources behind the whole thaw, including its final
+        // chunk. Renderer, seat, display and socket work may still progress.
+        let resume_thaw = s.thaw_pending
         let present_deadline = present_poll_ns(s, clock_ns())
         if present_deadline == 0 { poll_now = true }
         else if present_deadline > 0 { deadline = deadline_earlier(deadline, present_deadline) }
@@ -904,15 +910,15 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             // A new client may have waited for this.
             if !s.reset_pending { poll_now = true }
         }
-        if poll_now { deadline = deadline_earlier(deadline, clock_ns()) }
+        if poll_now || s.thaw_pending { deadline = deadline_earlier(deadline, clock_ns()) }
         stall_end(clock_ns())
         let count = epoll_wait_until(ep, &events[0], EVENT_BATCH, deadline, &precise_wait)
         stall_begin(clock_ns())
         if count == -4 { continue }
         if count < 0 { return 1 }
         poll_now = false
-        freeze_expire(s)
-        gesture_expire(s)
+        if !s.thaw_pending { freeze_expire(s) }
+        if !s.thaw_pending { gesture_expire(s) }
         if s.native_path != null && !native_event_batch(s, native, ep, events[..count]) { return 1 }
         var host_ready: bool
         for i in 0..count {
@@ -982,10 +988,14 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             if !host_events(s, host) { return 0 }
         }
         // After the input above: a key released in time was released in time.
-        accessx_expire(s)
+        if !s.thaw_pending { accessx_expire(s) }
+        if resume_thaw && s.thaw_pending {
+            input_drain(s)
+            poll_now = true
+        }
         if flush_outputs(s) { poll_now = true }
         var budget = BatchBudget { started: false, start_ns: 0, deadline_ns: 0 }
-        var stopped: bool
+        var stopped = s.thaw_pending
         var worked: bool
         let start_slot = next_slot
         let before = s.grab
@@ -1010,7 +1020,7 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
             if c.fd < 0 { continue }
             let can_run = s.grab < 0 || s.grab == i || c.impervious
             let grab_before = s.grab
-            if !c.failed && can_run && c.wake_ns != 0 {
+            if !s.thaw_pending && !c.failed && can_run && c.wake_ns != 0 {
                 let now = clock_ns()
                 if c.wake_ns <= now {
                     input_wake(s, c)
@@ -1029,7 +1039,11 @@ fn service(s: *Server, ep: i64, listener: i64, abstract: i64, host: *HostDisplay
                 let before_start = c.start
                 let result = run_batch(s, c, &budget)
                 if c.start != before_start { worked = true }
-                if result == BATCH_QUOTA {
+                if s.thaw_pending {
+                    poll_now = true
+                    stopped = true
+                    next_slot = i
+                } else if result == BATCH_QUOTA {
                     poll_now = true
                     worked = true
                 } else if result == BATCH_YIELD {

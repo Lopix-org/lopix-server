@@ -99,6 +99,9 @@ struct InputState {
     passive: GrabTable,
     pending: [MAX_CLIENTS]DeviceEvent,
     held: [INPUT_HELD_CAPACITY]DeviceEvent, held_count: i64, draining: bool,
+    thaw_key: i64, thaw_pointer: i64,
+    // Batch hit-test cache active while draining a burst of device events.
+    hit_depth: i64, hit_win: *Window, hit_x: i16, hit_y: i16,
     held_x: i64, held_y: i64, held_keys: [32]u8, held_buttons: [INPUT_BUTTONS]bool,
     held_pointer_live: bool, held_keys_live: bool, held_buttons_live: bool,
     held_keyboard: HeldKeyboard,
@@ -1137,6 +1140,39 @@ fn input_confine(s: *Server, target: *Window, x: *i64, y: *i64) -> bool {
     return true
 }
 
+// Count window-tree walks in input_pointer_window (for batch hit-test cache tests).
+var input_hit_walks: i64
+
+fn input_hit_begin(s: *Server) {
+    let state = s.input as *InputState
+    if state == null { return }
+    if state.hit_depth == 0 { state.hit_win = null }
+    state.hit_depth += 1
+}
+
+fn input_hit_end(s: *Server) {
+    let state = s.input as *InputState
+    if state == null || state.hit_depth <= 0 { return }
+    state.hit_depth -= 1
+    if state.hit_depth == 0 { state.hit_win = null }
+}
+
+fn input_pointer_window(s: *Server) -> *Window {
+    let state = s.input as *InputState
+    if state != null && state.hit_depth > 0 && state.hit_win != null &&
+       state.hit_x == s.pointer_x && state.hit_y == s.pointer_y {
+        return state.hit_win
+    }
+    input_hit_walks += 1
+    let w = pointer_window(s)
+    if state != null && state.hit_depth > 0 {
+        state.hit_win = w
+        state.hit_x = s.pointer_x
+        state.hit_y = s.pointer_y
+    }
+    return w
+}
+
 fn input_motion(s: *Server, x: i64, y: i64, t: u32) {
     input_motion_event(s, x, y, t, null)
 }
@@ -1151,7 +1187,7 @@ fn input_motion_event(s: *Server, x: i64, y: i64, t: u32, from: *DeviceEvent) {
     let pre_y = s.pointer_y as i64
     let abs = from != null && device_is_absolute(s, from.origin)
     if next_x == pre_x && next_y == pre_y && !abs { return }
-    let before = pointer_window(s)
+    let before = input_pointer_window(s)
     if s.xi != null {
         let axes = s.xi as *XiState
         axes.dx = next_x - pre_x
@@ -1160,7 +1196,7 @@ fn input_motion_event(s: *Server, x: i64, y: i64, t: u32, from: *DeviceEvent) {
     s.pointer_x = next_x as i16
     s.pointer_y = next_y as i16
     if s.record != null && !state.draining { record_device(s, 6, 0, t, next_x, next_y) }
-    let after = pointer_window(s)
+    let after = input_pointer_window(s)
     input_cross(s, before, after, 0, t)
     var motion = DeviceEvent {
         kind: 6, detail: 0, x: next_x, y: next_y,
@@ -1634,7 +1670,7 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     if !key && event.warp && event.origin == 0 && device_is_relative(s, s.devices.source) {
         event.origin = s.devices.source
     }
-    if input_frozen(state, key) { return input_frozen_inject(s, state, event, time) }
+    if input_frozen(state, key) || (s.thaw_pending && !state.draining) { return input_frozen_inject(s, state, event, time) }
     if !key { device_follow(s, event.origin) }
     state.current_replay_valid = false
     if kind == 6 {
@@ -1731,14 +1767,23 @@ fn input_inject(s: *Server, event: *DeviceEvent) -> bool {
     return true
 }
 
+// Only the loop resumes a split thaw. Neither a second touch/gesture thaw nor a
+// new input source can run between its chunks. Retain the two search positions
+// and compact once at the end, even if one device freezes again.
 fn input_drain(s: *Server) {
     let state = s.input as *InputState
     if state.draining { return }
-    touch_thawed(s)
-    gesture_thawed(s)
+    if !s.thaw_pending {
+        touch_thawed(s)
+        gesture_thawed(s)
+    }
     state.draining = true
-    var key_at: i64
-    var pointer_at: i64
+    input_hit_begin(s)
+    defer input_hit_end(s)
+    let limit = s.input_batch_limit
+    var drained: i64
+    var key_at = state.thaw_key
+    var pointer_at = state.thaw_pointer
     loop {
         let key_frozen = input_frozen(state, true)
         let pointer_frozen = input_frozen(state, false)
@@ -1754,6 +1799,13 @@ fn input_drain(s: *Server) {
         let key_ready = !key_frozen && key_at < state.held_count
         let pointer_ready = !pointer_frozen && pointer_at < state.held_count
         if !key_ready && !pointer_ready { break }
+        if limit > 0 && drained >= limit {
+            state.thaw_key = key_at
+            state.thaw_pointer = pointer_at
+            s.thaw_pending = true
+            state.draining = false
+            return
+        }
         var take_key = key_ready
         if key_ready && pointer_ready { take_key = key_at < pointer_at }
         var index: i64
@@ -1766,6 +1818,7 @@ fn input_drain(s: *Server) {
         }
         var event = state.held[index]
         state.held[index].kind = 0
+        drained += 1
         input_inject(s, &event)
     }
     var kept: i64
@@ -1784,6 +1837,9 @@ fn input_drain(s: *Server) {
         kept += 1
     }
     state.held_count = kept
+    state.thaw_key = 0
+    state.thaw_pointer = 0
+    s.thaw_pending = false
     if !kept_key { input_held_keyboard_clear(state) }
     if !kept_button { state.held_buttons_live = false }
     if !kept_pointer { state.held_pointer_live = false }

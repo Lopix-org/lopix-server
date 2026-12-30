@@ -10,6 +10,7 @@ import input.xkb
 import input.xi
 import graphics.regions
 import protocol.wire
+import protocol.transport
 
 fn input_request(s: *Server, c: *Client, q: []u8) {
     c.out_len = 0
@@ -3948,7 +3949,119 @@ fn input_repeat_step_replay_timing(big: bool) {
         "ReplayKeyboard preserves repeated press time then drains release")
 }
 
+fn input_bounded_thaw_case() {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "bounded thaw server"); return }
+    defer server_free(s)
+    s.input_batch_limit = 64
+    let grabber = client_open(s, 0)
+    grabber.active = true
+    let state = s.input as *InputState
+    s.pointer_x = 10
+    s.pointer_y = 10
+    test_expect(input_grab_sync(s, grabber, 0), "bounded thaw grab freezes pointer")
+    for i in 0..200 {
+        var move = DeviceEvent { kind: 6, x: 11 + i, y: 10 }
+        let _ = input_inject(s, &move)
+    }
+    test_expect(state.held_count == 200, "200 motion events held while frozen")
+    let walks_before = input_hit_walks
+    input_allow_both(s, grabber)
+    let walks_first = input_hit_walks - walks_before
+    test_expect(state.held_count - state.thaw_pointer == 136 && s.pointer_x == 74 && s.thaw_pending,
+        "thaw drains at most input_batch_limit events in one pass")
+    test_expect(walks_first == 65,
+        "batch hit-test cache reuses the previous pointer window across consecutive motion events")
+    // A new hardware motion arriving mid-thaw queues behind the remaining held events (FIFO).
+    var tail = DeviceEvent { kind: 6, x: 250, y: 10 }
+    test_expect(input_inject(s, &tail) && state.held_count - state.thaw_pointer == 137 && s.pointer_x == 74,
+        "new input arriving mid-thaw queues behind pending thawed events")
+    var passes = 1
+    while state.held_count > 0 && passes < 10 {
+        input_drain(s)
+        passes += 1
+    }
+    test_expect(state.held_count == 0 && !s.thaw_pending && passes == 4 && s.pointer_x == 250,
+        "subsequent passes finish draining thawed events in exact order")
+    input_ungrab_pointer(s, grabber)
+}
+
+// Replay the same recording in one drain and in short turns. Compare every
+// wire byte, including device timestamps, raw valuators and request sequences.
+fn mixed_recording(s: *Server, limit: i64, big: bool) -> bool {
+    s.input_batch_limit = limit
+    let c = client_open(s, 0)
+    let raw = client_open(s, 1)
+    c.active = true
+    raw.active = true
+    c.big = big
+    raw.big = !big
+    let _ = slot_put(&s.windows[0].masks, c.slot, 0x4f)
+    input_raw_xi2(s, raw, 0x38000, 0x6000)
+    if !input_grab_sync(s, c, 0) { return false }
+    for i in 0..3840 {
+        var e = DeviceEvent { kind: 6, x: 10 + i % 600, y: 20 + i % 400, timed: true, time: (1000 + i) as u32 }
+        match i % 12 {
+            1 => { e.kind = 2; e.detail = 38 }
+            3 => { e.kind = 4; e.detail = 1 }
+            6 => { e.kind = 3; e.detail = 38 }
+            8 => { e.kind = 5; e.detail = 1 }
+            10 => { e.scroll_axis = XI_SCROLL_V; e.scroll_delta = -1.25 }
+            _ => {}
+        }
+        if !input_inject(s, &e) { return false }
+    }
+    // AllowEvents, QueryPointer, UngrabPointer, GetInputFocus in one read.
+    var q: [28]u8
+    q[0] = 35
+    q[1] = 6
+    q[8] = 38
+    q[16] = 27
+    q[24] = 43
+    for i in 0..3 { write16(q[..], i * 8 + 2, 2, big) }
+    write32(q[..], 12, ROOT, big)
+    write16(q[..], 26, 1, big)
+    c.input = &q[0]
+    c.in_len = 28
+    defer c.input = null
+    var budget = BatchBudget { started: true, deadline_ns: TIME_MAX }
+    let _ = run_batch(s, c, &budget)
+    var turns: i64
+    while s.thaw_pending && turns < 100 {
+        if c.start != 8 || c.seq != 2 { return false }
+        input_drain(s)
+        turns += 1
+        let _ = run_batch(s, c, &budget)
+    }
+    return (limit == 0 || turns > 50) && c.start == 28 && c.seq == 5 &&
+        s.pointer_grab < 0 && !input_key_down(s, 38) && s.input_state == 0 &&
+        c.out_len > 100000 && raw.out_len > 150000
+}
+
+fn input_recording_case(big: bool) {
+    let a = server_new(640, 480)
+    let b = server_new(640, 480)
+    defer { if a != null { server_free(a) } }
+    defer { if b != null { server_free(b) } }
+    if a == null || b == null { test_expect(false, "recording servers"); return }
+    let full = mixed_recording(a, 0, big)
+    let split = mixed_recording(b, INPUT_DRAIN_BATCH, big)
+    test_expect(full && split, "mixed thaw finishes before following buffered requests")
+    for k in 0..2 {
+        let x = &a.clients[k]
+        let y = &b.clients[k]
+        var same = x.out_len == y.out_len
+        if same {
+            for j in 0..x.out_len { if x.output[j] != y.output[j] { same = false; break } }
+        }
+        test_expect(same, "split thaw preserves the entire core and XI event and reply streams")
+    }
+}
+
 fn main() -> i64 {
+    input_recording_case(false)
+    input_recording_case(true)
+    input_bounded_thaw_case()
     if input_cases(false) != 0 || input_cases(true) != 0 { return 1 }
     test_input_pressure()
     time_cases()
