@@ -1,0 +1,221 @@
+// Startup self-proof for the native Vulkan renderer: verifies load, fill, copy,
+// readback, all 65,536 byte-pair blends against pixman, and client DMA-BUF layouts.
+import std.mem
+import std.os
+import gpu.dri3
+import gpu.gbm
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+import graphics.vk
+
+const VK_PROOF_W = 61
+const VK_PROOF_H = 35
+const VK_PAIRS = 256 * 256
+
+fn vk_proof_pixel(x: i64, y: i64) -> u32 {
+    let n = (y * VK_PROOF_W + x) as u32
+    return (n & 255u32) | (((n * 7u32 + 3u32) & 255u32) << 8u32) |
+           (((n * 13u32 + 101u32) & 255u32) << 16u32) | (((n * 29u32 + 57u32) & 255u32) << 24u32)
+}
+
+struct VkProof {
+    from: [35 * 64]u32, back: [35 * 61]u32,
+    a: DeviceCopy, b: DeviceCopy, c: DeviceCopy, d: DeviceCopy,
+    boxes: [3]PxBox,
+}
+
+struct VkBlending {
+    top: [65536]u32, low: [65536]u32, mask: [65536]u32, want: [65536]u32, back: [65536]u32,
+    a: DeviceCopy, b: DeviceCopy, c: DeviceCopy,
+}
+
+fn vk_prove(v: *VkRenderer) -> *const u8 {
+    let p = heap_alloc_zeroed(sizeof(VkProof)) as *VkProof
+    if p == null { return "main memory is full" }
+    defer heap_free(p as *u8)
+    let copies: [4]*DeviceCopy = [&p.a, &p.b, &p.c, &p.d]
+    for copy in copies { copy[0] = DeviceCopy { width: VK_PROOF_W, height: VK_PROOF_H, depth: 32 } }
+    defer { for copy in copies { vk_drop(v, copy) } }
+    for i in 0..VK_PROOF_H * 64 { p.from[i] = 0xdeadbeefu32 }
+    for y in 0..VK_PROOF_H { for x in 0..VK_PROOF_W { p.from[y * 64 + x] = vk_proof_pixel(x, y) } }
+    if !vk_proof_images(v, p) {
+        if v.lost != null { return v.lost }
+        return "it draws wrong colors"
+    }
+    v.kept = p.c
+    p.c.data = null
+    let wrong = vk_prove_blending(v)
+    if wrong != null { return wrong }
+    for depth in 0..2 {
+        let list = &v.wanted[depth]
+        for i in 0..list.count {
+            if !vk_proof_buffer(v, p, 24 + depth as u8 * 8, list.ids[i]) { continue }
+            let into = &v.accepted[depth]
+            into.ids[into.count] = list.ids[i]
+            into.count += 1
+        }
+    }
+    if v.lost != null { return v.lost }
+    if !v.software && v.accepted[0].count == 0 { return "it reads no graphics buffer of a client" }
+    return null
+}
+
+fn vk_proof_in(box: PxBox, x: i64, y: i64) -> bool {
+    return x >= box.x1 as i64 && x < box.x2 as i64 && y >= box.y1 as i64 && y < box.y2 as i64
+}
+
+fn vk_proof_images(v: *VkRenderer, p: *VkProof) -> bool {
+    let whole = PxBox { x2: VK_PROOF_W as i32, y2: VK_PROOF_H as i32 }
+    p.boxes[0] = PxBox { x1: 0, y1: 0, x2: 1, y2: 1 }
+    p.boxes[1] = PxBox { x1: 5, y1: 3, x2: 17, y2: 20 }
+    p.boxes[2] = PxBox { x1: 60, y1: 30, x2: 61, y2: 35 }
+    let a = RenderInput { copy: &p.a }
+    let b = RenderInput { copy: &p.b }
+    let c = RenderInput { copy: &p.c }
+    let fill = RenderCommand { kind: RENDER_FILL, base: RenderInput { copy: &p.a, load: &p.from[0], pitch: 64 }, output: a,
+        boxes: &p.boxes[0], count: 3, pixel: 0x80c0ff3fu32 }
+    let clear = RenderCommand { kind: RENDER_FILL, output: b, boxes: &whole, count: 1, pixel: 0x01020304u32 }
+    let part = PxBox { x1: 4, y1: 2, x2: VK_PROOF_W as i32, y2: 33 }
+    let copy = RenderCommand { kind: RENDER_COPY, source: a, base: b, output: c, boxes: &part, count: 1, dx: 4, dy: 2 }
+    if !vk_run(v, &fill) || !vk_run(v, &clear) || !vk_run(v, &copy) || !vk_proof_save(v, p, &p.c) { return false }
+    for y in 0..VK_PROOF_H {
+        for x in 0..VK_PROOF_W {
+            var want: u32 = 0x01020304u32
+            if vk_proof_in(part, x, y) {
+                want = vk_proof_pixel(x - 4, y - 2)
+                for i in 0..3 { if vk_proof_in(p.boxes[i], x - 4, y - 2) { want = 0x80c0ff3fu32 } }
+            }
+            if p.back[y * VK_PROOF_W + x] != want { return false }
+        }
+    }
+    let fresh = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.d, load: &p.from[0], pitch: 64 }, output: c, boxes: &whole, count: 1 }
+    if !vk_run(v, &fresh) || !vk_proof_save(v, p, &p.c) { return false }
+    for i in 0..VK_PROOF_W * VK_PROOF_H { if p.back[i] != vk_proof_pixel(i % VK_PROOF_W, i / VK_PROOF_W) { return false } }
+    return true
+}
+
+fn vk_proof_save(v: *VkRenderer, p: *VkProof, copy: *DeviceCopy) -> bool {
+    mem_set_bytes(&p.back[0] as *u8, 0x5a, VK_PROOF_W * VK_PROOF_H * 4)
+    let save = RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: copy, pitch: VK_PROOF_W }, save: &p.back[0] }
+    return vk_run(v, &save)
+}
+
+fn vk_proof_buffer(v: *VkRenderer, p: *VkProof, depth: u8, modifier: u64) -> bool {
+    var buf = DriBuffer { fd: -1, layout: DriLayout { width: VK_PROOF_W as u32, height: VK_PROOF_H as u32, depth: depth, modifier: modifier, count: 1 } }
+    var bo: *void
+    if v.software { if !vk_proof_memory(p, &buf) { return false } }
+    else { bo = vk_proof_card(v, p, &buf); if bo == null { return false } }
+    var held = DeviceCopy { width: VK_PROOF_W, height: VK_PROOF_H, depth: depth }
+    let whole = PxBox { x2: VK_PROOF_W as i32, y2: VK_PROOF_H as i32 }
+    let copy = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &held, buffer: &buf }, output: RenderInput { copy: &p.b }, boxes: &whole, count: 1 }
+    var same = vk_run(v, &copy) && vk_proof_save(v, p, &p.b)
+    var mask: u32 = 0xffffffffu32
+    if depth == 24 { mask = 0xffffffu32 }
+    if same { for i in 0..VK_PROOF_W * VK_PROOF_H { if ((p.back[i] ^ vk_proof_pixel(i % VK_PROOF_W, i / VK_PROOF_W)) & mask) != 0u32 { same = false; break } } }
+    vk_drop(v, &held)
+    os_close(buf.fd)
+    if bo != null { gbm_bo_destroy(bo) }
+    return same
+}
+
+fn vk_proof_card(v: *VkRenderer, p: *VkProof, buf: *DriBuffer) -> *void {
+    let layout = &buf.layout
+    if layout.modifier == DRM_MOD_INVALID { return null }
+    let format = dri3_format(layout.depth)
+    let bo = gbm_bo_create_with_modifiers2(v.gbm_dev, layout.width, layout.height, format, &layout.modifier, 1, GBM_RENDERING)
+    if bo == null { return null }
+    var stride: u32
+    var map: *void
+    let to = gbm_bo_map(bo, 0, 0, layout.width, layout.height, 2, &stride, &map)
+    if to == null { gbm_bo_destroy(bo); return null }
+    for y in 0..VK_PROOF_H { mem_copy_bytes(to + y * stride as i64, &p.from[y * 64] as *u8, VK_PROOF_W * 4) }
+    gbm_bo_unmap(bo, map)
+    layout.count = gbm_bo_get_plane_count(bo) as i64
+    if layout.count < 1 || layout.count > 4 { gbm_bo_destroy(bo); return null }
+    for i in 0..layout.count {
+        layout.strides[i] = gbm_bo_get_stride_for_plane(bo, i as i32)
+        layout.offsets[i] = gbm_bo_get_offset(bo, i as i32)
+    }
+    buf.fd = gbm_bo_get_fd(bo) as i64
+    if buf.fd < 0 { gbm_bo_destroy(bo); return null }
+    return bo
+}
+
+fn vk_proof_memory(p: *VkProof, buf: *DriBuffer) -> bool {
+    let bytes = VK_PROOF_H * 256
+    buf.fd = @syscall(319, "vk_proof", 1)
+    if buf.fd < 0 { return false }
+    buf.layout.strides[0] = 256
+    if @syscall(77, buf.fd, bytes) == 0 && os_write(buf.fd, &p.from[0] as *u8, bytes) == bytes { return true }
+    os_close(buf.fd)
+    return false
+}
+
+fn vk_prove_blending(v: *VkRenderer) -> *const u8 {
+    let p = heap_alloc_zeroed(sizeof(VkBlending)) as *VkBlending
+    if p == null { return "main memory is full" }
+    defer heap_free(p as *u8)
+    let copies: [3]*DeviceCopy = [&p.a, &p.b, &p.c]
+    for copy in copies { copy[0] = DeviceCopy { width: 256, height: 256, depth: 32 } }
+    defer { for copy in copies { vk_drop(v, copy) } }
+    for i in 0..VK_PAIRS {
+        let x = (i % 256) as u32
+        let y = (i / 256) as u32
+        p.top[i] = (x << 24u32) | ((x * 3u32 & 255u32) << 16u32) | (x << 8u32) | ((255u32 - x) / 2u32)
+        p.low[i] = y * 0x01010101u32
+        p.mask[i] = ((i as u32 * 0x9e3779b1u32) >> 7u32) * 0x2545f491u32
+    }
+    let whole = PxBox { x2: 256, y2: 256 }
+    let a = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.a, load: &p.top[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 1 }
+    let b = RenderCommand { kind: RENDER_COPY, source: RenderInput { copy: &p.b, load: &p.mask[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 1 }
+    if !vk_run(v, &a) || !vk_run(v, &b) { return "it cannot copy" }
+    let simple: [4]u8 = [3, 6, 8, 12]
+    v.careful = false
+    v.careful_mask = 0u32
+    var mask: u32 = 0u32
+    for op in simple { if !vk_proof_blend(v, p, op, false, false) { mask = mask | (1u32 << op as u32) } }
+    v.careful = true
+    var good = true
+    for op in 0..13 { good = good && vk_proof_blend(v, p, op as u8, true, op % 2 == 1) }
+    v.careful = false
+    v.careful_mask = mask
+    if v.lost != null { return v.lost }
+    if !good { return "it blends wrong colors" }
+    return null
+}
+
+fn vk_proof_blend(v: *VkRenderer, p: *VkBlending, op: u8, masked: bool, component: bool) -> bool {
+    let whole = PxBox { x2: 256, y2: 256 }
+    let under = RenderCommand { kind: RENDER_FILL, base: RenderInput { copy: &p.c, load: &p.low[0], pitch: 256 }, output: RenderInput { copy: &p.c }, boxes: &whole, count: 0 }
+    var d = RenderDraw { kind: DRAW_BLEND, op: op, format: PIXEL_ARGB, copy: &p.c, boxes: &whole, count: 1 }
+    d.source = DrawInput { kind: INPUT_IMAGE, format: PIXEL_ARGB, copy: &p.a, width: 256, height: 256 }
+    if masked {
+        d.mask = DrawInput { kind: INPUT_IMAGE, format: PIXEL_ARGB, copy: &p.b, width: 256, height: 256, component: component, bilinear: true, moved: true, repeat: 1 }
+        d.mask.matrix = [60000, 9000, -9000, 60000]
+        d.mask.base = [34500, 25500]
+    }
+    let draw = RenderCommand { kind: RENDER_DRAW, draw: &d }
+    let save = RenderCommand { kind: RENDER_SAVE, source: RenderInput { copy: &p.c, pitch: 256 }, save: &p.back[0] }
+    if !vk_run(v, &under) || !vk_run(v, &draw) || !vk_flush_wait(v) || !vk_run(v, &save) { return false }
+    mem_copy_bytes(&p.want[0] as *u8, &p.low[0] as *u8, VK_PAIRS * 4)
+    let source = pixman_image_create_bits(PX_ARGB, 256, 256, &p.top[0], 1024)
+    let mask = pixman_image_create_bits(PX_ARGB, 256, 256, &p.mask[0], 1024)
+    let target = pixman_image_create_bits(PX_ARGB, 256, 256, &p.want[0], 1024)
+    var same = source != null && mask != null && target != null
+    if same {
+        let turn: [9]i32 = [60000, 9000, 0, -9000, 60000, 0, 0, 0, 65536]
+        same = pixman_image_set_transform(mask, &turn[0]) != 0 && pixman_image_set_filter(mask, 4, null, 0) != 0
+        pixman_image_set_repeat(mask, 1)
+        pixman_image_set_component_alpha(mask, component as i32)
+        var over: *void
+        if masked { over = mask }
+        pixman_image_composite32(op as u32, source, over, target, 0, 0, 0, 0, 0, 0, 256, 256)
+    }
+    if source != null { pixman_image_unref(source) }
+    if mask != null { pixman_image_unref(mask) }
+    if target != null { pixman_image_unref(target) }
+    if same { for i in 0..VK_PAIRS { if p.want[i] != p.back[i] { return false } } }
+    return same
+}

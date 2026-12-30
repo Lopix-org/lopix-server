@@ -1,0 +1,705 @@
+// The commands of graphics/stream.fsc in native Vulkan.
+import std.gpu
+import std.gfx
+import std.math
+import graphics.image
+import graphics.pixman
+import graphics.renderer
+import graphics.stream
+import graphics.vk
+import graphics.vk_screen
+import graphics.vk_shaders
+
+const VK_SCRATCH_LIMIT = 8 * 1024 * 1024
+const VK_SCRATCH_KINDS = 4
+const VK_SCRATCH_SOURCE = 0
+const VK_SCRATCH_MASK = 1
+const VK_SCRATCH_BYTES = 2
+const VK_SCRATCH_UNDER = 3
+
+fn vk_pixel_color(pixel: u32) -> f32x4 {
+    let b = (pixel & 255u32) as f32 / 255.0f32
+    let g = ((pixel >> 8u32) & 255u32) as f32 / 255.0f32
+    let r = ((pixel >> 16u32) & 255u32) as f32 / 255.0f32
+    let a = ((pixel >> 24u32) & 255u32) as f32 / 255.0f32
+    return f32x4(r, g, b, a)
+}
+
+fn vk_scratch_bytes(which: i64, w: i64, h: i64) -> i64 {
+    if which == VK_SCRATCH_BYTES { return w * h }
+    return w * h * 4
+}
+
+fn vk_scratch_large(v: *VkRenderer) -> bool {
+    for i in 0..VK_SCRATCH_KINDS {
+        let s = &v.scratch[i]
+        if vk_scratch_bytes(i, s.width, s.height) > VK_SCRATCH_LIMIT { return true }
+    }
+    return false
+}
+
+fn vk_scratch_trim(v: *VkRenderer) {
+    for i in 0..VK_SCRATCH_KINDS {
+        let s = &v.scratch[i]
+        if vk_scratch_bytes(i, s.width, s.height) > VK_SCRATCH_LIMIT { vk_scratch_free(v, i) }
+    }
+}
+
+fn vk_scratch_place(v: *VkRenderer, which: i64, width: i64, height: i64) -> *VkScratch {
+    if width > v.side || height > v.side { return null }
+    let s = &v.scratch[which]
+    let other = &v.scratch[which + VK_SCRATCH_KINDS]
+    if s.handle.id != 0u64 && s.width >= width && s.height >= height { return s }
+    if other.handle.id != 0u64 && other.width >= width && other.height >= height { return other }
+    var wide = min_i64(v.side, (width + 255) & ~255)
+    var high = min_i64(v.side, (height + 255) & ~255)
+    let both = vk_scratch_bytes(which, max_i64(s.width, wide), max_i64(s.height, high))
+    vk_scratch_free(v, which + VK_SCRATCH_KINDS)
+    if both <= VK_SCRATCH_LIMIT {
+        wide = max_i64(wide, s.width)
+        high = max_i64(high, s.height)
+    } else if vk_scratch_bytes(which, wide, high) + vk_scratch_bytes(which, s.width, s.height) <= VK_SCRATCH_LIMIT {
+        other[0] = s[0]
+        s[0] = VkScratch {}
+    }
+    vk_scratch_free(v, which)
+    s.width = wide
+    s.height = high
+    return s
+}
+
+fn vk_scratch(v: *VkRenderer, which: i64, width: i64, height: i64) -> *VkScratch {
+    let s = vk_scratch_place(v, which, width, height)
+    if s == null { return null }
+    if s.handle.id != 0u64 { return s }
+    var fmt = GFX_BGRA8
+    var usage = GFX_SAMPLED | GFX_TRANSFER_DST | GFX_TRANSFER_SRC
+    if which == VK_SCRATCH_BYTES {
+        fmt = GFX_R8
+        usage = GFX_SAMPLED | GFX_TRANSFER_DST
+        // Swizzle R into B as well so byte 0 is at channel [2] like depth-8 BGRA8.
+        let sw = gfx_swizzle(GFX_SWIZZLE_R, GFX_SWIZZLE_ZERO, GFX_SWIZZLE_R, GFX_SWIZZLE_ONE)
+        if gfx_image_create_swizzle(&v.dev, s.width as u32, s.height as u32, fmt, 1u32, usage, sw, &s.handle) != GPU_OK {
+            s[0] = VkScratch {}
+            return null
+        }
+    } else {
+        if gfx_image_create(&v.dev, s.width as u32, s.height as u32, fmt, 1u32, usage, &s.handle) != GPU_OK {
+            s[0] = VkScratch {}
+            return null
+        }
+    }
+    s.format = fmt
+    return s
+}
+
+fn vk_scratch_free(v: *VkRenderer, which: i64) {
+    let s = &v.scratch[which]
+    if s.handle.id != 0u64 && gpu_is_valid(&v.dev) {
+        let _ = gfx_destroy_deferred(&v.dev, &s.handle)
+    }
+    s[0] = VkScratch {}
+}
+
+fn vk_stream_shut(v: *VkRenderer) {
+    for i in 0..2 * VK_SCRATCH_KINDS { vk_scratch_free(v, i) }
+}
+
+fn vk_around(boxes: *const PxBox, count: i64) -> PxBox {
+    var all = boxes[0]
+    for i in 1..count {
+        let b = boxes[i]
+        all.x1 = min_i64(all.x1 as i64, b.x1 as i64) as i32
+        all.y1 = min_i64(all.y1 as i64, b.y1 as i64) as i32
+        all.x2 = max_i64(all.x2 as i64, b.x2 as i64) as i32
+        all.y2 = max_i64(all.y2 as i64, b.y2 as i64) as i32
+    }
+    return all
+}
+
+fn vk_pass_for(target: *VkImage, around: PxBox) -> GfxPass {
+    var pass = gfx_pass(target.handle)
+    pass.load = true
+    let x1 = max_i64(0, around.x1 as i64)
+    let y1 = max_i64(0, around.y1 as i64)
+    let x2 = min_i64(target.width as i64, around.x2 as i64)
+    let y2 = min_i64(target.height as i64, around.y2 as i64)
+    if x2 > x1 && y2 > y1 {
+        pass.render_area.offset.x = x1 as i32
+        pass.render_area.offset.y = y1 as i32
+        pass.render_area.extent.width = (x2 - x1) as u32
+        pass.render_area.extent.height = (y2 - y1) as u32
+    }
+    return pass
+}
+
+fn vk_draw_boxes(v: *VkRenderer, boxes: *const PxBox, count: i64) -> bool {
+    for i in 0..count {
+        let box = boxes[i]
+        let w = box.x2 - box.x1
+        let h = box.y2 - box.y1
+        if w <= 0 || h <= 0 { continue }
+        if gfx_scissor(&v.cmd, box.x1 as u32, box.y1 as u32, w as u32, h as u32) != GPU_OK { return false }
+        if gfx_draw(&v.cmd, 3u32, 1u32, 0u32, 0u32) != GPU_OK { return false }
+    }
+    return true
+}
+
+fn vk_fill_boxes(v: *VkRenderer, output: *VkImage, pixel: u32, boxes: *const PxBox, count: i64, alpha_only: bool) -> bool {
+    if count <= 0 { return true }
+    let color = vk_pixel_color(pixel)
+    if !alpha_only && count == 1 {
+        let b = boxes[0]
+        if b.x1 == 0 && b.y1 == 0 && b.x2 as u32 == output.width && b.y2 as u32 == output.height {
+            return gfx_clear_color(&v.cmd, output.handle, color) == GPU_OK
+        }
+    }
+    let around = vk_around(boxes, count)
+    if around.x2 <= around.x1 || around.y2 <= around.y1 { return true }
+    let pass = vk_pass_for(output, around)
+    var pipe = v.pipes[VK_PIPE_SOLID]
+    if alpha_only { pipe = v.pipes[VK_PIPE_SPARE] }
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    if gfx_bind_pipeline(&v.cmd, pipe) != GPU_OK ||
+       @gfx_args(&v.cmd, vk_fs_solid, color) != GPU_OK ||
+       !vk_draw_boxes(v, boxes, count) {
+        let _ = gfx_end_pass(&v.cmd)
+        return false
+    }
+    return gfx_end_pass(&v.cmd) == GPU_OK
+}
+
+fn vk_copy_boxes(v: *VkRenderer, source: *VkImage, output: *VkImage, boxes: *const PxBox, count: i64, dx: i32, dy: i32) -> bool {
+    if count <= 0 { return true }
+    let around = vk_around(boxes, count)
+    let width = around.x2 - around.x1
+    let height = around.y2 - around.y1
+    if width <= 0 || height <= 0 { return true }
+    if source == output {
+        let held = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+        if held == null { return false }
+        let sx = around.x1 - dx
+        let sy = around.y1 - dy
+        if sx < 0 || sy < 0 || (sx + width) as u32 > output.width || (sy + height) as u32 > output.height {
+            return false
+        }
+        if gfx_copy_rect(&v.cmd, held.handle, 0u32, 0u32, output.handle, sx as u32, sy as u32, width as u32, height as u32) != GPU_OK {
+            return false
+        }
+        for i in 0..count {
+            let b = boxes[i]
+            let bw = (b.x2 - b.x1) as u32
+            let bh = (b.y2 - b.y1) as u32
+            if bw == 0u32 || bh == 0u32 { continue }
+            if gfx_copy_rect(&v.cmd, output.handle, b.x1 as u32, b.y1 as u32, held.handle,
+                             (b.x1 - around.x1) as u32, (b.y1 - around.y1) as u32, bw, bh) != GPU_OK {
+                return false
+            }
+        }
+        return true
+    }
+    if source.can_copy_src && source.format == output.format {
+        for i in 0..count {
+            let b = boxes[i]
+            let bw = (b.x2 - b.x1) as u32
+            let bh = (b.y2 - b.y1) as u32
+            if bw == 0u32 || bh == 0u32 { continue }
+            if gfx_copy_rect(&v.cmd, output.handle, b.x1 as u32, b.y1 as u32, source.handle,
+                             (b.x1 - dx) as u32, (b.y1 - dy) as u32, bw, bh) != GPU_OK {
+                return false
+            }
+        }
+        return true
+    }
+    if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK { return false }
+    let pass = vk_pass_for(output, around)
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    if gfx_bind_pipeline(&v.cmd, v.pipes[VK_PIPE_FETCH]) != GPU_OK ||
+       @gfx_args(&v.cmd, vk_fs_fetch, i32x4(dx, dy, 0, 0)) != GPU_OK ||
+       !vk_draw_boxes(v, boxes, count) {
+        let _ = gfx_end_pass(&v.cmd)
+        return false
+    }
+    return gfx_end_pass(&v.cmd) == GPU_OK
+}
+
+fn vk_load_boxes(v: *VkRenderer, output: *VkImage, d: *const RenderDraw) -> bool {
+    var from = d.source.pixels as *const u8
+    for i in 0..d.count {
+        let box = d.boxes[i]
+        let w = box.x2 - box.x1
+        let h = box.y2 - box.y1
+        if w <= 0 || h <= 0 { continue }
+        let bytes = w as i64 * h as i64 * 4
+        if gfx_upload_rect(&v.cmd, output.handle, box.x1 as u32, box.y1 as u32, w as u32, h as u32, from[0..bytes], w as i64 * 4) != GPU_OK {
+            return false
+        }
+        from += bytes
+    }
+    return true
+}
+
+fn vk_step(v: *VkRenderer, d: *const RenderDraw) -> bool {
+    if d.count <= 0 { return true }
+    let around = vk_around(d.boxes, d.count)
+    if around.x2 <= around.x1 || around.y2 <= around.y1 { return true }
+    let to = RenderInput { copy: d.copy, buffer: d.command.output.buffer }
+    let output = vk_image(v, &to, true)
+    if output == null { return false }
+    if d.kind == DRAW_LOAD { return vk_load_boxes(v, output, d) }
+    if d.kind == DRAW_FILL { return vk_fill_boxes(v, output, d.pixel, d.boxes, d.count, false) }
+    if d.kind == DRAW_SPARE { return vk_fill_boxes(v, output, 0u32, d.boxes, d.count, true) }
+    if d.kind == DRAW_COPY {
+        let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+        let source = vk_image(v, &from, false)
+        if source == null { return false }
+        return vk_copy_boxes(v, source, output, d.boxes, d.count, d.dx, d.dy)
+    }
+    if d.kind == DRAW_TABLE { return vk_table(v, d, output) }
+    return d.kind == DRAW_BLEND && vk_blend(v, d, output, around)
+}
+
+fn vk_input(v: *VkRenderer, input: *const DrawInput, u: *i32x4, scratch_kind: i64, out_handle: *GfxHandle) -> i64 {
+    out_handle[0] = v.dummy
+    if input.kind == INPUT_NONE { return 0 }
+    if input.kind == INPUT_COLOR {
+        let c = input.color
+        let r = ((c >> 16u32) & 255u32) as i32
+        let g = ((c >> 8u32) & 255u32) as i32
+        let b = (c & 255u32) as i32
+        let a = ((c >> 24u32) & 255u32) as i32
+        u[4] = i32x4(r, g, b, a)
+        return 1
+    }
+    u[0] = i32x4(input.dx, input.dy, input.width as i32, input.height as i32)
+    u[1] = i32x4(input.format as i32, input.repeat as i32, input.bilinear as i32, 0)
+    u[2] = i32x4(input.matrix[0], input.matrix[1], input.matrix[2], input.matrix[3])
+    u[3] = i32x4(input.base[0], input.base[1], 0, 0)
+    if input.kind == INPUT_IMAGE {
+        let from = RenderInput { copy: input.copy, buffer: input.buffer }
+        let image = vk_image(v, &from, false)
+        if image == null { return -1 }
+        out_handle[0] = image.handle
+    } else {
+        var which = scratch_kind
+        var bpp: i64 = 4
+        if input.kind == INPUT_BYTES { which = VK_SCRATCH_BYTES; bpp = 1 }
+        let s = vk_scratch(v, which, input.width, input.height)
+        if s == null { return -1 }
+        let total = (input.height - 1) * input.stride + input.width * bpp
+        if total <= 0 { return -1 }
+        if gfx_upload_rect(&v.cmd, s.handle, 0u32, 0u32, input.width as u32, input.height as u32,
+                           (input.pixels as *const u8)[0..total], input.stride) != GPU_OK {
+            return -1
+        }
+        out_handle[0] = s.handle
+    }
+    if input.moved { return 3 }
+    return 2
+}
+
+fn vk_blend_pipe(op: u8, component: bool) -> i64 {
+    if op == 1 { return VK_PIPE_BLEND_SRC }
+    if op == 12 { return VK_PIPE_BLEND_ADD }
+    if component { return -1 }
+    if op == 3 { return VK_PIPE_BLEND_OVER }
+    if op == 6 { return VK_PIPE_BLEND_IN_REV }
+    if op == 8 { return VK_PIPE_BLEND_OUT_REV }
+    return -1
+}
+
+fn vk_op_careful(v: *VkRenderer, op: u8) -> bool {
+    return op != 1 && (v.careful || (v.careful_mask & (1u32 << op as u32)) != 0u32)
+}
+
+fn vk_tap_alpha(mask: *const DrawInput) -> i32 {
+    if mask.kind == INPUT_NONE { return 255 }
+    return ((mask.color >> 24u32) & 255u32) as i32
+}
+
+fn vk_draw_coalesce_head(v: *VkRenderer, d: *const RenderDraw) -> bool {
+    if (d.op != 1 && d.op != 3) || d.format > 1 || d.count <= 0 { return false }
+    if d.source.kind != INPUT_IMAGE || d.source.moved || d.source.format > 1 || d.source.copy == d.copy { return false }
+    if d.mask.kind != INPUT_NONE && (d.mask.kind != INPUT_COLOR || d.mask.component) { return false }
+    return true
+}
+
+fn vk_boxes_same(a: *const RenderDraw, b: *const RenderDraw) -> bool {
+    if a.count != b.count { return false }
+    for i in 0..a.count {
+        let ba = a.boxes[i]
+        let bb = b.boxes[i]
+        if ba.x1 != bb.x1 || ba.y1 != bb.y1 || ba.x2 != bb.x2 || ba.y2 != bb.y2 { return false }
+    }
+    return true
+}
+
+fn vk_draws_fusible(d0: *const RenderDraw, dk: *const RenderDraw) -> bool {
+    if dk.kind != DRAW_BLEND || dk.op != 3 || dk.format != d0.format { return false }
+    if dk.copy != d0.copy || dk.command.output.buffer != d0.command.output.buffer { return false }
+    if dk.source.kind != INPUT_IMAGE || dk.source.moved || dk.source.copy != d0.source.copy ||
+       dk.source.buffer != d0.source.buffer || dk.source.format != d0.source.format ||
+       dk.source.repeat != d0.source.repeat { return false }
+    if dk.mask.kind != INPUT_NONE && (dk.mask.kind != INPUT_COLOR || dk.mask.component) { return false }
+    return vk_boxes_same(d0, dk)
+}
+
+fn vk_boxes_meet(a: *const PxBox, b: *const PxBox) -> bool {
+    return a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2
+}
+
+// The part of the target that a pass for several boxes copies first.
+struct VkCover { around: PxBox, boxes: i64, area: i64 }
+
+fn vk_box_area(b: *const PxBox) -> i64 { return (b.x2 as i64 - b.x1 as i64) * (b.y2 as i64 - b.y1 as i64) }
+
+fn vk_cover_add(c: *VkCover, b: PxBox) {
+    if c.boxes == 0 { c.around = b }
+    else {
+        let both = [c.around, b]
+        c.around = vk_around(&both[0], 2)
+    }
+    c.boxes += 1
+    c.area += vk_box_area(&b)
+}
+
+// A copy of some pixels between the boxes costs a card less than another pass.
+fn vk_cover_fits(c: *const VkCover, software: bool) -> bool {
+    let all = vk_box_area(&c.around)
+    if software { return all <= c.area * 2 }
+    return all <= c.area + c.boxes * 400000
+}
+
+// Exact Over draws for one pass, box by box in their order. They may overlap.
+struct VkCluster { rects: [VK_CLUSTER_MAX]i32x4, draws: i64, cover: VkCover,
+    target: *const RenderDraw, image: *const DrawInput }
+
+fn vk_solid_mask(m: *const DrawInput) -> bool {
+    return m.kind == INPUT_NONE || (m.kind == INPUT_COLOR && !m.component)
+}
+
+// A solid color with its mask, as red, green, blue, alpha.
+fn vk_solid(d: *const RenderDraw) -> i32x4 {
+    let c = d.source.color
+    let a = vk_tap_alpha(&d.mask)
+    let s = i32x4(((c >> 16u32) & 255u32) as i32, ((c >> 8u32) & 255u32) as i32, (c & 255u32) as i32, ((c >> 24u32) & 255u32) as i32)
+    if d.mask.kind == INPUT_NONE { return s }
+    return vk_times(s, i32x4(a, a, a, a))
+}
+
+// Take one more draw, or leave the cluster as it is. The caller has seen that the
+// commands follow each other. All images of a cluster are the same one.
+fn vk_cluster_add(k: *VkCluster, d: *const RenderDraw, software: bool) -> bool {
+    if d.kind != DRAW_BLEND || d.op != 3 || d.format > 1 || !vk_solid_mask(&d.mask) { return false }
+    if d.count <= 0 || k.cover.boxes + d.count > VK_CLUSTER_MAX { return false }
+    let colored = d.source.kind == INPUT_COLOR
+    if !colored {
+        let s = &d.source
+        if s.kind != INPUT_IMAGE || s.moved || s.format > 1 || s.copy == d.copy { return false }
+        if s.dx < -32768 || s.dx > 32767 || s.dy < -32768 || s.dy > 32767 { return false }
+        if k.image != null && (s.copy != k.image.copy || s.buffer != k.image.buffer || s.format != k.image.format ||
+            s.repeat != k.image.repeat) { return false }
+    }
+    if k.draws != 0 && (d.copy != k.target.copy || d.format != k.target.format ||
+        d.command.output.buffer != k.target.command.output.buffer) { return false }
+    var cover = k.cover
+    for i in 0..d.count {
+        let b = d.boxes[i]
+        if b.x1 < 0 || b.y1 < 0 || b.x2 <= b.x1 || b.y2 <= b.y1 || b.x2 > 32767 || b.y2 > 32767 { return false }
+        vk_cover_add(&cover, b)
+    }
+    if k.draws != 0 && !vk_cover_fits(&cover, software) { return false }
+    var from = d.source.dx
+    var how = (d.source.dy & 65535) | (vk_tap_alpha(&d.mask) << 16)
+    if colored {
+        let c = vk_solid(d)
+        from = (c[3] << 24) | (c[0] << 16) | (c[1] << 8) | c[2]
+        how = 16777216
+    } else { k.image = &d.source }
+    for i in 0..d.count {
+        let b = d.boxes[i]
+        k.rects[k.cover.boxes + i] = i32x4(b.x1 | (b.y1 << 16), b.x2 | (b.y2 << 16), from, how)
+    }
+    k.cover = cover
+    k.target = d
+    k.draws += 1
+    return true
+}
+
+fn vk_draw_batchable(d: *const RenderDraw) -> bool {
+    if d.count != 1 { return false }
+    let b = d.boxes[0]
+    if b.x1 < 0 || b.y1 < 0 || b.x2 <= b.x1 || b.y2 <= b.y1 || b.x2 > 32767 || b.y2 > 32767 { return false }
+    if d.source.dx < -32768 || d.source.dx > 32767 || d.source.dy < -32768 || d.source.dy > 32767 { return false }
+    return true
+}
+
+fn vk_draws_batch_compat(d0: *const RenderDraw, dk: *const RenderDraw) -> bool {
+    if dk.kind != DRAW_BLEND || dk.op != 3 || dk.format != d0.format { return false }
+    if dk.copy != d0.copy || dk.command.output.buffer != d0.command.output.buffer { return false }
+    if dk.source.kind != INPUT_IMAGE || dk.source.moved || dk.source.copy != d0.source.copy ||
+       dk.source.buffer != d0.source.buffer || dk.source.format != d0.source.format ||
+       dk.source.repeat != d0.source.repeat { return false }
+    if dk.mask.kind != INPUT_NONE && (dk.mask.kind != INPUT_COLOR || dk.mask.component) { return false }
+    return vk_draw_batchable(dk)
+}
+
+// A solid color over exactly what the taps draw.
+fn vk_draw_tints(d0: *const RenderDraw, dk: *const RenderDraw) -> bool {
+    if dk.kind != DRAW_BLEND || dk.op != 3 || dk.format != d0.format || dk.source.kind != INPUT_COLOR { return false }
+    if dk.copy != d0.copy || dk.command.output.buffer != d0.command.output.buffer || !vk_solid_mask(&dk.mask) { return false }
+    return vk_boxes_same(d0, dk)
+}
+
+// Execute 1..8 consecutive Src/Over taps on the same target/source/boxes in a single
+// pass, with a solid color over them if `tint` is there.
+fn vk_fuse_blend(v: *VkRenderer, cmds: **const RenderCommand, count: i64, tint: *const RenderDraw) -> bool {
+    let d0 = cmds[0].draw
+    let around = vk_around(d0.boxes, d0.count)
+    if around.x2 <= around.x1 || around.y2 <= around.y1 { return true }
+    let to = RenderInput { copy: d0.copy, buffer: d0.command.output.buffer }
+    let output = vk_image(v, &to, true)
+    if output == null { return false }
+    let from = RenderInput { copy: d0.source.copy, buffer: d0.source.buffer }
+    let source = vk_image(v, &from, false)
+    if source == null { return false }
+    let is_src = d0.op == 1
+    var under_handle = v.dummy
+    if !is_src {
+        let width = around.x2 - around.x1
+        let height = around.y2 - around.y1
+        let under = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+        if under == null { return false }
+        if gfx_copy_rect(&v.cmd, under.handle, 0u32, 0u32, output.handle,
+                         around.x1 as u32, around.y1 as u32, width as u32, height as u32) != GPU_OK {
+            return false
+        }
+        under_handle = under.handle
+    }
+    var over = i32x4(0, 0, 0, 0)
+    if tint != null { over = vk_solid(tint) }
+    var taps: [VK_FUSE_MAX]i32x4
+    for i in 0..count {
+        let dk = cmds[i].draw
+        taps[i] = i32x4(dk.source.dx, dk.source.dy, vk_tap_alpha(&dk.mask), 0)
+    }
+    let cfg = i32x4(d0.source.width as i32, d0.source.height as i32,
+                    (d0.source.format as i32) | ((d0.source.repeat as i32) << 4) | ((d0.format as i32) << 8),
+                    count as i32)
+    var pidx = VK_PIPE_FUSE_OVER
+    if is_src { pidx = VK_PIPE_FUSE_SRC }
+    let pipe = vk_pipe(v, pidx)
+    if pipe.id == 0u64 { return false }
+    if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK { return false }
+    if !is_src && gfx_bind_image(&v.cmd, 2, under_handle, false) != GPU_OK { return false }
+    let pass = vk_pass_for(output, around)
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    var ok = false
+    if is_src {
+        ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_fuse_src, cfg, taps[0], taps[1], taps[2], taps[3], taps[4], taps[5], taps[6], taps[7], over) == GPU_OK &&
+             vk_draw_boxes(v, d0.boxes, d0.count)
+    } else {
+        let under_off = i32x4(around.x1, around.y1, 0, 0)
+        ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_fuse_over, cfg, under_off, taps[0], taps[1], taps[2], taps[3], taps[4], taps[5], taps[6], taps[7], over) == GPU_OK &&
+             vk_draw_boxes(v, d0.boxes, d0.count)
+    }
+    if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+    return ok
+}
+
+// Execute 2..32 non-overlapping exact Over draws on the same target/source in one pass via instanced quads.
+fn vk_batch_over(v: *VkRenderer, cmds: **const RenderCommand, count: i64, around: PxBox) -> bool {
+    let d0 = cmds[0].draw
+    let width = around.x2 - around.x1
+    let height = around.y2 - around.y1
+    if width <= 0 || height <= 0 { return true }
+    let to = RenderInput { copy: d0.copy, buffer: d0.command.output.buffer }
+    let output = vk_image(v, &to, true)
+    if output == null { return false }
+    let from = RenderInput { copy: d0.source.copy, buffer: d0.source.buffer }
+    let source = vk_image(v, &from, false)
+    if source == null { return false }
+    let under = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+    if under == null { return false }
+    if gfx_copy_rect(&v.cmd, under.handle, 0u32, 0u32, output.handle,
+                     around.x1 as u32, around.y1 as u32, width as u32, height as u32) != GPU_OK {
+        return false
+    }
+    let pipe = vk_pipe(v, VK_PIPE_BATCH_OVER)
+    if pipe.id == 0u64 { return false }
+    if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK ||
+       gfx_bind_image(&v.cmd, 2, under.handle, false) != GPU_OK { return false }
+    let pass = vk_pass_for(output, around)
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    let cfg = i32x4(d0.source.width as i32, d0.source.height as i32,
+                    (d0.source.format as i32) | ((d0.source.repeat as i32) << 4) | ((d0.format as i32) << 8), 0)
+    let under_off = i32x4(around.x1, around.y1, 0, 0)
+    let inv_dims = f32x4(2.0f32 / output.width as f32, 2.0f32 / output.height as f32, 0.0f32, 0.0f32)
+    var ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_batch_over, cfg, under_off) == GPU_OK
+    var off: i64 = 0
+    while ok && off < count {
+        var chunk = count - off
+        if chunk > 8 { chunk = 8 }
+        var rects: [8]i32x4
+        for i in 0..chunk {
+            let dk = cmds[off + i].draw
+            let b = dk.boxes[0]
+            let a = vk_tap_alpha(&dk.mask)
+            rects[i] = i32x4((b.x1 & 65535) | (b.y1 << 16), (b.x2 & 65535) | (b.y2 << 16),
+                             dk.source.dx, (dk.source.dy & 65535) | (a << 16))
+        }
+        ok = @gfx_args(&v.cmd, vk_vs_batch, inv_dims, rects[0], rects[1], rects[2], rects[3], rects[4], rects[5], rects[6], rects[7]) == GPU_OK &&
+             gfx_draw(&v.cmd, 6u32, chunk as u32, 0u32, 0u32) == GPU_OK
+        off += chunk
+    }
+    if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+    return ok
+}
+
+// Draw a cluster of up to 16 exact Over boxes in one pass. Where they cover less than
+// the box around them, only they are drawn, and else that box, each pixel once.
+fn vk_cluster_over(v: *VkRenderer, d0: *const RenderDraw, k: *const VkCluster) -> bool {
+    let around = k.cover.around
+    let to = RenderInput { copy: d0.copy, buffer: d0.command.output.buffer }
+    let output = vk_image(v, &to, true)
+    if output == null { return false }
+    var from = v.dummy
+    var cfg = i32x4(0, 0, (d0.format as i32) << 8, 0)
+    if k.image != null {
+        let s = k.image
+        let input = RenderInput { copy: s.copy, buffer: s.buffer }
+        let source = vk_image(v, &input, false)
+        if source == null { return false }
+        from = source.handle
+        cfg = i32x4(s.width as i32, s.height as i32, (s.format as i32) | ((s.repeat as i32) << 4) | ((d0.format as i32) << 8), 0)
+    }
+    let width = around.x2 - around.x1
+    let height = around.y2 - around.y1
+    let under = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+    if under == null { return false }
+    if gfx_copy_rect(&v.cmd, under.handle, 0u32, 0u32, output.handle,
+                     around.x1 as u32, around.y1 as u32, width as u32, height as u32) != GPU_OK { return false }
+    let pipe = vk_pipe(v, VK_PIPE_CLUSTER)
+    if pipe.id == 0u64 { return false }
+    if gfx_bind_image(&v.cmd, 0, from, false) != GPU_OK || gfx_bind_image(&v.cmd, 2, under.handle, false) != GPU_OK { return false }
+    let pass = vk_pass_for(output, around)
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    let r = &k.rects
+    var ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_cluster, cfg, i32x4(around.x1, around.y1, k.cover.boxes as i32, 0),
+                       r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                       r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]) == GPU_OK
+    var quads = k.rects
+    var count = k.cover.boxes
+    if k.cover.area >= vk_box_area(&around) {
+        quads[0] = i32x4(around.x1 | (around.y1 << 16), around.x2 | (around.y2 << 16), 0, 0)
+        count = 1
+    }
+    let inv_dims = f32x4(2.0f32 / output.width as f32, 2.0f32 / output.height as f32, 0.0f32, 0.0f32)
+    var off: i64 = 0
+    while ok && off < count {
+        let q = &quads[off]
+        ok = @gfx_args(&v.cmd, vk_vs_batch, inv_dims, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]) == GPU_OK &&
+             gfx_draw(&v.cmd, 6u32, min_i64(count - off, 8) as u32, 0u32, 0u32) == GPU_OK
+        off += 8
+    }
+    if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+    return ok
+}
+
+fn vk_blend(v: *VkRenderer, d: *const RenderDraw, output: *VkImage, around: PxBox) -> bool {
+    // Fast specialized bilinear Src path (64B args, zero mask/blend/format branching).
+    if d.op == 1 && d.format <= 1 && d.mask.kind == INPUT_NONE &&
+       d.source.kind == INPUT_IMAGE && d.source.moved && d.source.bilinear && d.source.format <= 1 {
+        let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+        let source = vk_image(v, &from, false)
+        if source == null { return false }
+        let pipe = vk_pipe(v, VK_PIPE_SRC_BILINEAR)
+        if pipe.id == 0u64 { return false }
+        if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK { return false }
+        let pass = vk_pass_for(output, around)
+        if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+        let u0 = i32x4(d.source.width as i32, d.source.height as i32, d.source.format as i32, d.source.repeat as i32)
+        let u1 = i32x4(d.source.matrix[0], d.source.matrix[1], d.source.matrix[2], d.source.matrix[3])
+        let u2 = i32x4(d.source.base[0], d.source.base[1], 0, 0)
+        let ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+                 @gfx_args(&v.cmd, vk_fs_src_bilinear, u0, u1, u2) == GPU_OK &&
+                 vk_draw_boxes(v, d.boxes, d.count)
+        if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+        return ok
+    }
+    var u: [12]i32x4
+    var h0: GfxHandle
+    var h1: GfxHandle
+    var h2: GfxHandle
+    let component = d.mask.kind != INPUT_NONE && d.mask.component
+    let pipe_idx = vk_blend_pipe(d.op, component)
+    let exact = pipe_idx < 0 || vk_op_careful(v, d.op)
+    // Lean single-tap exact Over fast path for unmoved ARGB/RGB images with solid/no mask.
+    if exact && d.op == 3 && d.format <= 1 && d.source.kind == INPUT_IMAGE && !d.source.moved &&
+       d.source.format <= 1 && (d.mask.kind == INPUT_NONE || (d.mask.kind == INPUT_COLOR && !component)) {
+        let from = RenderInput { copy: d.source.copy, buffer: d.source.buffer }
+        let source = vk_image(v, &from, false)
+        if source == null { return false }
+        let width = around.x2 - around.x1
+        let height = around.y2 - around.y1
+        let under = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+        if under == null { return false }
+        if gfx_copy_rect(&v.cmd, under.handle, 0u32, 0u32, output.handle,
+                         around.x1 as u32, around.y1 as u32, width as u32, height as u32) != GPU_OK {
+            return false
+        }
+        let pipe = vk_pipe(v, VK_PIPE_FUSE_OVER)
+        if pipe.id == 0u64 { return false }
+        if gfx_bind_image(&v.cmd, 0, source.handle, false) != GPU_OK ||
+           gfx_bind_image(&v.cmd, 2, under.handle, false) != GPU_OK { return false }
+        let pass = vk_pass_for(output, around)
+        if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+        let cfg = i32x4(d.source.width as i32, d.source.height as i32,
+                        (d.source.format as i32) | ((d.source.repeat as i32) << 4) | ((d.format as i32) << 8), 1)
+        let under_off = i32x4(around.x1, around.y1, 0, 0)
+        let t0 = i32x4(d.source.dx, d.source.dy, vk_tap_alpha(&d.mask), 0)
+        let z = i32x4(0, 0, 0, 0)
+        let ok = gfx_bind_pipeline(&v.cmd, pipe) == GPU_OK &&
+                 @gfx_args(&v.cmd, vk_fs_fuse_over, cfg, under_off, t0, z, z, z, z, z, z, z, z) == GPU_OK &&
+                 vk_draw_boxes(v, d.boxes, d.count)
+        if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+        return ok
+    }
+    let src_mode = vk_input(v, &d.source, &u[0], VK_SCRATCH_SOURCE, &h0)
+    let mask_mode = vk_input(v, &d.mask, &u[5], VK_SCRATCH_MASK, &h1)
+    if src_mode < 0 || mask_mode < 0 { return false }
+    if exact {
+        let width = around.x2 - around.x1
+        let height = around.y2 - around.y1
+        let under = vk_scratch(v, VK_SCRATCH_UNDER, width as i64, height as i64)
+        if under == null { return false }
+        if gfx_copy_rect(&v.cmd, under.handle, 0u32, 0u32, output.handle,
+                         around.x1 as u32, around.y1 as u32, width as u32, height as u32) != GPU_OK {
+            return false
+        }
+        h2 = under.handle
+    }
+    u[10] = i32x4(d.op as i32, d.format as i32, component as i32, (src_mode | (mask_mode << 4)) as i32)
+    u[11] = i32x4(around.x1, around.y1, 0, 0)
+    if gfx_bind_image(&v.cmd, 0, h0, false) != GPU_OK ||
+       gfx_bind_image(&v.cmd, 1, h1, false) != GPU_OK { return false }
+    if exact && gfx_bind_image(&v.cmd, 2, h2, false) != GPU_OK { return false }
+    let pass = vk_pass_for(output, around)
+    if gfx_begin_pass(&v.cmd, &pass) != GPU_OK { return false }
+    var ok = false
+    if exact {
+        ok = gfx_bind_pipeline(&v.cmd, v.pipes[VK_PIPE_BLEND_EXACT]) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_blend_exact, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11]) == GPU_OK &&
+             vk_draw_boxes(v, d.boxes, d.count)
+    } else {
+        ok = gfx_bind_pipeline(&v.cmd, v.pipes[pipe_idx]) == GPU_OK &&
+             @gfx_args(&v.cmd, vk_fs_blend, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10]) == GPU_OK &&
+             vk_draw_boxes(v, d.boxes, d.count)
+    }
+    if gfx_end_pass(&v.cmd) != GPU_OK { return false }
+    return ok
+}

@@ -1,0 +1,398 @@
+// Native Vulkan in software (Lavapipe), compared with the processor pixel by
+// pixel: random drawing, graphics buffers of clients, and failure handling.
+// Files in main memory stand for graphics buffers. No graphics card is opened.
+import std.env
+import std.math
+import std.mem
+import std.os
+import std.sync
+import std.testing
+import card_permission
+import core.model
+import core.windows
+import display.composite
+import display.present
+import fake_renderer
+import gpu.dri3
+import gpu.gbm
+import graphics.backend
+import graphics.draw
+import graphics.image
+import graphics.pixman
+import graphics.recover
+import graphics.regions
+import graphics.render
+import graphics.renderer
+import graphics.vk
+import graphics.stream
+import graphics.vk_stream
+import picture_script
+import protocol.wire
+import render_pair
+
+fn color(x: i64, y: i64, seed: i64) -> u32 { return ((x * 0x010307 + y * 0x112b0d + seed * 0x5bd1e995) & 0xffffffff) as u32 }
+
+fn buffer_pixmap(s: *Server, c: *Client, state: *DriState, id: u32, width: i64, height: i64, depth: u8, modifier: u64) -> *Pixmap {
+    let stride = ((width * 4 + 255) & ~255) + 256
+    let offset: i64 = 4096
+    let size = offset + stride * height
+    let fd = @syscall(319, "vk_buffer", 1)
+    if fd < 0 || size <= 0 || @syscall(77, fd, size) != 0 { return null }
+    let row = heap_alloc(width * 4) as *u32
+    if row == null { return null }
+    defer heap_free(row as *u8)
+    for y in 0..height {
+        for x in 0..width { row[x] = color(x, y, id as i64) }
+        if @syscall(18, fd, row, width * 4, offset + y * stride) != width * 4 { return null }
+    }
+    let buf = heap_alloc_zeroed(sizeof(DriBuffer)) as *DriBuffer
+    if buf == null { return null }
+    buf[0] = DriBuffer { state: state, fd: fd, bytes: size, layout: DriLayout { width: width as u32, height: height as u32,
+        depth: depth, modifier: modifier, count: 1 } }
+    buf.layout.strides[0] = stride as u32
+    buf.layout.offsets[0] = offset as u32
+    ask(s, c, 53, depth, [id as i64, ROOT as i64, 1 | 1 << 16][..])
+    let pm = pixmap_lookup(s, id)
+    let image = image_of_buffer(&s.images, c.slot, buf, true)
+    if pm == null || image == null { return null }
+    image_drop(pm.image)
+    pm.image = image
+    pm.dma = buf as *void
+    pm.surface = Surface { width: width, height: height, depth: depth }
+    buf.pm = pm
+    return pm
+}
+
+fn shows(s: *Server, c: *Client, id: u32, width: i64, height: i64, from: u32, dx: i64, dy: i64, area: PxBox, under: u32) -> bool {
+    ask(s, c, 73, 2, [id as i64, 0, wide(width, height), 0xffffffff][..])
+    if c.request_error || c.out_len != 32 + width * height * 4 { return false }
+    for y in 0..height {
+        for x in 0..width {
+            var want = under
+            if x >= area.x1 as i64 && x < area.x2 as i64 && y >= area.y1 as i64 && y < area.y2 as i64 { want = color(x - dx, y - dy, from as i64) & 0xffffff }
+            if read32(c.output[0..c.out_len], 32 + (y * width + x) * 4, false) != want { return false }
+        }
+    }
+    return true
+}
+
+fn shown_all(s: *Server) -> bool {
+    let state = s.present as *PresentState
+    let until = os_clock_ns() + 3000000000
+    while state.count != 0 && os_clock_ns() < until { let _ = renderer_poll(s); let _ = present_tick(s); os_sleep_ms(1) }
+    return state.count == 0
+}
+
+fn presents(s: *Server, c: *Client, w: u32, pm: u32, x: i64, y: i64, update: i64) {
+    ask(s, c, PRESENT_OPCODE, 1, [w as i64, pm as i64, 1, 0, update, wide(x, y), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])
+}
+
+fn open(s: *Server) -> *VkRenderer {
+    if !vk_start(s, RENDERER_VULKAN, true) { test_expect(false, "Vulkan in software"); return null }
+    s.images.renderer.eager = false
+    s.metrics.on = true
+    return s.images.renderer.ctx as *VkRenderer
+}
+
+fn buffers() {
+    let state = heap_alloc_zeroed(sizeof(DriState)) as *DriState
+    if state == null { test_expect(false, "state"); return }
+    defer heap_free(state as *u8)
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "display"); return }
+    s.keep_session = true
+    state.ready.ep = -1
+    let v = open(s)
+    if v == null { return }
+    test_expect(v.accepted[0].count == 2 && v.accepted[1].count == 2, "both plain layouts are proven")
+    let c = person(s, 0)
+    context(s, c)
+    let w = c.base + 1
+    let a = c.base + 2
+    let r = &s.images.renderer
+    window(s, c, w, 301, 203)
+    let whole = PxBox { x2: 301, y2: 203 }
+    test_expect(buffer_pixmap(s, c, state, a, 301, 203, 24, DRM_MOD_LINEAR) != null, "a buffer")
+    presents(s, c, w, a, 0, 0, 0)
+    test_expect(shown_all(s) && s.frames == 1 && s.dma_frames == 1, "a whole frame")
+    test_expect(r.saved_bytes == 0 && r.loaded_bytes == 0 && s.metrics.present_cpu_bytes == 0 && s.metrics.cpu_map_reads == 0 &&
+        r.copied_bytes == 301 * 203 * 4, "none of it passed the processor")
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0) && r.saved_bytes == 301 * 203 * 4, "the pixels, brought back once")
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0) && r.saved_bytes == 301 * 203 * 4, "and no second time")
+
+    let b = c.base + 3
+    fill(s, c, w, 0x123456, 0, wide(301, 203))
+    test_expect(buffer_pixmap(s, c, state, b, 100, 80, 24, DRM_MOD_INVALID) != null, "a small buffer")
+    presents(s, c, w, b, 250, -10, 0)
+    test_expect(shown_all(s) && shows(s, c, w, 301, 203, b, 250, -10, PxBox { x1: 250, x2: 301, y2: 70 }, 0x123456), "cut off at the edges")
+    fill(s, c, w, 0x654321, 0, wide(301, 203))
+    ask(s, c, FIXES_OPCODE, 0, [5, 0][..])
+    ask(s, c, FIXES_OPCODE, 5, [(c.base + 20) as i64, wide(7, 9), wide(30, 20)][..])
+    presents(s, c, w, b, 40, 30, (c.base + 20) as i64)
+    test_expect(shown_all(s) && shows(s, c, w, 301, 203, b, 40, 30, PxBox { x1: 47, y1: 39, x2: 77, y2: 59 }, 0x654321), "only the update region")
+
+    presents(s, c, w, a, 0, 0, 0)
+    test_expect(shown_all(s), "new base")
+    presents(s, c, w, b, 250, -10, 0)
+    test_expect(shown_all(s), "clipped update")
+    let copied = r.copied_bytes
+    for i in 0..2 {
+        presents(s, c, w, b, 40, 30, (c.base + 20) as i64)
+        test_expect(shown_all(s), "another update")
+    }
+    test_expect(r.copied_bytes - copied == (51 * 70 + 2 * 30 * 20) * 4, "repair the clipped part once and skip the repeated overwrite")
+    ask(s, c, 73, 2, [w as i64, 0, wide(301, 203), 0xffffffff][..])
+    var right = c.out_len == 32 + 301 * 203 * 4
+    if right {
+        for y in 0..203 { for x in 0..301 {
+            var want = color(x, y, a as i64)
+            if x >= 250 && y < 70 { want = color(x - 250, y + 10, b as i64) }
+            if x >= 47 && x < 77 && y >= 39 && y < 59 { want = color(x - 40, y - 30, b as i64) }
+            if read32(c.output[0..c.out_len], 32 + (y * 301 + x) * 4, false) != (want & 0xffffff) { right = false }
+        } }
+    }
+    test_expect(right, "all pixels of the base and both updates survive")
+
+    let d = c.base + 4
+    let e = c.base + 5
+    test_expect(buffer_pixmap(s, c, state, d, 64, 64, 32, DRM_MOD_LINEAR) != null, "a buffer with alpha")
+    ask(s, c, 53, 32, [e as i64, ROOT as i64, wide(64, 64)][..])
+    test_expect(device_copy(s, 0, d, e, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_SENT, "a copy of it")
+    fake_finish(s, null)
+    ask(s, c, 73, 2, [e as i64, 0, wide(64, 64), 0xffffffff][..])
+    var equal = c.out_len == 32 + 64 * 64 * 4
+    if equal { for i in 0..64 * 64 { if read32(c.output[0..c.out_len], 32 + i * 4, false) != color(i % 64, i / 64, d as i64) { equal = false } } }
+    test_expect(equal, "all four bytes")
+
+    let before = s.images.imported
+    presents(s, c, w, a, 0, 0, 0)
+    ask(s, c, 54, 0, [a as i64][..])
+    test_expect(shown_all(s) && s.images.imported < before && shows(s, c, w, 301, 203, a, 0, 0, whole, 0), "a frame without a name")
+
+    let odd = c.base + 6
+    test_expect(buffer_pixmap(s, c, state, odd, 64, 64, 24, 0x0100000000000001) != null, "another layout")
+    test_expect(device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_NO, "is left to the processor")
+    v.accepted[0].ids[v.accepted[0].count] = 0x0100000000000001
+    v.accepted[0].count += 1
+    var h = Heard { ordered: true }
+    test_expect(device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, &h) == RENDER_SENT, "one that seems to be fine")
+    fake_finish(s, null)
+    test_expect(h.count == 1 && device_copy(s, 0, odd, w, Spot { w: 64, h: 64 }, 0, 0, null) == RENDER_NO && !r.tired, "only one try")
+    fake_finish(s, null)
+    test_expect(shows(s, c, w, 301, 203, a, 0, 0, whole, 0), "the window keeps its picture")
+    server_free(s)
+}
+
+fn failures() {
+    let s = server_new(64, 48)
+    if s == null { test_expect(false, "display"); return }
+    s.keep_session = true
+    test_expect(!vk_start(s, RENDERER_VULKAN, false) && !s.images.renderer.on, "no graphics card")
+    test_expect(!vk_start(s, RENDERER_AUTO, true) && !s.images.renderer.on, "software only when asked for")
+    test_expect(!renderer_start(s, RENDERER_AUTO, true) && !s.images.renderer.on, "auto leaves software alone")
+    test_expect(!renderer_start(s, RENDERER_AUTO, false) && !s.images.renderer.on, "auto with no card leaves CPU")
+    let v = open(s)
+    if v == null { return }
+    let c = person(s, 0)
+    context(s, c)
+    let a = c.base + 1
+    let w = c.base + 2
+    pixmap(s, c, a, 32, 32)
+    window(s, c, w, 32, 32)
+    fill(s, c, a, 0x010203, 0, wide(32, 32))
+    test_expect(device_copy(s, 0, a, w, Spot { w: 32, h: 32 }, 0, 0, null) == RENDER_SENT, "a frame")
+    fake_finish(s, null)
+    pixmap(s, c, c.base + 3, v.side + 1, 1)
+    test_expect(device_fill(s, 0, c.base + 3, Spot { w: 1, h: 1 }, 1, null) == RENDER_NO, "wider than the device can")
+    mutex_lock(&v.lock)
+    v.lost = "the graphics card was reset"
+    mutex_unlock(&v.lock)
+    test_expect(device_fill(s, 0, w, Spot { w: 8, h: 8 }, 0x040506, null) == RENDER_SENT, "the next job")
+    c.out_len = 0
+    while renderer_busy(s) { let _ = renderer_poll(s) }
+    test_expect(s.images.renderer.lost, "is the last one")
+    ask(s, c, 73, 2, [w as i64, 0, wide(9, 1), 0xffffffff][..])
+    test_expect(c.out_len == 32 + 36 && read32(c.output[0..c.out_len], 32, false) == 0x040506 && read32(c.output[0..c.out_len], 64, false) == 0, "main memory goes on with what it had")
+    fill(s, c, w, 0x0a0b0c, 0, wide(32, 32))
+    ask(s, c, 73, 2, [w as i64, 0, wide(1, 1), 0xffffffff][..])
+    test_expect(read32(c.output[0..c.out_len], 32, false) == 0x0a0b0c, "and with all that comes")
+    server_free(s)
+}
+
+fn no_driver() {
+    let s = server_new(64, 64)
+    if s == null { test_expect(false, "a server"); return }
+    test_expect(!vk_start(s, RENDERER_VULKAN, true) && !s.images.renderer.on, "no Vulkan driver, no renderer")
+    test_expect(!vk_start(s, RENDERER_AUTO, true) && !vk_start(s, RENDERER_CPU, true), "nor when it is not wanted")
+    server_free(s)
+}
+
+fn scratch_shapes() {
+    var v = VkRenderer { side: 4096 }
+    let a = vk_scratch_place(&v, VK_SCRATCH_UNDER, 2048, 256)
+    a.handle.id = 1u64
+    let b = vk_scratch_place(&v, VK_SCRATCH_UNDER, 256, 2048)
+    b.handle.id = 2u64
+    let wide = vk_scratch_place(&v, VK_SCRATCH_UNDER, 2048, 256)
+    let tall = vk_scratch_place(&v, VK_SCRATCH_UNDER, 256, 2048)
+    test_expect(wide.handle.id == 1u64 && tall.handle.id == 2u64 && wide.width * wide.height + tall.width * tall.height == 1048576, "both directions reuse four MiB together")
+    let large = vk_scratch_place(&v, VK_SCRATCH_MASK, 2048, 2048)
+    test_expect(large != null && vk_scratch_large(&v), "a large request still fits")
+    vk_scratch_trim(&v)
+    test_expect(large.width == 0 && !vk_scratch_large(&v) && wide.handle.id == 1u64, "only oversized storage goes at idle")
+}
+
+// Several commands that the thread finds waiting together. It holds still in the
+// driver until all of them are sent, so they always meet.
+fn held_back(p: *Pair, on: bool) {
+    let v = p.with.images.renderer.ctx as *VkRenderer
+    mutex_lock(&v.lock)
+    v.hang = 0
+    if on { v.hang = VK_HANG_CALL }
+    mutex_unlock(&v.lock)
+}
+
+// Without waiting for the device, as `both` would.
+fn send(p: *Pair, op: u8, data: u8, words: []const i64) {
+    ask(p.without, &p.without.clients[0], op, data, words)
+    ask(p.with, &p.with.clients[0], op, data, words)
+}
+
+const JOIN_W = 90
+const JOIN_H = 70
+
+fn over(p: *Pair, op: i64, source: i64, mask: i64, to: i64, sx: i64, sy: i64, x: i64, y: i64, w: i64, h: i64) {
+    send(p, RENDER_OPCODE, 8, [op, source, mask, to, wide(sx, sy), 0, wide(x, y), wide(w, h)][..])
+}
+
+fn premultiplied(d: *Dice) -> [2]i64 {
+    var a = roll(d, 65536)
+    if roll(d, 6) == 0 { a = 65535 }
+    if roll(d, 9) == 0 { a = 0 }
+    return [roll(d, a + 1) | roll(d, a + 1) << 16, roll(d, a + 1) | a << 16]
+}
+
+// On the render node `card`, or in software without one.
+fn joined(card: *const u8) {
+    let p = heap_alloc_zeroed(sizeof(Pair)) as *Pair
+    if p == null { test_expect(false, "pair"); return }
+    defer heap_free(p as *u8)
+    p.with = server_new(128, 96)
+    p.without = server_new(128, 96)
+    if p.with == null || p.without == null || (card != null && !dri3_device(p.with, card)) ||
+        !vk_start(p.with, RENDERER_VULKAN, card == null) { test_expect(false, "displays"); return }
+    let r = &p.with.images.renderer
+    let v = r.ctx as *VkRenderer
+    r.eager = true
+    p.dice.state = 77
+    let d = &p.dice
+    let base = person(p.with, 0).base as i64
+    let _ = person(p.without, 0)
+    // Targets 0 and 1, sources 2 and 3, each with and without alpha.
+    for i in 0..4 {
+        let deep = i % 2 == 0
+        var depth: u8 = 24
+        var format = RF_RGB
+        if deep { depth = 32; format = RF_ARGB }
+        var size = wide(JOIN_W, JOIN_H)
+        if i >= 2 { size = wide(37, 29) }
+        send(p, 53, depth, [base + 1 + i, ROOT as i64, size][..])
+        send(p, RENDER_OPCODE, 4, [base + 20 + i, base + 1 + i, format as i64, 0][..])
+        for _ in 0..40 {
+            let c = premultiplied(d)
+            send(p, RENDER_OPCODE, 26, [1, base + 20 + i, c[0], c[1], wide(roll(d, JOIN_W) - 5, roll(d, JOIN_H) - 5), wide(1 + roll(d, 25), 1 + roll(d, 25))][..])
+        }
+    }
+    for i in 0..6 {
+        let c = premultiplied(d)
+        send(p, RENDER_OPCODE, 33, [base + 40 + i, c[0], c[1]][..])
+    }
+    // Something for the thread to stand still in, away from the pictures above.
+    send(p, 53, 32, [base + 9, ROOT as i64, wide(4, 4)][..])
+    send(p, RENDER_OPCODE, 4, [base + 29, base + 9, RF_ARGB as i64, 0][..])
+    for round in 0..120 {
+        let to = base + 20 + round % 2
+        var from = base + 22 + roll(d, 2)
+        for i in 0..2 { send(p, RENDER_OPCODE, 5, [base + 22 + i, 1, roll(d, 4)][..]) }
+        // Now and then a clip of three boxes that lie apart.
+        if roll(d, 4) == 0 { send(p, RENDER_OPCODE, 6, [to, 0, wide(3, 2), wide(30, 40), wide(40, 2), wide(20, 40), wide(5, 50), wide(70, 15)][..]) }
+        else { send(p, RENDER_OPCODE, 5, [to, 1 << 6, 0][..]) }
+        fake_finish(p.with, null)
+        held_back(p, true)
+        send(p, RENDER_OPCODE, 26, [1, base + 29, 0, 0, 0, wide(4, 4)][..])
+        os_sleep_ms(2)
+        let how = round % 5
+        let count = 2 + roll(d, 22)
+        let x = roll(d, 30)
+        let y = roll(d, 20)
+        for i in 0..count {
+            var mask: i64
+            if roll(d, 3) != 0 { mask = base + 40 + roll(d, 6) }
+            let sx = roll(d, 60) - 20
+            let sy = roll(d, 60) - 20
+            if how == 0 {
+                // The taps of a blur, the first with Src or not, and a tint.
+                if i == count - 1 || i == 9 { over(p, 3, base + 40 + roll(d, 6), mask, to, 0, 0, x, y, 40, 30); continue }
+                var op: i64 = 3
+                if i == 0 && roll(d, 2) == 0 { op = 1 }
+                over(p, op, from, mask, to, sx, sy, x, y, 40, 30)
+            } else if how == 1 {
+                // Apart from each other.
+                over(p, 3, from, mask, to, sx, sy, i % 6 * 15, i / 6 * 17, 14, 16)
+            } else if how == 2 {
+                // Each over a corner of the one before.
+                over(p, 3, from, mask, to, sx, sy, i * 7 % 60, i * 5 % 45, 20, 18)
+            } else {
+                // Anywhere, also over the edges, with solid colors between.
+                var what = from
+                if roll(d, 3) == 0 { what = base + 40 + roll(d, 6) }
+                over(p, 3, what, mask, to, sx, sy, roll(d, 90) - 8, roll(d, 70) - 8, 1 + roll(d, 40), 1 + roll(d, 40))
+            }
+        }
+        held_back(p, false)
+        fake_finish(p.with, null)
+        same(p, (base + 1 + round % 2) as u32, JOIN_W, JOIN_H)
+        if p.differ != 0 { test_expect(false, "joined commands draw what the processor draws"); break }
+    }
+    test_expect(p.differ == 0 && !r.lost && !r.tired && r.stream.redone == 0, "all of it on the device")
+    test_expect(v.joined[0] > 8 && v.joined[1] > 12 && v.joined[2] > 60 && v.joined[3] > 2, "in passes for taps, boxes apart, overlapping boxes and tints")
+    spare_bytes(p, base)
+    server_free(p.without)
+    server_free(p.with)
+}
+
+// The byte that a pixel without alpha does not use stays as it is between the boxes.
+fn spare_bytes(p: *Pair, base: i64) {
+    let v = p.with.images.renderer.ctx as *VkRenderer
+    let id = (base + 2) as u32
+    send(p, RENDER_OPCODE, 5, [base + 21, 1 << 6, 0][..])
+    let pm = pixmap_lookup(p.with, id)
+    if pm == null { test_expect(false, "the pixmap"); return }
+    let region = PxRegion { extents: PxBox { x2: JOIN_W, y2: JOIN_H } }
+    test_expect(stream_fill(&p.with.images.renderer, pm.image, &region, 0x5a102030), "a fill with a spare byte")
+    fake_finish(p.with, null)
+    let before = v.joined[2]
+    held_back(p, true)
+    send(p, RENDER_OPCODE, 26, [1, base + 29, 0, 0, 0, wide(4, 4)][..])
+    os_sleep_ms(2)
+    // Mostly on top of each other, so the whole box around them is drawn.
+    for i in 0..4 { over(p, 3, base + 40 + i, 0, base + 21, 0, 0, 10 + i, 10 + i, 20, 20) }
+    held_back(p, false)
+    fake_finish(p.with, null)
+    ask(p.with, &p.with.clients[0], 73, 2, [id as i64, 0, wide(JOIN_W, JOIN_H), 0xffffffff][..])
+    let pixels = pm.image.pixels
+    test_expect(v.joined[2] == before + 1 && pixels[10 * pm.image.width + 31] == 0x5a102030 && pixels[31 * pm.image.width + 10] == 0x5a102030 &&
+        pixels[15 * pm.image.width + 15] >> 24 == 255, "only covered pixels change")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "no-driver") { no_driver(); return test_finish() }
+    // As `make gpu-check` does it, and only from there or a sandbox like it.
+    if argc == 3 && str_equal(argv[1], "card") && card_allowed() { joined(argv[2]); return test_finish() }
+    scratch_shapes()
+    buffers()
+    failures()
+    joined(null)
+    for seed in [1, 2, 3, 4, 5, 6, 7, 8, 314, 327] { compared_with(seed, 3000, false, true) }
+    return test_finish()
+}
