@@ -9,6 +9,17 @@ compatibility varies, and hardware support depends on the driver, display
 and input devices. This server provides the X11 display. Window placement
 and decorations require a separate window manager.
 
+## Install
+
+On Arch Linux and CachyOS:
+
+```sh
+curl -fsSL https://lopix.org/install.sh | sh -s -- server
+```
+
+This installs only the server. To use it in your own desktop, read the
+[guide for desktops](docs/desktops.md).
+
 ## Build from source
 
 Use GNU Make and FicshScript 26.3.4.1 with its matching standard library.
@@ -50,6 +61,7 @@ file private.
 
 ## More
 
+- [Use the server in your own desktop](docs/desktops.md)
 - [Run a visible display, choose outputs and troubleshoot](docs/guide.md)
 - [Server manual](docs/lopix-server.1) and [native display checker](docs/lopix-display-check.1)
 - [Contributing to Lopix Server](CONTRIBUTING.md)
