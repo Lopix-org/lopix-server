@@ -1,6 +1,6 @@
 # Lopix Server changes
 
-## Unreleased
+## 1.0.0-alpha.3
 
 Lopix Server is now a package of its own, with its own releases, so any X11 desktop can use it. The [guide for desktops](docs/desktops.md) has a complete session script.
 
