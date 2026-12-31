@@ -1,0 +1,274 @@
+// The native pointer can keep feeding XI2 while dispatch waits on a frame.
+// Only the current relative mouse has a stable device identity. A different
+// device or a non-pointer event hands the libinput queue back in order.
+import std.os
+import std.sync
+import core.model
+import core.slots
+import core.metrics
+import core.clock
+import input.input
+import input.devices
+import input.xi
+import input.raw_output
+import display.dpms
+import protocol.transport
+import backends.native.native_input
+import backends.native.native_display
+import backends.native.seat
+
+const MOUSE_REPORTS = 2048
+struct MouseReport { event: DeviceEvent, delivered: SlotSet, us: u64 }
+struct MousePoll { fd: i32, events: i16, ready: i16 }
+
+struct MouseReader {
+    thread: Thread, lock: Mutex, wake: i64, notify: i64,
+    stop: bool, parked: bool, active: bool, more: bool, failed: bool,
+    api: *NativeAPI, context: *void, fd: i64, seat: *Seat, seat_fd: i32,
+    identity: u64, origin: u16, buttons: [INPUT_BUTTONS]bool, uncertain: [INPUT_BUTTONS]bool,
+    outputs: [MAX_CLIENTS]RawOutput, clients: i64,
+    reports: [MOUSE_REPORTS]MouseReport, first: i64, count: i64,
+    // The first event that needs full dispatch. Keep its ownership and
+    // leave all subsequent events in libinput until dispatch takes it.
+    pending: *void,
+}
+
+fn mouse_signal(fd: i64) {
+    var one: u64 = 1
+    while @syscall(1, fd, &one, 8) == -4 {}
+}
+
+fn mouse_sample(r: *MouseReader, e: *void) -> bool {
+    let api = r.api
+    let kind = api.kind(e)
+    if (kind != 400 && kind != 402) || api.device(e) as u64 != r.identity { return false }
+    let p = api.pointer(e)
+    let item = &r.reports[r.count]
+    item.us = 0
+    if api.pointer_time != null { item.us = api.pointer_time(p) }
+    let event = &item.event
+    if !native_pointer_sample(api, p, kind, r.origin, item.us, event) { return false }
+    if kind == 402 {
+        let i = event.detail - 1
+        if r.uncertain[i] || r.buttons[i] == (event.kind == 4) { return false }
+        r.buttons[i] = event.kind == 4
+    }
+    item.delivered = SlotSet {}
+    for i in 0..r.clients { raw_offer(&r.outputs[i], event, &item.delivered) }
+    r.count += 1
+    return true
+}
+
+// Bound the time spent with the lock. A full queue leaves the next report
+// in libinput. The main thread drains the prefix before it calls next().
+fn mouse_read(r: *MouseReader) {
+    let empty = r.count == 0
+    if !r.more {
+        let result = r.api.dispatch(r.context)
+        if result == -4 { return }
+        if result < 0 { r.failed = true; r.active = false }
+    }
+    r.more = false
+    if !r.seat.enabled || r.seat.pause_pending { r.active = false }
+    if r.active {
+        for i in 0..64 {
+            let e = r.api.next(r.context)
+            if e == null { break }
+            if !mouse_sample(r, e) { r.pending = e; r.active = false; break }
+            r.api.destroy(e)
+            if r.count == MOUSE_REPORTS { r.active = false; break }
+            if i == 63 { r.more = true }
+        }
+    }
+    if empty && (r.count != 0 || !r.active) { mouse_signal(r.notify) }
+}
+
+fn mouse_thread(r: *MouseReader) {
+    var fds: [3]MousePoll
+    fds[0] = MousePoll { fd: r.wake as i32, events: 1 }
+    fds[1] = MousePoll { fd: r.fd as i32, events: 1 }
+    fds[2] = MousePoll { fd: r.seat_fd, events: 1 }
+    loop {
+        mutex_lock(&r.lock)
+        if r.stop { mutex_unlock(&r.lock); return }
+        var count = 1
+        var wait = -1
+        r.parked = !r.active
+        if r.active { count = 3 }
+        if r.active && r.more { wait = 0 }
+        mutex_unlock(&r.lock)
+        let ready = @syscall(7, &fds[0], count, wait)
+        if ready == -4 { continue }
+        if fds[0].ready != 0 {
+            var value: u64
+            let _ = os_read(fds[0].fd as i64, &value as *u8, 8)
+        }
+        mutex_lock(&r.lock)
+        if ready < 0 {
+            r.active = false
+            r.failed = true
+            mouse_signal(r.notify)
+            mutex_unlock(&r.lock)
+            return
+        }
+        // Dispatch may have taken the context back while poll slept.
+        if count == 3 && r.active && !r.stop {
+            if fds[2].ready != 0 || (fds[1].ready & 56) != 0 {
+                r.active = false
+                mouse_signal(r.notify)
+            } else if r.more || (fds[1].ready & 1) != 0 { mouse_read(r) }
+        }
+        mutex_unlock(&r.lock)
+    }
+}
+
+fn mouse_start(n: *NativeInput, ep: i64) -> bool {
+    let r = table_alloc(sizeof(MouseReader)) as *MouseReader
+    if r == null { return false }
+    r.api = &n.api
+    r.context = n.context
+    r.fd = n.fd
+    r.seat = n.session
+    r.seat_fd = -1
+    if n.session.handle != null { r.seat_fd = n.session.fd as i32 }
+    r.wake = @syscall(290, 0, 0x80800)
+    r.notify = @syscall(290, 0, 0x80800)
+    if r.wake >= 0 && r.notify >= 0 && watch_fd(ep, 1, r.notify, 1, TOKEN_MOUSE) {
+        r.thread = thread_spawn(mouse_thread, r)
+        if thread_valid(r.thread) { n.reader = r; return true }
+    }
+    if r.wake >= 0 { os_close(r.wake) }
+    if r.notify >= 0 { os_close(r.notify) }
+    table_free(r as *u8, sizeof(MouseReader))
+    return false
+}
+
+// Every stable native mouse can be read while the renderer is busy. Only
+// XI 2.1 and up receive raw events independently of the active grab.
+fn mouse_lend(n: *NativeInput, ep: i64) {
+    if n.published {
+        // A request or reply may have retired a loan since the last flush.
+        for i in 0..n.reader.clients {
+            let out = &n.reader.outputs[i]
+            if n.server.clients[out.slot].raw != out { mouse_claim(n); break }
+        }
+        if n.published { return }
+    }
+    if n.queued || n.context == null || n.fd < 0 || n.reader_failed ||
+       !n.session.enabled || n.session.pause_pending { return }
+    let s = n.server
+    if s.thaw_pending || s.saver.active || s.power.level != POWER_ON { return }
+    let origin = s.devices.source
+    let device = device_find(s, origin)
+    if device == null || device.kind != DEVICE_POINTER { return }
+    var source: *NativeSource
+    for i in 0..SEAT_DEVICE_LIMIT {
+        if n.sources[i].pointer == origin { source = &n.sources[i]; break }
+    }
+    if source == null || source.identity == 0 { return }
+    if n.reader == null && !mouse_start(n, ep) { n.reader_failed = true; return }
+    let r = n.reader
+    r.clients = 0
+    let list = s.windows[0].meta.xi
+    let state = s.xi as *XiState
+    if list != null && state != null && s.record == null {
+        for k in 0..list.count {
+            let e = &list.items[k]
+            if state.minor[e.slot] < 1 { continue }
+            let master = xi_entry_mask(e, XI_MASTER_POINTER)
+            let slave = xi_entry_mask(e, origin)
+            if raw_lend(&s.clients[e.slot], &r.outputs[r.clients], &r.lock, master, slave) { r.clients += 1 }
+        }
+    }
+    r.identity = source.identity
+    r.origin = origin
+    for i in 0..INPUT_BUTTONS {
+        r.buttons[i] = source.buttons[i]
+        r.uncertain[i] = n.buttons[i] != source.buttons[i] as u16 ||
+            input_held_button_down(s, s.input as *InputState, (i + 1) as u8) != source.buttons[i]
+    }
+    mutex_lock(&r.lock)
+    n.published = true
+    r.active = true
+    if r.parked { mouse_signal(r.wake) }
+    mutex_unlock(&r.lock)
+}
+
+// Dispatch owns the context unless published. After claiming it, dispatch
+// also owns the report array until the last report has been applied.
+fn mouse_claim(n: *NativeInput) {
+    if n.published { mouse_reclaim(n, n.reader) }
+}
+
+// Called with the context back on the dispatch thread.
+fn mouse_pending(n: *NativeInput) -> bool {
+    return n.reader != null && (n.reader.count != 0 || n.reader.pending != null)
+}
+
+fn mouse_notice(n: *NativeInput) -> bool {
+    let r = n.reader
+    if r == null { return true }
+    var woke: u64
+    let _ = os_read(r.notify, &woke as *u8, 8)
+    mutex_lock(&r.lock)
+    let ok = !r.failed
+    mutex_unlock(&r.lock)
+    return ok
+}
+
+fn mouse_reclaim(n: *NativeInput, r: *MouseReader) {
+    mutex_lock(&r.lock)
+    r.active = false
+    r.more = false
+    if r.failed { n.reader_failed = true }
+    if mouse_pending(n) { n.queued = true }
+    mutex_unlock(&r.lock)
+    if !n.published { return }
+    n.published = false
+    for i in 0..r.clients {
+        let out = &r.outputs[i]
+        let c = &n.server.clients[out.slot]
+        if c.raw == out { raw_return(c) }
+    }
+}
+
+fn mouse_take(n: *NativeInput, r: *MouseReader) -> bool {
+    if r.first < r.count {
+        let item = &r.reports[r.first]
+        r.first += 1
+        let source = native_source(n, r.identity, false)
+        if source != null {
+            if n.server.metrics.on && item.us != 0 { metrics_native_wait(&n.server.metrics, item.us, clock_ns()) }
+            item.event.early = &item.delivered
+            native_pointer_apply(n, source, &item.event)
+        }
+        if r.first == r.count { r.first = 0; r.count = 0 }
+        return true
+    }
+    if r.pending == null { return false }
+    let e = r.pending
+    r.pending = null
+    native_event(n, e)
+    n.api.destroy(e)
+    return true
+}
+
+fn mouse_finish(n: *NativeInput) {
+    let r = n.reader
+    if r == null { return }
+    mutex_lock(&r.lock)
+    r.stop = true
+    mouse_signal(r.wake)
+    mutex_unlock(&r.lock)
+    let _ = thread_join(&r.thread)
+    // Take the final batch under the same lock as the worker's last use
+    // of the context, including when it was asleep on the control fd.
+    mouse_reclaim(n, r)
+    // Reconcile already delivered buttons before native_remove releases them.
+    while r.count != 0 { mouse_take(n, r) }
+    if r.pending != null { n.api.destroy(r.pending) }
+    os_close(r.wake)
+    os_close(r.notify)
+    table_free(r as *u8, sizeof(MouseReader))
+    n.reader = null
+}

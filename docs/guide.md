@@ -87,3 +87,20 @@ Run `make build/lopix-display-check` to build a single-monitor diagnostic.
 The [checker manual](lopix-display-check.1) explains how to use it on an
 existing native display. A successful software or virtual display test
 cannot establish the behavior of your physical monitor.
+
+## Native mouse input
+
+Once a relative mouse is active, a separate reader can collect motion and
+button reports while the server waits for a frame. Reports keep their
+libinput timestamps. Games using XI 2.1 or later can receive raw reports
+immediately on an idle connection. The X11 thread still applies cursor
+movement, confinement, grabs and window events in order.
+
+A device change, another kind of input, a full queue or pending output on
+the connection can defer delivery to the X11 thread. Older clients and
+recorded sessions use ordered delivery throughout. Nested displays use
+the host's input path.
+
+Run `make input-devices INPUT_CLIENTS=mouse` to test this on an isolated
+display. The client reads raw motion and buttons while a simulated
+renderer waits for the client's next X request.

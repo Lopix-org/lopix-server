@@ -1,0 +1,86 @@
+// The dispatch thread can lend the idle end of an X connection to the
+// mouse reader. The reader has no Client or Window pointer. It gets a
+// frozen sequence number and the masks for one pair of pointer devices.
+// Before changing that sequence, queuing any output, or closing the socket,
+// dispatch takes the end back. There is never a second writer to the stream.
+import std.mem
+import std.sync
+import core.model
+import core.slots
+import input.input
+import input.xi
+import protocol.wire
+
+const RAW_MASK = 0x38000u32 // RawButtonPress, RawButtonRelease, RawMotion
+const RAW_PAIR = 2 * XI_RAW_POINTER_BYTES
+
+struct RawOutput {
+    lock: *Mutex, slot: i64, fd: i64, big: bool, seq: u16,
+    master: u32, slave: u32, open: bool,
+    sent: u64, tail: [RAW_PAIR]u8, left: i64,
+}
+
+fn raw_lend(c: *Client, out: *RawOutput, lock: *Mutex, master: u32, slave: u32) -> bool {
+    if ((master | slave) & RAW_MASK) == 0 || c.raw != null || !c.active || c.fd < 0 ||
+        c.failed || c.closing || c.eof || c.records != null || c.out_blocked ||
+        c.out_len != 0 || c.outgoing_count != 0 || c.held_len != 0 ||
+        c.taken_at != 0 || c.stop_at != 0 || c.card_at != 0 { return false }
+    out[0] = RawOutput { lock: lock, slot: c.slot, fd: c.fd, big: c.big, seq: c.seq,
+        master: master, slave: slave, open: true }
+    c.raw = out
+    return true
+}
+
+// Called only by dispatch. The reader cannot use this entry again until
+// dispatch explicitly lends it a fresh one. Count the bytes on the same
+// absolute stream as image replies, fences and descriptor offsets.
+fn raw_return(c: *Client) {
+    let out = c.raw
+    if out == null { return }
+    mutex_lock(out.lock)
+    out.open = false
+    mutex_unlock(out.lock)
+    c.raw = null
+    c.passed += out.sent
+    if out.left != 0 { send_bytes(c, out.tail[..out.left]) }
+}
+
+// A synthetic device switch or a new recording can affect other clients.
+fn raw_recall(s: *Server) {
+    let selections = s.windows[0].meta.xi
+    if selections == null { return }
+    for i in 0..selections.count { raw_return(&s.clients[selections.items[i].slot]) }
+}
+
+// The caller holds the loan lock. After a short write finish exactly that
+// packet on the ordinary path. After EAGAIN even this sample goes through
+// ordinary dispatch. Nobody waits for a client or overtakes an earlier event.
+fn raw_offer(out: *RawOutput, event: *const DeviceEvent, delivered: *SlotSet) {
+    if !out.open { return }
+    let mask = 1u32 << (event.kind + 11)
+    if ((out.master | out.slave) & mask) == 0 { return }
+    var bytes: [RAW_PAIR]u8
+    var n: i64
+    for i in 0..2 {
+        var id = XI_MASTER_POINTER
+        if i == 0 {
+            if (out.master & mask) == 0 { continue }
+        } else {
+            if (out.slave & mask) == 0 { continue }
+            id = event.origin
+        }
+        let len = xi_raw_pointer(bytes[n..], event, id, event.origin, event.time, out.big)
+        write16(bytes[..], n + 2, out.seq, out.big)
+        n += len
+    }
+    // MSG_DONTWAIT | MSG_NOSIGNAL
+    let sent = @syscall(44, out.fd, &bytes[0], n, 0x4040, null, 0)
+    if sent != n { out.open = false }
+    if sent <= 0 { return }
+    if sent < n {
+        out.left = n - sent
+        mem_copy_bytes(&out.tail[0], &bytes[sent], out.left)
+    }
+    out.sent += sent as u64
+    set_add(delivered, out.slot)
+}

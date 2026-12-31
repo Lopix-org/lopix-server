@@ -2,6 +2,7 @@
 // No seat is acquired, no udev seat is assigned, and no devices are opened.
 import core.slots
 import std.os
+import std.sync
 import std.mem
 import std.testing
 import core.model
@@ -10,10 +11,14 @@ import core.clock
 import input.input
 import input.layout
 import input.xi
+import input.devices
+import input.raw_output
+import backends.native.mouse_reader
 import protocol.wire
 import backends.native.seat
 import backends.native.native_input
 import frozen_motion
+import scripted_input
 
 struct FakeSeat {
     opened: i32, released: i32, disabled: i32, closed: i32,
@@ -515,6 +520,138 @@ fn fake_rel_dx(event: *void) -> f64 {
     return -1.0
 }
 fn fake_rel_dy(event: *void) -> f64 { return 0.0 }
+
+fn fake_rel_time(event: *void) -> u64 {
+    return 1000000 + (event as *FakeRelative).index as u64 * 1000
+}
+
+fn native_reader_handoff_case() {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "mouse handoff server"); return }
+    defer server_free(s)
+    let ep = @syscall(291, 0x80000)
+    if ep < 0 { test_expect(false, "mouse handoff epoll"); return }
+    defer os_close(ep)
+    var fd: [2]i32
+    if @syscall(293, &fd[0], 0x80800) != 0 { test_expect(false, "script pipe"); return }
+    defer os_close(fd[0] as i64)
+    defer os_close(fd[1] as i64)
+    var script = Script { fd: fd[0] as i64 }
+    var seat = Seat { enabled: true }
+    var n = NativeInput { server: s, session: &seat, context: &script as *void, fd: script.fd }
+    script_api(&n.api)
+    defer native_input_close(&n)
+    let start = "add 0 mouse Mouse\nadd 1 keyboard Keys\nrel 0 1 0\n"[..]
+    test_expect(os_write(fd[1] as i64, start.ptr, start.len) == start.len && native_input_dispatch(&n),
+        "initial device change stays on dispatch")
+    mouse_lend(&n, ep)
+    test_expect(n.published && n.reader.clients == 0, "read mouse without a raw subscription")
+    if !n.published { return }
+    let x = s.pointer_x
+    let mixed = "rel 0 2 0\nkey 1 30 1\nrel 0 4 0\nkey 1 30 0\nremove 0\n"[..]
+    var p = MousePoll { fd: n.reader.notify as i32, events: 1 }
+    test_expect(os_write(fd[1] as i64, mixed.ptr, mixed.len) == mixed.len && @syscall(7, &p, 1, 2000) == 1,
+        "device reads wake dispatch independently of frames")
+    mouse_claim(&n)
+    test_expect(n.reader.count == 1 && n.reader.pending != null && s.pointer_x == x && !input_key_down(s, 38),
+        "the reader leaves the keyboard and cursor state alone")
+    s.input_batch_limit = 1
+    native_drain(&n)
+    test_expect(s.pointer_x == x + 2 && !input_key_down(s, 38), "motion precedes the pending key")
+    native_drain(&n)
+    test_expect(input_key_down(s, 38) && s.pointer_x == x + 2, "pending key precedes the next motion")
+    native_drain(&n)
+    test_expect(input_key_down(s, 38) && s.pointer_x == x + 6, "motion resumes once after handoff")
+    while n.queued { native_drain(&n) }
+    test_expect(!input_key_down(s, 38) && s.devices.source == 0, "release and device removal complete in order")
+}
+
+// One socket deliberately fills while dispatch holds a synchronous grab.
+// Make the device outrun even the reader queue. Its unconsumed suffix
+// must arrive through normal dispatch, once and in device-time order.
+fn native_reader_pressure_case() {
+    let s = server_new(640, 480)
+    if s == null { test_expect(false, "mouse reader server"); return }
+    defer server_free(s)
+    let ep = @syscall(291, 0x80000)
+    let ready = @syscall(290, 1, 0x80800)
+    var pair: [2]i32
+    if ep < 0 || ready < 0 || @syscall(53, 1, 0x80801, 0, &pair[0]) != 0 {
+        test_expect(false, "reader test descriptors")
+        return
+    }
+    defer os_close(ep)
+    defer os_close(ready)
+    defer os_close(pair[1] as i64)
+    let c = client_open(s, 0)
+    let raw = client_open(s, 1)
+    c.active = true
+    raw.active = true
+    raw.big = true
+    raw.fd = pair[0] as i64
+    var space: i32 = 4096
+    test_expect(@syscall(54, raw.fd, 1, 7, &space, 4) == 0, "small socket send buffer")
+    var queue = FakeRelative { index: 1, count: MOUSE_REPORTS + 32 }
+    var session = Seat { enabled: true }
+    var n = NativeInput { session: &session, server: s, fd: ready, context: &queue as *void }
+    n.api = NativeAPI {
+        dispatch: fake_rel_dispatch, next: fake_rel_next, destroy: fake_rel_destroy,
+        kind: fake_rel_kind, device: fake_rel_event, pointer: fake_rel_event, pointer_time: fake_rel_time,
+        dx: fake_rel_dx, dy: fake_rel_dy, raw_dx: fake_rel_dx, raw_dy: fake_rel_dy,
+    }
+    defer mouse_finish(&n)
+    let a = native_source(&n, &queue as u64, true)
+    a.pointer = device_add(s, DEVICE_POINTER, "Mouse"[..], 0, 1, 1)
+    device_follow(s, a.pointer)
+    native_raw_observer(s, raw, 0x20000)
+    native_xi_select(s, raw, a.pointer, 0x20000)
+    test_expect(native_grab_sync(s, c), "pointer frozen before the reader starts")
+    mouse_lend(&n, ep)
+    test_expect(n.published && raw.raw != null, "both raw selections can run while frozen")
+    if !n.published { return }
+    let r = n.reader
+    let until = clock_ns() + 2000000000
+    loop {
+        mutex_lock(&r.lock)
+        let full = !r.active
+        mutex_unlock(&r.lock)
+        if full || clock_ns() >= until { break }
+        os_sleep_ms(1)
+    }
+    mouse_claim(&n)
+    test_expect(r.count == MOUSE_REPORTS && queue.index == MOUSE_REPORTS + 1 && raw.raw == null,
+        "full reader stops without consuming another event")
+    let first = raw.passed as i64
+    var prefix: [32768]u8
+    test_expect(first > 0 && first < prefix[..].len && os_read(pair[1] as i64, &prefix[0], prefix[..].len) == first,
+        "raw output filled the socket without blocking the reader")
+    while n.queued { native_drain(&n) }
+    let state = s.input as *InputState
+    let total = queue.count * RAW_PAIR
+    test_expect(state.held_count == queue.count && first + raw.out_len == total,
+        "every event survives backpressure and the bounded handoff")
+    var ordered = first > 0 && first < prefix[..].len && first + raw.out_len == total
+    if ordered {
+        for i in 0..queue.count {
+            var packet: [RAW_PAIR]u8
+            for j in 0..RAW_PAIR {
+                let at = i * RAW_PAIR + j
+                if at < first { packet[j] = prefix[at] } else { packet[j] = raw.output[at - first] }
+            }
+            for k in 0..2 {
+                let b = packet[k * XI_RAW_POINTER_BYTES..]
+                var device = XI_MASTER_POINTER
+                if k != 0 { device = a.pointer }
+                if b[0] != 35 || read16(b, 2, true) != raw.seq || read16(b, 8, true) != 17 ||
+                   read16(b, 10, true) != device || read32(b, 12, true) != (1002 + i) as u32 ||
+                   read16(b, 20, true) != a.pointer || b[32] != 3 { ordered = false }
+            }
+        }
+    }
+    test_expect(ordered, "big-endian master and slave packets retain order, sequence and device time")
+    native_ungrab(s, c)
+    test_expect(state.held_count == 0 && first + raw.out_len == total, "thaw sends no more raw motion")
+}
 
 fn native_dispatch_relative_pressure_case() {
     let s = server_new(640, 480)
@@ -1091,6 +1228,8 @@ fn led_cases() {
 }
 
 fn main() -> i64 {
+    native_reader_handoff_case()
+    native_reader_pressure_case()
     led_cases()
     native_mic_mute_case()
     native_media_case()
