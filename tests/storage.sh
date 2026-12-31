@@ -17,6 +17,11 @@ run() { # name command...
 }
 bad=0
 run lopix $work/lopix-server :77 --headless --software --width 640 --height 480 --auth-out /tmp/auth || bad=1
+grep '^=' /tmp/lopix > /tmp/lopix.sums
+for way in vulkan gles; do
+    run $way $work/lopix-server :77 --headless --software --renderer=$way --width 640 --height 480 --auth-out /tmp/auth || bad=1
+    grep '^=' /tmp/$way | cmp -s - /tmp/lopix.sums || { echo "storage-live: other pictures with $way"; bad=1; }
+done
 run xvfb Xvfb :77 -screen 0 640x480x24 -nolisten tcp -ac || bad=1
 grep '^=' /tmp/lopix > /tmp/a; grep '^=' /tmp/xvfb > /tmp/b
 cmp -s /tmp/a /tmp/b || { echo "storage-live: other pictures than Xvfb"; diff /tmp/a /tmp/b; bad=1; }
