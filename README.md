@@ -52,7 +52,7 @@ file private.
 
 - [Run a visible display, choose outputs and troubleshoot](docs/guide.md)
 - [Server manual](docs/lopix-server.1) and [native display checker](docs/lopix-display-check.1)
-- [Implementation provenance](docs/clean-room.md) and [contributing](CONTRIBUTING.md)
+- [Contributing to Lopix Server](CONTRIBUTING.md)
 
 ## License
 
