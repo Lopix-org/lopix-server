@@ -1,6 +1,6 @@
 # Lopix Server changes
 
-## Unreleased
+## 1.0.0-alpha.2
 
 The server supports X11 clients on headless, nested and native Linux displays, with software and hardware rendering paths.
 
