@@ -106,6 +106,8 @@ extern "libX11.so.6" fn XWarpPointer(d: *void, src: u64, dst: u64, x: i32, y: i3
 extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32,
     w: u32, h: u32, border: u32, border_color: u64, background: u64) -> u64
 extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, win: u64, owner: i32, mask: u32,
+    pointer_mode: i32, keyboard_mode: i32, confine: u64, cursor: u64, time: u64) -> i32
 extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
 extern "libXi.so.6" fn XIQueryVersion(d: *void, major: *i32, minor: *i32) -> i32
 extern "libXi.so.6" fn XISelectEvents(d: *void, win: u64, masks: *XiPtrMask, count: i32) -> i32
@@ -1502,6 +1504,75 @@ fn xi_ptr_frozen_duplicate_press(display: *const u8, vendor: *const u8) {
         "dup-press: unfrozen re-presses clear source and master button state")
 }
 
+fn xi_ptr_popup_pair(o: *const XiPtrObservation, target: u64, button: i32, held: i32) -> bool {
+    if o.invalid || o.overflow || o.core_count != 0 || o.xi_count != 4 { return false }
+    for i in 0..o.xi_count {
+        if o.xi[i].target != target { return false }
+    }
+    return xi_ptr_pair(o, XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_SLAVE_POINTER, XI_SLAVE_POINTER, button, 0, held) &&
+        xi_ptr_pair(o, XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MASTER_POINTER, XI_SLAVE_POINTER, button, 0, held)
+}
+
+// A right press opens a menu over the pointer. The same client also tries
+// a core grab, which must not outlive the XI button grab and steal the next
+// click. Observe both the source and the master, as with XIAllDevices.
+fn xi_ptr_popup(display: *const u8, vendor: *const u8) {
+    let app_client = xi_ptr_connection(display, vendor, "popup client")
+    if app_client == null { return }
+    defer XCloseDisplay(app_client)
+    let inj = xi_ptr_connection(display, vendor, "popup injector")
+    if inj == null { return }
+    defer XCloseDisplay(inj)
+    let root = XDefaultRootWindow(app_client)
+    let main_win = XCreateSimpleWindow(app_client, root, 10, 10, 400, 300, 0, 0, 0)
+    let popup = XCreateSimpleWindow(app_client, main_win, 90, 90, 150, 120, 0, 0, 0)
+    test_expect(xi_ptr_select(app_client, main_win, XI_ALL_DEVICES, BUTTONS_MASK as u32) &&
+        xi_ptr_select(app_client, popup, XI_ALL_DEVICES, BUTTONS_MASK as u32), "select both popup and main window")
+    XMapWindow(app_client, main_win)
+    XSync(app_client, 0)
+    XTestFakeMotionEvent(inj, 0, 110, 110, 0)
+    XTestFakeButtonEvent(inj, 3, 1, 0)
+    XSync(inj, 0)
+    XMapWindow(app_client, popup)
+    let status = XGrabPointer(app_client, main_win, 0, 12, GRAB_ASYNC, GRAB_ASYNC, 0, 0, 0)
+    test_expect(status == 1, "core grab cannot replace the implicit XI grab")
+    XTestFakeButtonEvent(inj, 3, 0, 0)
+    XSync(inj, 0)
+    var seen: XiPtrObservation
+    xi_ptr_drain(app_client, &seen, main_win)
+    test_expect(xi_ptr_popup_pair(&seen, main_win, 3, BUTTON3_MASK),
+        "opening the popup keeps the right press and release together")
+    XTestFakeMotionEvent(inj, 0, 180, 170, 0)
+    XTestFakeButtonEvent(inj, 1, 1, 0)
+    XTestFakeButtonEvent(inj, 1, 0, 0)
+    XSync(inj, 0)
+    xi_ptr_drain(app_client, &seen, main_win)
+    test_expect(xi_ptr_popup_pair(&seen, popup, 1, BUTTON1_MASK),
+        "the popup alone receives the next left press and release")
+
+    // The popup owner grabs while another connection handles its content.
+    // The child's selection ends propagation before the main window.
+    let child = XCreateSimpleWindow(inj, popup, 0, 0, 150, 120, 0, 0, 0)
+    XSelectInput(inj, child, 12)
+    XMapWindow(inj, child)
+    XSync(inj, 0)
+    var bits: [4]u8 = [BUTTONS_MASK, 0, 0, 0]
+    var grab = XiPtrMask { device: XI_MASTER_POINTER, bytes: 4, bits: &bits[0] }
+    test_expect(xi_ptr_select(app_client, popup, XI_ALL_DEVICES, 0) &&
+        xi_ptr_select(app_client, main_win, XI_ALL_DEVICES, 0) &&
+        xi_ptr_select(app_client, main_win, XI_MASTER_POINTER, BUTTONS_MASK as u32) &&
+        XIGrabDevice(app_client, XI_MASTER_POINTER, popup, 0, 0, GRAB_ASYNC, GRAB_ASYNC, 1, &grab) == 0,
+        "grab the popup with owner events")
+    XTestFakeButtonEvent(inj, 1, 1, 0)
+    XTestFakeButtonEvent(inj, 1, 0, 0)
+    XSync(inj, 0)
+    xi_ptr_drain(app_client, &seen, main_win)
+    test_expect(!seen.invalid && !seen.overflow && seen.core_count == 0 && seen.xi_count == 2 &&
+        seen.xi[0].target == popup && seen.xi[1].target == popup &&
+        xi_ptr_pair(&seen, XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MASTER_POINTER, XI_SLAVE_POINTER, 1, 0, BUTTON1_MASK),
+        "a foreign child selection sends the click to the grab window instead of the main window")
+}
+
 fn xi_ptr_run_display(display: *const u8, vendor: *const u8) {
     let control = xi_ptr_connection(display, vendor, "pointer regression control connection")
     if control == null { return }
@@ -1513,6 +1584,7 @@ fn xi_ptr_run_display(display: *const u8, vendor: *const u8) {
     xi_ptr_swap_grab(display, vendor)
     xi_ptr_disabled_selection(display, vendor)
     xi_ptr_mixed_core_source(display, vendor)
+    xi_ptr_popup(display, vendor)
     xi_ptr_frozen_fifo(display, vendor)
     xi_ptr_swap_queries(display, vendor)
     xi_ptr_disabled_queries(display, vendor)

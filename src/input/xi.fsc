@@ -53,12 +53,17 @@ struct XiProperty {
 struct XiSelection { slot: i64, masks: [XI_SLOTS]u32 }
 struct XiSelections { items: *XiSelection, count: i64, cap: i64 }
 
+// A source button press can grab its own stream independently of the
+// master. The master may even be frozen or grabbed by another client.
+struct XiSourceGrab { window: *Window, slot: i64, mask: u32, buttons: u16 }
+
 struct XiState {
     dx: i64, dy: i64,
     labels: [INPUT_BUTTONS]u32, axes: [4]u32,
     scroll: [2]f64, source_scroll: [2]f64,
     pointer_type: u32, keyboard_type: u32, enabled: u32,
     minor: [MAX_CLIENTS]u16,
+    source_grabs: [XI_SLOTS]XiSourceGrab,
     prop_heads: [XI_SLOTS]*XiProperty,
     prop_counts: [XI_SLOTS]i64,
     prop_bytes: [XI_SLOTS]i64,
@@ -132,11 +137,23 @@ fn xi_disconnect(s: *Server, slot: i64) {
     if s.xi == null { return }
     let state = s.xi as *XiState
     state.minor[slot] = 0
-    for d in 0..XI_SLOTS { state.prop_watch[slot * XI_SLOTS + d] = 0 }
+    for d in 0..XI_SLOTS {
+        state.prop_watch[slot * XI_SLOTS + d] = 0
+        if state.source_grabs[d].slot == slot { state.source_grabs[d] = XiSourceGrab {} }
+    }
     for i in 0..s.window_top {
         let selections = s.windows[i].meta.xi
         if selections == null { continue }
         xi_forget(selections, slot)
+    }
+}
+
+fn xi_unmapped(s: *Server, w: *Window) {
+    if s.xi == null { return }
+    let state = s.xi as *XiState
+    for d in 0..XI_SLOTS {
+        let g = &state.source_grabs[d]
+        if g.window != null && input_contains(w, g.window) { g[0] = XiSourceGrab {} }
     }
 }
 
@@ -800,6 +817,7 @@ fn xi_property_put(s: *Server, device: u16, atom: u32, kind: u32, format: u8, da
 // The device is gone: drop its properties and what clients selected for it.
 fn xi_forget_device(s: *Server, device: u16) {
     let state = s.xi as *XiState
+    state.source_grabs[device] = XiSourceGrab {}
     while state.prop_heads[device] != null { xi_property_release(state, device as i64, &state.prop_heads[device]) }
     for i in 0..MAX_CLIENTS { state.prop_watch[i * XI_SLOTS + device as i64] = 0 }
     for i in 0..s.window_top {
@@ -1428,7 +1446,9 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
         if !c.active { continue }
         var mask: u32
         if grabbed {
-            if g.owner_events { mask = xi_mask(w, i, master) }
+            // A button grab keeps delivering crossings on selected windows
+            // even though the press and release stay on the original window.
+            if g.owner_events || (g.xi && g.implicit) { mask = xi_mask(w, i, master) }
             if g.window == w { mask |= g.xi_mask }
         } else { mask = xi_entry_mask(&w.meta.xi.items[k], master) }
         if (mask & (1u32 << kind)) != 0 {
@@ -1441,6 +1461,20 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
                 xi_packet(s, c, w, child, master, source, 6, 0, mode, time, &enter)
             }
         }
+    }
+}
+
+// The native backend combines presses of the same button. The last release
+// can come from a different mouse than the first press.
+fn xi_source_release(s: *Server, button: u8) {
+    if s.xi == null { return }
+    let devices = s.xi as *XiState
+    let bit = 1u16 << button
+    for d in 0..XI_SLOTS {
+        let grab = &devices.source_grabs[d]
+        if (grab.buttons & bit) == 0 { continue }
+        grab.buttons &= ~bit
+        if grab.buttons == 0 { grab[0] = XiSourceGrab {} }
     }
 }
 
@@ -1461,7 +1495,19 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     if event != null && event.origin != 0 { source = event.origin }
     var source_detail = detail
     if !key && (kind == 4 || kind == 5) && event != null { source_detail = event.detail }
-    let physical = !key
+    if source >= XI_SLOTS as u16 { return }
+    let grab = &devices.source_grabs[source]
+    let grabbed = !key && grab.window != null
+    if grabbed {
+        let c = &s.clients[grab.slot]
+        if c.active && (grab.mask & bit) != 0 && (!scroll || devices.minor[grab.slot] >= 1) {
+            xi_packet_state(s, c, grab.window, input_child(grab.window, p), source, source,
+                kind, source_detail, 0, time, event, held, true)
+        }
+        if kind == 4 { grab.buttons |= 1u16 << source_detail }
+    }
+    if kind == 5 { xi_source_release(s, source_detail) }
+    if grabbed { return }
     var at = src
     while at != null {
         var matched = false
@@ -1473,8 +1519,11 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
                 if scroll && devices.minor[i] == 0 { continue }
                 let mask = xi_entry_mask(e, source)
                 if (mask & bit) == 0 { continue }
+                if kind == 4 && !matched {
+                    grab[0] = XiSourceGrab { window: at, slot: i, mask: mask, buttons: 1u16 << source_detail }
+                }
                 xi_packet_state(s, &s.clients[i], at, input_child(at, p), source, source,
-                    kind, source_detail, 0, time, event, held, physical)
+                    kind, source_detail, 0, time, event, held, !key)
                 matched = true
             }
         }
@@ -1485,16 +1534,19 @@ fn xi_deliver_source(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     }
 }
 
-// Return master XI recipients so selecting a master or AllDevices continues
-// to suppress the duplicate core event for that client.
+// Core and XI share the pointer propagation path. Return the window at
+// which core delivery won, or null to go straight to grab fallback.
+struct XiDelivery { sent: SlotSet, core: *Window }
+
 fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
-                     time: u32, event: *DeviceEvent) -> SlotSet {
-    var delivered: SlotSet
-    if s.xi == null { return delivered }
+                     time: u32, event: *DeviceEvent) -> XiDelivery {
+    var result: XiDelivery
+    if s.xi == null { return XiDelivery { core: src } }
     let state = s.input as *InputState
     let devices = s.xi as *XiState
     let scroll = event != null && event.scroll_axis != 0
     let key = kind <= 3
+    if key { result.core = src }
     let owner = input_owner(s, key)
     let g = input_grab(state, key)
     let bit = 1u32 << kind
@@ -1510,21 +1562,26 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
     if owner >= 0 && !g.owner_events { at = null }
     while at != null {
         var matched = false
+        var other = false
         if at.meta.xi != null {
             for k in 0..at.meta.xi.count {
                 let e = &at.meta.xi.items[k]
                 let i = e.slot
-                if (owner >= 0 && owner != i) || !s.clients[i].active { continue }
+                if !s.clients[i].active { continue }
                 if scroll && devices.minor[i] == 0 { continue }
                 let mask = xi_entry_mask(e, master)
                 if (mask & bit) == 0 { continue }
+                if owner >= 0 && owner != i {
+                    if !key { other = true }
+                    continue
+                }
                 if owner < 0 && kind == 4 && s.pointer_grab < 0 {
-                    var implicit = DeviceGrab { window: at, implicit: true, owner_events: true, xi: true, xi_mask: mask }
+                    var implicit = DeviceGrab { window: at, implicit: true, xi: true, xi_mask: mask }
                     input_start_grab(s, false, i, &implicit, time)
                 }
                 xi_packet(s, &s.clients[i], at, input_child(at, p), master, source,
                     kind, detail, 0, time, event)
-                set_add(&delivered, i)
+                set_add(&result.sent, i)
                 matched = true
             }
         }
@@ -1534,27 +1591,34 @@ fn xi_deliver_master(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8,
             for k in 0..at.masks.count as i64 {
                 let selection = at.masks.items[k]
                 let i = selection.slot as i64
-                if (selection.mask & core_mask) != 0 && s.clients[i].active &&
-                   (owner < 0 || owner == i) { return SlotSet {} }
+                if (selection.mask & core_mask) == 0 || !s.clients[i].active { continue }
+                if owner < 0 || owner == i {
+                    result.core = at
+                    return result
+                }
+                other = true
             }
             if (core_mask & at.do_not_propagate as u32) != 0 { break }
         }
+        // OwnerEvents uses the normal destination. When only a different
+        // client selected here, fall back to the grab window.
+        if other { break }
         at = at.meta.parent
     }
-    if owner >= 0 && g.xi && !delivered.some && (state.activation_delivery || (g.xi_mask & bit) != 0) &&
+    if owner >= 0 && g.xi && !result.sent.some && (state.activation_delivery || (g.xi_mask & bit) != 0) &&
        (!scroll || devices.minor[owner] >= 1) {
         xi_packet(s, &s.clients[owner], g.window, input_child(g.window, p), master, source,
             kind, detail, 0, time, event)
-        set_add(&delivered, owner)
+        set_add(&result.sent, owner)
     }
-    return delivered
+    return result
 }
 
 // Send source then master XI2 events before the core equivalents. Only master
 // recipients suppress core delivery; source recipients are independent.
 fn xi_deliver(s: *Server, src: *Window, p: *Window, kind: u8, detail: u8, time: u32,
-              event: *DeviceEvent, previous: *Window) -> SlotSet {
-    if s.xi == null { return SlotSet {} }
+              event: *DeviceEvent, previous: *Window) -> XiDelivery {
+    if s.xi == null { return XiDelivery { core: src } }
     let state = s.input as *InputState
     if state.replay == null && !state.suppress_source && (event == null || !event.source_sent) {
         var source_src = src
@@ -1645,7 +1709,7 @@ fn xi_grab(s: *Server, c: *Client, q: []const u8) {
     if !xi_grab_options(s, c, &g, key, q, 18, read32(q, 12, c.big), q[24..]) { return }
     var b: [32]u8
     reply_header(c, b[..], 0, 0)
-    if owner >= 0 && owner != c.slot { b[8] = 1 }
+    if input_grab_conflict(s, key, c.slot, &g) { b[8] = 1 }
     else if !input_time_valid(time, last, clock) { b[8] = 2 }
     else if !window_viewable(w) { b[8] = 3 }
     else if input_frozen_by_other(s, state, key, c.slot) { b[8] = 4 }
