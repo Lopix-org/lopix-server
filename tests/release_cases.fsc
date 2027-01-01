@@ -1,0 +1,400 @@
+// PresentPixmapSynced through the request dispatcher, with the same scripted
+// outputs as flip_cases. The libdrm stand-in owns the timeline values.
+import std.os
+import std.testing
+import core.model
+import core.windows
+import backends.native.direct
+import backends.native.flip
+import backends.native.kms
+import backends.native.native_display
+import display.dpms
+import display.frameclock
+import display.fronts
+import display.present
+import gpu.cpu_wait
+import gpu.dri3
+import gpu.timeline
+import graphics.stream
+import protocol.dispatch
+import protocol.wire
+import beside_cases
+import flip_cases
+import flip_script
+
+fn line_id(n: u32) -> u32 { return stage.app.base + 40 + n }
+
+fn import_line(n: u32) {
+    let c = stage.app
+    var q: [12]u8
+    q[0] = DRI3_OPCODE
+    q[1] = 10
+    write16(q[..], 2, 3, c.big)
+    write32(q[..], 4, line_id(n), c.big)
+    write32(q[..], 8, ROOT, c.big)
+    c.received[0] = @syscall(319, "timeline", 1)
+    c.received_count = 1
+    dispatch_request(stage.s, c, q[..])
+    test_expect(!c.request_error && c.received_count == 0 && dri3_timeline(stage.s, line_id(n)) != null,
+        "ImportSyncobj names the stand-in timeline")
+}
+
+fn start_lines() {
+    stage.dri.timelines.available = true
+    stage.dri.ready.ops.signalled = timeline_ready
+    import_line(1)
+    import_line(2)
+    stage.io.lines[1].point = 1
+}
+
+fn sync_request(w: *Window, nth: i64, i: i64, acquire: u64, line: u32, point: u64, options: u32) -> bool {
+    let c = stage.app
+    let s = stage.s
+    if stage.now < os_clock_ns() { stage.now = os_clock_ns() }
+    let _ = frame_sample(present_clock(s, present_default_crtc(s, w)), stage.now as u64 / 1000)
+    var q: [88]u8
+    q[0] = PRESENT_OPCODE
+    q[1] = 5
+    write16(q[..], 2, 22, c.big)
+    write32(q[..], 4, w.id, c.big)
+    write32(q[..], 8, stage.images[i].id, c.big)
+    write32(q[..], 12, (nth * 10 + i) as u32, c.big)
+    write32(q[..], 32, line_id(1), c.big)
+    write32(q[..], 36, line_id(line), c.big)
+    present_write64(q[..], 40, acquire, c.big)
+    present_write64(q[..], 48, point, c.big)
+    write32(q[..], 56, options, c.big)
+    let state = s.present as *PresentState
+    let before = state.count
+    dispatch_request(s, c, q[..])
+    catch_up()
+    return !c.request_error && state.count == before + 1
+}
+
+fn synced(w: *Window, nth: i64, i: i64, acquire: u64, line: u32, point: u64, options: u32) {
+    test_expect(sync_request(w, nth, i, acquire, line, point, options), "PresentPixmapSynced admitted")
+}
+
+fn end_lines() {
+    let state = stage.s.present as *PresentState
+    test_expect(state.count == 0 && state.behind == null && state.admitted[0] == 0, "all jobs and admission charges retired")
+    for i in 0..stage.dri.timelines.top {
+        let line = &stage.dri.timelines.objects[i]
+        test_expect(line.points == 0 && line.first == null && line.last == null, "no release remains queued")
+    }
+    timeline_disconnect(&stage.dri.timelines, -1)
+    for i in 1..stage.io.imported as i64 + 1 { test_expect(!stage.io.lines[i].live, "no timeline handle leaked") }
+    test_expect(stage.breaks == 0 && stage.lit_freed == 0 && stage.spins == 0, "no idle event, duplicate result, early free or spin")
+}
+
+// Replace just one front. The lower point must be able to advance on its
+// own, the higher one must wait. Losing the other output ends the wait.
+fn replace_one(lower: bool) {
+    if !begin(true) { return }
+    let a = stage.window
+    let b = twin_window()
+    start_lines()
+    let line = &stage.io.lines[2]
+    synced(a, 1, 0, 1, 2, 1, 0)
+    synced(b, 2, 1, 1, 2, 2, 0)
+    run(DESK_REFRESH * 2)
+    test_expect(stage.results[1] == 1 && stage.results[2] == 1 && stage.s.metrics.present_flip == 2 &&
+        line.signals == 0, "two completed flips, both still held")
+    var keep = stage.side
+    if lower { keep = desk() } else { stage.window = b }
+    submit(3, 2)
+    run(DESK_REFRESH * 2)
+    let k = &stage.n.heads.list[keep]
+    let d = direct_on(stage.s, k)
+    test_expect(stage.results[3] == 1 && d.front.job != null && !d.leaving &&
+        line.point == lower as u64, "only points below the surviving front may signal")
+    stage.io.links[keep].connection = 2
+    k.look = true
+    k.poll_ns = stage.now
+    run(REFRESH)
+    test_expect(!k.active && line.point == 2, "output removal gives back every safe point")
+    run(400)
+    end_lines()
+    close_stage()
+}
+
+// The second request completes while the first flip is in flight. A third
+// one is cancelled without ever acquiring. Free and recycle the release XID.
+fn pending_release() {
+    if !begin(true) { return }
+    let b = twin_window()
+    start_lines()
+    let line = &stage.io.lines[2]
+    cue(FLIP_LATE, 120)
+    synced(stage.window, 1, 0, 1, 2, 1, 0)
+    run(REFRESH + 1)
+    synced(b, 2, 1, 1, 2, 2, 3)
+    run(1)
+    test_expect(game_head().direct_wait && stage.results[2] == 1 && line.point == 0,
+        "a copy can finish while an earlier flip still owns its point")
+    synced(b, 3, 2, 2, 2, 3, 3)
+    run(1)
+    var free: [8]u8
+    free[0] = DRI3_OPCODE
+    free[1] = 11
+    write16(free[..], 2, 2, false)
+    write32(free[..], 4, line_id(2), false)
+    dispatch_request(stage.s, stage.app, free[..])
+    test_expect(!stage.app.request_error && line.live, "the job retains the unnamed timeline")
+    import_line(2)
+    synced(b, 4, 1, 1, 2, 9, 3)
+    run(1)
+    test_expect(stage.results[4] == 1 && stage.io.lines[3].point == 9 && line.point == 0, "the recycled name advances independently")
+    win_destroy(stage.s, b)
+    test_expect(stage.results[3] == 0 && line.point == 0, "cancellation cannot bypass a pending flip")
+    run(150)
+    test_expect(stage.results[1] == 1 && line.point == 0, "flip completion is not release")
+    release_output(stage.s, &stage.n)
+    test_expect(line.point == 3 && !line.live, "device teardown drains the original timeline")
+    end_lines()
+    close_stage()
+}
+
+// Points can arrive out of numerical order, including another use of a
+// point which already has a completed job behind a lower one.
+fn queued_release() {
+    if !begin(true) { return }
+    let b = twin_window()
+    stage.app.big = true
+    start_lines()
+    let line = &stage.io.lines[2]
+    let base = 0x100000000u64
+    synced(stage.window, 1, 0, 2, 2, base + 1, 3)
+    synced(b, 2, 1, 1, 2, base + 4, 3)
+    synced(b, 3, 2, 1, 2, base + 2, 3)
+    run(2)
+    test_expect(line.point == 0 && stage.results[2] == 1 && stage.results[3] == 1,
+        "a queued acquire protects its point without delaying other copies")
+    synced(b, 4, 1, 3, 2, base + 4, 3)
+    win_destroy(stage.s, stage.window)
+    test_expect(line.point == base + 2 && stage.results[1] == 0, "cancelling the lowest point releases only the safe prefix")
+    stage.io.lines[1].point = 3
+    run(4)
+    test_expect(line.point == base + 4 && stage.results[4] == 1, "the last use releases the shared point")
+    end_lines()
+    close_stage()
+}
+
+// One missing acquire can outlive any number of completed higher points.
+// Fill the backlog, then test admission and recovery through the dispatcher.
+fn full_line() {
+    if !begin(true) { return }
+    let b = twin_window()
+    start_lines()
+    synced(stage.window, 1, 0, 9, 2, 1, 3)
+    let line = dri3_timeline(stage.s, line_id(2))
+    for i in 2..PRESENT_JOBS + 1 {
+        let point = timeline_hold(line, i as u64, PRESENT_JOBS)
+        if point == null { test_expect(false, "room for the bounded backlog"); break }
+        timeline_release(line, point)
+    }
+    let c = stage.app
+    let before = c.out_len
+    let high = PRESENT_JOBS as u64 + 1
+    test_expect(!sync_request(b, 2, 1, 1, 2, high, 3) && c.request_error && c.out_len == before + 32 &&
+        c.output[before + 1] == 11 && line.refs == 2 && stage.io.lines[2].point == 0,
+        "BadAlloc for a full timeline leaves its references and earlier job alone")
+    import_line(3)
+    synced(b, 3, 1, 1, 3, 1, 3)
+    run(2)
+    test_expect(stage.io.lines[3].point == 1 && line.points == PRESENT_JOBS, "only the full timeline is limited")
+    win_destroy(stage.s, stage.window)
+    test_expect(stage.io.lines[2].point == high - 1 && stage.io.lines[2].signals == 1, "one signal drains the backlog")
+    synced(b, 4, 2, 1, 2, high, 3)
+    run(2)
+    test_expect(stage.io.lines[2].point == high, "the freed capacity admits the next request")
+    end_lines()
+    close_stage()
+}
+
+fn skipped_release() {
+    if !begin(true) { return }
+    start_lines()
+    let line = &stage.io.lines[2]
+    synced(stage.window, 1, 0, 1, 2, 1, 0)
+    run(REFRESH * 3)
+    cue(FLIP_LATE, 100)
+    synced(stage.window, 2, 1, 9, 2, 2, 0)
+    synced(stage.window, 3, 2, 1, 2, 3, 0)
+    run(REFRESH * 2)
+    test_expect(stage.s.metrics.present_skip == 1 && stage.results[2] == 1 && line.point == 0,
+        "skipping an unacquired job cannot free the front")
+    run(100)
+    test_expect(stage.results[3] == 1 && line.point == 2, "the replacement releases the skipped point")
+    server_disconnect(stage.s, stage.app.slot)
+    test_expect(line.live && line.point == 2, "the disconnected client's front remains protected")
+    run(REFRESH * 2)
+    test_expect(!line.live && line.point == 3, "the last job releases the retired timeline")
+    end_lines()
+    close_stage()
+}
+
+fn retired_release() {
+    if !begin(true) { return }
+    let b = twin_window()
+    start_lines()
+    synced(stage.window, 1, 0, 1, 2, 1, 0)
+    synced(b, 2, 1, 1, 2, 2, 0)
+    run(DESK_REFRESH * 2)
+    let s = stage.s
+    let r = &s.images.renderer
+    var read: RenderDraw
+    read.command.id = 8
+    r.clock = 8
+    r.on = true
+    r.stream.first = &read
+    let job = direct_on(s, game_head()).front.job
+    if job != null { front_read(s, job) }
+    test_expect(kms_power(s, false) && !holding() && (s.present as *PresentState).behind != null &&
+        stage.io.lines[2].point == 0, "retired renderer read holds the lower release after both outputs go dark")
+    r.stream.first = null
+    r.on = false
+    fronts_tick(s)
+    test_expect(stage.io.lines[2].point == 2, "the final renderer read drains the timeline")
+    end_lines()
+    close_stage()
+}
+
+// Use the same request gate as transport, including when a save is pending.
+fn waits(q: []const u8) -> bool {
+    stage.s.images.buffers = stage.pictures[0]
+    let waiting = cpu_waits(stage.s, stage.other, q[0], q[1], q)
+    stage.s.images.buffers = null
+    return waiting
+}
+
+fn cancelled_copy(reset: bool) {
+    if !begin_unmapped("/dev/dri/renderD128" as *u8) { return }
+    let b = twin_window()
+    start_lines()
+    @atomic_store(&stage.io.pause_maps, true, seq_cst)
+    synced(stage.window, 1, 0, 1, 2, 1, 3)
+    run(2)
+    win_destroy(stage.s, stage.window)
+    synced(b, 2, 1, 9, 2, 2, 3)
+    win_destroy(stage.s, b)
+    if reset {
+        server_disconnect(stage.s, 1)
+        server_disconnect(stage.s, 0)
+    }
+    run(REFRESH)
+    test_expect(stage.buffers[0].card != null && stage.io.lines[2].point == 0, "cancellation cannot free an in-flight map")
+    if reset { test_expect(stage.s.reset_pending && stage.io.lines[2].live, "the old session keeps its reader") }
+    @atomic_store(&stage.io.pause_maps, false, seq_cst)
+    run(REFRESH * 2)
+    test_expect(stage.io.lines[2].point == 2 && stage.results[1] == 0 && stage.results[2] == 0,
+        "the map retires without completion or another acquire wait")
+    if reset {
+        test_expect(!stage.s.reset_pending && !stage.io.lines[2].live, "the session resets after the last release")
+        drop_stage_images()
+    }
+    end_lines()
+    end_unmapped()
+}
+
+const RECOVER = 0
+const BLANK = 1
+const POWER = 2
+const CANCEL = 3
+
+// Hold the mapping on the real card worker until several opportunities to
+// repaint have gone by. A lock must still be able to blank immediately.
+fn lost_snapshot(action: i64) {
+    if !begin_unmapped("/dev/dri/renderD128" as *u8) { return }
+    let other = twin_window()
+    start_lines()
+    synced(stage.window, 1, 0, 1, 2, 1, 0)
+    run(REFRESH * 3)
+    cue(FLIP_LOST, 0)
+    synced(stage.window, 2, 1, 1, 2, 2, 0)
+    run(REFRESH * 3)
+    let s = stage.s
+    let k = game_head()
+    let d = direct_on(s, k)
+    test_expect(k.direct_wait && stage.showing[stage.side] == FB_IMAGE + 1, "second image visible but event lost")
+    stage.check_own = true
+    stage.expected = 1
+    @atomic_store(&stage.io.pause_maps, true, seq_cst)
+    run(FLIP_LIMIT_NS / MS)
+    let before = stage.shows[desk()]
+    desk_head().scene_dirty = true
+    run(DESK_REFRESH * 2)
+    test_expect(stage.shows[desk()] > before && question(), "other output and clients progress while the snapshot waits")
+    var q: [20]u8
+    look_words(q[..], 0xffffff)
+    test_expect(waits(q[..]), "reading the game waits for its pixels")
+    write32(q[..], 4, ROOT, true)
+    write16(q[..], 8, desk_x() as u16, true)
+    test_expect(!waits(q[..]), "a read confined to the other monitor proceeds")
+    let line = &stage.io.lines[2]
+    test_expect(d.lost && d.next.job != null && d.next.job.saving && stage.inspected == 0 &&
+        line.point == 0 && stage.results[2] == 0, "no old picture, release or completion while the lost flip waits")
+    if action == BLANK {
+        let lock: [4]u8 = [115, 1, 0, 1]
+        test_expect(!waits(lock[..]), "ForceScreenSaver does not wait for the card")
+        dispatch_request(s, stage.other, lock[..])
+        run(REFRESH * 2)
+        test_expect(stage.inspected > 0 && !holding() && line.point == 1, "urgent blanking retires only the old front")
+        let dark = stage.inspected
+        let unlock: [4]u8 = [115, 0, 0, 1]
+        test_expect(!waits(unlock[..]), "the other output can unblank without waiting")
+        dispatch_request(s, stage.other, unlock[..])
+        run(REFRESH * 2)
+        test_expect(stage.inspected == dark && line.point == 1, "unblank waits for the retired snapshot")
+    } else if action == POWER {
+        power_attach(s, kms_power)
+        s.power.enabled = true
+        var power: [8]u8 = [DPMS_OPCODE, 6, 0, 2, 0, 3, 0, 0]
+        test_expect(!waits(power[..]), "DPMS off is urgent")
+        dispatch_request(s, stage.other, power[..])
+        test_expect(k.dark && desk_head().dark && !holding() && line.point == 1, "power off does not wait for the snapshot")
+        power[5] = 0
+        test_expect(!waits(power[..]), "DPMS on can wake the other output immediately")
+        dispatch_request(s, stage.other, power[..])
+        run(REFRESH * 2)
+        test_expect(k.dark && !desk_head().dark && stage.inspected == 0, "only the output missing its snapshot stays dark")
+    } else if action == CANCEL {
+        stage.check_own = false
+        win_destroy(s, stage.window)
+        run(REFRESH * 2)
+        test_expect(!holding() && line.point == 1 && stage.results[2] == 0, "a cancelled map still owns the image until the worker answers")
+    }
+    synced(other, 3, 2, 9, 2, 3, 3)
+    win_destroy(s, other)
+    test_expect(line.point < 2, "a cancelled later point cannot release the deferred save")
+    @atomic_store(&stage.io.pause_maps, false, seq_cst)
+    run(DESK_REFRESH * 3)
+    if action != CANCEL {
+        test_expect(!k.dark && stage.inspected > 0 && window_shows(1) && pixels_show(k.screens[k.front].pixels, 1) &&
+            stage.results[2] == 1, "snapshot finishes once the card answers")
+    } else { test_expect(stage.results[2] == 0, "no completion for the cancelled frame") }
+    test_expect(!holding() && line.point == 3 && stage.results[3] == 0, "save and cancellation return every point")
+    end_lines()
+    end_unmapped()
+}
+
+fn shared_releases() {
+    by_twins = true
+    for side in 1..3 {
+        by_side = side
+        replace_one(false)
+        replace_one(true)
+        pending_release()
+        queued_release()
+        full_line()
+        skipped_release()
+        retired_release()
+        by_card = true
+        cancelled_copy(side == 2)
+        // The driver-managed (unmapped) direct path requires an atomic plane.
+        if by_atomic { for action in RECOVER..CANCEL + 1 { lost_snapshot(action) } }
+        by_card = false
+    }
+    by_twins = false
+    by_side = 0
+}

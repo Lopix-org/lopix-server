@@ -56,7 +56,7 @@ struct PresentJob {
     crtc: u32, automatic: bool, window_due: u64, estimated_ust: u64,
     extra: [PRESENT_EXTRA]PresentNotice, count: i64,
     pixmap: *Pixmap, pixmap_id: u32, wait: u32, idle: u32, idle_id: u32,
-    acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: u64,
+    acquire: *Timeline, release: *Timeline, acquire_point: u64, release_point: *TimelinePoint,
     x: i32, y: i32, update: PxRegion, whole: bool, steps: PresentSteps, waiting: PresentWait,
     // Where the frame is when the renderer copies it, and whether only the
     // processor may do that.
@@ -84,7 +84,7 @@ struct PresentState {
     top: i64, indexed: i64, buckets: [PRESENT_BUCKETS]i64,
     admitted: [CLIENT_SLOTS]u32, pass: u64, checks: i64,
     queue: [PRESENT_JOBS]*PresentJob, count: i64,
-    // Off the monitor, and the renderer still reads them.
+    // Off the monitor, but still needed by the renderer or a snapshot.
     behind: *PresentJob,
 }
 
@@ -280,8 +280,15 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
         let job = state.queue[i]
         // The display may still read this very image for an earlier frame.
         // Then the job keeps it until present_poll_ns finds it free.
-        // The renderer too may still read it.
-        if present_unlink(job, slot, window) && job.flight == FLIGHT_NONE && !direct_shares(state, job) && !fronts_reading(state, job) { present_discard(s, job); continue }
+        // The renderer too may still read it. A pending card read must
+        // finish before we signal any fence. With no fence a cancelled
+        // job has nobody to notify and the worker can retire it alone.
+        if present_unlink(job, slot, window) && job.flight == FLIGHT_NONE &&
+           !direct_shares(state, job) && !fronts_reading(state, job) &&
+           ((job.release == null && job.idle == 0) || !present_opening(job)) {
+            present_discard(s, job)
+            continue
+        }
         state.queue[n] = job
         n += 1
     }
@@ -291,10 +298,30 @@ fn present_forget(s: *Server, slot: i64, window: u32) {
     while late != null { let _ = present_unlink(late, slot, window); late = late.after }
 }
 
+// The last client can leave during a card read. Retire it in the normal
+// loop before resetting the session, unless the driver has stopped answering.
+fn present_reset_waits(s: *Server) -> bool {
+    let state = s.present as *PresentState
+    let dri = s.dri3 as *DriState
+    if state == null || dri == null || dri.card == null || card_silent(dri.card) { return false }
+    for i in 0..state.count { if present_opening(state.queue[i]) { return true } }
+    var job = state.behind
+    while job != null {
+        if present_opening(job) { return true }
+        job = job.after
+    }
+    return false
+}
+
 fn present_destroy(s: *Server) {
     let state = s.present as *PresentState
     if state == null { return }
-    for i in 0..state.count { present_discard(s, state.queue[i]) }
+    for i in 0..state.count {
+        let job = state.queue[i]
+        // A forced shutdown must not signal a read with no answer.
+        if present_opening(job) { present_free(s, job) }
+        else { present_discard(s, job) }
+    }
     fronts_end(s)
     // Sessions end after the display let go of these, see reset_session and
     // release_output. Never signal them here.
@@ -313,17 +340,18 @@ fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *Pres
     let wait = read32(q, 32, c.big)
     let idle = read32(q, 36, c.big)
     var tail: i64 = 72
+    var release_point: u64
     if q[1] == 5 {
         tail = 88
         job.acquire = dri3_timeline(s, wait)
         job.release = dri3_timeline(s, idle)
         job.acquire_point = present_read64(q, 40, c.big)
-        job.release_point = present_read64(q, 48, c.big)
+        release_point = present_read64(q, 48, c.big)
         if job.acquire == null { send_error(c, PRESENT_OPCODE, 2, wait); return false }
         if job.release == null { send_error(c, PRESENT_OPCODE, 2, idle); return false }
-        if job.acquire_point == 0 || job.release_point == 0 { send_error(c, PRESENT_OPCODE, 2, 0); return false }
-        if job.acquire == job.release && job.acquire_point >= job.release_point {
-            send_error(c, PRESENT_OPCODE, 2, job.release_point as u32)
+        if job.acquire_point == 0 || release_point == 0 { send_error(c, PRESENT_OPCODE, 2, 0); return false }
+        if job.acquire == job.release && job.acquire_point >= release_point {
+            send_error(c, PRESENT_OPCODE, 2, release_point as u32)
             return false
         }
     } else {
@@ -351,6 +379,8 @@ fn present_prepare(s: *Server, c: *Client, w: *Window, q: []const u8, job: *Pres
     }
     pixman_region32_translate(&job.update, job.x, job.y)
     if job.acquire != null {
+        job.release_point = timeline_hold(job.release, release_point, PRESENT_JOBS)
+        if job.release_point == null { send_error(c, PRESENT_OPCODE, 11, idle); return false }
         job.acquire.refs += 1
         job.release.refs += 1
     } else {
@@ -635,8 +665,9 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     if state == null { return -1 }
     state.now = now_ns
     direct_advance(s, now_ns)
-    if state.count == 0 { return -1 }
     var timeout: i64 = -1
+    if s.reset_pending && present_reset_waits(s) { timeout = present_later(now_ns, CARD_LOOK_NS) }
+    if state.count == 0 { return timeout }
     var n: i64
     var progressed: bool
     var sent_count: i64
@@ -658,7 +689,9 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             n += 1
             continue
         }
-        if fronts_reading(state, job) {
+        if present_opening(job) || fronts_reading(state, job) {
+            // The worker or renderer wakes us. Even Skip and cancellation
+            // must leave an already submitted read alone until then.
             job.waiting.holds = true
             present_keep(state, job, n)
             n += 1
@@ -719,11 +752,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
             // The event of the flip under way, or its time limit, wakes the loop.
             if direct == DIRECT_WAIT { job.waiting.holds = true; wait = direct_until(state, now_ns) }
             else if ahead { job.refused = true; wait = time }
-            else if job.pixmap != null && direct_ahead(state, job) != 0 {
-                // The order of the images would get lost in their timeline.
-                if direct_leave_async(s, direct_ahead(state, job), false) { wait = present_later(now_ns, CARD_LOOK_NS) }
-                job.waiting.holds = true
-            } else {
+            else {
                 var touch = direct_touches(s, job.target.window)
                 if job.pixmap != null && job.pixmap.backing != null { touch |= direct_touches_pixmap(s, job.pixmap) }
                 if job.pixmap != null && touch != 0 && direct_leave_async(s, touch, false) {

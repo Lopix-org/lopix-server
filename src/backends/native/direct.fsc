@@ -84,7 +84,7 @@ struct DirectState {
     leaving: bool,
     // Waiting on the card thread to map the current frame before leaving.
     want_leave: bool, want_disturbed: bool,
-    // The event of `next` was lost. The window has its pixels.
+    // The event of `next` was lost. Its save has started.
     lost: bool,
     expires: i64, barred: i64, losses: i64, good: i64,
     // The begin of this stay, and how many short ones came one after the other.
@@ -326,19 +326,6 @@ fn direct_sharers(state: *PresentState, job: *PresentJob) -> u32 {
     return found
 }
 
-// The outputs that hold a frame with the same release timeline. A signal for this
-// one, which is later, would release the earlier one too. So when it is copied, and
-// given back at once, it has to wait until they hold no image any more.
-fn direct_ahead(state: *PresentState, job: *PresentJob) -> u32 {
-    if job.release == null { return 0 }
-    var found: u32
-    for i in 0..DIRECT_JOBS {
-        let other = direct_job(state, i)
-        if other != null && other.release == job.release { found |= 1u32 << (i / 2) }
-    }
-    return found
-}
-
 // Copy an unmapped held image into its window through the GPU renderer so an
 // unplanned leave does not stall the event loop on a driver CPU mapping.
 fn direct_save_gpu(s: *Server, w: *Window, job: *PresentJob) -> bool {
@@ -423,10 +410,14 @@ fn direct_save(s: *Server, job: *PresentJob) {
 // Finish a deferred direct_save once the card thread has opened its image.
 fn direct_save_tick(s: *Server, job: *PresentJob, output_index: i64) {
     if !job.saving { return }
-    if job.steps.cancelled { job.saving = false; return }
+    if job.steps.cancelled || job.superseded {
+        if present_opening(job) { return }
+        card_let(job.pixmap.dma as *DriBuffer, job.opening)
+        job.saving = false
+        return
+    }
     if present_opens(job) { return }
     job.saving = false
-    if job.superseded { card_let(job.pixmap.dma as *DriBuffer, job.opening); return }
     direct_save_now(s, job)
     let owner = s.native_ctx as *Kms
     if owner != null && output_index >= 0 && output_index < kms_count(owner) {
@@ -458,15 +449,7 @@ fn direct_give_back(s: *Server, k: *Kms, frame: *DirectFrame) -> *PresentJob {
     let id = frame.id
     frame[0] = DirectFrame {}
     direct_on(s, k).ops.release(k, job.pixmap.dma as *DriBuffer, id)
-    present_release(job)
-    if job.release != null {
-        var old = (s.present as *PresentState).behind
-        while old != null {
-            if old.release == job.release && old.read > job.read { job.read = old.read }
-            old = old.after
-        }
-    }
-    if !front_busy(s, job) && !job.saving { job.read = 0; present_signal(s, job) }
+    front_release(s, job)
     return job
 }
 
@@ -539,6 +522,26 @@ fn direct_hides(s: *Server, k: *Kms) -> bool {
     return direct_held(d) && !d.leaving
 }
 
+fn direct_needs_save(job: *PresentJob) -> bool {
+    return job != null && job.saving && !job.superseded && !job.steps.cancelled
+}
+
+// A lost event can make the output dirty in the very turn that starts
+// saving its image. Keep that damage until the window has the pixels.
+// Blanking can retire the frame first, so check retired saves on wake too.
+fn direct_paint_waits(s: *Server, k: *Kms) -> bool {
+    let state = s.present as *PresentState
+    if state == null || s.saver.active { return false }
+    let d = &state.direct[k.index]
+    if direct_needs_save(d.front.job) || direct_needs_save(d.next.job) { return true }
+    var job = state.behind
+    while job != null {
+        if direct_needs_save(job) && crtc_number(job.crtc) == k.index { return true }
+        job = job.after
+    }
+    return false
+}
+
 fn direct_advance(s: *Server, now: i64) -> bool {
     let owner = s.native_ctx as *Kms
     if owner == null { return false }
@@ -571,6 +574,9 @@ fn direct_lost(s: *Server, k: *Kms, now: i64) {
     direct_save(s, d.next.job)
     d.lost = true
     d.leaving = true
+    d.want_leave = false
+    d.want_disturbed = false
+    direct_goes_on(s, d)
     d.good = 0
     d.barred = max_i64(d.barred, now + (DIRECT_BAR_NS << min_i64(d.losses, 6)))
     d.losses += 1
