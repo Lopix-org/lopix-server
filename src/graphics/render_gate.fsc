@@ -14,6 +14,7 @@ import core.windows
 import core.xres
 import display.aim
 import display.composite
+import display.saver
 import display.scanout
 import gpu.dri3
 import graphics.draw
@@ -236,17 +237,67 @@ fn gate_word(c: *Client, q: []const u8, at: i64) -> u32 {
     return read32(q, at, c.big)
 }
 
-// A client may include the current dimensions with a position request.
-// Match win_configure before reserving any of the window's pixels.
-fn gate_resizes(w: *const Window, c: *Client, q: []const u8) -> bool {
-    let mask = read16(q, 8, c.big)
-    if (mask & 12) == 0 { return false }
-    var at = 12 + win_value_bytes((mask & 3) as u32)
-    if (mask & 4) != 0 {
-        if gate_word(c, q, at) as u16 != w.width { return true }
-        at += 4
+// scanout_previous reads only this window and the layers below it, in
+// the requested rectangle. Even a border tile can be a named backing.
+fn gate_previous(ctx: *void, w: *Window, area: *const PxRegion, border: bool, gone: bool) {
+    let g = ctx as *Gate
+    if border { gate_pixmap(g, w.meta.border_pixmap, false); return }
+    gate_image(g, w.image, false)
+    if gone || w.pixels == null { gate_backdrop(g, w) }
+}
+
+// A child can move pixels in its parent's storage. A guest with an image
+// of its own can also be copied into the backing of an ancestor.
+fn gate_shared(w: *Window) -> bool {
+    if w.store != null && (w.store.window != w || w.meta.parent_relative) { return true }
+    var at = w.meta.parent
+    while at != null {
+        if at.store != null { return true }
+        at = at.meta.parent
     }
-    return (mask & 8) != 0 && gate_word(c, q, at) as u16 != w.height
+    return false
+}
+
+// Match win_configure, including requests that repeat the current dimensions.
+// Moving a separate image changes no storage coordinates. Its old pixels
+// stay on the device and other clients need not yield their submissions.
+fn gate_configure(g: *Gate, c: *Client, w: *Window, q: []const u8) {
+    if w == null || w.meta.parent == null || w.id == OVERLAY_ID || w.id == SAVER_ID || q.len < 12 { return }
+    let mask = read16(q, 8, c.big)
+    if (mask & 0xff80) != 0 || q.len != 12 + win_value_bytes(mask as u32) { return }
+    if !w.override_redirect && win_redirect(g.s, w.meta.parent, c.slot, MASK_REDIRECT) != null { return }
+    var cfg = WinConfig { x: w.x, y: w.y, width: w.width, height: w.height, border: w.border }
+    var pos = 12
+    for i in 0..5 {
+        if (mask & (1u16 << i)) == 0 { continue }
+        let value = read32(q, pos, c.big)
+        pos += 4
+        match i {
+            0 => { cfg.x = value as i16 }
+            1 => { cfg.y = value as i16 }
+            2 => { cfg.width = value as u16 }
+            3 => { cfg.height = value as u16 }
+            _ => { cfg.border = value as u16 }
+        }
+    }
+    if cfg.width == 0 || cfg.height == 0 { return }
+    let resize = (cfg.width != w.width || cfg.height != w.height) && win_redirect(g.s, w, c.slot, MASK_RESIZE) == null
+    // Keep tree-wide ordering for recovery, shared layouts, backing
+    // detachment, restacking and changes that can move or unmap children.
+    if g.r.stream.replay.cursor != null || (g.r.pending != 0 && renderer_derived(g.r)) ||
+       gate_shared(w) || cfg.border != w.border || (mask & 64) != 0 ||
+       (resize && (w.store != null || w.meta.bottom != null)) {
+        gate_all(g)
+        if w.store != null && (g.r.tired || !g.r.draws) { gate_window(g, w, true) }
+    }
+    if !resize { return }
+    gate_window(g, w, true)
+    gate_backdrop(g, w)
+    if w.pixels == null || window_has_background(w) || !window_viewable(w) || w.visual != w.meta.parent.visual { return }
+    var capture = ScanOutput { depth: w.depth, first: w, x: cfg.x as i32 + cfg.border as i32,
+        y: cfg.y as i32 + cfg.border as i32, width: cfg.width as u32, height: cfg.height as u32,
+        inspect: gate_previous, context: g as *void }
+    if !scanout_tree(w.meta.parent, &capture) || capture.failed { gate_scene(g, w.meta.parent) }
 }
 
 fn gate_core(g: *Gate, c: *Client, op: u8, q: []const u8) {
@@ -270,20 +321,7 @@ fn gate_core(g: *Gate, c: *Client, op: u8, q: []const u8) {
                 }
             }
         }
-        // ConfigureWindow. Only a new size needs the old pixels, or parent/siblings
-        // when the window has no background.
-        12 => {
-            gate_all(g)
-            let w = find_window(g.s, first)
-            if w != null && q.len >= 12 {
-                if gate_resizes(w, c, q) {
-                    gate_window(g, w, false)
-                    gate_backdrop(g, w)
-                    if !window_has_background(w) && w.meta.parent != null { gate_scene(g, w.meta.parent) }
-                }
-                if w.store != null && (g.r.tired || !g.r.draws) { gate_window(g, w, true) }
-            }
-        }
+        12 => { gate_configure(g, c, find_window(g.s, first), q) }
         // Pixmaps and graphics contexts. The name of a backing counts as a
         // drawing until it is gone.
         53, 55, 56, 57, 58, 59, 60 => {}
