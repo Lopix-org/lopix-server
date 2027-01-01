@@ -1,6 +1,8 @@
 // Offline, script-free browser fixture. Test the X11 transport, resizing,
 // mouse navigation and keyboard history through normal browser windows.
 import std.io
+import std.env
+import std.fmt
 import std.os
 import std.mem
 import std.process
@@ -9,9 +11,10 @@ import app_display
 import guest_display
 import browser_app
 import focus_replay as replay
+import input_rig as rig
 
 fn rendered(d: *void, color: u64) -> bool {
-    let root = XDefaultRootWindow(d)
+    let root = rig.XDefaultRootWindow(d)
     for i in 0..120 {
         let image = XGetImage(d, root, 450, 415, 8, 8, 0xffffffff, 2)
         if image != null {
@@ -29,6 +32,72 @@ fn rendered(d: *void, color: u64) -> bool {
         os_sleep_ms(25)
     }
     return false
+}
+
+// A virtual-only server can satisfy Chromium's fallback even if the first
+// real mouse would disable hover. Attach it before the browser enumerates
+// devices. The five-byte name also ends the XI1 string list on a word boundary.
+var hover_rig: rig.Rig
+
+fn hover_interact(opts: *ProcOpts, d: *void, input: *GuestInput) {
+    let _ = input
+    let locate = ["timeout", "12", "xdotool", "search", "--sync", "--onlyvisible", "--limit", "1",
+        "--name", "LopixHover", "windowfocus", "windowsize", "800", "590", "windowmove", "0", "0"]
+    let ready = app_command(opts, locate[..]) && rendered(d, 0x1768ad)
+    test_expect(ready, "row action is hidden outside the row")
+    if !ready { return }
+    // Move to the row first, then onto its newly visible button. The browser
+    // hit-tests a mouse move before applying the resulting style change.
+    test_expect(rig.rig_send(&hover_rig, "rel 0 200 0") && rendered(d, 0x28825e),
+        "relative motion, row :hover and any-hover reveal an action")
+    test_expect(rig.rig_send(&hover_rig, "rel 0 220 0") && rendered(d, 0x03562f),
+        "the revealed action accepts pointer events")
+    test_expect(rig.rig_send(&hover_rig, "rel 0 -420 0") && rendered(d, 0x1768ad), "leaving hides the action")
+    test_expect(rig.rig_send(&hover_rig, "key 1 15 1\nkey 1 15 0") && rendered(d, 0xd57812),
+        "Tab reveals the action outside the row")
+    test_expect(rig.rig_send(&hover_rig, "button 0 272 1\nbutton 0 272 0\nrel 0 200 0") && rendered(d, 0x28825e),
+        "the mouse can reveal the action again")
+    test_expect(rig.rig_send(&hover_rig, "button 0 272 1\nrel 0 20 0") && rendered(d, 0x893125),
+        "held-button drag blocks the action even over a hovered row")
+    test_expect(rig.rig_send(&hover_rig, "button 0 272 0") && rendered(d, 0x28825e), "release restores the action")
+    // No new motion. The same hovered row reacts to hierarchy changes.
+    test_expect(rig.rig_send(&hover_rig, "add 2 touch Glass\nremove 0") && rendered(d, 0x893125),
+        "unplugging the last mouse leaves the hovered row without hover capability")
+    test_expect(rig.rig_send(&hover_rig, "add 0 mouse Mouse1") && rendered(d, 0x28825e),
+        "a new mouse reusing the same ID restores hover alongside touch")
+}
+
+fn hover_browser() -> i64 {
+    if !rig.rig_start(&hover_rig) { test_expect(false, "scripted server"); return test_finish() }
+    let home = "/tmp/hover"
+    var template: [64]u8
+    let profile = mkdtemp(app_path(template[..], home, "-XXXXXX"))
+    var html: StrBuf
+    strbuf_init(&html, 1024)
+    defer strbuf_free(&html)
+    // A hovered row alone is red. Green needs both opacity and hit testing.
+    strbuf_push_cstr(&html, "<!doctype html><title>LopixHover</title><style>")
+    strbuf_push_cstr(&html, "#row{position:fixed;inset:0 0 0 25%;background:#1768ad}#row:hover{background:#893125}")
+    strbuf_push_cstr(&html, "#action{position:absolute;right:0;width:70%;height:100%;background:#28825e;opacity:0;pointer-events:none}")
+    strbuf_push_cstr(&html, "#action:hover{background:#03562f}")
+    strbuf_push_cstr(&html, "@media(any-hover:hover){#row:hover:not(:active) #action{opacity:1;pointer-events:auto}}")
+    strbuf_push_cstr(&html, "#action:focus-visible{background:#d57812;opacity:1;pointer-events:auto}")
+    strbuf_push_cstr(&html, "</style><div id=row><button id=action></button></div>")
+    let ready = profile != null && app_bus(profile) && page(profile, "/first.html", strbuf_cstr(&html)) &&
+        rig.rig_send(&hover_rig, "add 0 mouse Mouse\nadd 1 keyboard Keys\nrel 0 -320 100")
+    test_expect(ready, "private Chromium profile and scripted mouse")
+    if ready {
+        let _ = env_set("HOME", profile)
+        let _ = env_set("XDG_RUNTIME_DIR", profile)
+        var opts = ProcOpts { cwd: profile, stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL }
+        browser_session(&opts, hover_rig.display, null, null, hover_interact)
+    }
+    rig.rig_stop(&hover_rig)
+    if profile != null {
+        var opts = ProcOpts { clear_env: true }
+        test_expect(app_command(&opts, ["/usr/bin/rm", "-rf", "--", profile][..]), "remove private browser profile")
+    }
+    return test_finish()
 }
 
 // Check a real viewport change, including the return trip. The timer
@@ -115,6 +184,7 @@ fn guest_firefox(opts: *ProcOpts, d: *void, input: *GuestInput) { browser_run(op
 fn guest_zen(opts: *ProcOpts, d: *void, input: *GuestInput) { browser_run(opts, d, "zen-browser", input) }
 
 fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "--hover") { return hover_browser() }
     if argc == 3 && str_equal(argv[1], "--guest") {
         if str_equal(argv[2], "chromium") { return with_guest_display(guest_chromium) }
         if str_equal(argv[2], "firefox") { return with_guest_display(guest_firefox) }
@@ -146,6 +216,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if str_equal(app_name, "chromium") { return with_display(false, run_chromium) }
         return with_display(true, run_zen)
     }
-    io_eprintln("Usage: build/test-browser_live firefox|chromium|zen [--focus-replay]")
+    io_eprintln("Usage: build/test-browser_live firefox|chromium|zen [--focus-replay] | --hover")
     return 2
 }

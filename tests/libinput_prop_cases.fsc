@@ -118,6 +118,132 @@ fn query_dev(s: *Server, c: *Client, dev: u16) {
     kit_send(s, c, q[..], 48)
 }
 
+// Walk the three XI1 arrays and the interleaved XI2 records independently.
+// Compare with the other client's opposite-endian reply, including every
+// name, the last device and the final padding, even with a full table.
+fn inventories(t: Stage, count: i64) -> bool {
+    let a = t.a
+    let b = t.b
+    var q: [4]u8
+    kit_send(t.s, a, q[..], 2)
+    query_dev(t.s, b, 0)
+    if a.out_len < 32 + 8 * count || a.output[0] != 1 || a.output[1] != 2 ||
+       a.output[8] as i64 != count || kit_u16(b, 8) as i64 != count ||
+       a.out_len != 32 + 4 * kit_u32(a, 4) as i64 || b.out_len != 32 + 4 * kit_u32(b, 4) as i64 { return false }
+    var names = 32 + 8 * count
+    for i in 0..count {
+        let info = 32 + i * 8
+        let use = a.output[info + 6]
+        let classes = a.output[info + 5]
+        if use == 1 || use == 3 {
+            if classes != 1 || names + 8 > a.out_len || a.output[names] != 0 || a.output[names + 1] != 8 ||
+               a.output[names + 2] != 8 || a.output[names + 3] != 255 || kit_u16(a, names + 4) != 248 { return false }
+            names += 8
+        } else if use == 2 {
+            if classes != 0 { return false }
+        } else {
+            if classes != 2 || names + 12 > a.out_len || a.output[names] != 1 || a.output[names + 1] != 4 ||
+               a.output[names + 4] != 2 || kit_u32(a, names + 8) != 0 { return false }
+            let axes = a.output[names + 6] as i64
+            let mode = a.output[names + 7]
+            let buttons = kit_u16(a, names + 2)
+            if a.output[names + 5] as i64 != 8 + 12 * axes || (axes != 2 && axes != 6) { return false }
+            if mode == 0 {
+                if buttons != 12 || axes != 2 { return false }
+            } else if mode != 1 || (axes == 2 && buttons != 3) || (axes == 6 && buttons != 8) { return false }
+            names += 12
+            for j in 0..axes {
+                var resolution = 0u32
+                var lo = 0
+                var hi = 65535
+                if mode == 0 { resolution = 1000; lo = -1; hi = -1 }
+                else if j == 3 || j == 4 { lo = -64; hi = 64 }
+                if kit_u32(a, names) != resolution || kit_u32(a, names + 4) != lo as u32 ||
+                   kit_u32(a, names + 8) != hi as u32 { return false }
+                names += 12
+            }
+        }
+    }
+    var at = 32
+    for i in 0..count {
+        let info = 32 + i * 8
+        let id = kit_u16(b, at)
+        let n = kit_u16(b, at + 8) as i64
+        if at + 12 + pad4(n) > b.out_len || names + 1 + n > a.out_len || id != a.output[info + 4] as u16 ||
+           (id >= 4 && kit_u16(b, at + 4) != a.output[info + 7] as u16) || a.output[names] as i64 != n ||
+           mem_cmp_bytes(a.output + names + 1, b.output + at + 12, n) != 0 { return false }
+        if id == 4 && (n != 26 || mem_cmp_bytes(a.output + names + 1, "Virtual core XTEST pointer", n) != 0) { return false }
+        if id == 5 && (n != 27 || mem_cmp_bytes(a.output + names + 1, "Virtual core XTEST keyboard", n) != 0) { return false }
+        for j in n..pad4(n) { if b.output[at + 12 + j] != 0 { return false } }
+        names += n + 1
+        let classes = kit_u16(b, at + 6) as i64
+        at += 12 + pad4(n)
+        for k in 0..classes {
+            let len = 4 * kit_u16(b, at + 2) as i64
+            if len < 8 || at + len > b.out_len { return false }
+            at += len
+        }
+    }
+    // The XML specifies alignment. Chromium additionally needs one
+    // readable byte after the last counted string, even at alignment 0.
+    if at != b.out_len || pad4(names + 1) != a.out_len { return false }
+    for i in names..a.out_len { if a.output[i] != 0 { return false } }
+    return true
+}
+
+fn inventory_cases(big: bool) {
+    let t = stage(big)
+    let s = t.s
+    if s == null { test_expect(false, "server"); return }
+    defer server_free(s)
+    feed("add 1 keyboard Keyboard")
+    test_expect(inventories(t, 4) && kit_u32(t.a, 40) == prop_atom(s, "KEYBOARD") &&
+        kit_u32(t.a, 56) == prop_atom(s, "KEYBOARD") && t.a.output[46] == 1 && t.a.output[62] == 3,
+        "both protocols retain the fixed keyboard and XTEST pair")
+    for line in ["add 0 mouse Mice", "add 0 mouse Mouse", "add 0 mouse Mouse1", "add 0 mouse Mouse12"] {
+        feed(line)
+        test_expect(inventories(t, 5) && kit_u32(t.a, 64) == prop_atom(s, "MOUSE") && t.a.output[70] == 4,
+            "scripted relative mouse at every name alignment")
+        feed("remove 0")
+    }
+    // A pointer with tapping but without libinput's gesture capability.
+    if script_parse(&script, "add 0 mouse Tap Pad"[..]) {
+        script.devices[0].tap_fingers = 2
+        native_event(&native, &script.event as *void)
+    }
+    test_expect(inventories(t, 5) && kit_u32(t.a, 64) == prop_atom(s, "TOUCHPAD"),
+        "a gestureless touchpad is identified by its capabilities")
+    feed("remove 0")
+    feed("add 0 touch Glass")
+    test_expect(inventories(t, 5) && kit_u32(t.a, 64) == prop_atom(s, "TOUCHSCREEN"), "touch-only inventory")
+    feed("add 2 mouse Mouse")
+    feed("add 3 touchpad Pad")
+    feed("add 4 pad Gestures")
+    feed("add 5 tablet Slate")
+    feed("pen 5 near 0.25 0.5 0 10 -20 1")
+    test_expect(inventories(t, 10) && kit_u32(t.a, 72) == prop_atom(s, "MOUSE") &&
+        kit_u32(t.a, 80) == prop_atom(s, "TOUCHPAD") && t.a.output[93] == 0 && t.a.output[94] == 2 &&
+        kit_u32(t.a, 96) == prop_atom(s, "STYLUS") && kit_u32(t.a, 104) == prop_atom(s, "ERASER") &&
+        kit_u16(t.a, 114) == 8 && t.a.output[118] == 6 && t.a.output[119] == 1,
+        "tablet source changes the master's axes, each physical slave keeps its own classes")
+    feed("remove 2")
+    test_expect(inventories(t, 9) && t.a.output[76] == 8, "unplug leaves a hole without renumbering the touchpad")
+    feed("add 2 touch Panel")
+    test_expect(inventories(t, 10) && t.a.output[76] == 7 && kit_u32(t.a, 72) == prop_atom(s, "TOUCHSCREEN"),
+        "reused ID has the new device's name and type")
+    native_input_close(&native)
+    test_expect(inventories(t, 4), "disconnecting the seat leaves only the fixed devices")
+
+    var long_name: [DEVICE_NAME + 4]u8
+    for i in 0..long_name[..].len { long_name[i] = 'P' }
+    for i in 0..DEVICE_LIMIT {
+        let _ = device_add(s, DEVICE_PEN, long_name[..], 0, 1, 2)
+    }
+    let last = device_find(s, DEVICE_FIRST + (DEVICE_LIMIT - 1) as u16)
+    test_expect(last != null && str_len(&last.name[0]) == DEVICE_NAME - 1 && inventories(t, 4 + DEVICE_LIMIT) &&
+        t.a.output[36 + (DEVICE_LIMIT + 3) * 8] == 53, "largest class lists and truncated names fit all 48 physical slots")
+}
+
 fn reply_has_class(c: *Client, dev: u16, kind: u16, expect_source: u16) -> bool {
     if c.out_len < 32 || c.output[0] != 1 { return false }
     let count = kit_u16(c, 8) as i64
@@ -833,6 +959,7 @@ fn lifecycle_and_reset_cases(big: bool) {
 
 fn main() -> i64 {
     for big in [false, true] {
+        inventory_cases(big)
         slave_device_cases(big)
         property_exposure_cases(big)
         property_roundtrip_cases(big)

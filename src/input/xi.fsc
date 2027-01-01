@@ -1,5 +1,5 @@
-// X Input Extension. One master pair with virtual pointer and keyboard
-// sources. Device IDs and event mask bits are independent of core keycodes.
+// X Input Extension. One master pair, two fixed XTEST sources and the
+// physical slaves in input.devices. XI1 and XI2 share the same inventory.
 import std.math
 import core.slots
 import std.mem
@@ -24,7 +24,7 @@ const XI_MASTER_POINTER = 2u16
 const XI_MASTER_KEYBOARD = 3u16
 const XI_POINTER = 4u16
 const XI_KEYBOARD = 5u16
-const XI_SLOTS = 54
+const XI_SLOTS = DEVICE_FIRST as i64 + DEVICE_LIMIT
 const XI_TOUCH_EVENTS = 0x001c0000u32
 const XI_TOUCH_OWNER = 0x00200000u32
 const XI_RAW_TOUCH = 0x01c00000u32
@@ -61,7 +61,8 @@ struct XiState {
     dx: i64, dy: i64,
     labels: [INPUT_BUTTONS]u32, axes: [4]u32,
     scroll: [2]f64, source_scroll: [2]f64,
-    pointer_type: u32, keyboard_type: u32, enabled: u32,
+    pointer_type: u32, keyboard_type: u32, touch_type: u32, touchpad_type: u32,
+    pen_type: u32, eraser_type: u32, gesture_type: u32, enabled: u32,
     minor: [MAX_CLIENTS]u16,
     source_grabs: [XI_SLOTS]XiSourceGrab,
     prop_heads: [XI_SLOTS]*XiProperty,
@@ -82,7 +83,15 @@ fn xi_init(s: *Server) -> bool {
     }
     state.pointer_type = atom_intern(s, "MOUSE"[..], false)
     state.keyboard_type = atom_intern(s, "KEYBOARD"[..], false)
+    state.touch_type = atom_intern(s, "TOUCHSCREEN"[..], false)
+    state.touchpad_type = atom_intern(s, "TOUCHPAD"[..], false)
+    state.pen_type = atom_intern(s, "STYLUS"[..], false)
+    state.eraser_type = atom_intern(s, "ERASER"[..], false)
+    state.gesture_type = atom_intern(s, "GESTURE"[..], false)
     state.enabled = atom_intern(s, "Device Enabled"[..], false)
+    if state.pointer_type == 0 || state.keyboard_type == 0 || state.touch_type == 0 ||
+        state.touchpad_type == 0 || state.pen_type == 0 || state.eraser_type == 0 ||
+        state.gesture_type == 0 || state.enabled == 0 { heap_free(state as *u8); return false }
     let labels: [INPUT_BUTTONS]*const u8 = [
         "Button Left", "Button Middle", "Button Right", "Button Wheel Up",
         "Button Wheel Down", "Button Horiz Wheel Left", "Button Horiz Wheel Right",
@@ -337,12 +346,13 @@ fn xi_entry_mask(e: *const XiSelection, device: u16) -> u32 {
     return mask
 }
 
-fn xi_name(device: u16) -> *const u8 {
+fn xi_name(s: *Server, device: u16) -> *const u8 {
     match device {
-        2 => { return "Virtual core pointer" }
-        3 => { return "Virtual core keyboard" }
-        4 => { return "Virtual core XTEST pointer" }
-        _ => { return "Virtual core XTEST keyboard" }
+        XI_MASTER_POINTER => { return "Virtual core pointer" }
+        XI_MASTER_KEYBOARD => { return "Virtual core keyboard" }
+        XI_POINTER => { return "Virtual core XTEST pointer" }
+        XI_KEYBOARD => { return "Virtual core XTEST keyboard" }
+        _ => { return &device_find(s, device).name[0] }
     }
 }
 
@@ -477,20 +487,16 @@ fn xi_version(s: *Server, c: *Client, q: []const u8) {
 }
 
 fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, minor: u16) -> i64 {
-    if device >= DEVICE_FIRST { return device_info(s, b, device, big, minor) }
-    let name = xi_name(device)
+    let name = xi_name(s, device)
     let len = str_len(name)
-    let key = (device & 1) != 0
-    var role = XI_MASTER_POINTER
-    if device == 2 || device == 5 { role = XI_MASTER_KEYBOARD }
     write16(b, 0, device, big)
-    write16(b, 2, device - 1, big)
-    write16(b, 4, role, big)
+    write16(b, 2, device_role(device), big)
+    write16(b, 4, device_attachment(device), big)
     write16(b, 8, len as u16, big)
     b[10] = 1
     mem_copy_bytes(b.ptr + 12, name, len)
     let off = 12 + pad4(len)
-    if key {
+    if device == XI_MASTER_KEYBOARD || device == XI_KEYBOARD {
         write16(b, 6, 1, big)
         write16(b, off + 2, 250, big)
         write16(b, off + 4, XI_KEYBOARD, big)
@@ -499,7 +505,9 @@ fn xi_device_info(s: *Server, b: []u8, device: u16, big: bool, minor: u16) -> i6
         return off + 1000
     }
     var count: u16
-    let used = xi_pointer_classes(s, b[off..], device, big, minor, &count)
+    var used: i64
+    if device >= DEVICE_FIRST { used = device_classes(s, b[off..], device, big, minor, &count) }
+    else { used = xi_pointer_classes(s, b[off..], device, big, minor, &count) }
     write16(b, 6, count, big)
     return off + used
 }
@@ -566,67 +574,138 @@ fn xi_pointer_classes(s: *Server, b: []u8, device: u16, big: bool, minor: u16, c
     return off
 }
 
+// Compact the live IDs in protocol order, skipping gaps left by hotplug.
+// Selectors 0 and 1 mean all devices and all masters respectively.
+fn xi_inventory(s: *Server, selector: u16, ids: []u16) -> i64 {
+    var count: i64
+    for i in 2..XI_SLOTS {
+        let id = i as u16
+        if (selector == 1 && id >= XI_POINTER) || (selector > 1 && selector != id) { continue }
+        if !device_present(s, id) { continue }
+        ids[count] = id
+        count += 1
+    }
+    return count
+}
+
+// XI2 names are padded separately. Allow for both keyboards and, on every
+// pointer, all button labels, pen axes, scroll classes and a gesture class.
+const XI2_POINTER_BYTES = 12 + 4 * INPUT_BUTTONS + 44 * PEN_AXES + 2 * 24 + 8
+const XI2_LIST_BYTES = 32 + (XI_SLOTS - 2) * (12 + DEVICE_NAME) + 2 * 1000 + (XI_SLOTS - 4) * XI2_POINTER_BYTES
+
 fn xi_query_devices(s: *Server, c: *Client, q: []const u8) {
     let id = read16(q, 4, c.big)
     if !xi_device(s, c, id, true) { return }
-    var reply: [32768]u8
+    var ids: [XI_SLOTS]u16
+    let count = xi_inventory(s, id, ids[..])
+    var reply: [XI2_LIST_BYTES]u8
     var used = 32
-    var count: u16
     let minor = (s.xi as *XiState).minor[c.slot]
-    for i in 2..XI_SLOTS {
-        if !device_present(s, i as u16) || (id == 1 && i >= 4) || (id > 1 && i != id as i64) { continue }
-        used += xi_device_info(s, reply[used..], i as u16, c.big, minor)
-        count += 1
+    for i in 0..count {
+        used += xi_device_info(s, reply[used..], ids[i], c.big, minor)
     }
     reply_header(c, reply[..], 0, used - 32)
-    write16(reply[..], 8, count, c.big)
+    write16(reply[..], 8, count as u16, c.big)
     send_bytes(c, reply[..used])
 }
 
-fn xi_list_devices(s: *Server, c: *Client) {
+fn xi_pointer_type(state: *XiState, d: *InputDevice) -> u32 {
+    if d == null { return state.pointer_type }
+    match d.kind {
+        DEVICE_TOUCH => { return state.touch_type }
+        DEVICE_PEN => { return state.pen_type }
+        DEVICE_ERASER => { return state.eraser_type }
+        // Calling a gesture-only source a pointing touchpad implies hover.
+        DEVICE_PAD => { return state.gesture_type }
+        DEVICE_TOUCHPAD => { return state.touchpad_type }
+    }
+    // A touchpad without gestures can still advertise tapping or DWT.
+    if (d.config.mask & ((1u8 << DEVICE_CFG_TAP) | (1u8 << DEVICE_CFG_DWT))) != 0 { return state.touchpad_type }
+    return state.pointer_type
+}
+
+// XI1 class lengths are in bytes. Smooth scrolling and gestures have no
+// legacy classes. Relative pointers use X/Y and the wheel button mapping.
+fn xi_legacy_info(s: *Server, info: []u8, classes: []u8, id: u16, big: bool) -> i64 {
     let state = s.xi as *XiState
-    var b: [512]u8
-    let uses: [4]u8 = [0, 1, 4, 3]
-    b[8] = 4
-    var off = 64
-    for i in 0..4 {
-        let d = 32 + i * 8
-        b[d + 4] = (i + 2) as u8
-        b[d + 6] = uses[i]
-        if (i & 1) != 0 {
-            write32(b[..], d, state.keyboard_type, c.big)
-            b[d + 5] = 1
-            b[off + 1] = 8
-            b[off + 2] = 8
-            b[off + 3] = 255
-            write16(b[..], off + 4, 248, c.big)
-            off += 8
+    info[4] = id as u8
+    if id >= XI_POINTER { info[7] = device_attachment(id) as u8 }
+    if id == XI_MASTER_KEYBOARD || id == XI_KEYBOARD {
+        write32(info, 0, state.keyboard_type, big)
+        info[5] = 1
+        info[6] = 1 // IsXKeyboard
+        if id == XI_KEYBOARD { info[6] = 3 }
+        classes[1] = 8
+        classes[2] = 8
+        classes[3] = 255
+        write16(classes, 4, 248, big)
+        return 8
+    }
+
+    let physical = device_find(s, id)
+    write32(info, 0, xi_pointer_type(state, physical), big)
+    if physical != null && physical.kind == DEVICE_PAD {
+        info[6] = 2 // IsXExtensionDevice, no XI1 pointer classes
+        return 0
+    }
+    info[5] = 2
+    if id != XI_MASTER_POINTER { info[6] = 4 } // IsXExtensionPointer
+    var source = id
+    if id == XI_MASTER_POINTER { source = device_source(s) }
+    let d = device_find(s, source)
+    let absolute = device_is_absolute(s, source)
+    var axes = 2
+    if device_pen(d) { axes = PEN_AXES }
+    classes[0] = 1
+    classes[1] = 4
+    write16(classes, 2, device_buttons(d) as u16, big)
+    classes[4] = 2
+    classes[5] = (8 + 12 * axes) as u8
+    classes[6] = axes as u8
+    classes[7] = absolute as u8
+    for j in 0..axes {
+        let at = 12 + j * 12
+        if !absolute {
+            write32(classes, at, 1000, big)
+            write32(classes, at + 4, 0xffffffff, big)
+            write32(classes, at + 8, 0xffffffff, big)
+        } else if pen_tilt(j) {
+            write32(classes, at + 4, (-64) as u32, big)
+            write32(classes, at + 8, 64, big)
         } else {
-            write32(b[..], d, state.pointer_type, c.big)
-            b[d + 5] = 2
-            b[off] = 1
-            b[off + 1] = 4
-            write16(b[..], off + 2, INPUT_BUTTONS as u16, c.big)
-            b[off + 4] = 2
-            b[off + 5] = 32
-            b[off + 6] = 2
-            for j in 0..2 {
-                write32(b[..], off + 12 + j * 12, 1000, c.big)
-                write32(b[..], off + 16 + j * 12, 0xffffffff, c.big)
-                write32(b[..], off + 20 + j * 12, 0xffffffff, c.big)
-            }
-            off += 36
+            write32(classes, at + 8, DEVICE_RANGE as u32, big)
         }
     }
-    for i in 2..6 {
-        let name = xi_name(i as u16)
+    return 12 + 12 * axes
+}
+
+// One DeviceInfo, ButtonInfo and largest ValuatorInfo per device. The
+// length byte replaces the name's terminating NUL. Only the whole list
+// of counted strings gets padding, never an individual XI1 name.
+const XI1_DEVICE_BYTES = 8 + 4 + 8 + 12 * PEN_AXES + DEVICE_NAME
+
+fn xi_list_devices(s: *Server, c: *Client) {
+    var ids: [XI_SLOTS]u16
+    let count = xi_inventory(s, 0, ids[..])
+    var b: [32 + (XI_SLOTS - 2) * XI1_DEVICE_BYTES + 4]u8
+    b[8] = count as u8
+    var off = 32 + 8 * count
+    for i in 0..count {
+        let at = 32 + i * 8
+        off += xi_legacy_info(s, b[at..at + 8], b[off..], ids[i], c.big)
+    }
+    for i in 0..count {
+        let name = xi_name(s, ids[i])
         let n = str_len(name)
         b[off] = n as u8
         mem_copy_bytes(&b[off + 1], name, n)
         off += 1 + n
     }
-    reply_header(c, b[..], 2, off - 32)
-    send_bytes(c, b[..pad4(off)])
+    // Chromium's XI1 reader consumes a trailing byte even when the last
+    // name ends on a word boundary. Keep that zero within the reply.
+    let size = pad4(off + 1)
+    reply_header(c, b[..], 2, size - 32)
+    send_bytes(c, b[..size])
 }
 
 fn xi_button_mapping(s: *Server, c: *Client, id: u16, physical: *InputDevice) {
@@ -636,9 +715,7 @@ fn xi_button_mapping(s: *Server, c: *Client, id: u16, physical: *InputDevice) {
     }
     // Report the same physical buttons as XIQueryDevice, using the mapping
     // that translates their presses to logical button numbers.
-    var count = INPUT_BUTTONS
-    if device_pen(physical) { count = PEN_BUTTONS }
-    else if physical != null && physical.kind == DEVICE_TOUCH { count = DEVICE_BUTTONS }
+    let count = device_buttons(physical)
     let state = s.input as *InputState
     var b: [32 + INPUT_BUTTONS]u8
     reply_header(c, b[..], 28, pad4(count))
@@ -1457,8 +1534,9 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
     var master = XI_MASTER_POINTER
     var source = device_source(s)
     if key { master = XI_MASTER_KEYBOARD; source = XI_KEYBOARD }
-    // A pointer grab leaves only its owner, with or without a selection here.
-    let grabbed = !key && owner >= 0
+    // A core grab filters core crossings, but independent XI2 selections
+    // still see them. An XI2 grab restricts these events to its owner.
+    let grabbed = !key && owner >= 0 && g.xi
     var count: i64 = 1
     if !grabbed {
         if w.meta.xi == null { return }
@@ -1473,11 +1551,14 @@ fn xi_notify(s: *Server, w: *Window, kind: u8, detail: u8, mode: u8, child: u32,
         if grabbed {
             // A button grab keeps delivering crossings on selected windows
             // even though the press and release stay on the original window.
-            if g.owner_events || (g.xi && g.implicit) { mask = xi_mask(w, i, master) }
+            if g.owner_events || g.implicit { mask = xi_mask(w, i, master) }
             if g.window == w { mask |= g.xi_mask }
         } else { mask = xi_entry_mask(&w.meta.xi.items[k], master) }
         if (mask & (1u32 << kind)) != 0 {
-            xi_packet(s, c, w, child, master, source, kind, detail, mode, time, null)
+            // Only the core virtual crossing reports the child on its path.
+            var subwindow: u32
+            if key { subwindow = child }
+            xi_packet(s, c, w, subwindow, master, source, kind, detail, mode, time, null)
             // A window can appear under a stationary pointer. Give XI 2.1
             // listeners a baseline before the first delta, even in that
             // case. No raw input, button or core motion is generated.

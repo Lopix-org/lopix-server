@@ -279,7 +279,7 @@ fn win_map(s: *Server, w: *Window, slot: i64) {
     if window_viewable(w) { win_expose_tree(s, w) }
     storage_end(s, &change, true)
     composite_window_mapped(s, w)
-    input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
+    input_retarget(s, old_pointer)
 }
 
 fn win_unmap(s: *Server, w: *Window, from_configure: u8) { win_take_off(s, w, from_configure, true) }
@@ -288,6 +288,14 @@ fn win_unmap(s: *Server, w: *Window, from_configure: u8) { win_take_off(s, w, fr
 fn win_take_off(s: *Server, w: *Window, from_configure: u8, keep: bool) {
     if !w.mapped || w.id == ROOT { return }
     let old_pointer = pointer_window(s)
+    win_unmap_at(s, w, from_configure, keep, old_pointer)
+    input_retarget(s, old_pointer)
+    if s.input != null { input_drain(s) }
+}
+
+// UnmapGravity may remove several siblings in a single resize. Keep grab
+// and focus cleanup per child, but leave crossing delivery to the caller.
+fn win_unmap_at(s: *Server, w: *Window, from_configure: u8, keep: bool, old_pointer: *Window) {
     w.meta.retained_image = w.pixels != null
     var change: StoreChange
     let defer_expose = from_configure != 0 && (w.meta.parent == null || w.meta.parent.store == null)
@@ -298,7 +306,6 @@ fn win_take_off(s: *Server, w: *Window, from_configure: u8, keep: bool) {
     if !defer_expose { storage_end(s, &change, keep) }
     composite_window_unmapped_defer(s, w, keep, defer_expose)
     input_unmapped(s, w, old_pointer)
-    input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
 }
 
 fn win_reparent(s: *Server, w: *Window, parent: *Window, x: i16, y: i16, slot: i64) {
@@ -864,7 +871,7 @@ fn win_circulate(s: *Server, c: *Client, w: *Window, direction: u8) {
                 win_notify(s, at, 26, direction)
                 storage_end(s, &change, true)
                 composite_window_moved(s, at, window_outer(at))
-                input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
+                input_retarget(s, old_pointer)
             }
             return
         }
@@ -872,16 +879,21 @@ fn win_circulate(s: *Server, c: *Client, w: *Window, direction: u8) {
     }
 }
 
-fn win_gravity(s: *Server, parent: *Window, dw: i64, dh: i64, dx: i64, dy: i64) -> bool {
-    var shifted = false
+struct WinGravity { shifted: bool, unmapped: bool }
+
+fn win_gravity(s: *Server, parent: *Window, dw: i64, dh: i64, dx: i64, dy: i64, before: *Window) -> WinGravity {
+    var change: WinGravity
     var child = parent.meta.top
     while child != null {
         let next = child.meta.below
         let gravity = child.meta.win_gravity as i64
         if gravity == 0 {
-            let was_shown = storage_shown(child)
-            win_unmap(s, child, 1)
-            if was_shown { child.meta.gravity_unmapped = true; shifted = true }
+            if child.mapped {
+                let was_shown = storage_shown(child)
+                win_unmap_at(s, child, 1, true, before)
+                change.unmapped = true
+                if was_shown { child.meta.gravity_unmapped = true; change.shifted = true }
+            }
         } else {
             let x = gravity_delta(gravity, dw, dx, false)
             let y = gravity_delta(gravity, dh, dy, true)
@@ -890,12 +902,12 @@ fn win_gravity(s: *Server, parent: *Window, dw: i64, dh: i64, dx: i64, dy: i64) 
                 child.y = (child.y as i64 + y) as i16
                 window_shifted(child)
                 win_notify(s, child, 24, 0)
-                shifted = true
+                change.shifted = true
             }
         }
         child = next
     }
-    return shifted
+    return change
 }
 
 fn win_gravity_clear(parent: *Window) {
@@ -933,7 +945,7 @@ fn win_screen_commit(s: *Server, width: u16, height: u16, @consume next: *Image)
     window_shifted(root)
     win_notify(s, root, 22, 0)
     present_configure(s, root)
-    let shifted = win_gravity(s, root, dw, dh, 0, 0)
+    let gravity = win_gravity(s, root, dw, dh, 0, 0, before)
     let overlay = find_window(s, OVERLAY_ID)
     var skip_overlay: *Window
     if overlay != null {
@@ -947,11 +959,12 @@ fn win_screen_commit(s: *Server, width: u16, height: u16, @consume next: *Image)
         if overlay.mapped { win_expose(s, overlay); skip_overlay = overlay }
     }
     win_screen_pointer(s, before)
+    if gravity.unmapped && s.input != null { input_drain(s) }
     win_expose(s, root)
     var now_root: PxRegion
     pixman_region32_init_rect(&now_root, 0, 0, root.width as u32, root.height as u32)
     defer pixman_region32_fini(&now_root)
-    storage_resize_children(s, root, &old_root, &now_root, dw, dh, 0, 0, shifted, skip_overlay)
+    storage_resize_children(s, root, &old_root, &now_root, dw, dh, 0, 0, gravity.shifted, skip_overlay)
     win_gravity_clear(root)
     let viewable = window_viewable(root)
     composite_transition(s, root, old, viewable, viewable)
@@ -963,7 +976,7 @@ fn win_screen_pointer(s: *Server, before: *Window) {
     var x = s.pointer_x as i64
     var y = s.pointer_y as i64
     if !input_confine(s, state.pointer.confine, &x, &y) { input_stop_grab(s, false, now_ms()) }
-    input_cross(s, before, pointer_window(s), 0, now_ms())
+    input_retarget(s, before)
     input_motion(s, x, y, now_ms())
     regions_cursor_changed(s)
 }
@@ -1082,11 +1095,13 @@ fn win_configure(s: *Server, c: *Client, w: *Window, q: []const u8) {
     if resized || dx != 0 || dy != 0 || db != 0 || moved {
         win_notify(s, w, 22, 0)
         present_configure(s, w)
-        input_cross(s, old_pointer, pointer_window(s), 0, now_ms())
+        var gravity: WinGravity
+        if resized { gravity = win_gravity(s, w, dw, dh, dx, dy, old_pointer) }
+        input_retarget(s, old_pointer)
+        if gravity.unmapped && s.input != null { input_drain(s) }
         if resized {
-            let shifted = win_gravity(s, w, dw, dh, dx, dy)
             if window_viewable(w) { win_expose(s, w) }
-            storage_resize_end(s, &change, &own_change, dw, dh, dx, dy, shifted)
+            storage_resize_end(s, &change, &own_change, dw, dh, dx, dy, gravity.shifted)
             win_gravity_clear(w)
         } else {
             storage_end(s, &change, true)
