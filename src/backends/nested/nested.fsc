@@ -64,9 +64,12 @@ const HOST_XI_MOTION = 6
 const HOST_XI_ENTER = 7
 const HOST_XI_LEAVE = 8
 const HOST_XI_HIERARCHY_CHANGED = 11
+const HOST_SPARE_LIMIT = 16 * 1024 * 1024
 
 struct HostDisplay {
     lib: *void, dpy: *void, visual: *void, window: u64, gc: *void, image: *HostImage, pixels: *u32,
+    // valid means the host has the last viewport. A spare for comparing
+    // pixels is optional even when the host can keep the rest of the frame.
     previous: *u32, valid: bool, origin_x: u16, origin_y: u16,
     // The host shows black, because no output is on.
     blank: bool,
@@ -194,7 +197,7 @@ fn host_open(s: *Server, h: *HostDisplay) -> bool {
     if h.pixels == null { return false }
     h.image.data = h.pixels as *u8
     // A spare image is optional. Limit the extra allocation on large roots.
-    if count <= 16 * 1024 * 1024 { h.previous = heap_alloc_zeroed(count * 4) as *u32 }
+    if count <= HOST_SPARE_LIMIT { h.previous = heap_alloc_zeroed(count * 4) as *u32 }
     h.gc = default_gc(d, screen)
     h.fd = connection(d) as i64
     let root_window = root(d)
@@ -731,7 +734,7 @@ fn host_ensure_image(s: *Server, h: *HostDisplay) {
         return
     }
     var previous: *u32
-    if count <= 16 * 1024 * 1024 { previous = heap_alloc_zeroed(count * 4) as *u32 }
+    if count <= HOST_SPARE_LIMIT { previous = heap_alloc_zeroed(count * 4) as *u32 }
     image.data = pixels as *u8
     h.image.data = null
     h.destroy_image(h.image)
@@ -778,7 +781,7 @@ fn host_cursor_rect(s: *Server, h: *HostDisplay, time_ms: u32,
 
 fn host_upload_rect(s: *Server, h: *HostDisplay, pitch: i64, area: ScanRect,
                     origin_x: u16, origin_y: u16, cursor: bool, time_ms: u32) {
-    if area.width <= 0 || area.height <= 0 || h.image == null || h.previous == null { return }
+    if area.width <= 0 || area.height <= 0 || h.image == null { return }
     let dest_x = area.x - origin_x as i64
     let dest_y = area.y - origin_y as i64
     let image_width = h.image.width as i64
@@ -794,6 +797,7 @@ fn host_upload_rect(s: *Server, h: *HostDisplay, pitch: i64, area: ScanRect,
     host_put(h, area.x as i32, area.y as i32,
         dest_x as i32, dest_y as i32, area.width as u32, area.height as u32)
     s.nested_sent += area.width * area.height
+    if h.previous == null { return }
     let previous = h.previous + area.y * pitch + area.x
     for row in 0..area.height {
         mem_copy_bytes((previous + row * pitch) as *u8, (dst + row * pitch) as *u8, area.width * 4)
@@ -802,27 +806,24 @@ fn host_upload_rect(s: *Server, h: *HostDisplay, pitch: i64, area: ScanRect,
 
 // Only the clipped old and new footprints are repainted and uploaded. The
 // two rectangles stay separate even when the pointer moved far away.
-fn host_paint_cursor(s: *Server, h: *HostDisplay, pitch: i64,
-                     width: u16, height: u16, origin_x: u16, origin_y: u16) {
-    let time = now_ms()
+fn host_paint_cursor(s: *Server, h: *HostDisplay, pitch: i64, view: HostViewport, time: u32) {
     let old = h.painted
-    let next = host_cursor_rect(s, h, time, origin_x as i64, origin_y as i64,
-        width as i64, height as i64)
+    let next = host_cursor_rect(s, h, time, view.x as i64, view.y as i64,
+        view.width as i64, view.height as i64)
     if old.width > 0 && old.height > 0 {
-        host_upload_rect(s, h, pitch, old, origin_x, origin_y, h.inside, time)
+        host_upload_rect(s, h, pitch, old, view.x, view.y, h.inside, time)
     }
     let same = old.x == next.x && old.y == next.y &&
                old.width == next.width && old.height == next.height
     if !same && next.width > 0 && next.height > 0 {
-        host_upload_rect(s, h, pitch, next, origin_x, origin_y, h.inside, time)
+        host_upload_rect(s, h, pitch, next, view.x, view.y, h.inside, time)
     }
     h.painted = next
 }
 
-// Paints only what changed and sends the pixels that differ. The rest of the
-// retained image stays. False when nothing differs.
-fn host_paint_parts(s: *Server, h: *HostDisplay, pitch: i64, view: HostViewport) -> bool {
-    let time = now_ms()
+// Paint only the noted parts. With a spare, narrow each upload to the pixels
+// that differ. Otherwise send the entire clipped part.
+fn host_paint_parts(s: *Server, h: *HostDisplay, pitch: i64, view: HostViewport, time: u32) -> bool {
     var sent = false
     for i in 0..s.scene.count {
         let box = s.scene.boxes[i]
@@ -831,6 +832,12 @@ fn host_paint_parts(s: *Server, h: *HostDisplay, pitch: i64, view: HostViewport)
         let width = min_i64(view.x as i64 + view.width as i64, box.x2 as i64) - left
         let height = min_i64(view.y as i64 + view.height as i64, box.y2 as i64) - top
         if width <= 0 || height <= 0 { continue }
+        if h.previous == null {
+            let area = ScanRect { x: left, y: top, width: width, height: height }
+            host_upload_rect(s, h, pitch, area, view.x, view.y, h.inside, time)
+            sent = true
+            continue
+        }
         let now = h.pixels + top * pitch + left
         let old = h.previous + top * pitch + left
         scanout_view_at(s, now, pitch, h.inside, left as u16, top as u16, width as u16, height as u16, time)
@@ -877,21 +884,21 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
     h.blank = !view.enabled
     // Retain the initial image and its stride. A partial mode can cover
     // only part of the framebuffer, and the CRTC can start inside it.
-    let same_view = view.enabled && h.valid && h.previous != null &&
+    let same_view = view.enabled && h.valid &&
         h.origin_x == view.x && h.origin_y == view.y &&
         h.width == view.width as u32 && h.height == view.height as u32
     let kept = !s.repaint && !disabled && same_view &&
         h.frame_width == root.width && h.frame_height == root.height &&
         !(s.saver.active && root.meta.saver == null)
     var empty_plan = false
-    if kept && s.scene.count != 0 {
-        empty_plan = !host_paint_parts(s, h, pitch, view)
+    if kept && (s.scene.count != 0 || h.cursor.dirty) {
+        // Use the same animation frame throughout the repair.
+        let time = now_ms()
+        if s.scene.count != 0 { empty_plan = !host_paint_parts(s, h, pitch, view, time) }
         if h.cursor.dirty {
-            host_paint_cursor(s, h, pitch, view.width, view.height, view.x, view.y)
+            host_paint_cursor(s, h, pitch, view, time)
             empty_plan = false
         }
-    } else if kept && h.cursor.dirty {
-        host_paint_cursor(s, h, pitch, view.width, view.height, view.x, view.y)
     } else if disabled || !view.enabled {
         h.valid = false
         h.painted = ScanRect {}
@@ -919,7 +926,7 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
         if s.repaint { full_why = SCANOUT_FULL_REPAINT }
         metrics_scanout_full(&s.metrics, full_why)
         var plan = HostPlan {}
-        if same_view {
+        if same_view && h.previous != null {
             plan = host_plan(h.pixels + offset, h.previous + offset, pitch,
                 view.width as i64, view.height as i64)
             empty_plan = plan.count == 0
@@ -952,17 +959,14 @@ fn host_paint(s: *Server, h: *HostDisplay, start_us: u64) {
             h.previous = h.pixels
             h.pixels = scratch
             h.image.data = scratch as *u8
-            h.valid = true
-            h.origin_x = view.x
-            h.origin_y = view.y
-            h.frame_width = root.width
-            h.frame_height = root.height
-            h.painted = host_cursor_rect(s, h, time, view.x as i64, view.y as i64,
-                view.width as i64, view.height as i64)
-        } else {
-            h.valid = false
-            h.painted = ScanRect {}
         }
+        h.valid = true
+        h.origin_x = view.x
+        h.origin_y = view.y
+        h.frame_width = root.width
+        h.frame_height = root.height
+        h.painted = host_cursor_rect(s, h, time, view.x as i64, view.y as i64,
+            view.width as i64, view.height as i64)
     }
     s.nested_paints += 1
     s.nested_pixels += h.width as i64 * h.height as i64
