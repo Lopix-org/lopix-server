@@ -1,6 +1,7 @@
 // Public libdrm syncobj API. Opaque object FDs share timelines across
 // independent DRM file descriptions. Only render nodes are used here.
 import std.os
+import std.mem
 import gpu.gbm
 
 const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14
@@ -18,9 +19,14 @@ extern "libdrm.so.2" fn drmSyncobjTimelineWait(fd: i32, handles: *u32, points: *
 extern "libdrm.so.2" fn drmSyncobjTimelineSignal(fd: i32, handles: *const u32,
     points: *u64, count: u32) -> i32
 
+// A release belongs to the retained object, not its name or any one
+// output. Only these small records need to outlive a completed job.
+struct TimelinePoint { value: u64, users: i64, next: *TimelinePoint }
+
 struct Timeline {
     id: u32, owner: i64, refs: i64, fd: i32, handle: u32,
     waits: i64, // wakes asked for and not known to have come, see gpu/ready.fsc
+    first: *TimelinePoint, last: *TimelinePoint, points: i64,
 }
 
 struct Timelines {
@@ -40,6 +46,52 @@ fn timeline_signal(obj: *Timeline, point: u64) -> bool {
     if timeline_ready(obj, point) { return true }
     var p = point
     return drmSyncobjTimelineSignal(obj.fd, &obj.handle, &p, 1) == 0 || timeline_ready(obj, point)
+}
+
+// Reserve at admission, before an acquire wait or a flip can reorder the
+// jobs. Usually points arrive in increasing order. Equal points have to
+// wait for every user, including one admitted while the signal was held.
+fn timeline_hold(obj: *Timeline, value: u64, limit: i64) -> *TimelinePoint {
+    var link = &obj.first
+    if obj.last != null && obj.last.value < value { link = &obj.last.next }
+    else {
+        while link[0] != null && link[0].value < value { link = &link[0].next }
+        if link[0] != null && link[0].value == value {
+            link[0].users += 1
+            return link[0]
+        }
+    }
+    // An unsubmitted acquire must not allow an unbounded backlog of
+    // completed (or cancelled) points. Only this timeline can fill up.
+    if obj.points >= limit { return null }
+    let point = heap_alloc_zeroed(sizeof(TimelinePoint)) as *TimelinePoint
+    if point == null { return null }
+    point[0] = TimelinePoint { value: value, users: 1, next: link[0] }
+    link[0] = point
+    if point.next == null { obj.last = point }
+    obj.points += 1
+    return point
+}
+
+fn timeline_pop(obj: *Timeline) {
+    let point = obj.first
+    obj.first = point.next
+    if obj.first == null { obj.last = null }
+    obj.points -= 1
+    heap_free(point as *u8)
+}
+
+// Only after the last reader (including a deferred save) is through.
+// One signal advances through all consecutive safe points. If blocked,
+// the earlier job still holds a reference even after FreeSyncobj.
+fn timeline_release(obj: *Timeline, point: *TimelinePoint) {
+    point.users -= 1
+    var through: u64
+    while obj.first != null && obj.first.users == 0 {
+        through = obj.first.value
+        timeline_pop(obj)
+    }
+    if through != 0 { timeline_signal(obj, through) }
 }
 
 // Check the same FD sharing path that an independent direct-rendering
@@ -96,6 +148,9 @@ fn timeline_import(table: *Timelines, server: i32, id: u32, owner: i64, object: 
 fn timeline_drop(obj: *Timeline) {
     obj.refs -= 1
     if obj.refs == 0 {
+        // An abnormal shutdown can abandon an image still on the display.
+        // Forget any points behind it without signalling them.
+        while obj.first != null { timeline_pop(obj) }
         drmSyncobjDestroy(obj.fd, obj.handle)
         obj[0] = Timeline {}
     }

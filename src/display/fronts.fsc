@@ -13,6 +13,7 @@ import core.model
 import core.windows
 import display.composite
 import display.composite_device
+import display.dpms
 import display.present
 import display.present_job
 import display.present_skip
@@ -133,19 +134,18 @@ fn fronts_closed_on(s: *Server, mask: u32, probe: bool) -> u32 {
     return closed
 }
 
-// Whether any direct-scanout frame is still waiting on the card thread to save
-// its pixels into its window (or into `window`, when nonzero).
+// Whether the card thread still has pixels to save into this window.
 fn fronts_saving(s: *Server, window: u32) -> bool {
     let state = s.present as *PresentState
     if state == null { return false }
     for i in 0..s.output_count {
         let d = &state.direct[i]
-        if d.front.job != null && d.front.job.saving && (window == 0 || d.front.job.target.window == window) { return true }
-        if d.next.job != null && d.next.job.saving && (window == 0 || d.next.job.target.window == window) { return true }
+        if direct_needs_save(d.front.job) && d.front.job.target.window == window { return true }
+        if direct_needs_save(d.next.job) && d.next.job.target.window == window { return true }
     }
     var job = state.behind
     while job != null {
-        if job.saving && (window == 0 || job.target.window == window) { return true }
+        if direct_needs_save(job) && job.target.window == window { return true }
         job = job.after
     }
     return false
@@ -156,9 +156,15 @@ fn fronts_saving(s: *Server, window: u32) -> bool {
 fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
     let state = s.present as *PresentState
     if state == null || direct_ignores(q[0]) { return false }
-    if fronts_saving(s, 0) {
-        wait.wake_ns = os_clock_ns() + CARD_LOOK_NS
-        return true
+    // Blanking never needs the old pixels. On wake the output that
+    // still needs a snapshot waits in KMS, while the others can light.
+    if q[0] == 115 || (q[0] == DPMS_OPCODE && (q[1] == 5 || q[1] == 6)) { return false }
+    // A retired frame is no longer in the request's output masks. Its
+    // window may have moved since, so keep the conservative wait there.
+    var old = state.behind
+    while old != null {
+        if direct_needs_save(old) { wait.wake_ns = os_clock_ns() + CARD_LOOK_NS; return true }
+        old = old.after
     }
     var held: bool
     var touched: u32
@@ -166,7 +172,7 @@ fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
     var asked: bool
     for i in 0..s.output_count {
         let d = &state.direct[i]
-        if d.leaving { continue }
+        if d.leaving && !direct_needs_save(d.front.job) && !direct_needs_save(d.next.job) { continue }
         let front_card = d.front.job != null && card_serves(d.front.job.pixmap.dma as *DriBuffer)
         let next_card = d.next.job != null && card_serves(d.next.job.pixmap.dma as *DriBuffer)
         if !front_card && !next_card { continue }
@@ -176,6 +182,10 @@ fn fronts_open(s: *Server, c: *Client, q: []const u8, wait: *CpuWait) -> bool {
             asked = true
         }
         let bit = 1u32 << i
+        if d.leaving {
+            if ((touched | reads) & bit) != 0 { held = true }
+            continue
+        }
         if (touched & bit) != 0 { if direct_fetches(s, d) { held = true } continue }
         if (reads & bit) == 0 || !front_card || d.front.job.steps.cancelled { continue }
         if present_opens(d.front.job) { direct_stays(s, d); held = true }
@@ -195,23 +205,30 @@ fn front_busy(s: *Server, job: *PresentJob) -> bool {
     return job.read != 0 && r.on && !r.lost && r.stream.first != null && r.stream.first.command.id <= job.read
 }
 
-// Even after a flip the old image can be in use. A newer signal on the
-// same release timeline would also release that image to the game.
+// Even after a flip the old image can be in use. A different image on
+// the same timeline can go ahead: only its release signal may have to wait.
 fn fronts_reading(state: *PresentState, job: *PresentJob) -> bool {
     if job.pixmap == null { return false }
     var old = state.behind
     while old != null {
-        if (job.release != null && job.release == old.release) || present_same_image(job, old) { return true }
+        if present_same_image(job, old) { return true }
         old = old.after
     }
     return false
 }
 
-// The monitor is through with this frame, and all that was to be done with it. The game
-// has heard so from direct_give_back, unless the renderer still read it or a deferred
-// save still needs it.
+// The monitor is through with the frame. A renderer read, an outstanding
+// mapping or a deferred save can still own the image.
+fn front_release(s: *Server, job: *PresentJob) -> bool {
+    if job.saving || present_opening(job) || front_busy(s, job) { return false }
+    job.read = 0
+    present_release(job)
+    present_signal(s, job)
+    return true
+}
+
 fn front_back(s: *Server, @consume job: *PresentJob) {
-    if job.read == 0 && !job.saving { present_free(s, job); return }
+    if job.steps.released { present_free(s, job); return }
     let state = s.present as *PresentState
     job.after = state.behind
     state.behind = job
@@ -230,10 +247,8 @@ fn fronts_tick(s: *Server) {
     while link[0] != null {
         let job = link[0]
         if job.saving { direct_save_tick(s, job, -1) }
-        if job.saving || front_busy(s, job) { link = &job.after; continue }
+        if !front_release(s, job) { link = &job.after; continue }
         link[0] = job.after
-        job.read = 0
-        present_signal(s, job)
         present_free(s, job)
     }
 }
@@ -245,7 +260,7 @@ fn fronts_end(s: *Server) {
         let job = state.behind
         state.behind = job.after
         job.saving = false
-        present_signal(s, job)
+        front_release(s, job)
         present_free(s, job)
     }
 }
