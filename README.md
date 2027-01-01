@@ -23,7 +23,7 @@ This installs only the server. To use it in your own desktop, read the
 
 ## Build from source
 
-Use GNU Make and FicshScript 26.3.4.1 with its matching standard library.
+Use GNU Make and FicshScript 26.3.4.2 with its matching standard library.
 Set `FICSH_ROOT` to the directory containing `std`. Set `FICSHC` to the
 compiler executable if it is outside `$FICSH_ROOT/build` and your path.
 Install libdrm, GBM, libxshmfence, pixman, Cairo and a monospace font.

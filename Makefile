@@ -4,23 +4,35 @@ FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc
 FLAGS ?= -O2 --memory=fast
 GPU_FLAGS ?= --gpu=vulkan:1.4,vulkan:1.3,vulkan:1.2 --gpu-trap=off
 COMPILE = $(FICSHC) -I src -I tests -I . -I $(FICSH_ROOT) $(GPU_FLAGS) $(FLAGS)
-# Other flags than last time build everything again.
+# Keep old binaries out of a build made with a different toolchain or GPU set.
 FLAGS_USED := build/flags
-$(shell mkdir -p build; [ "$$(cat $(FLAGS_USED) 2>/dev/null)" = "$(FLAGS)" ] || echo "$(FLAGS)" >$(FLAGS_USED))
 MEMORY_AUDIT = --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 SOURCES := $(shell find src -type f -name '*.fsc' -o -name '*.frag')
 BINARY := build/lopix-server
 
-.PHONY: all check clean
+.PHONY: all check clean FORCE
 all: $(BINARY)
 
 build:
 	mkdir -p build
 
+FORCE:
+
+$(FLAGS_USED): FORCE | build
+	@set -eu; \
+	version=$$($(FICSHC) --version 2>&1); \
+	case "$$version" in "ficshc 26.3.4.2 "*) ;; \
+	    *) echo "Need FicshScript 26.3.4.2 with matching std. Found $$version" >&2; exit 1;; esac; \
+	grep -q '^struct GfxReadback ' "$(FICSH_ROOT)/std/gfx.fsc" || \
+	    { echo "Set FICSH_ROOT to the 26.3.4.2 kit with GfxReadback." >&2; exit 1; }; \
+	tmp=$@.$$$$; trap 'rm -f "$$tmp"' EXIT; \
+	printf '%s\n' "$$version" "$(COMPILE)" >"$$tmp"; \
+	cmp -s "$$tmp" $@ || mv -f "$$tmp" $@
+
 $(BINARY): $(SOURCES) VERSION Makefile $(FLAGS_USED) | build
 	$(COMPILE) src/main.fsc -o $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
-check:
+check: $(FLAGS_USED)
 	$(COMPILE) --check $(MEMORY_AUDIT) src/main.fsc
 	$(COMPILE) --check $(MEMORY_AUDIT) tests/display_check.fsc
 
