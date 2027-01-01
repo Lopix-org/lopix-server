@@ -407,6 +407,14 @@ input-devices: build/test-input_server build/test-devices_live
 
 test-software: input-devices
 
+# Chromium consults both XInput inventories before enabling CSS hover.
+.PHONY: browser-hover
+build/test-browser_live: tests/input_rig.fsc
+browser-hover: build/test-input_server build/test-browser_live
+	@$(SOFTWARE_SESSION) timeout 45 build/test-browser_live --hover
+
+applications-software: browser-hover
+
 virtual-modes: $(BINARY) $(MODE_CLIENTS)
 	@set -e; for binary in $(MODE_CLIENTS); do $(SOFTWARE_SESSION) timeout 35 "$$binary"; done
 
