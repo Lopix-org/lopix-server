@@ -10,6 +10,7 @@
 // image has them at CompositeBacking.border.
 import std.math
 import std.mem
+import core.metrics
 import core.model
 import core.windows
 import display.composite
@@ -296,9 +297,47 @@ fn storage_far(image: *const Image) -> bool {
     return image_far(image) && r.on && r.draws && !r.lost && !r.tired && !r.resting
 }
 
+// Pixman lists disjoint bands top to bottom, with boxes left to right in
+// each band. Move away from the destination in both axes so no box overwrites
+// a later source. Only overlap within a single row needs memmove.
+fn storage_move(s: *Server, image: *Image, boxes: *const PxBox, count: i64, dx: i64, dy: i64) {
+    let delta = dy * image.width + dx
+    var low: i64
+    var high = count
+    while low < high {
+        var first = low
+        var end = high
+        if dy > 0 {
+            first = high - 1
+            while first > low && boxes[first - 1].y1 == boxes[first].y1 { first -= 1 }
+            high = first
+        } else {
+            end = low + 1
+            while end < high && boxes[end].y1 == boxes[low].y1 { end += 1 }
+            low = end
+        }
+        for i in 0..end - first {
+            var at = first + i
+            if dx > 0 { at = end - 1 - i }
+            let b = boxes[at]
+            let bytes = (b.x2 as i64 - b.x1 as i64) * 4
+            let height = b.y2 as i64 - b.y1 as i64
+            var y = b.y1 as i64
+            var step = image.width
+            if dy > 0 { y = b.y2 as i64 - 1; step = -step }
+            let start = image.pixels + y * image.width + b.x1 as i64
+            metrics_copied(&s.metrics, bytes, height)
+            for row in 0..height {
+                let out = start + row * step
+                mem_move_bytes(out as *u8, (out - delta) as *const u8, bytes)
+            }
+        }
+    }
+}
+
 // Each pixel of the region, which is in `onto`, comes from dx, dy to the left and
 // above in `from`. Both may be the same image.
-fn storage_copy(onto: *Image, from: *Image, region: *const PxRegion, dx: i64, dy: i64) -> bool {
+fn storage_copy(s: *Server, onto: *Image, from: *Image, region: *const PxRegion, dx: i64, dy: i64) -> bool {
     if region.extents.x1 == region.extents.x2 { return true }
     if storage_far(from) || storage_far(onto) {
         let r = &onto.all.renderer
@@ -308,44 +347,15 @@ fn storage_copy(onto: *Image, from: *Image, region: *const PxRegion, dx: i64, dy
     if (onto != from && !image_open(from, false)) || !image_open_area(onto, region.extents) { return false }
     var count: i32
     let boxes = pixman_region32_rectangles(region, &count)
-    if onto == from && count > 1 {
-        // The boxes would write over each other's pixels.
-        let bytes = stream_bytes(region)
-        if bytes <= 0 || bytes > DRAW_PIXEL_LIMIT * 4 { return false }
-        let aside = heap_alloc(bytes) as *u32
-        if aside == null { return false }
-        defer heap_free(aside as *u8)
-        for pass in 0..2 {
-            var at = aside
-            for i in 0..count as i64 {
-                let b = boxes[i]
-                let width = b.x2 as i64 - b.x1 as i64
-                for y in b.y1 as i64..b.y2 as i64 {
-                    if pass == 0 { mem_copy_bytes(at as *u8, (from.pixels + (y - dy) * from.width + b.x1 as i64 - dx) as *u8, width * 4) }
-                    else { mem_copy_bytes((onto.pixels + y * onto.width + b.x1 as i64) as *u8, at as *u8, width * 4) }
-                    at += width
-                }
-            }
-        }
-        return true
-    }
+    if onto == from { storage_move(s, onto, boxes, count as i64, dx, dy); return true }
     for i in 0..count as i64 {
         let b = boxes[i]
-        var out = onto.pixels + b.y1 as i64 * onto.width + b.x1 as i64
-        var src = from.pixels + (b.y1 as i64 - dy) * from.width + b.x1 as i64 - dx
-        var step = onto.width
-        var pitch = from.width
+        let out = onto.pixels + b.y1 as i64 * onto.width + b.x1 as i64
+        let src = from.pixels + (b.y1 as i64 - dy) * from.width + b.x1 as i64 - dx
         let width = b.x2 as i64 - b.x1 as i64
         let height = b.y2 as i64 - b.y1 as i64
-        if onto == from {
-            if dy > 0 {
-                out = out + (height - 1) * step
-                src = src + (height - 1) * pitch
-                step = -step
-                pitch = -pitch
-            }
-            for row in 0..height { mem_move_bytes((out + row * step) as *u8, (src + row * pitch) as *const u8, width * 4) }
-        } else { picture_rows(out, step, src, pitch, width, height, false) }
+        metrics_copied(&s.metrics, width * 4, height)
+        picture_rows(out, onto.width, src, from.width, width, height, false)
     }
     return true
 }
@@ -441,7 +451,7 @@ fn storage_own(s: *Server, w: *Window, keep: bool) {
     if keep {
         own = draw_window_buffer(s, w, w.width as i64, w.height as i64)
         let visible = visible_region(w)
-        if own != null && visible != null && storage_copy(own, store.image, visible, -w.store_x as i64, -w.store_y as i64) { window_lost(s, w, storage_missing(w)); known = true }
+        if own != null && visible != null && storage_copy(s, own, store.image, visible, -w.store_x as i64, -w.store_y as i64) { window_lost(s, w, storage_missing(w)); known = true }
         else { image_drop(own); own = null }
     }
     draw_set_window(w, own)
@@ -735,7 +745,7 @@ fn storage_end_skip(s: *Server, old: *StoreChange, keep: bool, skip: *Window) {
         if ok && moved {
             let b = store.border as i32
             pixman_region32_translate(&same, b, b)
-            ok = storage_copy(store.image, store.image, &same, dx, dy)
+            ok = storage_copy(s, store.image, store.image, &same, dx, dy)
             pixman_region32_translate(&same, -b, -b)
         }
         if ok { let _ = pixman_region32_subtract(&bare, &bare, &same) }
