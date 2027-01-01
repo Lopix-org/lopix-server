@@ -41,6 +41,10 @@ const PRESENT_OPCODE: u8 = 144
 const PRESENT_JOBS = 4096
 const PRESENT_PER_CLIENT = 256
 const PRESENT_BATCH = 32
+// Yield between complete copies. A single large job may exceed either
+// limit, but input gets a turn before another one can start.
+const PRESENT_CPU_PIXELS: i64 = 1024 * 1024
+const PRESENT_CPU_NS: i64 = 1000000
 const PRESENT_BUCKETS = 1024
 const PRESENT_LISTENERS = 8192
 const PRESENT_EXTRA = 128
@@ -84,6 +88,8 @@ struct PresentState {
     top: i64, indexed: i64, buckets: [PRESENT_BUCKETS]i64,
     admitted: [CLIENT_SLOTS]u32, pass: u64, checks: i64,
     queue: [PRESENT_JOBS]*PresentJob, count: i64,
+    // One plus the last CPU producer when a batch yielded, or zero.
+    resume_after: i64,
     // Off the monitor, and the renderer still reads them.
     behind: *PresentJob,
 }
@@ -520,7 +526,55 @@ fn present_queue(s: *Server, c: *Client, q: []const u8) {
     metrics_queued(&s.metrics, pixmap, state.count)
 }
 
-fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
+struct PresentBurst { start_ns: i64, pixels: i64, slot: i64 }
+
+fn present_exhausted(burst: *const PresentBurst, now: i64) -> bool {
+    return burst.pixels >= PRESENT_CPU_PIXELS || now - burst.start_ns >= PRESENT_CPU_NS
+}
+
+// At a continuation, give the next independent producer a turn. Only move
+// ordinary memory copies, never across a fence wait, timeline, named backing,
+// window tile, device job or extra notification. Rebuild the per-window links afterwards.
+fn present_next_cpu(s: *Server, state: *PresentState, last: i64) {
+    if s.images.renderer.on && s.images.renderer.eager { return }
+    var at: i64
+    var best = CLIENT_SLOTS
+    for i in 0..state.count {
+        let job = state.queue[i]
+        let pm = job.pixmap
+        if pm == null || pm.dma != null || pm.backing != null || pm.tiles != 0 || job.flight != FLIGHT_NONE ||
+           job.steps.cancelled || job.waiting.holds || job.wait != 0 || job.acquire != null ||
+           job.release != null || job.count != 0 || pm.image == null || pm.image.buffer != null ||
+           pm.image.memory != pm.image.serial { break }
+        let distance = (job.slot + CLIENT_SLOTS - last) % CLIENT_SLOTS
+        if distance == 0 || distance >= best { continue }
+        best = distance
+        at = i
+        if best == 1 { break }
+    }
+    if at == 0 { return }
+    let next = state.queue[at]
+    let w = find_window(s, next.target.window)
+    if w == null || w.meta.parent_relative || w.meta.background_pixmap != null { return }
+    var parent = w
+    while parent != null {
+        if parent.store != null { return }
+        parent = parent.meta.parent
+    }
+    // Keep the first use of a window, source or idle fence ahead of all
+    // later uses, including those submitted by a different client.
+    for i in 0..at {
+        let before = state.queue[i]
+        if before.target.window == next.target.window || present_same_image(before, next) ||
+           image_same_storage(before.pixmap.image, next.pixmap.image) { return }
+    }
+    for i in 0..at rev { state.queue[i + 1] = state.queue[i] }
+    state.queue[0] = next
+}
+
+fn present_copy(s: *Server, w: *Window, job: *PresentJob, burst: *PresentBurst) -> bool {
+    var started = burst.start_ns
+    if started == 0 { started = clock_ns() }
     var dst: Surface
     // The job keeps its own region, so that a second try starts from it.
     var update: PxRegion
@@ -548,9 +602,13 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
         snapshot = heap_alloc(size)
         if snapshot == null { return false }
         mem_copy_bytes(snapshot, pixels as *u8, size)
+        burst.pixels += size / 4
         metrics_snapshot(&s.metrics, size)
         pixels = snapshot as *u32
     }
+    // Failed attempts must keep their retry timer, even on a slow mapping.
+    burst.start_ns = started
+    burst.slot = job.slot
     var count: i32
     let boxes = pixman_region32_rectangles(&update, &count)
     if !same {
@@ -568,6 +626,7 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
                 transfer_rows(engine, (dst.pixels + (dst.at + row * stride + x)) as *u8, stride * 4,
                     (pixels + offset) as *u8, pitch * 4, len, box.y2 as i64 - row)
             }
+            burst.pixels += (len / 4) * (box.y2 as i64 - row)
             metrics_rows(&s.metrics, len, box.y2 as i64 - row)
         }
     }
@@ -584,12 +643,12 @@ fn present_copy(s: *Server, w: *Window, job: *PresentJob) -> bool {
 
 // Copy the image, give it back and tell the result. False when the copy failed
 // and is worth another try at `until`: then nothing has happened yet.
-fn present_complete(s: *Server, job: *PresentJob, now_ns: i64, until: *i64, fb: u8) -> bool {
+fn present_complete(s: *Server, job: *PresentJob, now_ns: i64, until: *i64, fb: u8, burst: *PresentBurst) -> bool {
     let w = find_window(s, job.target.window)
     var mode: u8
     if w == null { present_cancel(job) }
     if job.pixmap != null {
-        if w != null && !present_copy(s, w, job) {
+        if w != null && !present_copy(s, w, job, burst) {
             if present_retry(job, now_ns, until) { return false }
             // The protocol has no word for a frame that could not be shown.
             // Copy and Flip would be untrue and silence stops the client, so
@@ -635,7 +694,11 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     if state == null { return -1 }
     state.now = now_ns
     direct_advance(s, now_ns)
+    let resume = state.resume_after
+    state.resume_after = 0
     if state.count == 0 { return -1 }
+    if resume != 0 { present_next_cpu(s, state, resume - 1) }
+    var burst: PresentBurst
     var timeout: i64 = -1
     var n: i64
     var progressed: bool
@@ -645,7 +708,8 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
     for i in 0..state.count {
         // i - n jobs left the queue. Submitted renderer jobs stay in it.
         // Keep the rest in order and give input a turn before another batch.
-        if i - n + sent_count >= PRESENT_BATCH {
+        if i - n + sent_count >= PRESENT_BATCH || (burst.start_ns != 0 && present_exhausted(&burst, clock_ns())) {
+            if burst.start_ns != 0 { state.resume_after = burst.slot + 1 }
             for j in i..state.count { state.queue[n] = state.queue[j]; n += 1 }
             state.count = n
             return 0
@@ -741,7 +805,7 @@ fn present_poll_ns(s: *Server, now_ns: i64) -> i64 {
                         if sent == RENDER_WAIT { wait = present_later(now_ns, WAIT_POLL_NS) }
                     } else if present_fetches(s, job, now_ns, &wait) {
                         job.waiting.holds = true
-                    } else if present_complete(s, job, now_ns, &wait, fb) { present_free(s, job); progressed = true; continue }
+                    } else if present_complete(s, job, now_ns, &wait, fb, &burst) { present_free(s, job); progressed = true; continue }
                 }
             }
         }
