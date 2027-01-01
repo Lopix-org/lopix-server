@@ -9,7 +9,8 @@ session until it works on the hardware of your users.
 
 ## Install it
 
-On Arch Linux and CachyOS:
+On Arch Linux, CachyOS, Debian 13, Ubuntu 24.04 and 26.04,
+Fedora 44 and 45, and OpenMandriva Rock and ROME:
 
 ```sh
 curl -fsSL https://lopix.org/install.sh | sh -s -- server
