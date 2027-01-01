@@ -138,6 +138,8 @@ struct KmsHeads {
 }
 
 const KMS_PRESENT_ERROR: i64 = -1
+// A repair must wait for its sources, without falling back to a full repaint.
+const KMS_PRESENT_WAIT: i64 = -2
 const KMS_PRESENT_IDLE: i64 = 0
 const KMS_PRESENT_FULL: i64 = 1
 const KMS_PRESENT_CURSOR: i64 = 2
@@ -919,9 +921,12 @@ fn kms_prepare_head(k: *Kms, s: *Server, width: u16, height: u16, old: *rr.Displ
 fn kms_first_picture(k: *Kms, s: *Server) -> bool {
     pointer_draw(k)
     if k.disabled { return true }
-    renderer_paint_now(s)
     let rot = rr.mode_rotation(&k.options)
     let view = rr.mode_active(&k.options)
+    var w = k.mode.width
+    var h = k.mode.height
+    if view != null && view.scale != 0 { w = view.width; h = view.height }
+    renderer_paint_view_now(s, k.options.x, k.options.y, rr.rotated_width(w, h, rot), rr.rotated_height(w, h, rot))
     if view != null && view.scale != 0 {
         if !scale_paint(k, s, &k.screens[0], k.options.x, k.options.y, view, &k.mode, rot) { return false }
         metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID)
@@ -1040,7 +1045,8 @@ fn kms_repaint_front(k: *Kms, s: *Server) -> bool {
     let root = &s.windows[0]
     if drmIsMaster(k.fd as i32) != 1 || !kms_connected(k) { return false }
     pointer_draw(k)
-    renderer_paint_now(s)
+    let area = kms_area(s, k)
+    renderer_paint_view_now(s, list.x, list.y, (area.x2 - area.x1) as u16, (area.y2 - area.y1) as u16)
     if view != null && view.scale != 0 {
         let lw = rr.rotated_width(view.width, view.height, rot)
         let lh = rr.rotated_height(view.width, view.height, rot)
@@ -1278,7 +1284,7 @@ fn kms_record_scene(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u1
     buf.valid = true
     buf.renderer_born = s.images.renderer.born
     buf.renderer_lost = s.images.renderer.lost
-    buf.lacks = Lacks { all: s.images.renderer.owed }
+    buf.lacks = Lacks {}
     buf.stride = buf.pitch
     buf.view_x = x
     buf.view_y = y
@@ -1477,11 +1483,20 @@ fn kms_paint_parts(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, w: u16
     if buf.lacks.count != 0 { action = KMS_PRESENT_PARTS }
     var count: i32
     let boxes = pixman_region32_rectangles(&region, &count)
-    if view != null { count = 0; if !scale_parts(k, s, buf, x, y, view, m, rot, &region, time) { return KMS_PRESENT_IDLE } }
+    if view != null {
+        let scaled = scale_parts(k, s, buf, x, y, view, m, rot, &region, time)
+        if scaled != KMS_PRESENT_PARTS { return scaled }
+        count = 0
+    } else if renderer_paint_region(s, k.index, x, y, w, h, &region) { return KMS_PRESENT_WAIT }
     for i in 0..count as i64 {
         let b = boxes[i]
         if !kms_paint_cursor_rect(k, s, buf, x, y, m, rot, ScanRect { x: b.x1 as i64, y: b.y1 as i64,
-            width: b.x2 as i64 - b.x1 as i64, height: b.y2 as i64 - b.y1 as i64 }, time) { return KMS_PRESENT_IDLE }
+            width: b.x2 as i64 - b.x1 as i64, height: b.y2 as i64 - b.y1 as i64 }, time) {
+            // Earlier rectangles may already contain a new cursor. The full
+            // fallback below can itself have to wait for more sources.
+            kms_buffer_invalidate(buf)
+            return KMS_PRESENT_IDLE
+        }
     }
     metrics_screen_frame(&s.metrics)
     buf.painted = next
@@ -1501,6 +1516,7 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
     if !whole {
         if kms_scene_same(s, buf, x, y, lw, lh, m, rot) {
             let action = kms_paint_parts(k, s, buf, x, y, lw, lh, m, view, rot)
+            if action == KMS_PRESENT_WAIT { return KMS_PRESENT_IDLE }
             if action != KMS_PRESENT_IDLE { return action }
             if buf.lacks.complex { full_why = SCANOUT_FULL_COMPLEX }
             else if buf.lacks.all { full_why = SCANOUT_FULL_REPAINT }
@@ -1509,6 +1525,9 @@ fn kms_paint_target(k: *Kms, s: *Server, buf: *ScanBuffer, x: u16, y: u16, m: *M
             full_why = SCANOUT_FULL_INVALID
         }
     }
+    // Invalid buffers, complex damage and failed partial repairs all widen
+    // the read set. Check the full viewport before touching any more pixels.
+    if renderer_paint_region(s, k.index, x, y, lw, lh, null) { return KMS_PRESENT_IDLE }
     if view == null {
         if !kms_paint(k, s, buf, x, y, m, rot) { return KMS_PRESENT_ERROR }
     } else {
@@ -1541,6 +1560,8 @@ fn kms_latch_damage(k: *Kms, s: *Server) {
         lit += kms_lit(o) as i64
         var drawn = pointer_latch(o, s, cursor)
         lacks_damage(o, s)
+        let paint = &s.images.renderer.paint[o.index]
+        if paint.redraw { o.scene_dirty = true; paint.redraw = false }
         if direct_hides(s, o) {
             o.scene_dirty = false
             o.cursor_dirty = o.cursor_dirty || (drawn && pointer_spot(o, s).here)
@@ -1571,10 +1592,6 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     let dirty = k.cursor_dirty || (one && k.cursor != null && k.cursor.native_dirty)
     let scene = k.scene_dirty || (one && s.repaint)
     if !scene && !dirty { return KMS_PRESENT_IDLE }
-    // Even a pointer move can expose damage in the other buffer. The renderer
-    // wakes us when the contents arrive. If it lets us paint an older copy,
-    // neither buffer is a base for partial repairs until the save completes.
-    if renderer_paint_waits(s) { return KMS_PRESENT_IDLE }
     let list = &s.outputs[k.index].monitor.list
     let x = list.x
     let y = list.y
@@ -1584,8 +1601,11 @@ fn kms_prepare_present(k: *Kms, s: *Server) -> i64 {
     if view != null && view.scale == 0 { view = null }
     let area = kms_area(s, k)
     if area.x2 > s.windows[0].width as i32 || area.y2 > s.windows[0].height as i32 { return KMS_PRESENT_ERROR }
-    // kms_latch_damage tells the buffers what they lack.
-    return kms_paint_target(k, s, buf, x, y, &k.mode, view, rot, (one && s.repaint) || s.images.renderer.owed)
+    // The repair includes the old and new cursor and this buffer's damage.
+    // After a grace-period fallback neither buffer is a trustworthy base.
+    let action = kms_paint_target(k, s, buf, x, y, &k.mode, view, rot, one && s.repaint)
+    if action > 0 && s.images.renderer.paint[k.index].owed { lacks_all(k) }
+    return action
 }
 
 fn kms_commit_present(k: *Kms, s: *Server) {
@@ -1684,7 +1704,7 @@ fn kms_select_head(k: *Kms, s: *Server, slot: i64, x: u16, y: u16, rotation: u16
     }
     var ready = true
     pointer_draw(k)
-    renderer_paint_now(s)
+    renderer_paint_view_now(s, x, y, lw, lh)
     if view.scale != 0 { ready = scale_paint(k, s, back, x, y, view, m, rotation) }
     else { ready = kms_paint(k, s, back, x, y, m, rotation) }
     if ready { metrics_scanout_full(&s.metrics, SCANOUT_FULL_INVALID) }
