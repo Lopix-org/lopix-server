@@ -8,6 +8,8 @@ import core.stall
 import core.slots
 import core.windows
 import backends.native.native_display
+import backends.native.kms
+import backends.native.lacks
 import display.composite
 import display.present
 import display.present_device
@@ -476,6 +478,70 @@ fn independent() {
     stop(s, &f)
 }
 
+// One producer has a Present in flight. A second client moves both an
+// ordinary window and one with a named, independent Composite backing.
+fn moving() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let c = &s.clients[0]
+    let other = person(s, 1)
+    let r = &s.images.renderer
+    r.eager = true
+    let slow = c.base + 1
+    let source = c.base + 2
+    let w = other.base + 1
+    let top = other.base + 2
+    let name = other.base + 3
+    let spare = other.base + 4
+    window(s, c, slow, 8, 8)
+    ask(s, c, 12, 0, [slow as i64, 1, 32][..])
+    pixmap(s, c, source, 8, 8)
+    fill(s, c, source, 0x123456, 0, wide(8, 8))
+    window(s, other, w, 8, 8)
+    window(s, other, top, 8, 8)
+    ask(s, other, COMPOSITE_OPCODE, 1, [top as i64, 1][..])
+    ask(s, other, COMPOSITE_OPCODE, 6, [top as i64, name as i64][..])
+    pixmap(s, other, spare, 8, 8)
+    let back = image_named(s, name)
+    test_expect(back != null && back == image_named(s, top), "the moving frame has its own named storage")
+    f.manual = true
+    frame(s, c, slow, source, 1)
+    test_expect(takes_off(s, &f), "the unrelated Present is delayed")
+    var input: [2048]u8
+    other.input = &input[0]
+    other.in_cap = input[..].len
+    for i in 0..32 {
+        queue(other, 12, 0, [w as i64, 15, i % 8, 1, 8, 8][..])
+        queue(other, 12, 0, [top as i64, 3, 1, i][..])
+    }
+    let waits = r.waits
+    test_expect(run(s, other) == BATCH_IDLE && other.start == other.in_len &&
+        find_window(s, w).x == 7 && find_window(s, top).y == 31 && image_named(s, top) == back,
+        "all 64 independent moves run while the frame waits")
+    test_expect(r.waits == waits && f.blocked == 0 && f.count == 1 && r.asked_ns == 0 &&
+        device_fill(s, 1, spare, Spot { w: 8, h: 8 }, 7, null) == RENDER_SENT,
+        "moves cause no waits, readback or reservation against other producers")
+    test_expect(passes(s, other, 12, 0, [w as i64, 5, 0, 9][..]), "a resize away from the delayed frame can capture")
+    let at = other.start
+    queue(other, 12, 0, [w as i64, 5, 30, 9][..])
+    test_expect(run(s, other) == BATCH_IDLE && other.start == at && r.asked_ns == 0,
+        "an overlapping resize waits only for its lower sibling")
+    f.allowed = 2
+    let _ = renderer_poll(s)
+    test_expect(run(s, other) == BATCH_IDLE && other.start == at && f.count == 1 && image_named(s, slow).saving != 0,
+        "the capture requests just the lower image")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(run(s, other) == BATCH_IDLE && other.start == other.in_len && find_window(s, w).pixels[2] == 0x123456 &&
+        f.blocked == 0 && r.saved_bytes == 8 * 8 * 4, "the resize sees the delayed frame without a blocking wait")
+    other.input = null
+    other.in_cap = 0
+    other.in_len = 0
+    other.start = 0
+}
+
 // A background of None preserves the parent and lower siblings. The
 // compositor overlay sits outside that tree, even when it covers the root.
 fn previous_scene() {
@@ -507,6 +573,108 @@ fn previous_scene() {
         "a real screen capture still needs the overlay")
 }
 
+// Two CPU viewports over one root image. A cursor repair must include the
+// history of its buffer without fetching every stale image on the desktop.
+fn output_repairs() {
+    var f: Fake
+    let s = start(&f, ROOMY)
+    if s == null { return }
+    defer stop(s, &f)
+    let heads = heap_alloc_zeroed(sizeof(KmsHeads)) as *KmsHeads
+    if heads == null { test_expect(false, "two heads"); return }
+    defer heap_free(heads as *u8)
+    heads.count = 2
+    s.output_count = 2
+    var pixels: [3072]u32
+    for i in 0..2 {
+        let k = &heads.list[i]
+        k.index = i
+        k.all = heads
+        k.active = true
+        k.scene_dirty = true
+        k.mode = Mode { width: 32, height: 48 }
+        k.screens[1] = ScanBuffer { pixels: &pixels[i * 1536], pitch: 128, size: 6144 }
+        s.outputs[i].monitor.list.x = (32 * i) as u16
+    }
+    let left = &heads.list[0]
+    let right = &heads.list[1]
+    let c = &s.clients[0]
+    let local = c.base + 1
+    let remote = c.base + 2
+    window(s, c, local, 8, 8)
+    ask(s, c, 12, 0, [local as i64, 3, 20, 30][..])
+    window(s, c, remote, 16, 16)
+    ask(s, c, 12, 0, [remote as i64, 3, 35, 10][..])
+    s.pointer_x = 1
+    s.pointer_y = 1
+    let r = &s.images.renderer
+    r.draws = true
+    test_expect(device_fill(s, 0, ROOT, Spot { w: 64, h: 48 }, 0x334455, null) == RENDER_SENT &&
+        renderer_poll(s) && renderer_save(r, image_named(s, ROOT), false) && renderer_poll(s),
+        "the whole root starts current in both places")
+    let before = r.saved_bytes
+    test_expect(device_fill(s, 0, remote, Spot { w: 16, h: 16 }, 0x123456, null) == RENDER_SENT &&
+        device_fill(s, 0, ROOT, Spot { x: 53, y: 2, w: 4, h: 4 }, 0xaa1122, null) == RENDER_SENT &&
+        renderer_poll(s), "newer pixels on the right, including some of a spanning image")
+    f.manual = true
+    renderer_paint_view_now(s, 0, 0, 32, 48)
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_FULL && f.count == 0 && f.blocked == 0 && r.saved_bytes == before,
+        "a full left viewport reads nothing from the right")
+    left.scene_dirty = false
+    left.cursor_dirty = true
+    s.pointer_x = 3
+    test_expect(device_fill(s, 0, local, Spot { w: 8, h: 8 }, 0x112233, null) == RENDER_SENT, "newer pixels outside the cursor repair")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_CURSOR && f.count == 0 && r.saved_bytes == before,
+        "the old and new cursor positions leave unrelated images on the device")
+    let back = &left.screens[1]
+    lacks_add(&back.lacks, PxBox { x1: 20, y1: 30, x2: 28, y2: 38 })
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_IDLE && f.count == 1 && image_named(s, local).saving != 0 &&
+        back.lacks.count == 1 && back.valid, "a cursor repair also waits for its buffer's missed damage")
+    let wake = r.paint[0].wake_ns
+    r.paint[1].shown_ns = os_clock_ns()
+    test_expect(kms_prepare_present(right, s) == KMS_PRESENT_IDLE && f.count == 3 && wake != 0 &&
+        r.paint[0].wake_ns == wake && renderer_deadline(s) <= wake, "the other output leaves the earlier patience timer intact")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_PARTS && r.saved_bytes == before + 256 &&
+        pixels[30 * 32 + 20] == 0x112233 && r.paint[1].since_ns != 0, "just the left repair completes")
+    var reference: [1536]u32
+    scanout_render(s, &reference[0], 32, null, true, 0, 0, 32, 48)
+    test_expect(mem_cmp_bytes(&reference[0] as *u8, &pixels[0] as *u8, 6144) == 0, "the repair matches a full redraw")
+    r.paint[1].since_ns -= PAINT_PATIENCE_NS
+    test_expect(kms_prepare_present(right, s) == KMS_PRESENT_IDLE && !r.paint[1].owed,
+        "even after patience expires this head cannot show pixels older than its last device picture")
+    f.allowed = 2
+    let _ = renderer_poll(s)
+    test_expect(kms_prepare_present(right, s) == KMS_PRESENT_FULL && pixels[1536 + 10 * 32 + 3] == 0x123456 &&
+        pixels[1536 + 2 * 32 + 21] == 0xaa1122 && f.blocked == 0, "both right-hand sources arrive without a blocking wait")
+    s.pointer_x = 20
+    s.pointer_y = 30
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_CURSOR, "move over the local window")
+    test_expect(device_fill(s, 0, local, Spot { w: 8, h: 8 }, 0x665544, null) == RENDER_SENT, "the image under the cursor changes")
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    s.pointer_x = 3
+    s.pointer_y = 1
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_IDLE && f.count == 1,
+        "restoring the old cursor footprint reads the image beneath it")
+    r.paint[0].since_ns -= PAINT_PATIENCE_NS
+    test_expect(kms_prepare_present(left, s) == KMS_PRESENT_CURSOR && r.paint[0].owed &&
+        back.lacks.all && left.screens[0].lacks.all && !right.screens[1].lacks.all,
+        "only the head using a previous complete picture loses its repair bases")
+    s.native_ctx = left as *void
+    s.repaint = false
+    f.allowed = 1
+    let _ = renderer_poll(s)
+    s.native_ctx = null
+    test_expect(!s.repaint && r.paint[0].redraw && !r.paint[1].redraw &&
+        kms_prepare_present(left, s) == KMS_PRESENT_FULL && pixels[30 * 32 + 20] == 0x665544,
+        "the save schedules a fresh picture on that head alone")
+    s.output_count = 1
+}
+
 // The picture on the screen is painted without waiting for the device.
 fn painted() {
     var f: Fake
@@ -520,8 +688,8 @@ fn painted() {
     test_expect(device_fill(s, 0, w, Spot { w: 64, h: 48 }, 0x222222, null) == RENDER_SENT && renderer_poll(s), "a newer picture")
     f.manual = true
     test_expect(renderer_paint_waits(s) && f.count == 1 && renderer_paint_waits(s) && f.count == 1, "asked for once")
-    test_expect(renderer_deadline(s) <= s.images.renderer.paint_ns + PAINT_PATIENCE_NS, "the loop comes back in time")
-    s.images.renderer.paint_ns -= PAINT_PATIENCE_NS
+    test_expect(renderer_deadline(s) <= s.images.renderer.paint[0].since_ns + PAINT_PATIENCE_NS, "the loop comes back in time")
+    s.images.renderer.paint[0].since_ns -= PAINT_PATIENCE_NS
     test_expect(!renderer_paint_waits(s), "not for ever")
     let out = heap_alloc(64 * 48 * 4) as *u32
     if out == null { test_expect(false, "screen"); return }
@@ -747,6 +915,7 @@ fn stored() {
     f.manual = true
     frame(s, c, inner, a, 2)
     test_expect(takes_off(s, &f), "another frame")
+    test_expect(!passes(s, c, 12, 0, [inner as i64, 1, 14][..]), "moving the shared child waits for the frame in its storage")
     ask(s, c, 12, 0, [inner as i64, 1, 14][..])
     f.manual = false
     test_expect(turns(s), "the frame ends")
@@ -1079,7 +1248,9 @@ fn main() -> i64 {
     event_loop()
     presented()
     independent()
+    moving()
     previous_scene()
+    output_repairs()
     painted()
     flights()
     composited()
